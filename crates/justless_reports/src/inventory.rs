@@ -13,12 +13,15 @@ use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 /// Display-table DevOps inventory commands handled outside `Profile::inventory`
-/// (`kubectl`/`oc get events|svc|ing|pvc|cj`, `helm list|ls`, `docker`/`podman images`).
+/// (`kubectl`/`oc get events|svc|ing|pvc|cj`, `helm list|ls`,
+/// `docker`/`podman images|network ls|volume ls`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtraInventory<'a> {
     Events,
     HelmList,
     Images,
+    Networks,
+    Volumes,
     Resource(&'a str),
 }
 
@@ -28,6 +31,8 @@ impl ExtraInventory<'_> {
             Self::Events => "events",
             Self::HelmList => "helm_list",
             Self::Images => "images",
+            Self::Networks => "networks",
+            Self::Volumes => "volumes",
             Self::Resource(resource) => match resource.split('.').next().unwrap_or("") {
                 "svc" | "service" | "services" => "services",
                 "ing" | "ingress" | "ingresses" => "ingresses",
@@ -37,6 +42,12 @@ impl ExtraInventory<'_> {
             },
         }
     }
+}
+
+/// Structured CLI view tag for `words` (re-exported from `justless_views::cli_views`
+/// so `justless_analytics::filters_cli` stays in lockstep with `cli_views`).
+pub fn cli_view_tag(words: &[&str]) -> Option<&'static str> {
+    justless_views::cli_views::kind_tag(words)
 }
 
 /// Recognize display-oriented DevOps inventory commands handled by
@@ -120,14 +131,22 @@ pub fn extra_inventory_kind<'a>(words: &'a [&'a str]) -> Option<ExtraInventory<'
                 &["-H", "--host", "--context", "-c", "--config"],
                 &["-D", "--debug"],
             );
-            let tail = match args {
-                ["images", tail @ ..] | ["image", "ls" | "list", tail @ ..] => tail,
+            let (kind, tail) = match args {
+                ["images", tail @ ..] | ["image", "ls" | "list", tail @ ..] => {
+                    (ExtraInventory::Images, tail)
+                }
+                ["network", "ls" | "list", tail @ ..] => (ExtraInventory::Networks, tail),
+                ["volume", "ls" | "list", tail @ ..] => (ExtraInventory::Volumes, tail),
                 _ => return None,
             };
-            if has_blocked_flag(tail, &["--format", "-q", "--quiet", "-h", "--help"], false) {
+            if has_blocked_flag(
+                tail,
+                &["--format", "-q", "--quiet", "--noheading", "-h", "--help"],
+                false,
+            ) {
                 return None;
             }
-            Some(ExtraInventory::Images)
+            Some(kind)
         }
         _ => None,
     }
@@ -142,6 +161,8 @@ pub fn format_extra_inventory(
         ExtraInventory::Events => events(text, max_bytes),
         ExtraInventory::HelmList => helm_list(text, max_bytes),
         ExtraInventory::Images => images(text, max_bytes),
+        ExtraInventory::Networks => networks(text, max_bytes),
+        ExtraInventory::Volumes => volumes(text, max_bytes),
         ExtraInventory::Resource(resource) => resources(resource, text, max_bytes),
     }
 }
@@ -2843,9 +2864,290 @@ fn parse_cronjob_row<'a>(
     None
 }
 
+/// Format `docker network ls` / `podman network ls` tables by grouping networks
+/// by `(driver, scope)` with exact `[stdout:A-B]` line links.
+pub fn networks(text: &str, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 || text.is_empty() {
+        return None;
+    }
+    let clean = strip_ansi_cow(text);
+    let mut lines = clean.lines().enumerate();
+    let header = take_header(&mut lines);
+    let id_idx = col_index(&header, "NETWORK ID")?;
+    let name_idx = col_index(&header, "NAME")?;
+    let driver_idx = col_index(&header, "DRIVER")?;
+    let scope_idx = col_index(&header, "SCOPE");
+
+    struct NetGroup<'a> {
+        count: usize,
+        first: usize,
+        last: usize,
+        samples: Vec<&'a str>,
+    }
+
+    let mut total = 0usize;
+    let mut groups: BTreeMap<(&str, &str), NetGroup<'_>> = BTreeMap::new();
+    for (idx, raw) in lines {
+        let line_no = idx + 1;
+        let line = raw.trim_end_matches('\r').trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let cells: Vec<&str> = COLUMN.find_iter(line).map(|m| m.as_str()).collect();
+        let (id, name, driver, scope) = if let (Some(id), Some(name), Some(driver)) = (
+            slice_header_col(line, &header, id_idx),
+            slice_header_col(line, &header, name_idx),
+            slice_header_col(line, &header, driver_idx),
+        ) && !id.is_empty()
+            && !name.is_empty()
+            && !driver.is_empty()
+        {
+            let scope = scope_idx
+                .and_then(|i| slice_header_col(line, &header, i))
+                .unwrap_or("");
+            (id, name, driver, scope)
+        } else if cells.len() == header.len() {
+            (
+                cells[id_idx],
+                cells[name_idx],
+                cells[driver_idx],
+                scope_idx.map_or("", |i| cells[i]),
+            )
+        } else {
+            return None;
+        };
+        if id.contains(char::is_whitespace) || driver.contains(char::is_whitespace) {
+            return None;
+        }
+        total += 1;
+        groups
+            .entry((driver, scope))
+            .and_modify(|g| {
+                g.count += 1;
+                g.first = g.first.min(line_no);
+                g.last = g.last.max(line_no);
+                if g.samples.len() < 6 {
+                    g.samples.push(name);
+                }
+            })
+            .or_insert_with(|| NetGroup {
+                count: 1,
+                first: line_no,
+                last: line_no,
+                samples: vec![name],
+            });
+    }
+    if total < 2 {
+        return None;
+    }
+
+    let mut ordered: Vec<((&str, &str), &NetGroup<'_>)> =
+        groups.iter().map(|(&k, g)| (k, g)).collect();
+    ordered.sort_by(|(ka, ga), (kb, gb)| gb.count.cmp(&ga.count).then_with(|| ka.cmp(kb)));
+
+    let mut full = String::with_capacity(64 + ordered.len().saturating_mul(84));
+    let _ = writeln!(
+        full,
+        "docker network ls: {total} listed ({} driver group{})",
+        ordered.len(),
+        if ordered.len() == 1 { "" } else { "s" }
+    );
+    for &((driver, scope), g) in &ordered {
+        if scope.is_empty() {
+            let _ = write!(full, "  {driver} ×{} (", g.count);
+        } else {
+            let _ = write!(full, "  {driver} ({scope}) ×{} (", g.count);
+        }
+        push_samples(&mut full, &g.samples, g.count);
+        let _ = writeln!(full, ") {}", stdout_tag(g.first, g.last));
+    }
+    if let Some(out) = fit_smaller(full, text.len(), max_bytes) {
+        return Some(out);
+    }
+
+    let first = ordered.iter().map(|(_, g)| g.first).min().unwrap_or(1);
+    let last = ordered.iter().map(|(_, g)| g.last).max().unwrap_or(first);
+    let mut compact = format!(
+        "docker network ls: {total} listed across {} driver group(s) {}\n",
+        ordered.len(),
+        stdout_tag(first, last)
+    );
+    for &((driver, scope), g) in &ordered {
+        let line = if scope.is_empty() {
+            format!("  {driver} ×{} {}\n", g.count, stdout_tag(g.first, g.last))
+        } else {
+            format!(
+                "  {driver} ({scope}) ×{} {}\n",
+                g.count,
+                stdout_tag(g.first, g.last)
+            )
+        };
+        if compact.len() + line.len() <= max_bytes {
+            compact.push_str(&line);
+        } else {
+            break;
+        }
+    }
+    fit_smaller(compact, text.len(), max_bytes)
+}
+
+fn is_anonymous_volume_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Format `docker volume ls` / `podman volume ls` tables: pin named volumes
+/// first and fold 64-hex anonymous volumes compactly by driver with exact
+/// `[stdout:A-B]` line links.
+pub fn volumes(text: &str, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 || text.is_empty() {
+        return None;
+    }
+    let clean = strip_ansi_cow(text);
+    let mut lines = clean.lines().enumerate();
+    let header = take_header(&mut lines);
+    let driver_idx = col_index(&header, "DRIVER")?;
+    let name_idx = col_index(&header, "VOLUME NAME")?;
+
+    struct NamedVol<'a> {
+        driver: &'a str,
+        name: &'a str,
+        line: usize,
+    }
+    struct AnonGroup<'a> {
+        count: usize,
+        first: usize,
+        last: usize,
+        samples: Vec<&'a str>,
+    }
+
+    let mut total = 0usize;
+    let mut named: Vec<NamedVol<'_>> = Vec::new();
+    let mut anon: BTreeMap<&str, AnonGroup<'_>> = BTreeMap::new();
+
+    for (idx, raw) in lines {
+        let line_no = idx + 1;
+        let line = raw.trim_end_matches('\r').trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_ascii_whitespace().collect();
+        if cols.len() != header.len() {
+            return None;
+        }
+        let driver = cols[driver_idx];
+        let name = cols[name_idx];
+        total += 1;
+        if is_anonymous_volume_name(name) {
+            anon.entry(driver)
+                .and_modify(|g| {
+                    g.count += 1;
+                    g.first = g.first.min(line_no);
+                    g.last = g.last.max(line_no);
+                    if g.samples.len() < 2 {
+                        g.samples.push(&name[..8]);
+                    }
+                })
+                .or_insert_with(|| AnonGroup {
+                    count: 1,
+                    first: line_no,
+                    last: line_no,
+                    samples: vec![&name[..8]],
+                });
+        } else {
+            named.push(NamedVol {
+                driver,
+                name,
+                line: line_no,
+            });
+        }
+    }
+    if total < 2 {
+        return None;
+    }
+
+    let anon_total: usize = anon.values().map(|g| g.count).sum();
+    let mut out = String::with_capacity(max_bytes.min(text.len()));
+    if anon_total > 0 {
+        let _ = writeln!(
+            out,
+            "docker volume ls: {total} listed ({} named, {anon_total} anonymous)",
+            named.len()
+        );
+    } else {
+        let _ = writeln!(out, "docker volume ls: {total} listed");
+    }
+
+    let mut anon_block = String::new();
+    for (&driver, g) in &anon {
+        let _ = write!(anon_block, "  anonymous ({driver}): {} (", g.count);
+        for (idx, s) in g.samples.iter().enumerate() {
+            if idx > 0 {
+                anon_block.push_str(", ");
+            }
+            anon_block.push_str(s);
+            anon_block.push('…');
+        }
+        if g.count > g.samples.len() {
+            anon_block.push_str(", …");
+        }
+        let _ = writeln!(anon_block, ") {}", stdout_tag(g.first, g.last));
+    }
+
+    let anon_reserve = anon_block.len();
+    let mut shown_named = 0usize;
+    for (pos, vol) in named.iter().enumerate() {
+        let line = if vol.driver == "local" {
+            format!("  {} {}\n", vol.name, stdout_tag(vol.line, vol.line))
+        } else {
+            format!(
+                "  {} ({}) {}\n",
+                vol.name,
+                vol.driver,
+                stdout_tag(vol.line, vol.line)
+            )
+        };
+        let has_more = pos + 1 < named.len();
+        let reserve = anon_reserve + if has_more { 56 } else { 0 };
+        if out.len() + line.len() + reserve <= max_bytes {
+            out.push_str(&line);
+            shown_named += 1;
+        } else {
+            break;
+        }
+    }
+    if shown_named < named.len() {
+        let rest = &named[shown_named..];
+        let first = rest.iter().map(|v| v.line).min().unwrap_or(1);
+        let last = rest.iter().map(|v| v.line).max().unwrap_or(first);
+        let footer = format!(
+            "  +{} more named volume(s) {}\n",
+            rest.len(),
+            stdout_tag(first, last)
+        );
+        if out.len() + footer.len() + anon_reserve <= max_bytes {
+            out.push_str(&footer);
+        }
+    }
+    if out.len() + anon_block.len() <= max_bytes {
+        out.push_str(&anon_block);
+    } else if anon_total > 0 {
+        let first = anon.values().map(|g| g.first).min().unwrap_or(1);
+        let last = anon.values().map(|g| g.last).max().unwrap_or(first);
+        let _ = writeln!(
+            out,
+            "  anonymous: {anon_total} volume(s) {}",
+            stdout_tag(first, last)
+        );
+    }
+    fit_smaller(out, text.len(), max_bytes)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Inventory, events, helm_list, images, replica_prefix, resources};
+    use super::{
+        ExtraInventory, Inventory, events, extra_inventory_kind, format_extra_inventory, helm_list,
+        images, networks, replica_prefix, resources, volumes,
+    };
     use justless_shell::filters::Profile;
 
     fn savings_pct(label: &str, raw: &str, compact: &str) -> f64 {
@@ -3998,5 +4300,104 @@ mod tests {
         assert!(ev_out.contains("[stdout:11]"), "{ev_out}");
         assert!(ev_out.contains("[stdout:12]"), "{ev_out}");
         assert!(ev_out.contains("Scheduled ×8 [stdout:2-9]"), "{ev_out}");
+    }
+
+    #[test]
+    fn docker_and_podman_network_and_volume_ls_compact_cleanly() {
+        assert_eq!(
+            extra_inventory_kind(&["docker", "network", "ls"]),
+            Some(ExtraInventory::Networks)
+        );
+        assert_eq!(
+            extra_inventory_kind(&["podman", "network", "list"]),
+            Some(ExtraInventory::Networks)
+        );
+        assert_eq!(
+            extra_inventory_kind(&["docker", "volume", "ls"]),
+            Some(ExtraInventory::Volumes)
+        );
+        assert_eq!(
+            extra_inventory_kind(&["podman", "volume", "list"]),
+            Some(ExtraInventory::Volumes)
+        );
+        for blocked in [
+            &["docker", "network", "ls", "--format", "json"][..],
+            &["docker", "network", "ls", "-q"][..],
+            &["podman", "network", "ls", "--noheading"][..],
+            &["docker", "volume", "ls", "--format={{.Name}}"][..],
+            &["podman", "volume", "ls", "--quiet"][..],
+            &["docker", "volume", "ls", "--help"][..],
+        ] {
+            assert_eq!(extra_inventory_kind(blocked), None, "{blocked:?}");
+        }
+
+        // 1. `docker network ls` with 30 compose bridge networks + host/null/overlay.
+        let mut net_raw =
+            String::from("NETWORK ID     NAME                      DRIVER    SCOPE\n");
+        net_raw.push_str("a1b2c3d4e5f6   bridge                    bridge    local\n");
+        net_raw.push_str("b2c3d4e5f6a7   host                      host      local\n");
+        net_raw.push_str("c3d4e5f6a7b8   none                      null      local\n");
+        net_raw.push_str("d4e5f6a7b8c9   mesh_overlay              overlay   swarm\n");
+        for i in 1..=26 {
+            net_raw.push_str(&format!(
+                "{:012x}   service_{i:02}_default        bridge    local\n",
+                0x1000_0000_0000u64 + i
+            ));
+        }
+        let net_out = networks(&net_raw, 1024).expect("networks compacted");
+        assert!(net_out.len() <= 1024 && net_out.len() < net_raw.len());
+        assert!(
+            net_out.starts_with("docker network ls: 30 listed (4 driver groups)\n"),
+            "{net_out}"
+        );
+        assert!(net_out.contains("bridge (local) ×27"), "{net_out}");
+        assert!(net_out.contains("[stdout:2-31]"), "{net_out}");
+        assert!(
+            net_out.contains("overlay (swarm) ×1 (mesh_overlay) [stdout:5]"),
+            "{net_out}"
+        );
+
+        // Podman 3-column `network ls` (no SCOPE column).
+        let mut podman_nets = String::from("NETWORK ID    NAME                 DRIVER\n");
+        for i in 1..=12 {
+            podman_nets.push_str(&format!(
+                "{:012x}  proj_{i:02}_default      bridge\n",
+                0x2000_0000_0000u64 + i
+            ));
+        }
+        let pn_out = format_extra_inventory(ExtraInventory::Networks, &podman_nets, 1024)
+            .expect("podman networks compacted");
+        assert!(pn_out.contains("bridge ×12"), "{pn_out}");
+        assert!(pn_out.contains("[stdout:2-13]"), "{pn_out}");
+
+        // 2. `docker volume ls` with 4 named volumes + 50 anonymous 64-hex volumes.
+        let mut vol_raw = String::from("DRIVER    VOLUME NAME\n");
+        for i in 1..=50 {
+            vol_raw.push_str(&format!("local     {:064x}\n", 0xabc0_0000u64 + i));
+        }
+        vol_raw.push_str("local     app_pgdata\n");
+        vol_raw.push_str("local     app_redis\n");
+        vol_raw.push_str("nfs       shared_assets\n");
+        vol_raw.push_str("local     grafana_storage\n");
+
+        let vol_out = volumes(&vol_raw, 1024).expect("volumes compacted");
+        assert!(vol_out.len() <= 1024 && vol_out.len() < vol_raw.len());
+        assert!(
+            vol_out.starts_with("docker volume ls: 54 listed (4 named, 50 anonymous)\n"),
+            "{vol_out}"
+        );
+        assert!(vol_out.contains("app_pgdata [stdout:52]"), "{vol_out}");
+        assert!(
+            vol_out.contains("shared_assets (nfs) [stdout:54]"),
+            "{vol_out}"
+        );
+        assert!(vol_out.contains("anonymous (local): 50"), "{vol_out}");
+        assert!(vol_out.contains("[stdout:2-51]"), "{vol_out}");
+        assert!(
+            vol_out.len() * 8 < vol_raw.len(),
+            "expected >87% savings ({} -> {}):\n{vol_out}",
+            vol_raw.len(),
+            vol_out.len()
+        );
     }
 }

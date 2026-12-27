@@ -281,7 +281,7 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["podman", "build"], &["--push"]),
     (&["kubectl", "describe"], &[]),
     (&["kubectl", "diff"], &[]),
-    (&["kubectl", "top"], &["-w", "--watch"]),
+    (&["kubectl", "top"], &["-w", "--watch", "--no-headers"]),
     (&["kubectl", "rollout", "status"], &["-w", "--watch"]),
     (
         &["kubectl", "get", "events"],
@@ -402,6 +402,11 @@ const PNPM_PROGRESS: &str = r"^(Progress: resolved \d|\++$)";
 
 /// Shared progress pattern for Go module download lines.
 const GO_DOWNLOAD_PROGRESS: &str = r"^go: downloading \S+ ";
+
+/// Shared progress pattern for `kubectl rollout status` / `oc rollout status`
+/// polling lines while keeping final `successfully rolled out`, completion,
+/// timeout, and error lines intact.
+const KUBECTL_ROLLOUT_PROGRESS: &str = r"^Waiting for (?:(?:deployment|daemon set|statefulset|partitioned) .*(?:roll ?out to finish|spec update to be observed|rolling update to complete)|rollout to finish:|\d+ pods? to be ready)";
 
 /// Lines a tool prints while it works, matched against each line without its
 /// surrounding spaces. A line that looks like a failure or a warning is kept
@@ -576,6 +581,8 @@ const PROGRESS: &[(&[&str], &str)] = &[
     (&["git", "pull"], GIT_NETWORK_PROGRESS),
     (&["git", "fetch"], GIT_NETWORK_PROGRESS),
     (&["git", "clone"], GIT_NETWORK_PROGRESS),
+    (&["kubectl", "rollout", "status"], KUBECTL_ROLLOUT_PROGRESS),
+    (&["oc", "rollout", "status"], KUBECTL_ROLLOUT_PROGRESS),
 ];
 
 /// The entry with the longest command that `words` start with, reading the
@@ -1483,6 +1490,8 @@ mod tests {
             "pip-audit -o report.json",
             "kubectl top pods --watch",
             "kubectl top pods -w",
+            "kubectl top pods --no-headers",
+            "kubectl top nodes --no-headers",
             "kubectl rollout status deploy/web -w",
             "kubectl rollout status deploy/web --watch",
             "kubectl rollout restart deploy/web",
@@ -1634,5 +1643,60 @@ mod tests {
             assert!(!routes(&words), "must stay out of known::ROUTED: {git_cmd}");
             assert!(legacy_hook(&words), "expected legacy_hook: {git_cmd}");
         }
+    }
+
+    #[test]
+    fn kubectl_and_oc_rollout_status_fold_waiting_lines_and_keep_results_and_errors() {
+        for command in [
+            "kubectl rollout status deploy/api",
+            "kubectl -n prod rollout status deployment/api",
+            "oc rollout status deploy/api",
+            "oc --context staging -n prod rollout status ds/fluentd",
+        ] {
+            for dropped in [
+                "Waiting for deployment \"api\" rollout to finish: 1 of 5 updated replicas are available...",
+                "Waiting for deployment \"api\" rollout to finish: 2 out of 5 new replicas have been updated...",
+                "Waiting for deployment \"api\" rollout to finish: 2 old replicas are pending termination...",
+                "Waiting for deployment spec update to be observed...",
+                "Waiting for rollout to finish: 2 old replicas are pending termination...",
+                "Waiting for daemon set \"fluentd\" rollout to finish: 3 out of 10 new pods have been updated...",
+                "Waiting for daemon set spec update to be observed...",
+                "Waiting for statefulset rolling update to complete 2 pods at revision db-6f9c...",
+                "Waiting for partitioned roll out to finish: 2 out of 5 new pods have been updated...",
+                "Waiting for 1 pods to be ready...",
+            ] {
+                assert!(
+                    omitted(command, dropped),
+                    "{command} should drop: {dropped}"
+                );
+            }
+            for kept in [
+                "deployment \"api\" successfully rolled out",
+                "daemon set \"fluentd\" successfully rolled out",
+                "statefulset rolling update complete 5 pods at revision db-6f9c...",
+                "partitioned roll out complete: 5 new pods have been updated...",
+                "error: deployment \"api\" exceeded its progress deadline",
+                "error: timed out waiting for the condition",
+                "Error from server (NotFound): deployments.apps \"api\" not found",
+            ] {
+                assert!(!omitted(command, kept), "{command} must keep: {kept}");
+            }
+        }
+
+        assert_eq!(
+            progress_match(&["kubectl", "-n", "prod", "rollout", "status", "deploy/api"]),
+            Some((
+                &["kubectl", "rollout", "status"][..],
+                KUBECTL_ROLLOUT_PROGRESS
+            ))
+        );
+        assert_eq!(
+            progress_match(&["oc", "rollout", "status", "deploy/api"]),
+            Some((&["oc", "rollout", "status"][..], KUBECTL_ROLLOUT_PROGRESS))
+        );
+        assert_eq!(
+            progress_match(&["kubectl", "rollout", "restart", "deploy/api"]),
+            None
+        );
     }
 }

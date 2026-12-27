@@ -1,5 +1,6 @@
 //! Compact, zero-semantic-loss views for high-frequency CLI raw dumps:
-//! - `kubectl describe` / `oc describe`
+//! - `kubectl describe` / `oc describe`, `kubectl top` / `oc top`
+//! - `docker stats --no-stream` / `podman stats --no-stream`
 //! - `gh` / `glab` human views (`gh pr checks`, `gh run view`, `gh pr/issue view`,
 //!   `glab mr/issue view`, `pr`/`issue`/`run`/`mr`/`pipeline` lists)
 //! - Security audits (`npm audit`, `pnpm audit`, `yarn audit`, `cargo audit`)
@@ -31,6 +32,8 @@ const MAX_LINE_BYTES: usize = 256 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewKind {
     KubectlDescribe,
+    KubeTop(&'static str),
+    ContainerStats(&'static str),
     GhPrChecks,
     GhRunView,
     ForgeView(&'static str),
@@ -46,6 +49,8 @@ impl ViewKind {
     fn tag(self) -> &'static str {
         match self {
             Self::KubectlDescribe => "kubectl_describe",
+            Self::KubeTop(_) => "kube_top",
+            Self::ContainerStats(_) => "container_stats",
             Self::GhPrChecks => "gh_pr_checks",
             Self::GhRunView => "gh_run_view",
             Self::ForgeView(_) => "forge_view",
@@ -76,6 +81,10 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
     let lines = split_clean_lines(text, MAX_LINE_BYTES)?;
     let rendered = match kind {
         ViewKind::KubectlDescribe => format_kubectl_describe(&lines, max_bytes),
+        ViewKind::KubeTop(label) => format_kube_top(&lines, label, max_bytes),
+        ViewKind::ContainerStats(label) => {
+            format_container_stats(&lines, text.len(), label, max_bytes)
+        }
         ViewKind::GhPrChecks => format_gh_pr_checks(&lines, max_bytes),
         ViewKind::GhRunView => format_gh_run_view(&lines, max_bytes),
         ViewKind::ForgeView(label) => format_forge_view(&lines, text.len(), label, max_bytes),
@@ -105,15 +114,76 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
         return None;
     }
     match basename(program) {
-        "kubectl" | "oc" => {
+        prog @ ("kubectl" | "oc") => {
             let args = skip_flags(args, KUBECTL_VALUE_FLAGS, &["--insecure-skip-tls-verify"]);
-            let ["describe", tail @ ..] = args else {
-                return None;
-            };
-            if has_flag(tail, &["-h", "--help"]) {
-                return None;
+            match args {
+                ["describe", tail @ ..] => {
+                    if has_flag(tail, &["-h", "--help"]) {
+                        return None;
+                    }
+                    Some(ViewKind::KubectlDescribe)
+                }
+                ["top", resource, tail @ ..]
+                    if matches!(*resource, "pod" | "pods" | "po" | "node" | "nodes" | "no") =>
+                {
+                    if has_flag(
+                        tail,
+                        &[
+                            "--no-headers",
+                            "-w",
+                            "--watch",
+                            "-o",
+                            "--output",
+                            "-h",
+                            "--help",
+                        ],
+                    ) {
+                        return None;
+                    }
+                    let is_nodes = matches!(*resource, "node" | "nodes" | "no");
+                    let label = match (prog, is_nodes) {
+                        ("oc", true) => "oc top nodes",
+                        ("oc", false) => "oc top pods",
+                        (_, true) => "kubectl top nodes",
+                        (_, false) => "kubectl top pods",
+                    };
+                    Some(ViewKind::KubeTop(label))
+                }
+                _ => None,
             }
-            Some(ViewKind::KubectlDescribe)
+        }
+        prog @ ("docker" | "podman") => {
+            let args = skip_flags(
+                args,
+                &["-H", "--host", "--context", "-c", "--config"],
+                &["-D", "--debug"],
+            );
+            let tail = match args {
+                ["stats", rest @ ..] | ["container", "stats", rest @ ..] => rest,
+                _ => return None,
+            };
+            let mut no_stream = false;
+            let mut after_double_dash = false;
+            for &arg in tail {
+                if after_double_dash {
+                    continue;
+                }
+                if arg == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                match arg {
+                    "--no-stream" => no_stream = true,
+                    "-a" | "--all" => {}
+                    word if word.starts_with('-') => return None,
+                    _ => {}
+                }
+            }
+            no_stream.then_some(ViewKind::ContainerStats(if prog == "podman" {
+                "podman stats"
+            } else {
+                "docker stats"
+            }))
         }
         "gh" => {
             let args = skip_flags(args, &["-R", "--repo", "--hostname"], &[]);
@@ -4448,6 +4518,671 @@ fn pack_package_list(
     (out.len() <= max_bytes).then_some(out)
 }
 
+// ===========================================================================
+// 8. kubectl top / oc top (pods & nodes)
+// ===========================================================================
+
+/// Parse Kubernetes CPU metric strings (`450m`, `1200m`, `2`, `1.5`, `500000n`)
+/// into millicores. `<unknown>` returns `Ok(None)`; unrecognized text returns `Err(())`.
+fn parse_kube_cpu_millicores(raw: &str) -> Result<Option<u64>, ()> {
+    let s = raw.trim();
+    if s == "<unknown>" {
+        return Ok(None);
+    }
+    if s.is_empty() {
+        return Err(());
+    }
+    let num_end = s
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+        .count();
+    if num_end == 0 {
+        return Err(());
+    }
+    let val: f64 = s[..num_end].parse().map_err(|_| ())?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(());
+    }
+    let millicores = match &s[num_end..] {
+        "" => val * 1_000.0,
+        "m" => val,
+        "u" => val / 1_000.0,
+        "n" => val / 1_000_000.0,
+        _ => return Err(()),
+    };
+    Ok(Some(millicores.round() as u64))
+}
+
+fn format_kube_cpu_millicores(m: u64) -> String {
+    if m >= 1000 {
+        if m.is_multiple_of(1000) {
+            format!("{} cores", m / 1000)
+        } else if m.is_multiple_of(100) {
+            format!("{:.1} cores", m as f64 / 1000.0)
+        } else {
+            format!("{:.2} cores", m as f64 / 1000.0)
+        }
+    } else {
+        format!("{m}m")
+    }
+}
+
+/// Parse Kubernetes memory metric strings (`1024Mi`, `2Gi`, `512Ki`, `100M`, `4096`)
+/// into bytes. `<unknown>` returns `Ok(None)`; unrecognized text returns `Err(())`.
+fn parse_kube_mem_bytes(raw: &str) -> Result<Option<u64>, ()> {
+    let s = raw.trim();
+    if s == "<unknown>" {
+        return Ok(None);
+    }
+    if s.is_empty() {
+        return Err(());
+    }
+    let num_end = s
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+        .count();
+    if num_end == 0 {
+        return Err(());
+    }
+    let val: f64 = s[..num_end].parse().map_err(|_| ())?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(());
+    }
+    let mult: f64 = match &s[num_end..] {
+        "" | "B" => 1.0,
+        "Ki" | "KiB" => 1024.0,
+        "Mi" | "MiB" => 1024.0 * 1024.0,
+        "Gi" | "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "Ti" | "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "Pi" | "PiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "k" | "K" | "kB" | "KB" => 1_000.0,
+        "M" | "MB" => 1_000_000.0,
+        "G" | "GB" => 1_000_000_000.0,
+        "T" | "TB" => 1_000_000_000_000.0,
+        _ => return Err(()),
+    };
+    Ok(Some((val * mult).round() as u64))
+}
+
+fn format_binary_bytes(bytes: u64, iec_b_suffix: bool) -> String {
+    const TI: u64 = 1024 * 1024 * 1024 * 1024;
+    const GI: u64 = 1024 * 1024 * 1024;
+    const MI: u64 = 1024 * 1024;
+    const KI: u64 = 1024;
+    let sfx = if iec_b_suffix { "B" } else { "" };
+    if bytes >= TI {
+        if bytes.is_multiple_of(TI) {
+            format!("{}Ti{sfx}", bytes / TI)
+        } else {
+            format!("{:.2}Ti{sfx}", bytes as f64 / TI as f64)
+        }
+    } else if bytes >= GI {
+        if bytes.is_multiple_of(GI) {
+            format!("{}Gi{sfx}", bytes / GI)
+        } else {
+            format!("{:.2}Gi{sfx}", bytes as f64 / GI as f64)
+        }
+    } else if bytes >= MI {
+        if bytes.is_multiple_of(MI) || bytes >= 10 * MI {
+            format!("{}Mi{sfx}", bytes / MI)
+        } else {
+            format!("{:.1}Mi{sfx}", bytes as f64 / MI as f64)
+        }
+    } else if bytes >= KI {
+        format!("{}Ki{sfx}", bytes / KI)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn parse_pct_token(raw: &str) -> Result<Option<f64>, ()> {
+    let s = raw.trim();
+    if s == "<unknown>" || s == "--" {
+        return Ok(None);
+    }
+    let num = s.strip_suffix('%').ok_or(())?;
+    let val: f64 = num.parse().map_err(|_| ())?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(());
+    }
+    Ok(Some(val))
+}
+
+/// Rank row indices so BOTH the top CPU consumers and top Memory consumers are
+/// pinned first without duplicates (interleaving `#1 CPU`, `#1 MEM`, `#2 CPU`,
+/// `#2 MEM`, etc.), keeping any `pin_first` entries (e.g. `<unknown>`) at the very top.
+fn dual_top_order(
+    n: usize,
+    cpu_key: impl Fn(usize) -> u64,
+    mem_key: impl Fn(usize) -> u64,
+    pin_first: impl Fn(usize) -> bool,
+    line_of: impl Fn(usize) -> usize,
+) -> Vec<usize> {
+    let mut by_cpu: Vec<usize> = (0..n).collect();
+    by_cpu.sort_by(|&a, &b| {
+        cpu_key(b)
+            .cmp(&cpu_key(a))
+            .then_with(|| mem_key(b).cmp(&mem_key(a)))
+            .then_with(|| line_of(a).cmp(&line_of(b)))
+    });
+    let mut cpu_rank = vec![0usize; n];
+    for (rank, &idx) in by_cpu.iter().enumerate() {
+        cpu_rank[idx] = rank;
+    }
+
+    let mut by_mem: Vec<usize> = (0..n).collect();
+    by_mem.sort_by(|&a, &b| {
+        mem_key(b)
+            .cmp(&mem_key(a))
+            .then_with(|| cpu_key(b).cmp(&cpu_key(a)))
+            .then_with(|| line_of(a).cmp(&line_of(b)))
+    });
+    let mut mem_rank = vec![0usize; n];
+    for (rank, &idx) in by_mem.iter().enumerate() {
+        mem_rank[idx] = rank;
+    }
+
+    let mut ordered: Vec<usize> = (0..n).collect();
+    ordered.sort_by_key(|&i| {
+        let cr = cpu_rank[i];
+        let mr = mem_rank[i];
+        (
+            !pin_first(i),
+            cr.min(mr),
+            usize::from(cr > mr),
+            cr.saturating_add(mr),
+            line_of(i),
+        )
+    });
+    ordered
+}
+
+fn format_kube_top(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Option<String> {
+    let mut header_idx = None;
+    let mut headers: Vec<&str> = Vec::new();
+    for (idx, cow) in lines.iter().enumerate() {
+        let trimmed = cow.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        headers = trimmed.split_ascii_whitespace().collect();
+        header_idx = Some(idx);
+        break;
+    }
+    let header_idx = header_idx?;
+    let col = |name: &str| headers.iter().position(|&h| h == name);
+    let name_idx = col("NAME")?;
+    let cpu_idx = col("CPU(cores)")?;
+    let mem_idx = col("MEMORY(bytes)")?;
+    let ns_idx = col("NAMESPACE");
+    let pod_idx = col("POD");
+    let cpu_pct_idx = col("CPU%");
+    let mem_pct_idx = col("MEMORY%");
+
+    struct TopRow<'a> {
+        line: usize,
+        ns: Option<&'a str>,
+        pod: Option<&'a str>,
+        name: &'a str,
+        cpu_raw: &'a str,
+        cpu_m: Option<u64>,
+        cpu_pct: Option<&'a str>,
+        mem_raw: &'a str,
+        mem_bytes: Option<u64>,
+        mem_pct: Option<&'a str>,
+    }
+
+    let mut rows: Vec<TopRow<'_>> = Vec::with_capacity(lines.len().saturating_sub(header_idx + 1));
+    let mut total_cpu_m = 0u64;
+    let mut total_mem_bytes = 0u64;
+    let mut unknown_count = 0usize;
+
+    for (idx, cow) in lines.iter().enumerate().skip(header_idx + 1) {
+        let line_no = idx + 1;
+        let trimmed = cow.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+        if cols.len() != headers.len() {
+            return None;
+        }
+        let name = cols[name_idx];
+        let cpu_raw = cols[cpu_idx];
+        let mem_raw = cols[mem_idx];
+        let cpu_m = parse_kube_cpu_millicores(cpu_raw).ok()?;
+        let mem_bytes = parse_kube_mem_bytes(mem_raw).ok()?;
+        let cpu_pct = match cpu_pct_idx {
+            Some(i) => {
+                parse_pct_token(cols[i]).ok()?;
+                Some(cols[i])
+            }
+            None => None,
+        };
+        let mem_pct = match mem_pct_idx {
+            Some(i) => {
+                parse_pct_token(cols[i]).ok()?;
+                Some(cols[i])
+            }
+            None => None,
+        };
+        if let Some(m) = cpu_m {
+            total_cpu_m = total_cpu_m.saturating_add(m);
+        }
+        if let Some(b) = mem_bytes {
+            total_mem_bytes = total_mem_bytes.saturating_add(b);
+        }
+        if cpu_m.is_none() || mem_bytes.is_none() {
+            unknown_count += 1;
+        }
+        rows.push(TopRow {
+            line: line_no,
+            ns: ns_idx.map(|i| cols[i]),
+            pod: pod_idx.map(|i| cols[i]),
+            name,
+            cpu_raw,
+            cpu_m,
+            cpu_pct,
+            mem_raw,
+            mem_bytes,
+            mem_pct,
+        });
+    }
+
+    if rows.len() < 2 {
+        return None;
+    }
+
+    let ordered = dual_top_order(
+        rows.len(),
+        |i| rows[i].cpu_m.unwrap_or(0),
+        |i| rows[i].mem_bytes.unwrap_or(0),
+        |i| rows[i].cpu_m.is_none() || rows[i].mem_bytes.is_none(),
+        |i| rows[i].line,
+    );
+
+    let (unit_sg, unit_pl) = if label.ends_with("nodes") {
+        ("node", "nodes")
+    } else if pod_idx.is_some() {
+        ("container", "containers")
+    } else {
+        ("pod", "pods")
+    };
+
+    let mut out = String::with_capacity(max_bytes.min(rows.len().saturating_mul(64) + 96));
+    let _ = write!(
+        out,
+        "{label}: {} {} (total CPU: {}, total MEM: {}",
+        rows.len(),
+        if rows.len() == 1 { unit_sg } else { unit_pl },
+        format_kube_cpu_millicores(total_cpu_m),
+        format_binary_bytes(total_mem_bytes, false)
+    );
+    if unknown_count > 0 {
+        let _ = write!(out, ", {unknown_count} unknown");
+    }
+    out.push_str(")\n");
+    if out.len() >= max_bytes {
+        return None;
+    }
+
+    let mut shown = 0usize;
+    let mut line_buf = String::with_capacity(128);
+    for (pos, &idx) in ordered.iter().enumerate() {
+        let row = &rows[idx];
+        line_buf.clear();
+        match (row.ns, row.pod) {
+            (Some(ns), Some(pod)) => {
+                let _ = write!(line_buf, "{ns}/{pod}/{}", row.name);
+            }
+            (Some(ns), None) => {
+                let _ = write!(line_buf, "{ns}/{}", row.name);
+            }
+            (None, Some(pod)) => {
+                let _ = write!(line_buf, "{pod}/{}", row.name);
+            }
+            (None, None) => line_buf.push_str(row.name),
+        }
+        if row.cpu_raw == "<unknown>" && row.mem_raw == "<unknown>" {
+            let _ = writeln!(line_buf, "  <unknown> {}", stdout_tag(row.line, row.line));
+        } else {
+            match row.cpu_pct {
+                Some(cp) if cp != row.cpu_raw => {
+                    let _ = write!(line_buf, "  {} ({cp})", row.cpu_raw);
+                }
+                _ => {
+                    let _ = write!(line_buf, "  {}", row.cpu_raw);
+                }
+            }
+            match row.mem_pct {
+                Some(mp) if mp != row.mem_raw => {
+                    let _ = write!(line_buf, "  {} ({mp})", row.mem_raw);
+                }
+                _ => {
+                    let _ = write!(line_buf, "  {}", row.mem_raw);
+                }
+            }
+            let _ = writeln!(line_buf, " {}", stdout_tag(row.line, row.line));
+        }
+        let has_more = pos + 1 < ordered.len();
+        let reserve = if has_more { 56 } else { 0 };
+        if out.len() + line_buf.len() + reserve <= max_bytes {
+            out.push_str(&line_buf);
+            shown += 1;
+        } else {
+            break;
+        }
+    }
+
+    if shown == 0 {
+        return None;
+    }
+    if shown < ordered.len() {
+        let omitted = &ordered[shown..];
+        let first = omitted.iter().map(|&i| rows[i].line).min().unwrap_or(1);
+        let last = omitted.iter().map(|&i| rows[i].line).max().unwrap_or(first);
+        let _ = writeln!(
+            out,
+            "+{} more {} {}",
+            omitted.len(),
+            if omitted.len() == 1 { unit_sg } else { unit_pl },
+            stdout_tag(first, last)
+        );
+    }
+
+    (out.len() <= max_bytes).then_some(out)
+}
+
+// ===========================================================================
+// 9. docker stats --no-stream / podman stats --no-stream
+// ===========================================================================
+
+static STATS_COLUMN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\S(?:[^\t ]| [^\t ])*").unwrap());
+
+fn parse_stats_header(line: &str) -> Vec<(String, usize)> {
+    STATS_COLUMN
+        .find_iter(line)
+        .map(|m| {
+            let col = if line.is_ascii() {
+                m.start()
+            } else {
+                line[..m.start()].chars().count()
+            };
+            (m.as_str().to_owned(), col)
+        })
+        .collect()
+}
+
+fn slice_stats_col<'a>(line: &'a str, header: &[(String, usize)], idx: usize) -> Option<&'a str> {
+    let start = header.get(idx)?.1;
+    let end = header.get(idx + 1).map(|(_, col)| *col);
+    let clean_boundary = |col: usize| -> bool {
+        if col == 0 {
+            return true;
+        }
+        if line.is_ascii() {
+            line.as_bytes()
+                .get(col - 1)
+                .is_none_or(|b| b.is_ascii_whitespace())
+        } else {
+            line.chars().nth(col - 1).is_none_or(char::is_whitespace)
+        }
+    };
+    if !clean_boundary(start) || end.is_some_and(|e| !clean_boundary(e)) {
+        return None;
+    }
+    if line.is_ascii() {
+        let e = end.map_or(line.len(), |c| c.min(line.len()));
+        return Some(line.get(start..e).map_or("", str::trim));
+    }
+    let byte_start = line.char_indices().nth(start).map(|(b, _)| b)?;
+    let byte_end = match end {
+        Some(c) => line.char_indices().nth(c).map_or(line.len(), |(b, _)| b),
+        None => line.len(),
+    };
+    Some(line.get(byte_start..byte_end).map_or("", str::trim))
+}
+
+fn parse_stats_mem_used_bytes(raw: &str) -> Option<u64> {
+    let used = raw.split(" / ").next()?.trim();
+    if used.is_empty() || used == "--" {
+        return None;
+    }
+    let num_end = used
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+        .count();
+    if num_end == 0 {
+        return None;
+    }
+    let val: f64 = used[..num_end].parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let mult: f64 = match used[num_end..].trim() {
+        "B" | "b" => 1.0,
+        "KiB" | "kib" => 1024.0,
+        "MiB" | "mib" => 1024.0 * 1024.0,
+        "GiB" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "kB" | "KB" | "kb" => 1_000.0,
+        "MB" | "mb" => 1_000_000.0,
+        "GB" | "gb" => 1_000_000_000.0,
+        "TB" | "tb" => 1_000_000_000_000.0,
+        _ => return None,
+    };
+    Some((val * mult).round() as u64)
+}
+
+fn format_container_stats(
+    lines: &[Cow<'_, str>],
+    raw_len: usize,
+    label: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    let mut header_idx = None;
+    let mut header: Vec<(String, usize)> = Vec::new();
+    for (idx, cow) in lines.iter().enumerate() {
+        let trimmed = cow.as_ref().trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        header = parse_stats_header(trimmed);
+        header_idx = Some(idx);
+        break;
+    }
+    let header_idx = header_idx?;
+    let col = |name: &str| header.iter().position(|(h, _)| h == name);
+    let id_idx = col("CONTAINER ID").or_else(|| col("ID"))?;
+    let name_idx = col("NAME")?;
+    let cpu_idx = col("CPU %")?;
+    let mem_usage_idx = col("MEM USAGE / LIMIT")?;
+    let mem_pct_idx = col("MEM %")?;
+    let pids_idx = col("PIDS");
+
+    struct StatRow<'a> {
+        line: usize,
+        display_name: &'a str,
+        cpu_raw: &'a str,
+        cpu_pct: Option<f64>,
+        mem_used: &'a str,
+        mem_used_bytes: u64,
+        mem_pct_raw: &'a str,
+        mem_pct: Option<f64>,
+        pids: Option<&'a str>,
+    }
+
+    let mut rows: Vec<StatRow<'_>> = Vec::with_capacity(lines.len().saturating_sub(header_idx + 1));
+    let mut total_cpu = 0.0f64;
+    let mut total_mem_bytes = 0u64;
+    let mut peak_mem_pct: Option<f64> = None;
+
+    for (idx, cow) in lines.iter().enumerate().skip(header_idx + 1) {
+        let line_no = idx + 1;
+        let line = cow.as_ref().trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        fn get_col<'a>(
+            line: &'a str,
+            header: &[(String, usize)],
+            ci: usize,
+            fallback_cells: &mut Option<Vec<&'a str>>,
+        ) -> Option<&'a str> {
+            if let Some(val) = slice_stats_col(line, header, ci)
+                && !val.is_empty()
+            {
+                return Some(val);
+            }
+            let cells = fallback_cells
+                .get_or_insert_with(|| STATS_COLUMN.find_iter(line).map(|m| m.as_str()).collect());
+            if cells.len() == header.len() {
+                return cells.get(ci).copied();
+            }
+            None
+        }
+        let mut fallback_cells: Option<Vec<&str>> = None;
+        let id = get_col(line, &header, id_idx, &mut fallback_cells)?;
+        let name = get_col(line, &header, name_idx, &mut fallback_cells)?;
+        let cpu_raw = get_col(line, &header, cpu_idx, &mut fallback_cells)?;
+        let mem_usage_raw = get_col(line, &header, mem_usage_idx, &mut fallback_cells)?;
+        let mem_pct_raw = get_col(line, &header, mem_pct_idx, &mut fallback_cells)?;
+        let pids = pids_idx.and_then(|pi| get_col(line, &header, pi, &mut fallback_cells));
+
+        if id.is_empty() || id.contains(char::is_whitespace) {
+            return None;
+        }
+        let cpu_pct = parse_pct_token(cpu_raw).ok()?;
+        let mem_pct = parse_pct_token(mem_pct_raw).ok()?;
+        let mem_used = mem_usage_raw
+            .split(" / ")
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(mem_usage_raw);
+        let mem_used_bytes = parse_stats_mem_used_bytes(mem_usage_raw).unwrap_or(0);
+        if mem_usage_raw != "--" && parse_stats_mem_used_bytes(mem_usage_raw).is_none() {
+            return None;
+        }
+
+        if let Some(c) = cpu_pct {
+            total_cpu += c;
+        }
+        total_mem_bytes = total_mem_bytes.saturating_add(mem_used_bytes);
+        if let Some(m) = mem_pct {
+            peak_mem_pct = Some(peak_mem_pct.map_or(m, |cur| cur.max(m)));
+        }
+
+        let display_name = if !name.is_empty() && name != "--" {
+            name
+        } else {
+            id
+        };
+        rows.push(StatRow {
+            line: line_no,
+            display_name,
+            cpu_raw,
+            cpu_pct,
+            mem_used,
+            mem_used_bytes,
+            mem_pct_raw,
+            mem_pct,
+            pids,
+        });
+    }
+
+    if rows.is_empty() || (rows.len() < 2 && raw_len <= max_bytes) {
+        return None;
+    }
+
+    let ordered = dual_top_order(
+        rows.len(),
+        |i| (rows[i].cpu_pct.unwrap_or(0.0) * 100.0).round() as u64,
+        |i| {
+            let pct_bp = (rows[i].mem_pct.unwrap_or(0.0) * 100.0).round() as u64;
+            pct_bp
+                .saturating_mul(1_000_000)
+                .saturating_add(rows[i].mem_used_bytes / 1024)
+        },
+        |_| false,
+        |i| rows[i].line,
+    );
+
+    let mut out = String::with_capacity(max_bytes.min(rows.len().saturating_mul(72) + 96));
+    let _ = write!(
+        out,
+        "{label}: {} {} (total CPU: {total_cpu:.2}%",
+        rows.len(),
+        if rows.len() == 1 {
+            "container"
+        } else {
+            "containers"
+        }
+    );
+    if total_mem_bytes > 0 {
+        let _ = write!(
+            out,
+            ", total MEM: {}",
+            format_binary_bytes(total_mem_bytes, true)
+        );
+    }
+    if let Some(peak) = peak_mem_pct {
+        let _ = write!(out, ", peak MEM: {peak:.2}%");
+    }
+    out.push_str(")\n");
+    if out.len() >= max_bytes {
+        return None;
+    }
+
+    let mut shown = 0usize;
+    let mut line_buf = String::with_capacity(128);
+    for (pos, &idx) in ordered.iter().enumerate() {
+        let row = &rows[idx];
+        line_buf.clear();
+        let _ = write!(
+            line_buf,
+            "{}  {}  {} ({})",
+            row.display_name, row.cpu_raw, row.mem_used, row.mem_pct_raw
+        );
+        if let Some(pids) = row.pids.filter(|p| !p.is_empty() && *p != "--") {
+            let _ = write!(line_buf, "  pids={pids}");
+        }
+        let _ = writeln!(line_buf, " {}", stdout_tag(row.line, row.line));
+
+        let has_more = pos + 1 < ordered.len();
+        let reserve = if has_more { 56 } else { 0 };
+        if out.len() + line_buf.len() + reserve <= max_bytes {
+            out.push_str(&line_buf);
+            shown += 1;
+        } else {
+            break;
+        }
+    }
+
+    if shown == 0 {
+        return None;
+    }
+    if shown < ordered.len() {
+        let omitted = &ordered[shown..];
+        let first = omitted.iter().map(|&i| rows[i].line).min().unwrap_or(1);
+        let last = omitted.iter().map(|&i| rows[i].line).max().unwrap_or(first);
+        let _ = writeln!(
+            out,
+            "+{} more {} {}",
+            omitted.len(),
+            if omitted.len() == 1 {
+                "container"
+            } else {
+                "containers"
+            },
+            stdout_tag(first, last)
+        );
+    }
+
+    (out.len() <= max_bytes).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5682,5 +6417,217 @@ Containers:
             .expect("npm -w web outdated must compact");
         assert!(outdated_view.contains("react"), "{outdated_view}");
         assert!(outdated_view.len() < npm_outdated.len());
+    }
+
+    #[test]
+    fn kubectl_and_oc_top_pods_and_nodes_pin_top_consumers_and_bypass_machine_flags() {
+        for (cmd, expected) in [
+            ("kubectl top pods", Some("kube_top")),
+            ("kubectl top pod api-0", Some("kube_top")),
+            ("kubectl -n prod top po", Some("kube_top")),
+            ("kubectl top pods -A --containers", Some("kube_top")),
+            ("kubectl top nodes", Some("kube_top")),
+            ("kubectl top node", Some("kube_top")),
+            ("oc top pods -A", Some("kube_top")),
+            ("oc --context staging top nodes", Some("kube_top")),
+            // Machine / headerless / watch / help flags must bypass.
+            ("kubectl top pods --no-headers", None),
+            ("kubectl top nodes --no-headers", None),
+            ("kubectl top pods -w", None),
+            ("kubectl top pods --watch", None),
+            ("kubectl top pods -h", None),
+            ("kubectl top pods --help", None),
+            ("oc top pods --no-headers", None),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(kind_tag(&words), expected, "{cmd}");
+        }
+
+        // 1. 80 pods across namespaces: CPU hog on line 50, MEM hog on line 70.
+        let mut pods_raw = String::from(
+            "NAMESPACE     NAME                               CPU(cores)   MEMORY(bytes)\n",
+        );
+        for i in 1..=78 {
+            let _ = writeln!(
+                pods_raw,
+                "prod          worker-{i:03}-7f8b9c-x1              15m          64Mi"
+            );
+        }
+        pods_raw.push_str("prod          cpu-burner-5d4c3b-a2               3800m        256Mi\n");
+        pods_raw.push_str("prod          mem-cache-9a8b7c-z9                40m          8192Mi\n");
+
+        let view = format(&["kubectl", "top", "pods", "-A"], &pods_raw, 640).expect("kube_top");
+        assert!(view.len() <= 640 && view.len() < pods_raw.len(), "{view}");
+        assert!(
+            view.starts_with(
+                "kubectl top pods: 80 pods (total CPU: 5.01 cores, total MEM: 13.12Gi)\n"
+            ),
+            "{view}"
+        );
+        let cpu_pos = view
+            .find("prod/cpu-burner-5d4c3b-a2  3800m  256Mi [stdout:80]")
+            .expect("top CPU pod pinned");
+        let mem_pos = view
+            .find("prod/mem-cache-9a8b7c-z9  40m  8192Mi [stdout:81]")
+            .expect("top MEM pod pinned");
+        let small_pos = view
+            .find("prod/worker-001-7f8b9c-x1  15m  64Mi [stdout:2]")
+            .expect("regular pod follows top hogs");
+        assert!(
+            cpu_pos < small_pos && mem_pos < small_pos,
+            "CPU and MEM hogs must both pin ahead of idle pods:\n{view}"
+        );
+        assert!(view.contains("more pods [stdout:"), "{view}");
+
+        // 2. Single-namespace output (no NAMESPACE column) with ANSI parity.
+        let single_ns = "\
+NAME                         CPU(cores)   MEMORY(bytes)
+api-7f8b9c-x1                450m         1024Mi
+worker-5d4c3b-a2             1200m        2048Mi
+cache-1a2b3c-d4              20m          4096Mi
+idle-01                      5m           32Mi
+";
+        let single_view =
+            format(&["kubectl", "top", "pods"], single_ns, 1024).expect("single ns top");
+        assert!(single_view.len() < single_ns.len(), "{single_view}");
+        assert!(
+            single_view.contains("worker-5d4c3b-a2  1200m  2048Mi [stdout:3]"),
+            "{single_view}"
+        );
+        assert!(
+            single_view.contains("cache-1a2b3c-d4  20m  4096Mi [stdout:4]"),
+            "{single_view}"
+        );
+        let ansi_single = format!("\x1b[1m{single_ns}\x1b[0m");
+        assert_eq!(
+            format(&["kubectl", "top", "pods"], &ansi_single, 1024),
+            Some(single_view)
+        );
+
+        // 3. `oc top nodes` with `CPU%` / `MEMORY%` and `<unknown>` node pinned first.
+        let nodes_raw = "\
+NAME             CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+node-pool-a-1    1450m        36%    6144Mi          38%
+node-pool-a-2    3820m        95%    14336Mi         89%
+node-pool-b-1    800m         20%    15360Mi         94%
+node-pool-c-1    <unknown>    <unknown>   <unknown>  <unknown>
+";
+        let node_view = format(&["oc", "top", "nodes"], nodes_raw, 1024).expect("oc top nodes");
+        assert!(node_view.len() < nodes_raw.len(), "{node_view}");
+        assert!(
+            node_view.starts_with(
+                "oc top nodes: 4 nodes (total CPU: 6.07 cores, total MEM: 35Gi, 1 unknown)\n"
+            ),
+            "{node_view}"
+        );
+        let unk_pos = node_view
+            .find("node-pool-c-1  <unknown> [stdout:5]")
+            .expect("unknown node pinned");
+        let hot_pos = node_view
+            .find("node-pool-a-2  3820m (95%)  14336Mi (89%) [stdout:3]")
+            .expect("hot node pinned");
+        assert!(unk_pos < hot_pos, "{node_view}");
+        assert!(format(&["kubectl", "top", "pods", "--no-headers"], single_ns, 1024).is_none());
+    }
+
+    #[test]
+    fn docker_and_podman_stats_no_stream_compact_and_pin_top_consumers() {
+        for (cmd, expected) in [
+            ("docker stats --no-stream", Some("container_stats")),
+            ("docker stats -a --no-stream", Some("container_stats")),
+            ("docker stats --no-stream web db", Some("container_stats")),
+            (
+                "docker container stats --no-stream",
+                Some("container_stats"),
+            ),
+            ("podman stats --no-stream", Some("container_stats")),
+            (
+                "podman container stats --no-stream -a",
+                Some("container_stats"),
+            ),
+            // Streaming, machine formats, --no-trunc, --help, and unknown options must bypass.
+            ("docker stats", None),
+            ("docker stats -a", None),
+            ("podman stats", None),
+            ("docker stats -- --no-stream", None),
+            ("docker stats --no-stream --format json", None),
+            ("docker stats --no-stream --format={{.Name}}", None),
+            ("docker stats --no-stream --no-trunc", None),
+            ("docker stats --no-stream --help", None),
+            ("docker stats --no-stream -h", None),
+            ("podman stats --no-stream --format json", None),
+            ("podman stats --no-stream --no-reset", None),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(kind_tag(&words), expected, "{cmd}");
+        }
+
+        // 1. 25 wide docker stats rows with ANSI clear-screen prefix; CPU & MEM hogs at bottom.
+        let mut raw = String::from(
+            "\x1b[2J\x1b[HCONTAINER ID   NAME                        CPU %     MEM USAGE / LIMIT     MEM %     NET I/O           BLOCK I/O         PIDS\n",
+        );
+        for i in 1..=23 {
+            let _ = writeln!(
+                raw,
+                "{:012x}   acme-sidecar-{i:02}             0.25%     32MiB / 4GiB          0.78%     12MB / 8MB        0B / 0B           4",
+                0xaa00_0000_0000u64 + i
+            );
+        }
+        raw.push_str(
+            "b2c3d4e5f6a7   acme-worker-prod-1          184.20%   512MiB / 4GiB         12.50%    840MB / 1.12GB    210MB / 98.4MB    128\n",
+        );
+        raw.push_str(
+            "c3d4e5f6a7b8   acme-postgres-1             4.50%     3.40GiB / 4GiB        85.00%    2.4GB / 1.9GB     1.2GB / 890MB     64\n",
+        );
+
+        let view = format(&["docker", "stats", "--no-stream"], &raw, 640).expect("docker stats");
+        assert!(!view.contains('\x1b'), "ANSI leaked:\n{view}");
+        assert!(view.len() <= 640 && view.len() < raw.len(), "{view}");
+        assert!(
+            view.starts_with(
+                "docker stats: 25 containers (total CPU: 194.45%, total MEM: 4.62GiB, peak MEM: 85.00%)\n"
+            ),
+            "{view}"
+        );
+        assert!(
+            !view.contains("b2c3d4e5f6a7"),
+            "12-char container ID should be stripped when NAME is present:\n{view}"
+        );
+        let cpu_pos = view
+            .find("acme-worker-prod-1  184.20%  512MiB (12.50%)  pids=128 [stdout:25]")
+            .expect("top CPU container pinned");
+        let mem_pos = view
+            .find("acme-postgres-1  4.50%  3.40GiB (85.00%)  pids=64 [stdout:26]")
+            .expect("top MEM container pinned");
+        let small_pos = view
+            .find("acme-sidecar-01  0.25%  32MiB (0.78%)  pids=4 [stdout:2]")
+            .expect("sidecar follows hogs");
+        assert!(cpu_pos < small_pos && mem_pos < small_pos, "{view}");
+        assert!(view.contains("more containers [stdout:"), "{view}");
+
+        // 2. Podman stats format (`ID`, `NET IO`, `BLOCK IO`, `CPU TIME`, `AVG CPU %`, `--` placeholders).
+        let podman_raw = "\
+ID            NAME                CPU %   MEM USAGE / LIMIT   MEM %   NET IO              BLOCK IO          PIDS   CPU TIME     AVG CPU %
+a1b2c3d4e5f6  acme-api-1          42.50%  512MB / 4GB         12.80%  1.24GB / 890MB      45.2MB / 12.1MB   42     1m23.456s    8.20%
+b2c3d4e5f6a7  acme-stopped-1      --      --                  --      --                  --                --     --           --
+";
+        let pview =
+            format(&["podman", "stats", "--no-stream", "-a"], podman_raw, 1024).expect("podman");
+        assert!(pview.len() < podman_raw.len(), "{pview}");
+        assert!(
+            pview.contains("podman stats: 2 containers (total CPU: 42.50%"),
+            "{pview}"
+        );
+        assert!(
+            pview.contains("acme-api-1  42.50%  512MB (12.80%)  pids=42 [stdout:2]"),
+            "{pview}"
+        );
+        assert!(
+            pview.contains("acme-stopped-1  --  -- (--) [stdout:3]"),
+            "{pview}"
+        );
+
+        // Streaming invocation without `--no-stream` is declined.
+        assert!(format(&["docker", "stats"], &raw, 640).is_none());
     }
 }

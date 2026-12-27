@@ -65,6 +65,7 @@ const EXTRA_PROGRESS_PROBES: &[&[&str]] = &[
     &["git", "pull"],
     &["git", "fetch"],
     &["git", "clone"],
+    &["oc", "rollout", "status"],
 ];
 
 /// Machine-format, watch, or interactive flags that keep hooks from routing a
@@ -1400,6 +1401,8 @@ fn structured_profile_label(words: &[&str], raw_words: &[&str], budget: usize) -
             gitview::View::Tag(_) => "git tag",
             gitview::View::Stash(_) => "git stash list",
             gitview::View::Blame(_) => "git blame",
+            gitview::View::Worktree(_) => "git worktree list",
+            gitview::View::Submodule(_) => "git submodule status",
         };
         return Some(label.to_owned());
     }
@@ -1408,9 +1411,29 @@ fn structured_profile_label(words: &[&str], raw_words: &[&str], budget: usize) -
             ExtraInventory::Events => "kubectl get events".to_owned(),
             ExtraInventory::HelmList => "helm list".to_owned(),
             ExtraInventory::Images => "docker images".to_owned(),
+            ExtraInventory::Networks => "docker network ls".to_owned(),
+            ExtraInventory::Volumes => "docker volume ls".to_owned(),
             ExtraInventory::Resource(_) => format!("kubectl get {}", extra.tag()),
         };
         return Some(label);
+    }
+    if let Some(tag) = inventory::cli_view_tag(words) {
+        let label = match tag {
+            "kubectl_describe" => "kubectl describe",
+            "kube_top" => "kubectl top",
+            "container_stats" => "docker stats",
+            "gh_pr_checks" => "gh pr checks",
+            "gh_run_view" => "gh run view",
+            "forge_view" => "forge view",
+            "forge_list" => "forge list",
+            "security_audit" => "security audit",
+            "tf_state_list" => "terraform state list",
+            "outdated" => "outdated",
+            "pip_list" => "pip list",
+            "pip_freeze" => "pip freeze",
+            other => other,
+        };
+        return Some(label.to_owned());
     }
     if json_output(raw_words) {
         return Some("json".to_owned());
@@ -2558,7 +2581,7 @@ mod tests {
 
         // Default invocation without subcommand lists rules.
         let expected_progress = known::progress_rules().len();
-        assert_eq!(expected_progress, 58);
+        assert_eq!(expected_progress, 60);
         assert_eq!(builtin_progress_commands().len(), expected_progress);
         let text = exec_cli(&ws, Some(&missing_user), &[], b"").unwrap();
         assert!(text.contains("Custom filters: 0 configured"), "{text}");
@@ -3740,8 +3763,38 @@ omit = "^PROJECT_SHORT "
                 true,
             ),
             (
+                vec!["show", "--json", "--", "git", "worktree", "list"],
+                "git worktree list",
+                true,
+            ),
+            (
+                vec!["show", "--json", "--", "git", "submodule", "status"],
+                "git submodule status",
+                true,
+            ),
+            (
                 vec!["show", "--json", "--", "docker", "images"],
                 "docker images",
+                true,
+            ),
+            (
+                vec!["show", "--json", "--", "docker", "network", "ls"],
+                "docker network ls",
+                true,
+            ),
+            (
+                vec!["show", "--json", "--", "docker", "volume", "ls"],
+                "docker volume ls",
+                true,
+            ),
+            (
+                vec!["show", "--json", "--", "kubectl", "top", "pods"],
+                "kubectl top",
+                true,
+            ),
+            (
+                vec!["show", "--json", "--", "docker", "stats", "--no-stream"],
+                "docker stats",
                 true,
             ),
             (
@@ -3770,6 +3823,58 @@ omit = "^PROJECT_SHORT "
                 parsed["routed_by_hooks"], expected_routed,
                 "{argv:?} => {parsed}"
             );
+        }
+
+        // `kubectl rollout status` matches built-in progress rule and is routed;
+        // `oc rollout status` matches built-in progress rule; machine/streaming modes stay unrouted.
+        let rollout_raw = exec_cli(
+            &ws,
+            Some(&missing_user),
+            &[
+                "show",
+                "--json",
+                "--",
+                "kubectl",
+                "rollout",
+                "status",
+                "deploy/api",
+            ],
+            b"",
+        )
+        .unwrap();
+        let rollout: Value = serde_json::from_str(&rollout_raw).unwrap();
+        assert_eq!(rollout["match_kind"], "builtin_progress");
+        assert_eq!(
+            rollout["builtin_progress"]["command"],
+            serde_json::json!(["kubectl", "rollout", "status"])
+        );
+        assert_eq!(rollout["routed_by_hooks"], true);
+
+        for unrouted in [
+            vec![
+                "show",
+                "--json",
+                "--",
+                "git",
+                "worktree",
+                "list",
+                "--porcelain",
+            ],
+            vec![
+                "show",
+                "--json",
+                "--",
+                "kubectl",
+                "top",
+                "pods",
+                "--no-headers",
+            ],
+            vec!["show", "--json", "--", "docker", "stats"],
+        ] {
+            let raw = exec_cli(&ws, Some(&missing_user), &unrouted, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["match_kind"], "none", "{unrouted:?} => {parsed}");
+            assert_eq!(parsed["routed_by_hooks"], false, "{unrouted:?} => {parsed}");
         }
 
         // Command-owned `--json` after positional command stays part of the inspected command.

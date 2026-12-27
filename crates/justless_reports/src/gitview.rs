@@ -1,6 +1,6 @@
 //! Compact, lossless-link views for display-oriented Git commands:
 //! `git log`, `git reflog`, `git status`, `git branch`, `git tag`,
-//! `git stash list`, and `git blame`.
+//! `git stash list`, `git blame`, `git worktree list`, and `git submodule status`.
 //!
 //! - `git log` in default multi-line format compacts commits into dense single
 //!   lines (`<short-hash> YYYY-MM-DD Author: subject [stdout:A-B]`), keeping
@@ -39,6 +39,8 @@ pub enum View {
     Tag(Box<Tag>),
     Stash(Box<Stash>),
     Blame(Box<Blame>),
+    Worktree(Box<Worktree>),
+    Submodule(Box<Submodule>),
 }
 
 impl View {
@@ -59,6 +61,8 @@ impl View {
             "tag" => Tag::new(args).map(Box::new).map(Self::Tag),
             "stash" => Stash::new(args, budget).map(Box::new).map(Self::Stash),
             "blame" => Blame::new(args).map(Box::new).map(Self::Blame),
+            "worktree" => Worktree::new(args).map(Box::new).map(Self::Worktree),
+            "submodule" => Submodule::new(args).map(Box::new).map(Self::Submodule),
             _ => None,
         }
     }
@@ -73,6 +77,8 @@ impl View {
             Self::Tag(tag) => tag.observe(text, n),
             Self::Stash(stash) => stash.observe(text, n),
             Self::Blame(blame) => blame.observe(text, n),
+            Self::Worktree(worktree) => worktree.observe(text, n),
+            Self::Submodule(submodule) => submodule.observe(text, n),
         }
     }
 
@@ -86,6 +92,8 @@ impl View {
             Self::Tag(tag) => (*tag).finish(budget),
             Self::Stash(stash) => (*stash).finish(budget),
             Self::Blame(blame) => (*blame).finish(budget),
+            Self::Worktree(worktree) => (*worktree).finish(budget),
+            Self::Submodule(submodule) => (*submodule).finish(budget),
         }
     }
 }
@@ -2686,6 +2694,846 @@ fn blame_display(args: &[&str]) -> bool {
     true
 }
 
+// ---------------------------------------------------------------------------
+// git worktree list
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WorktreeState {
+    Branch(String),
+    Detached,
+    Bare,
+    Error,
+}
+
+struct WorktreeEntry {
+    path: String,
+    sha: String,
+    state: WorktreeState,
+    locked: bool,
+    prunable: bool,
+    lock_reason: Option<String>,
+    prune_reason: Option<String>,
+    first_line: usize,
+    last_line: usize,
+}
+
+impl WorktreeEntry {
+    /// Priority tier for pinning unusual worktree states ahead of normal branches.
+    /// `None` denotes a normal branch worktree.
+    fn notable_tier(&self) -> Option<u8> {
+        if matches!(self.state, WorktreeState::Error) {
+            Some(0)
+        } else if self.prunable {
+            Some(1)
+        } else if self.locked {
+            Some(2)
+        } else if matches!(self.state, WorktreeState::Detached) {
+            Some(3)
+        } else if matches!(self.state, WorktreeState::Bare) {
+            Some(4)
+        } else {
+            None
+        }
+    }
+
+    fn format_with_path(&self, display_path: &str, indent: &str) -> String {
+        let mut out = String::with_capacity(display_path.len() + 64);
+        out.push_str(indent);
+        out.push_str(display_path);
+        match &self.state {
+            WorktreeState::Branch(branch) => {
+                let short = &self.sha[..self.sha.len().min(7)];
+                let _ = write!(out, " {short} [{branch}]");
+            }
+            WorktreeState::Detached => {
+                let short = &self.sha[..self.sha.len().min(7)];
+                let _ = write!(out, " {short} (detached HEAD)");
+            }
+            WorktreeState::Bare => out.push_str(" (bare)"),
+            WorktreeState::Error => out.push_str(" (error)"),
+        }
+        if self.locked {
+            match &self.lock_reason {
+                Some(reason) => {
+                    let _ = write!(out, " locked: {reason}");
+                }
+                None => out.push_str(" locked"),
+            }
+        }
+        if self.prunable {
+            match &self.prune_reason {
+                Some(reason) => {
+                    let _ = write!(out, " prunable: {reason}");
+                }
+                None => out.push_str(" prunable"),
+            }
+        }
+        let _ = writeln!(out, " {}", line_range_tag(self.first_line, self.last_line));
+        out
+    }
+}
+
+/// Compact `git worktree list` view that hoists shared directory prefixes,
+/// strips wide column padding, pins unusual states (`prunable`, `locked`,
+/// `(detached HEAD)`, `(bare)`, `(error)`), groups shared worktree directories,
+/// and folds excess entries within `budget` with exact `[stdout:A-B]` links.
+pub struct Worktree {
+    entries: Vec<WorktreeEntry>,
+    bytes: usize,
+    unknown: bool,
+}
+
+impl Worktree {
+    fn new(args: &[&str]) -> Option<Self> {
+        let ["list", rest @ ..] = args else {
+            return None;
+        };
+        if !worktree_list_display(rest) {
+            return None;
+        }
+        Some(Self {
+            entries: Vec::new(),
+            bytes: 0,
+            unknown: false,
+        })
+    }
+
+    fn observe(&mut self, text: &str, n: usize) {
+        self.bytes += text.len();
+        if self.unknown {
+            return;
+        }
+        let line = text.trim_end_matches(['\n', '\r']);
+        if line.is_empty() {
+            return;
+        }
+        // `git worktree list -v` prints indented reason lines (`\tlocked: ...`, `\tprunable: ...`).
+        if let Some(note) = line.strip_prefix('\t') {
+            let Some(last) = self.entries.last_mut() else {
+                self.unknown = true;
+                return;
+            };
+            last.last_line = n;
+            let trimmed = note.trim();
+            if let Some(reason) = trimmed.strip_prefix("locked:") {
+                last.locked = true;
+                let r = reason.trim();
+                if !r.is_empty() {
+                    last.lock_reason = Some(r.to_owned());
+                }
+            } else if trimmed == "locked" {
+                last.locked = true;
+            } else if let Some(reason) = trimmed.strip_prefix("prunable:") {
+                last.prunable = true;
+                let r = reason.trim();
+                if !r.is_empty() {
+                    last.prune_reason = Some(r.to_owned());
+                }
+            } else if trimmed == "prunable" {
+                last.prunable = true;
+            } else {
+                self.unknown = true;
+            }
+            return;
+        }
+        let Some(entry) = parse_worktree_line(line, n) else {
+            self.unknown = true;
+            return;
+        };
+        self.entries.push(entry);
+    }
+
+    fn finish(self, budget: usize) -> Option<String> {
+        if self.unknown || self.entries.is_empty() {
+            return None;
+        }
+        let total = self.entries.len();
+        let prunable_count = self.entries.iter().filter(|e| e.prunable).count();
+        let locked_count = self.entries.iter().filter(|e| e.locked).count();
+        let detached_count = self
+            .entries
+            .iter()
+            .filter(|e| matches!(e.state, WorktreeState::Detached))
+            .count();
+        let bare_count = self
+            .entries
+            .iter()
+            .filter(|e| matches!(e.state, WorktreeState::Bare))
+            .count();
+        let error_count = self
+            .entries
+            .iter()
+            .filter(|e| matches!(e.state, WorktreeState::Error))
+            .count();
+
+        let base_prefix = common_worktree_prefix(&self.entries);
+
+        let mut out = String::with_capacity(budget.min(self.bytes));
+        let _ = write!(out, "{}", plural(total, "worktree", "worktrees"));
+        let mut stats: Vec<String> = Vec::new();
+        if error_count > 0 {
+            stats.push(format!("{error_count} error"));
+        }
+        if prunable_count > 0 {
+            stats.push(format!("{prunable_count} prunable"));
+        }
+        if locked_count > 0 {
+            stats.push(format!("{locked_count} locked"));
+        }
+        if detached_count > 0 {
+            stats.push(format!("{detached_count} detached"));
+        }
+        if bare_count > 0 {
+            stats.push(format!("{bare_count} bare"));
+        }
+        if !stats.is_empty() {
+            let _ = write!(out, " ({})", stats.join(", "));
+        }
+        if let Some(ref prefix) = base_prefix {
+            let _ = write!(out, " · base: {prefix}");
+        }
+        out.push('\n');
+        if out.len() >= budget {
+            return None;
+        }
+
+        fn rel_path<'a>(path: &'a str, base_prefix: Option<&str>) -> &'a str {
+            let Some(prefix) = base_prefix else {
+                return path;
+            };
+            let trimmed = prefix.trim_end_matches('/');
+            if path == trimmed {
+                "."
+            } else {
+                path.strip_prefix(prefix).unwrap_or(path)
+            }
+        }
+        let base_ref = base_prefix.as_deref();
+
+        let mut notable: Vec<(u8, usize)> = Vec::new();
+        let mut primary: Option<usize> = None;
+        let mut normal: Vec<usize> = Vec::new();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if let Some(tier) = entry.notable_tier() {
+                notable.push((tier, idx));
+            } else if idx == 0 {
+                primary = Some(idx);
+            } else {
+                normal.push(idx);
+            }
+        }
+        notable.sort_by_key(|&(tier, idx)| (tier, self.entries[idx].first_line));
+
+        // 1. Pin unusual states first (error -> prunable -> locked -> detached -> bare).
+        let mut omitted_notable: Vec<usize> = Vec::new();
+        let normal_total = usize::from(primary.is_some()) + normal.len();
+        let tail_reserve = if normal_total > 0 { 56 } else { 0 };
+        for (pos, &(_, idx)) in notable.iter().enumerate() {
+            let entry = &self.entries[idx];
+            let line = entry.format_with_path(rel_path(&entry.path, base_ref), "");
+            let more_notable = pos + 1 < notable.len();
+            let reserve = tail_reserve + if more_notable { 56 } else { 0 };
+            if out.len() + line.len() + reserve <= budget {
+                out.push_str(&line);
+            } else {
+                omitted_notable.extend(notable[pos..].iter().map(|&(_, i)| i));
+                break;
+            }
+        }
+        if !omitted_notable.is_empty() {
+            let first = omitted_notable
+                .iter()
+                .map(|&i| self.entries[i].first_line)
+                .min()
+                .unwrap_or(1);
+            let last = omitted_notable
+                .iter()
+                .map(|&i| self.entries[i].last_line)
+                .max()
+                .unwrap_or(first);
+            let summary = format!(
+                "+{} {}\n",
+                plural(
+                    omitted_notable.len(),
+                    "more notable worktree",
+                    "more notable worktrees"
+                ),
+                line_range_tag(first, last)
+            );
+            if out.len() + summary.len() <= budget {
+                out.push_str(&summary);
+            }
+        }
+
+        // 2. Primary checkout (if normal) + remaining normal worktrees.
+        let mut omitted_normal: Vec<usize> = Vec::new();
+        if let Some(idx) = primary {
+            let entry = &self.entries[idx];
+            let line = entry.format_with_path(rel_path(&entry.path, base_ref), "");
+            let reserve = if !normal.is_empty() { 56 } else { 0 };
+            if out.len() + line.len() + reserve <= budget {
+                out.push_str(&line);
+            } else {
+                omitted_normal.push(idx);
+            }
+        }
+
+        // Group normal worktrees that share a long parent directory (`>= 12` bytes, `>= 2` entries).
+        let mut dir_counts: HashMap<&str, usize> = HashMap::new();
+        for &idx in &normal {
+            let rel = rel_path(&self.entries[idx].path, base_ref);
+            if let Some((parent, _)) = rel.rsplit_once('/')
+                && parent.len() + 1 >= 12
+            {
+                *dir_counts.entry(parent).or_insert(0) += 1;
+            }
+        }
+
+        // Preserve first-seen order while clustering entries belonging to grouped directories.
+        let mut grouped_done: HashMap<&str, bool> = HashMap::new();
+        let mut pos = 0usize;
+        while pos < normal.len() {
+            let idx = normal[pos];
+            let rel = rel_path(&self.entries[idx].path, base_ref);
+            if let Some((parent, _)) = rel.rsplit_once('/')
+                && dir_counts.get(parent).copied().unwrap_or(0) >= 2
+            {
+                if grouped_done.insert(parent, true).is_some() {
+                    pos += 1;
+                    continue;
+                }
+                let members: Vec<usize> = normal[pos..]
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        rel_path(&self.entries[i].path, base_ref)
+                            .rsplit_once('/')
+                            .is_some_and(|(p, _)| p == parent)
+                    })
+                    .collect();
+                let group_header = format!("{parent}/ ({}):\n", members.len());
+                let remaining_outside = normal
+                    .iter()
+                    .filter(|&&i| {
+                        let r = rel_path(&self.entries[i].path, base_ref);
+                        match r.rsplit_once('/') {
+                            Some((p, _)) if dir_counts.get(p).copied().unwrap_or(0) >= 2 => {
+                                !grouped_done.contains_key(p)
+                            }
+                            _ => i > idx,
+                        }
+                    })
+                    .count();
+                let first_member = &self.entries[members[0]];
+                let first_rel = rel_path(&first_member.path, base_ref);
+                let first_leaf = first_rel
+                    .rsplit_once('/')
+                    .map_or(first_rel, |(_, leaf)| leaf);
+                let first_line = first_member.format_with_path(first_leaf, "  ");
+                let min_reserve = if members.len() > 1 || remaining_outside > 0 {
+                    56
+                } else {
+                    0
+                };
+                if out.len() + group_header.len() + first_line.len() + min_reserve > budget {
+                    omitted_normal.extend(members);
+                    pos += 1;
+                    continue;
+                }
+                out.push_str(&group_header);
+                for (m_pos, &m_idx) in members.iter().enumerate() {
+                    let entry = &self.entries[m_idx];
+                    let entry_rel = rel_path(&entry.path, base_ref);
+                    let leaf = entry_rel.rsplit_once('/').map_or(entry_rel, |(_, l)| l);
+                    let line = entry.format_with_path(leaf, "  ");
+                    let has_more = m_pos + 1 < members.len() || remaining_outside > 0;
+                    let reserve = if has_more { 56 } else { 0 };
+                    if out.len() + line.len() + reserve <= budget {
+                        out.push_str(&line);
+                    } else {
+                        omitted_normal.extend(&members[m_pos..]);
+                        break;
+                    }
+                }
+            } else {
+                let entry = &self.entries[idx];
+                let line = entry.format_with_path(rel, "");
+                let has_more = pos + 1 < normal.len();
+                let reserve = if has_more { 56 } else { 0 };
+                if out.len() + line.len() + reserve <= budget {
+                    out.push_str(&line);
+                } else {
+                    omitted_normal.push(idx);
+                }
+            }
+            pos += 1;
+        }
+
+        if !omitted_normal.is_empty() {
+            let first = omitted_normal
+                .iter()
+                .map(|&i| self.entries[i].first_line)
+                .min()
+                .unwrap_or(1);
+            let last = omitted_normal
+                .iter()
+                .map(|&i| self.entries[i].last_line)
+                .max()
+                .unwrap_or(first);
+            let footer = format!(
+                "+{} {}\n",
+                plural(omitted_normal.len(), "more worktree", "more worktrees"),
+                line_range_tag(first, last)
+            );
+            if out.len() + footer.len() <= budget {
+                out.push_str(&footer);
+            } else {
+                return None;
+            }
+        }
+
+        (out.len() <= budget && out.len() < self.bytes).then_some(out)
+    }
+}
+
+fn worktree_list_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        match arg {
+            "-v" | "--verbose" | "--no-verbose" | "--no-porcelain" | "--no-expire" => {}
+            _ => {
+                let (flag, inline) = arg
+                    .split_once('=')
+                    .map_or((arg, None), |(f, v)| (f, Some(v)));
+                if flag == "--expire" {
+                    let val = inline.or_else(|| iter.next());
+                    if val.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn parse_worktree_line(line: &str, n: usize) -> Option<WorktreeEntry> {
+    let mut rest = line.trim_end();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut locked = false;
+    let mut prunable = false;
+    loop {
+        if let Some(before) = rest.strip_suffix(" prunable") {
+            prunable = true;
+            rest = before.trim_end();
+        } else if let Some(before) = rest.strip_suffix(" locked") {
+            locked = true;
+            rest = before.trim_end();
+        } else {
+            break;
+        }
+    }
+    if let Some(before) = rest.strip_suffix("(bare)") {
+        if !before.ends_with(char::is_whitespace) {
+            return None;
+        }
+        let path = before.trim_end();
+        if path.is_empty() {
+            return None;
+        }
+        return Some(WorktreeEntry {
+            path: path.to_owned(),
+            sha: String::new(),
+            state: WorktreeState::Bare,
+            locked,
+            prunable,
+            lock_reason: None,
+            prune_reason: None,
+            first_line: n,
+            last_line: n,
+        });
+    }
+    if let Some(before) = rest.strip_suffix("(error)") {
+        if !before.ends_with(char::is_whitespace) {
+            return None;
+        }
+        let path = before.trim_end();
+        if path.is_empty() {
+            return None;
+        }
+        return Some(WorktreeEntry {
+            path: path.to_owned(),
+            sha: String::new(),
+            state: WorktreeState::Error,
+            locked,
+            prunable,
+            lock_reason: None,
+            prune_reason: None,
+            first_line: n,
+            last_line: n,
+        });
+    }
+    let (before_state, state) = if let Some(before) = rest.strip_suffix("(detached HEAD)") {
+        if !before.ends_with(char::is_whitespace) {
+            return None;
+        }
+        (before.trim_end(), WorktreeState::Detached)
+    } else if let Some(inner_tail) = rest.strip_suffix(']') {
+        let open = inner_tail.rfind('[')?;
+        let branch = &inner_tail[open + 1..];
+        let before = &inner_tail[..open];
+        if branch.is_empty() || !before.ends_with(char::is_whitespace) {
+            return None;
+        }
+        (before.trim_end(), WorktreeState::Branch(branch.to_owned()))
+    } else {
+        return None;
+    };
+
+    let (before_sha, sha) = before_state.rsplit_once(char::is_whitespace)?;
+    if !(7..=64).contains(&sha.len()) || !is_lower_hex(sha) {
+        return None;
+    }
+    let path = before_sha.trim_end();
+    if path.is_empty() {
+        return None;
+    }
+    Some(WorktreeEntry {
+        path: path.to_owned(),
+        sha: sha.to_owned(),
+        state,
+        locked,
+        prunable,
+        lock_reason: None,
+        prune_reason: None,
+        first_line: n,
+        last_line: n,
+    })
+}
+
+/// Longest directory-boundary path prefix shared by all worktrees, returned
+/// only when hoisting `base: <prefix>\n` strictly saves bytes.
+fn common_worktree_prefix(entries: &[WorktreeEntry]) -> Option<String> {
+    if entries.len() < 2 {
+        return None;
+    }
+    let mut common: Vec<&str> = entries[0].path.split('/').collect();
+    for entry in &entries[1..] {
+        let parts: Vec<&str> = entry.path.split('/').collect();
+        let shared = common
+            .iter()
+            .zip(parts.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        common.truncate(shared);
+        if common.is_empty() {
+            return None;
+        }
+    }
+    // Never hoist bare `/` or empty prefix; require at least one real segment.
+    let non_empty_segments = common.iter().filter(|s| !s.is_empty()).count();
+    if non_empty_segments == 0 {
+        return None;
+    }
+    let mut prefix = common.join("/");
+    if !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    if prefix.len() >= 8 && prefix.len() * (entries.len() - 1) > "base: \n".len() {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// git submodule status
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmoduleState {
+    Conflicted,
+    Dirty,
+    Uninitialized,
+    Clean,
+}
+
+impl SubmoduleState {
+    fn prefix(self) -> char {
+        match self {
+            Self::Conflicted => 'U',
+            Self::Dirty => '+',
+            Self::Uninitialized => '-',
+            Self::Clean => ' ',
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Conflicted => 0,
+            Self::Dirty => 1,
+            Self::Uninitialized => 2,
+            Self::Clean => 3,
+        }
+    }
+}
+
+struct SubmoduleEntry {
+    state: SubmoduleState,
+    sha: String,
+    path: String,
+    describe: Option<String>,
+    line: usize,
+}
+
+impl SubmoduleEntry {
+    fn format_line(&self) -> String {
+        let short = &self.sha[..self.sha.len().min(7)];
+        match &self.describe {
+            Some(desc) => format!(
+                "{}{short} {} ({desc}) [stdout:{}]\n",
+                self.state.prefix(),
+                self.path,
+                self.line
+            ),
+            None => format!(
+                "{}{short} {} [stdout:{}]\n",
+                self.state.prefix(),
+                self.path,
+                self.line
+            ),
+        }
+    }
+}
+
+/// Compact `git submodule status` view that summarizes per-state counts, pins
+/// all non-clean (`U`, `+`, `-`) submodules first with 7-char SHAs and exact
+/// `[stdout:N]` pointers, and folds excess clean submodules within `budget`.
+pub struct Submodule {
+    entries: Vec<SubmoduleEntry>,
+    bytes: usize,
+    unknown: bool,
+}
+
+impl Submodule {
+    fn new(args: &[&str]) -> Option<Self> {
+        let ["status", rest @ ..] = args else {
+            return None;
+        };
+        if !submodule_status_display(rest) {
+            return None;
+        }
+        Some(Self {
+            entries: Vec::new(),
+            bytes: 0,
+            unknown: false,
+        })
+    }
+
+    fn observe(&mut self, text: &str, n: usize) {
+        self.bytes += text.len();
+        if self.unknown {
+            return;
+        }
+        let line = text.trim_end_matches(['\n', '\r']);
+        if line.is_empty() {
+            return;
+        }
+        let Some(entry) = parse_submodule_line(line, n) else {
+            self.unknown = true;
+            return;
+        };
+        self.entries.push(entry);
+    }
+
+    fn finish(self, budget: usize) -> Option<String> {
+        if self.unknown || self.entries.is_empty() {
+            return None;
+        }
+        let total = self.entries.len();
+        let conflicted = self
+            .entries
+            .iter()
+            .filter(|e| e.state == SubmoduleState::Conflicted)
+            .count();
+        let dirty = self
+            .entries
+            .iter()
+            .filter(|e| e.state == SubmoduleState::Dirty)
+            .count();
+        let uninit = self
+            .entries
+            .iter()
+            .filter(|e| e.state == SubmoduleState::Uninitialized)
+            .count();
+        let clean_count = self
+            .entries
+            .iter()
+            .filter(|e| e.state == SubmoduleState::Clean)
+            .count();
+
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if conflicted > 0 {
+            parts.push(format!("{conflicted} conflicted (U)"));
+        }
+        if dirty > 0 {
+            parts.push(format!("{dirty} dirty (+)"));
+        }
+        if uninit > 0 {
+            parts.push(format!("{uninit} uninitialized (-)"));
+        }
+        if clean_count > 0 || parts.is_empty() {
+            parts.push(format!("{clean_count} clean"));
+        }
+
+        let mut out = String::with_capacity(budget.min(self.bytes));
+        let _ = writeln!(
+            out,
+            "{}: {}",
+            plural(total, "submodule", "submodules"),
+            parts.join(", ")
+        );
+        if out.len() >= budget {
+            return None;
+        }
+
+        let mut non_clean: Vec<&SubmoduleEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.state != SubmoduleState::Clean)
+            .collect();
+        non_clean.sort_by_key(|e| (e.state.rank(), e.line));
+
+        let clean: Vec<&SubmoduleEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.state == SubmoduleState::Clean)
+            .collect();
+
+        let clean_reserve = if clean.is_empty() { 0 } else { 56 };
+        let mut shown_non_clean = 0usize;
+        for (pos, entry) in non_clean.iter().enumerate() {
+            let line = entry.format_line();
+            let more_nc = pos + 1 < non_clean.len();
+            let reserve = clean_reserve + if more_nc { 56 } else { 0 };
+            if out.len() + line.len() + reserve <= budget {
+                out.push_str(&line);
+                shown_non_clean += 1;
+            } else {
+                break;
+            }
+        }
+        if shown_non_clean < non_clean.len() {
+            let rest = &non_clean[shown_non_clean..];
+            let first = rest.iter().map(|e| e.line).min().unwrap_or(1);
+            let last = rest.iter().map(|e| e.line).max().unwrap_or(first);
+            let summary = format!(
+                "+{} {}\n",
+                plural(
+                    rest.len(),
+                    "more non-clean submodule",
+                    "more non-clean submodules"
+                ),
+                line_range_tag(first, last)
+            );
+            if out.len() + summary.len() <= budget {
+                out.push_str(&summary);
+            }
+        }
+
+        let mut shown_clean = 0usize;
+        for (pos, entry) in clean.iter().enumerate() {
+            let line = entry.format_line();
+            let has_more = pos + 1 < clean.len();
+            let reserve = if has_more { 56 } else { 0 };
+            if out.len() + line.len() + reserve <= budget {
+                out.push_str(&line);
+                shown_clean += 1;
+            } else {
+                break;
+            }
+        }
+        if shown_clean < clean.len() {
+            let rest = &clean[shown_clean..];
+            let first = rest.iter().map(|e| e.line).min().unwrap_or(1);
+            let last = rest.iter().map(|e| e.line).max().unwrap_or(first);
+            let footer = format!(
+                "+{} {}\n",
+                plural(rest.len(), "more clean submodule", "more clean submodules"),
+                line_range_tag(first, last)
+            );
+            if out.len() + footer.len() <= budget {
+                out.push_str(&footer);
+            } else {
+                return None;
+            }
+        }
+
+        (out.len() <= budget && out.len() < self.bytes).then_some(out)
+    }
+}
+
+fn submodule_status_display(args: &[&str]) -> bool {
+    let mut after_double_dash = false;
+    for &arg in args {
+        if after_double_dash {
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        match arg {
+            "--cached" | "--recursive" => {}
+            word if word.starts_with('-') => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn parse_submodule_line(line: &str, n: usize) -> Option<SubmoduleEntry> {
+    let first = line.as_bytes().first().copied()?;
+    let state = match first {
+        b' ' => SubmoduleState::Clean,
+        b'+' => SubmoduleState::Dirty,
+        b'-' => SubmoduleState::Uninitialized,
+        b'U' => SubmoduleState::Conflicted,
+        _ => return None,
+    };
+    let rest = &line[1..];
+    let (sha, after_sha) = rest.split_once(' ')?;
+    if !(7..=64).contains(&sha.len()) || !is_lower_hex(sha) {
+        return None;
+    }
+    let after_sha = after_sha.trim_end();
+    if after_sha.is_empty() {
+        return None;
+    }
+    let (path, describe) = if let Some((p, tail)) = after_sha.rsplit_once(" (")
+        && let Some(desc) = tail.strip_suffix(')')
+        && !p.is_empty()
+        && !desc.is_empty()
+        && !desc.contains(char::is_whitespace)
+    {
+        (p, Some(desc.to_owned()))
+    } else {
+        (after_sha, None)
+    };
+    Some(SubmoduleEntry {
+        state,
+        sha: sha.to_owned(),
+        path: path.to_owned(),
+        describe,
+        line: n,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2741,10 +3589,29 @@ mod tests {
             "git blame src/main.rs",
             "git blame -L 1,50 -w src/main.rs",
             "git --no-pager blame --date=short src/main.rs",
+            "git worktree list",
+            "git worktree list -v",
+            "git worktree list --verbose --expire=2.weeks.ago",
+            "git --no-pager worktree list",
+            "git submodule status",
+            "git submodule status --cached --recursive",
+            "git submodule status -- libs/core",
+            "git -C repo submodule status",
         ] {
             assert!(selected(command), "{command}");
         }
         for command in [
+            "git worktree list --porcelain",
+            "git worktree list --porcelain -z",
+            "git worktree list -z",
+            "git worktree list --help",
+            "git worktree list extra",
+            "git worktree add ../wt main",
+            "git submodule status --quiet",
+            "git submodule status -q",
+            "git submodule status --help",
+            "git submodule status --porcelain",
+            "git submodule update --init",
             "git blame --porcelain src/main.rs",
             "git blame --line-porcelain src/main.rs",
             "git blame --incremental src/main.rs",
@@ -3697,5 +4564,186 @@ mod tests {
         assert!(is_stash_line("stash@{0}: WIP on main"));
         assert!(!is_stash_line("stash@{}: empty"));
         assert!(!is_stash_line("stash@{0} missing colon"));
+    }
+
+    #[test]
+    fn worktree_list_hoists_prefix_pins_unusual_states_and_folds_under_budget() {
+        let raw = "\
+/Users/dev/repo                                         a1b2c3d [main]
+/Users/dev/repo/.claude/worktrees/fix-auth              d4e5f6a [fix-auth]
+/Users/dev/repo/.claude/worktrees/refactor-api          9876543 (detached HEAD)
+/Users/dev/repo/.claude/worktrees/stale-branch          1234567 [stale-branch] prunable
+/Users/dev/repo/.claude/worktrees/locked-wt             abcdef0 [locked-wt] locked
+";
+        let report = view("git worktree list", raw, 4096).expect("worktree view compacted");
+        assert!(report.len() < raw.len(), "expected smaller:\n{report}");
+        assert!(
+            report.starts_with(
+                "5 worktrees (1 prunable, 1 locked, 1 detached) · base: /Users/dev/repo/\n"
+            ),
+            "{report}"
+        );
+        let prunable_pos = report
+            .find(".claude/worktrees/stale-branch 1234567 [stale-branch] prunable [stdout:4]")
+            .expect("prunable pinned");
+        let locked_pos = report
+            .find(".claude/worktrees/locked-wt abcdef0 [locked-wt] locked [stdout:5]")
+            .expect("locked pinned");
+        let detached_pos = report
+            .find(".claude/worktrees/refactor-api 9876543 (detached HEAD) [stdout:3]")
+            .expect("detached pinned");
+        let main_pos = report
+            .find(". a1b2c3d [main] [stdout:1]")
+            .expect("primary checkout kept");
+        let normal_pos = report
+            .find(".claude/worktrees/fix-auth d4e5f6a [fix-auth] [stdout:2]")
+            .expect("normal worktree kept");
+        assert!(
+            prunable_pos < locked_pos
+                && locked_pos < detached_pos
+                && detached_pos < main_pos
+                && main_pos < normal_pos,
+            "{report}"
+        );
+
+        // Large 25-worktree multi-agent output groups `.claude/worktrees/` and folds under tight budget.
+        let mut many = String::from(
+            "/Users/dev/repo                                                      a1b2c3d [main]\n",
+        );
+        for i in 1..=22 {
+            let _ = writeln!(
+                many,
+                "/Users/dev/repo/.claude/worktrees/agent-task-{i:02}                      {:07x} [agent-task-{i:02}]",
+                0x1000000 + i
+            );
+        }
+        many.push_str(
+            "/Users/dev/repo/.claude/worktrees/stale-agent                        deadbee [stale-agent] prunable\n",
+        );
+        many.push_str(
+            "/Users/dev/repo/.claude/worktrees/bare-mirror                        (bare)\n",
+        );
+        let tight = view("git worktree list", &many, 640).expect("tight worktree view");
+        assert!(tight.len() <= 640, "len={}: {tight}", tight.len());
+        assert!(tight.len() < many.len());
+        assert!(
+            tight.contains("stale-agent deadbee [stale-agent] prunable [stdout:24]"),
+            "{tight}"
+        );
+        assert!(tight.contains("bare-mirror (bare) [stdout:25]"), "{tight}");
+        assert!(tight.contains(".claude/worktrees/ (22):"), "{tight}");
+        assert!(tight.contains("more worktrees [stdout:"), "{tight}");
+
+        // `-v` continuation lines attach lock/prune reasons with exact line ranges.
+        let verbose = "\
+/Users/dev/repo                                         a1b2c3d [main]
+/Users/dev/repo/.claude/worktrees/locked-wt             abcdef0 [locked-wt]
+\tlocked: deployment in progress
+/Users/dev/repo/.claude/worktrees/stale-wt              1234567 [stale-wt]
+\tprunable: gitdir file points to non-existent location
+";
+        let vreport = view("git worktree list -v", verbose, 4096).expect("verbose worktree view");
+        assert!(vreport.len() < verbose.len(), "{vreport}");
+        assert!(
+            vreport.contains("locked: deployment in progress [stdout:2-3]"),
+            "{vreport}"
+        );
+        assert!(
+            vreport.contains("prunable: gitdir file points to non-existent location [stdout:4-5]"),
+            "{vreport}"
+        );
+
+        // Machine formats, porcelain content, and single tiny worktree return None.
+        assert!(view("git worktree list --porcelain", raw, 4096).is_none());
+        assert!(view("git worktree list -z", raw, 4096).is_none());
+        assert!(
+            view(
+                "git worktree list",
+                "worktree /Users/dev/repo\nHEAD a1b2c3d\nbranch refs/heads/main\n",
+                4096
+            )
+            .is_none()
+        );
+        assert!(
+            view("git worktree list", "/repo a1b2c3d [main]\n", 4096).is_none(),
+            "single short line must not expand"
+        );
+    }
+
+    #[test]
+    fn submodule_status_pins_non_clean_first_and_folds_clean_under_budget() {
+        let raw = concat!(
+            " a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2 libs/core (v1.2.3)\n",
+            "+b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3 libs/ui (v2.0.1-4-gb2c3d4e)\n",
+            "-c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4 libs/uninit\n",
+            "Ud4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5 libs/conflict\n",
+        );
+        let report = view("git submodule status", raw, 4096).expect("submodule view");
+        assert!(
+            report.len() < raw.len(),
+            "expected strictly smaller ({} vs {}):\n{report}",
+            report.len(),
+            raw.len()
+        );
+        assert!(
+            report.starts_with(
+                "4 submodules: 1 conflicted (U), 1 dirty (+), 1 uninitialized (-), 1 clean\n"
+            ),
+            "{report}"
+        );
+        let u_pos = report.find("Ud4e5f6a libs/conflict [stdout:4]").unwrap();
+        let d_pos = report
+            .find("+b2c3d4e libs/ui (v2.0.1-4-gb2c3d4e) [stdout:2]")
+            .unwrap();
+        let uninit_pos = report.find("-c3d4e5f libs/uninit [stdout:3]").unwrap();
+        let clean_pos = report
+            .find(" a1b2c3d libs/core (v1.2.3) [stdout:1]")
+            .unwrap();
+        assert!(
+            u_pos < d_pos && d_pos < uninit_pos && uninit_pos < clean_pos,
+            "{report}"
+        );
+
+        // 30 submodules under a tight budget: all non-clean pinned, excess clean folded with exact range.
+        let mut many = String::new();
+        for i in 1..=28 {
+            let _ = writeln!(
+                many,
+                " {:040x} vendor/pkg-{i:02} (v1.0.{i})",
+                0x1000_0000u64 + i
+            );
+        }
+        many.push_str(&format!(
+            "+{:040x} vendor/dirty-lib (v2.1.0)\n",
+            0xdeadbeefu64
+        ));
+        many.push_str(&format!("-{:040x} vendor/missing-lib\n", 0xcafebabeu64));
+
+        let tight = view("git submodule status --recursive", &many, 420).expect("tight submodule");
+        assert!(tight.len() <= 420, "len={}: {tight}", tight.len());
+        assert!(tight.len() < many.len());
+        assert!(
+            tight.starts_with("30 submodules: 1 dirty (+), 1 uninitialized (-), 28 clean\n"),
+            "{tight}"
+        );
+        assert!(
+            tight.contains("+0000000 vendor/dirty-lib (v2.1.0) [stdout:29]"),
+            "{tight}"
+        );
+        assert!(
+            tight.contains("-0000000 vendor/missing-lib [stdout:30]"),
+            "{tight}"
+        );
+        assert!(tight.contains("more clean submodules [stdout:"), "{tight}");
+        assert!(tight.contains("-28]"), "{tight}");
+
+        // ANSI parity and unrecognized-output rejection.
+        let ansi = format!("\x1b[32m{raw}\x1b[0m");
+        assert_eq!(
+            view("git submodule status", &ansi, 4096),
+            view("git submodule status", raw, 4096)
+        );
+        assert!(view("git submodule status", "not a submodule line\n", 4096).is_none());
+        assert!(view("git submodule status -q", raw, 4096).is_none());
     }
 }
