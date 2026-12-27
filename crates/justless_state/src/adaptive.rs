@@ -591,6 +591,9 @@ fn runner(key: &str) -> bool {
                             | "exec"
                             | "just"
                             | "task"
+                            | "mise"
+                            | "asdf"
+                            | "volta"
                     )
                     || crate::history::label(&[key, "build"]) != key
             }
@@ -627,10 +630,58 @@ fn skip_leading_flags<'a, 'b>(
     rest
 }
 
-/// Strictly allowlisted Wave 27–31 command family labels that keep distinct
+fn cargo_deny_has_check(tail: &[&str]) -> bool {
+    let mut i = 0;
+    while i < tail.len() {
+        let arg = tail[i];
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-f" | "--format"
+                | "-L"
+                | "--log-level"
+                | "--manifest-path"
+                | "-c"
+                | "--config"
+                | "--feature-depth"
+                | "--target"
+                | "-F"
+                | "--features"
+                | "--color"
+                | "-A"
+                | "--allow"
+                | "-W"
+                | "--warn"
+                | "-D"
+                | "--deny"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return arg == "check";
+    }
+    false
+}
+
+fn is_dev_env_wrapper_label(label: &str) -> bool {
+    matches!(
+        label,
+        "mise" | "mise exec" | "mise x" | "asdf" | "asdf exec" | "volta" | "volta run"
+    )
+}
+
+/// Strictly allowlisted Wave 27–34 command family labels that keep distinct
 /// subcommands and flag-preceded invocations cleanly separated across adaptive
 /// preview budgets (`trivy fs`, `checkov`, `gitleaks detect`, `pip-audit`,
-/// `terraform validate`, `kubectl rollout history`, `helm history`, etc.).
+/// `terraform validate`, `kubectl events`, `kubectl rollout history`,
+/// `cargo audit`, `cargo deny check`, `cargo-deny check`, `gh pr/issue/run list`,
+/// `helm status`/`history`, etc.).
 fn refined_label(words: &[&str]) -> Option<String> {
     let owned = justless_shell::wrappers::hook_effective(words);
     let refs: Vec<&str> = match &owned {
@@ -644,6 +695,39 @@ fn refined_label(words: &[&str]) -> Option<String> {
         .and_then(|name| name.to_str())
         .unwrap_or(raw_program);
     match program {
+        "cargo" => {
+            let rest = skip_leading_flags(
+                justless_shell::filters::cargo_args(rest),
+                &["--color", "-Z"],
+                &[
+                    "-q",
+                    "--quiet",
+                    "-v",
+                    "-vv",
+                    "--verbose",
+                    "--locked",
+                    "--frozen",
+                    "--offline",
+                ],
+            );
+            match rest {
+                ["audit", ..] => Some("cargo audit".into()),
+                ["deny", tail @ ..] if cargo_deny_has_check(tail) => {
+                    Some("cargo deny check".into())
+                }
+                _ => None,
+            }
+        }
+        "cargo-deny" if cargo_deny_has_check(rest) => Some("cargo-deny check".into()),
+        "gh" => {
+            let rest = skip_leading_flags(rest, &["-R", "--repo", "--hostname"], &[]);
+            match rest {
+                [sub @ ("pr" | "issue" | "run"), "list" | "ls", ..] => {
+                    Some(format!("gh {sub} list"))
+                }
+                _ => None,
+            }
+        }
         "trivy" => {
             let rest = skip_leading_flags(
                 rest,
@@ -713,8 +797,19 @@ fn refined_label(words: &[&str]) -> Option<String> {
             }
         }
         "kubectl" | "oc" => {
-            let rest = skip_leading_flags(rest, &["-n", "--namespace", "--context"], &[]);
+            let rest = skip_leading_flags(
+                rest,
+                &[
+                    "-n",
+                    "--namespace",
+                    "--context",
+                    "--kubeconfig",
+                    "--cluster",
+                ],
+                &["--insecure-skip-tls-verify"],
+            );
             match rest {
+                ["events", ..] => Some(format!("{program} events")),
                 ["rollout", sub @ ("history" | "status"), ..] => {
                     Some(format!("{program} rollout {sub}"))
                 }
@@ -768,6 +863,12 @@ fn refined_label(words: &[&str]) -> Option<String> {
 fn record_key<'a>(family: &'a str, label: &'a str, argv: &[String]) -> Option<Cow<'a, str>> {
     if !argv.is_empty() {
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if (is_dev_env_wrapper_label(family) || is_dev_env_wrapper_label(label))
+            && justless_shell::wrappers::hook_effective(&refs).is_some()
+        {
+            let args: Vec<OsString> = argv.iter().map(OsString::from).collect();
+            return command_key(&args).map(Cow::Owned);
+        }
         if let Some(refined) = refined_label(&refs) {
             return key(family, &refined).map(Cow::Owned);
         }
@@ -3183,5 +3284,111 @@ mod tests {
         assert!(!baselines.join("gld-base").exists());
         assert!(baselines.join("glp-base").exists());
         assert!(baselines.join("tfs-base").exists());
+    }
+
+    #[test]
+    fn wave_34_dev_env_wrappers_and_new_families_normalize_and_reject_unsafe_forms() {
+        let cmd = |parts: &[&str]| -> Option<String> {
+            let args: Vec<OsString> = parts.iter().map(OsString::from).collect();
+            command_key(&args)
+        };
+
+        // 1. Safe dev-env wrappers roll up cleanly under their inner command family.
+        for &(argv, expected) in &[
+            (&["mise", "exec", "--", "cargo", "test"][..], "cargo test"),
+            (&["mise", "exec", "-q", "--", "cargo", "test"], "cargo test"),
+            (
+                &[
+                    "mise",
+                    "x",
+                    "-C",
+                    "packages/api",
+                    "--",
+                    "cargo",
+                    "deny",
+                    "check",
+                ],
+                "cargo deny check",
+            ),
+            (&["asdf", "exec", "cargo", "test"], "cargo test"),
+            (
+                &["asdf", "exec", "cargo", "+nightly", "audit"],
+                "cargo audit",
+            ),
+            (
+                &["volta", "run", "--node", "20", "jest"],
+                "JavaScript tests",
+            ),
+            (
+                &["volta", "run", "--node", "20", "gh", "pr", "list"],
+                "gh pr list",
+            ),
+            (&["kubectl", "events", "-A"], "kubectl events"),
+            (
+                &["mise", "exec", "--", "kubectl", "-n", "prod", "events"],
+                "kubectl events",
+            ),
+            (&["oc", "--context", "prod", "events"], "oc events"),
+            (&["cargo", "audit"], "cargo audit"),
+            (&["cargo", "-q", "audit"], "cargo audit"),
+            (&["cargo", "deny", "check"], "cargo deny check"),
+            (
+                &["cargo", "deny", "-L", "warn", "check", "bans"],
+                "cargo deny check",
+            ),
+            (&["cargo-deny", "check"], "cargo-deny check"),
+            (
+                &["mise", "exec", "--", "cargo-deny", "-L", "warn", "check"],
+                "cargo-deny check",
+            ),
+            (&["gh", "pr", "list"], "gh pr list"),
+            (&["gh", "-R", "acme/repo", "pr", "ls"], "gh pr list"),
+            (&["gh", "issue", "list"], "gh issue list"),
+            (&["gh", "run", "list"], "gh run list"),
+            (&["helm", "status", "billing"], "helm status"),
+            (
+                &[
+                    "mise", "exec", "--", "helm", "-n", "prod", "status", "billing",
+                ],
+                "helm status",
+            ),
+        ] {
+            assert_eq!(cmd(argv).as_deref(), Some(expected), "{argv:?}");
+            assert!(
+                is_valid_state_key(expected),
+                "expected valid state key: {expected}"
+            );
+        }
+
+        // 2. Unsafe/env-bearing wrapper forms MUST NOT unwrap and stay non-adaptive runners.
+        for unsafe_argv in [
+            &["mise", "exec", "python@3.12", "--", "cargo", "test"][..],
+            &["mise", "x", "-E", "prod", "--", "cargo", "test"],
+            &["mise", "x", "-C", "../outside", "--", "cargo", "test"],
+            &["volta", "run", "--env", "SECRET=123", "jest"],
+            &["volta", "run", "--env=SECRET=123", "npm", "test"],
+            &["asdf", "exec", "--help"],
+        ] {
+            assert_eq!(
+                cmd(unsafe_argv),
+                None,
+                "unsafe wrapper must stay non-adaptive: {unsafe_argv:?}"
+            );
+        }
+
+        // 3. Stored legacy/wrapped records with coarse wrapper families roll up identically.
+        let wrapped_cargo: Vec<String> = ["mise", "exec", "--", "cargo", "test"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            record_key("mise", "mise exec", &wrapped_cargo).as_deref(),
+            Some("cargo test")
+        );
+        let unsafe_volta: Vec<String> = ["volta", "run", "--env", "SECRET=1", "jest"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(record_key("other", "volta", &unsafe_volta), None);
     }
 }

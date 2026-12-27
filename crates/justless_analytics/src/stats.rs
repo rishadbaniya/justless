@@ -173,6 +173,8 @@ fn classify_replaced_by_command(argv: &[String], label: &str) -> ViewKind {
                     | "tofu validate"
                     | "terragrunt validate"
                     | "kubectl rollout history"
+                    | "helm status"
+                    | "helm history"
             ) {
                 return ViewKind::StructuredView;
             }
@@ -202,7 +204,7 @@ fn classify_replaced_by_command(argv: &[String], label: &str) -> ViewKind {
         "trivy" | "trivy fs" | "trivy config" | "trivy repo" | "checkov" | "detekt"
         | "gitleaks" | "gitleaks detect" | "gitleaks protect" | "oxlint" | "tflint" | "bandit"
         | "semgrep" | "semgrep scan" | "helm lint" | "cargo deny" | "cargo deny check"
-        | "cargo clippy" => ViewKind::LintReport,
+        | "cargo-deny" | "cargo-deny check" | "cargo clippy" => ViewKind::LintReport,
         "docker compose ps" | "podman compose ps" => ViewKind::InventoryView,
         "cargo tree"
         | "npm ls"
@@ -246,11 +248,21 @@ fn classify_replaced_by_command(argv: &[String], label: &str) -> ViewKind {
         | "az webapp"
         | "az vm"
         | "kubectl describe"
+        | "kubectl events"
         | "kubectl top"
         | "kubectl top pods"
         | "kubectl top nodes"
         | "oc describe"
+        | "oc events"
         | "oc top"
+        | "gh pr list"
+        | "gh issue list"
+        | "gh run list"
+        | "gh release list"
+        | "gh pr checks"
+        | "gh pr view"
+        | "gh issue view"
+        | "gh run view"
         | "docker stats"
         | "podman stats"
         | "git status"
@@ -266,7 +278,9 @@ fn classify_replaced_by_command(argv: &[String], label: &str) -> ViewKind {
         | "tofu validate"
         | "terragrunt validate"
         | "kubectl rollout history"
-        | "oc rollout history" => ViewKind::StructuredView,
+        | "oc rollout history"
+        | "helm status"
+        | "helm history" => ViewKind::StructuredView,
         _ => ViewKind::StructuredView,
     }
 }
@@ -433,6 +447,7 @@ fn is_valid_stats_label(label: &str) -> bool {
         (Some("compose"), Some(sub), None)
             if matches!(program, "docker" | "podman") && is_subword(sub) => {}
         (Some("deny"), Some("check"), None) if program == "cargo" => {}
+        (Some("pr" | "issue" | "run"), Some("list"), None) if program == "gh" => {}
         (Some("build"), Some("test"), None) if program == "zig" => {}
         (Some("package"), Some("show-dependencies"), None) if program == "swift" => {}
         (Some("list"), Some("package"), None) if program == "dotnet" => {}
@@ -462,13 +477,32 @@ fn display_command(family: &str, label: &str) -> String {
     family.to_owned()
 }
 
+fn is_dev_env_wrapper_label(label: &str) -> bool {
+    matches!(
+        label,
+        "mise" | "mise exec" | "mise x" | "asdf" | "asdf exec" | "volta" | "volta run"
+    )
+}
+
 /// Refines `record.family` using both `record.label` and (when available) the
-/// strictly allowlisted Wave 27–31 label from `record.argv` when that is more
+/// strictly allowlisted Wave 27–34 label from `record.argv` when that is more
 /// specific than `record.label` (for example `gitleaks detect`,
-/// `kubectl rollout history`, `terraform validate`, `gcloud run`, `az aks`).
+/// `kubectl events`, `cargo-deny check`, `gh pr list`, `helm status`).
+/// Also strips safe leading dev-environment wrappers (`mise exec --`,
+/// `mise x --`, `asdf exec`, `volta run`) so wrapped runs roll up cleanly under
+/// their inner tool family without ever unwrapping unsafe/env-bearing forms.
 fn display_command_for_record(family: &str, label: &str, argv: &[String]) -> String {
     if !argv.is_empty() {
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if (is_dev_env_wrapper_label(family) || is_dev_env_wrapper_label(label))
+            && justless_shell::wrappers::effective(&refs).is_some()
+        {
+            let unwrapped = crate::discover::refine_stage_label(&refs)
+                .unwrap_or_else(|| justless_state::history::label(&refs));
+            if unwrapped != "other" && is_valid_stats_label(&unwrapped) {
+                return unwrapped;
+            }
+        }
         if let Some(refined) = crate::discover::refine_stage_label(&refs)
             && is_valid_stats_label(&refined)
             && (label.is_empty()
@@ -2882,6 +2916,204 @@ mod tests {
             let owned_argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
             // Even when `summary_kind` is empty (e.g. clean lint run or direct view compactor),
             // both argv-based and label-fallback classification must hit the exact bucket.
+            let with_argv = classify_view(&ViewInput {
+                unchanged: false,
+                replaced: Some("stdout"),
+                summary_kind: "",
+                family: "other",
+                label,
+                argv: &owned_argv,
+                raw_bytes: 5_000,
+                shown: 500,
+            });
+            assert_eq!(
+                with_argv, expected_kind,
+                "argv classification mismatch for {argv:?}"
+            );
+            let label_only = classify_view(&ViewInput {
+                unchanged: false,
+                replaced: Some("stdout"),
+                summary_kind: "",
+                family: "other",
+                label,
+                argv: &[],
+                raw_bytes: 5_000,
+                shown: 500,
+            });
+            assert_eq!(
+                label_only, expected_kind,
+                "label-only classification mismatch for {label:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave_34_dev_env_wrappers_labels_and_view_buckets_stay_aligned() {
+        // 1. Safe dev-env wrappers roll up under their inner command family, while
+        //    unsafe/env-bearing wrapper forms stay un-unwrapped and never leak args.
+        for (family, label, argv, expected) in [
+            (
+                "mise",
+                "mise exec",
+                &["mise", "exec", "--", "cargo", "test"][..],
+                "cargo test",
+            ),
+            (
+                "other",
+                "mise x",
+                &[
+                    "mise",
+                    "x",
+                    "-C",
+                    "packages/api",
+                    "--",
+                    "cargo",
+                    "deny",
+                    "check",
+                ][..],
+                "cargo deny check",
+            ),
+            (
+                "asdf",
+                "asdf",
+                &["asdf", "exec", "cargo", "audit"][..],
+                "cargo audit",
+            ),
+            (
+                "volta",
+                "volta",
+                &["volta", "run", "--node", "20", "gh", "pr", "list"][..],
+                "gh pr list",
+            ),
+            (
+                "other",
+                "kubectl",
+                &["kubectl", "-n", "prod", "events", "-A"][..],
+                "kubectl events",
+            ),
+            (
+                "other",
+                "oc",
+                &["oc", "--context", "prod", "events"][..],
+                "oc events",
+            ),
+            (
+                "other",
+                "cargo-deny",
+                &["cargo-deny", "-L", "warn", "check"][..],
+                "cargo-deny check",
+            ),
+            (
+                "other",
+                "gh pr",
+                &["gh", "pr", "list", "--state", "open"][..],
+                "gh pr list",
+            ),
+            (
+                "other",
+                "gh issue",
+                &["gh", "issue", "ls"][..],
+                "gh issue list",
+            ),
+            (
+                "other",
+                "gh",
+                &["gh", "-R", "acme/repo", "run", "list"][..],
+                "gh run list",
+            ),
+            (
+                "other",
+                "helm",
+                &["helm", "-n", "prod", "status", "billing"][..],
+                "helm status",
+            ),
+            // Unsafe/env-bearing wrappers MUST NOT unwrap or leak args.
+            (
+                "mise",
+                "mise exec",
+                &["mise", "exec", "python@3.12", "--", "cargo", "test"][..],
+                "mise exec",
+            ),
+            (
+                "other",
+                "volta",
+                &["volta", "run", "--env", "SECRET=123", "jest"][..],
+                "volta",
+            ),
+        ] {
+            let owned_argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(
+                display_command_for_record(family, label, &owned_argv),
+                expected,
+                "family={family:?} label={label:?} argv={argv:?}"
+            );
+            assert!(
+                is_valid_stats_label(expected),
+                "expected valid stats label: {expected}"
+            );
+        }
+
+        // 2. View classification for Wave 34 tools (both argv-based and empty-argv label fallback,
+        //    and behind safe dev-env wrappers).
+        let view_cases: &[(&[&str], &str, ViewKind)] = &[
+            (
+                &["kubectl", "events", "-A"],
+                "kubectl events",
+                ViewKind::CliView,
+            ),
+            (
+                &["mise", "exec", "--", "kubectl", "events", "-A"],
+                "kubectl events",
+                ViewKind::CliView,
+            ),
+            (&["oc", "events"], "oc events", ViewKind::CliView),
+            (&["cargo", "audit"], "cargo audit", ViewKind::CliView),
+            (
+                &["asdf", "exec", "cargo", "+nightly", "audit"],
+                "cargo audit",
+                ViewKind::CliView,
+            ),
+            (
+                &["cargo", "deny", "check"],
+                "cargo deny check",
+                ViewKind::LintReport,
+            ),
+            (
+                &["cargo-deny", "check"],
+                "cargo-deny check",
+                ViewKind::LintReport,
+            ),
+            (
+                &["mise", "exec", "--", "cargo-deny", "check"],
+                "cargo-deny check",
+                ViewKind::LintReport,
+            ),
+            (&["gh", "pr", "list"], "gh pr list", ViewKind::CliView),
+            (
+                &["volta", "run", "--node", "20", "gh", "issue", "list"],
+                "gh issue list",
+                ViewKind::CliView,
+            ),
+            (&["gh", "run", "list"], "gh run list", ViewKind::CliView),
+            (
+                &["helm", "status", "billing"],
+                "helm status",
+                ViewKind::StructuredView,
+            ),
+            (
+                &["mise", "exec", "--", "helm", "status", "billing"],
+                "helm status",
+                ViewKind::StructuredView,
+            ),
+            (
+                &["helm", "history", "billing"],
+                "helm history",
+                ViewKind::StructuredView,
+            ),
+        ];
+
+        for &(argv, label, expected_kind) in view_cases {
+            let owned_argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
             let with_argv = classify_view(&ViewInput {
                 unchanged: false,
                 replaced: Some("stdout"),

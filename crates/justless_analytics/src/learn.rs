@@ -507,7 +507,7 @@ impl Report<'_> {
                     "id": candidate.id,
                     "class": candidate.class.name(),
                     "scope": rule.scope.name(),
-                    "text": rule.text,
+                    "text": rule.text.as_deref().map(redact_note),
                     "failures": candidate.failures,
                     "corrections": candidate.corrections,
                     "sessions": candidate.sessions.len(),
@@ -534,7 +534,7 @@ impl Report<'_> {
                     "id": candidate.id,
                     "class": candidate.class.name(),
                     "scope": rule.scope.name(),
-                    "text": rule.text,
+                    "text": rule.text.as_deref().map(redact_note),
                     "sessions": candidate.sessions.len(),
                     "threads": candidate.threads.len(),
                     "failures": candidate.failures,
@@ -628,7 +628,7 @@ impl Report<'_> {
         self.targets
             .skipped
             .iter()
-            .map(|(file, reason)| json!({"file": file, "reason": reason}))
+            .map(|(file, reason)| json!({"file": file, "reason": redact_note(reason)}))
             .collect()
     }
 
@@ -700,10 +700,11 @@ impl Report<'_> {
                 }
             ));
             for (index, rule) in self.proposed.iter().enumerate() {
+                let text = rule.text.as_deref().map(redact_note).unwrap_or_default();
                 out.push_str(&format!(
                     "{}. {}\n   {}\n",
                     index + 1,
-                    rule.text.as_deref().unwrap_or_default(),
+                    text,
                     stats_line(rule)
                 ));
                 let evidence = rule.candidate.evidence();
@@ -731,14 +732,14 @@ impl Report<'_> {
         if !full.is_empty() {
             out.push_str("\nNot written, the block is full:\n");
             for text in &full {
-                out.push_str(&format!("- {text}\n"));
+                out.push_str(&format!("- {}\n", redact_note(text)));
             }
             out.push_str("Delete a rule's line between the markers to dismiss it and make room.\n");
         }
         if !machine.is_empty() {
             out.push_str("\nAbout this machine, kept out of files Git shares:\n");
             for text in &machine {
-                out.push_str(&format!("- {text}\n"));
+                out.push_str(&format!("- {}\n", redact_note(text)));
             }
         }
         let held = self.held_line();
@@ -949,4 +950,28 @@ fn thousands(value: u64) -> String {
         out.push(digit);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_note;
+
+    #[test]
+    fn redact_note_strips_inline_spaced_and_multiline_secrets() {
+        let gh_token = ["ghp", "_7kQ9mN2pR5tV8wX1yZ4bC6dF0hJ3lM9nP2qS"].concat();
+        let aws_key = ["AKIA", "7K4Q2M6P3R5T7V2W"].concat();
+        let pem_head = format!("-----{} RSA {}-----", "BEGIN", "PRIVATE KEY");
+
+        assert_eq!(redact_note("Cargo.toml"), "Cargo.toml");
+
+        let inline = redact_note(&format!("failed with token={gh_token} in repo"));
+        assert!(!inline.contains(&gh_token), "{inline}");
+        assert!(inline.contains("[redacted]"), "{inline}");
+        assert!(inline.contains("in repo"), "{inline}");
+
+        let multiline = redact_note(&format!("line one ok\nkey {aws_key}\n{pem_head}\nbody"));
+        assert!(!multiline.contains(&aws_key), "{multiline}");
+        assert!(!multiline.contains("PRIVATE KEY"), "{multiline}");
+        assert!(multiline.starts_with("line one ok\n"), "{multiline}");
+    }
 }

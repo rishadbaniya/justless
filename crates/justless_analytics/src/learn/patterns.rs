@@ -903,9 +903,21 @@ static SIGNALS: LazyLock<Regex> = LazyLock::new(|| {
         "CVE-",
         "GHSA-",
         "PYSEC-",
+        "RUSTSEC-",
         "AVD-",
         "Advisory:",
         "Insecure Source URI",
+        "advisories FAILED",
+        "bans FAILED",
+        "licenses FAILED",
+        "sources FAILED",
+        "minimal failing input:",
+        "FailedScheduling",
+        "CrashLoopBackOff",
+        "OOMKilled",
+        "FailedMount",
+        "BackOff",
+        "Unhealthy",
         "Error: Reference to undeclared",
         "Error: Unsupported argument",
         "Error: Missing required argument",
@@ -1560,9 +1572,9 @@ impl Builder<'_> {
             return;
         };
         let program = basename(first);
-        // Most failure extractors only apply to failed runs; `trivy` may exit 0
-        // with findings unless `--exit-code 1` was passed.
-        if code == 0 && !f.masked && program != "trivy" {
+        // Most failure extractors only apply to failed runs; `trivy` and `kubectl`/`oc`
+        // events may exit 0 while still reporting findings or Warning events.
+        if code == 0 && !f.masked && !matches!(program, "trivy" | "kubectl" | "oc") {
             return;
         }
         let findings = recurring_failures_in_event(f, event);
@@ -1649,6 +1661,300 @@ static BUNDLE_AUDIT_ADVISORY: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("bundle-audit advisory pattern")
 });
+static RUSTSEC_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(RUSTSEC-\d{4}-\d{4})\b").expect("rustsec id pattern"));
+static CARGO_DENY_DIAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^(?:error|warning)\[([A-Za-z][A-Za-z0-9_-]{1,40})\]:")
+        .expect("cargo-deny diagnostic pattern")
+});
+static CARGO_DENY_COMPACT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*(?:error|warning)\s+([A-Za-z][A-Za-z0-9_-]{1,40})\s+×\d+")
+        .expect("cargo-deny compact pattern")
+});
+static CARGO_DENY_SUMMARY_FAILED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(advisories|bans|licenses|sources)\s+FAILED\b")
+        .expect("cargo-deny summary failed pattern")
+});
+
+/// Closed allowlist of `kubectl events` / `oc events` `Warning` reasons mined
+/// into recurring rules so pod names, namespaces, and message secrets never leak.
+const KUBECTL_WARNING_REASONS: &[&str] = &[
+    "FailedScheduling",
+    "CrashLoopBackOff",
+    "OOMKilled",
+    "FailedMount",
+    "BackOff",
+    "Unhealthy",
+];
+
+/// Closed allowlist of `cargo-deny` diagnostic codes across `advisories`,
+/// `bans`, `licenses`, and `sources`.
+const CARGO_DENY_CODES: &[&str] = &[
+    // advisories
+    "advisories",
+    "vulnerability",
+    "unmaintained",
+    "unsound",
+    "notice",
+    "yanked",
+    "advisory-not-detected",
+    "yanked-not-detected",
+    "unsound-not-detected",
+    "unmaintained-not-detected",
+    "unmatched-advisory",
+    "unknown-advisory",
+    // bans
+    "bans",
+    "banned",
+    "not-allowed",
+    "duplicate",
+    "wildcards",
+    "unmatched-skip",
+    "unmatched-skip-root",
+    "unmatched-bypass",
+    "unmatched-path-bypass",
+    "unmatched-wrapper",
+    "unnecessary-skip",
+    "features-enabled",
+    "feature-banned",
+    "feature-not-explicitly-allowed",
+    "default-feature-enabled",
+    "checksum-mismatch",
+    "detected-executable",
+    "detected-executable-script",
+    "build-script-not-allowed",
+    // licenses
+    "licenses",
+    "rejected",
+    "unlicensed",
+    "parse-error",
+    "license-not-encountered",
+    "license-exception-not-encountered",
+    "missing-clarification-file",
+    "invalid-clarification-file",
+    "invalid-license-expression",
+    "deprecated-license-id",
+    "unknown-license-id",
+    // sources
+    "sources",
+    "source-not-allowed",
+    "unmatched-source",
+    "unmatched-organization",
+    "unmatched-allow-source",
+    "git-source-underspecified",
+];
+
+fn is_cargo_deny_code(code: &str) -> bool {
+    if CARGO_DENY_CODES.contains(&code) {
+        return true;
+    }
+    let bytes = code.as_bytes();
+    if bytes.len() == 4
+        && matches!(bytes[0], b'A' | b'B' | b'L' | b'S')
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        return true;
+    }
+    RUSTSEC_ID
+        .find(code)
+        .is_some_and(|m| m.start() == 0 && m.end() == code.len())
+}
+
+fn skip_cargo_global_flags(words: &[String]) -> &[String] {
+    let mut i = 1;
+    if words.get(i).is_some_and(|w| w.starts_with('+')) {
+        i += 1;
+    }
+    while i < words.len() {
+        let arg = words[i].as_str();
+        if matches!(
+            arg,
+            "-q" | "--quiet"
+                | "-v"
+                | "-vv"
+                | "--verbose"
+                | "--locked"
+                | "--frozen"
+                | "--offline"
+                | "--color=auto"
+                | "--color=always"
+                | "--color=never"
+        ) || (arg.starts_with("-Z") && arg.len() > 2)
+        {
+            i += 1;
+        } else if matches!(arg, "--color" | "-Z") && i + 1 < words.len() {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    &words[i..]
+}
+
+fn cargo_deny_has_check(tail: &[String]) -> bool {
+    let mut i = 0;
+    while i < tail.len() {
+        let arg = tail[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-f" | "--format"
+                | "-L"
+                | "--log-level"
+                | "--manifest-path"
+                | "-c"
+                | "--config"
+                | "--feature-depth"
+                | "--target"
+                | "-F"
+                | "--features"
+                | "--color"
+                | "-A"
+                | "--allow"
+                | "-W"
+                | "--warn"
+                | "-D"
+                | "--deny"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return arg == "check";
+    }
+    false
+}
+
+fn kubectl_events_stem(program: &str, words: &[String]) -> Option<&'static str> {
+    let mut i = 1;
+    while i < words.len() {
+        let arg = words[i].as_str();
+        if matches!(
+            arg,
+            "-n" | "--namespace" | "--context" | "--kubeconfig" | "--cluster"
+        ) && i + 1 < words.len()
+        {
+            i += 2;
+        } else if matches!(
+            arg,
+            "-A" | "--all-namespaces" | "--insecure-skip-tls-verify"
+        ) || arg.starts_with("--namespace=")
+            || arg.starts_with("--context=")
+            || arg.starts_with("--kubeconfig=")
+            || arg.starts_with("--cluster=")
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let tail = &words[i..];
+    let is_events = match tail.first().map(String::as_str) {
+        Some("events") => true,
+        Some("get") => matches!(
+            tail.get(1).map(String::as_str),
+            Some("events" | "event" | "ev")
+        ),
+        _ => false,
+    };
+    is_events.then_some(if program == "oc" {
+        "oc events"
+    } else {
+        "kubectl events"
+    })
+}
+
+fn extract_kubectl_warning_reasons(body: &str) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    for line in body.lines() {
+        let mut iter = line.split_whitespace();
+        while let Some(tok) = iter.next() {
+            if tok == "Normal" {
+                break;
+            }
+            if tok == "Warning" {
+                if let Some(next) = iter.next() {
+                    let clean = next.trim_end_matches(':');
+                    if let Some(&canonical) = KUBECTL_WARNING_REASONS
+                        .iter()
+                        .find(|&&reason| reason == clean)
+                        && !reasons.contains(&canonical)
+                    {
+                        reasons.push(canonical);
+                    }
+                }
+                break;
+            }
+        }
+        if reasons.len() >= MAX_RECURRING_PER_EVENT {
+            break;
+        }
+    }
+    reasons
+}
+
+fn extract_proptest_targets(body: &str) -> Vec<String> {
+    if !body.contains("Test failed:") || !body.contains("minimal failing input:") {
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = body[search_from..].find("minimal failing input:") {
+        let pos = search_from + rel;
+        let win_start = body.ceil_char_boundary(pos.saturating_sub(4096).max(search_from));
+        let window = &body[win_start..pos];
+        if window.contains("Test failed:") {
+            let target = RUST_PANIC_TEST
+                .captures_iter(window)
+                .last()
+                .or_else(|| RUST_FAIL_HEADER.captures_iter(window).last())
+                .map(|c| c[1].to_owned())
+                .filter(|t| privacy::safe_token(t) && !justless_core::redact::finds_secret(t))
+                .unwrap_or_default();
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+            if targets.len() >= MAX_RECURRING_PER_EVENT {
+                break;
+            }
+        }
+        search_from = pos + "minimal failing input:".len();
+    }
+    targets
+}
+
+fn extract_cargo_deny_codes(body: &str) -> Vec<String> {
+    let mut codes = Vec::new();
+    for cap in CARGO_DENY_DIAG
+        .captures_iter(body)
+        .chain(CARGO_DENY_COMPACT.captures_iter(body))
+    {
+        let code = cap[1].to_owned();
+        if is_cargo_deny_code(&code) && privacy::safe_token(&code) && !codes.contains(&code) {
+            codes.push(code);
+            if codes.len() >= MAX_RECURRING_PER_EVENT {
+                return codes;
+            }
+        }
+    }
+    if codes.is_empty() {
+        for cap in CARGO_DENY_SUMMARY_FAILED.captures_iter(body) {
+            let check_name = cap[1].to_owned();
+            if is_cargo_deny_code(&check_name) && !codes.contains(&check_name) {
+                codes.push(check_name);
+                if codes.len() >= MAX_RECURRING_PER_EVENT {
+                    break;
+                }
+            }
+        }
+    }
+    codes
+}
 
 fn terraform_validate_error_slug(title: &str) -> Option<&'static str> {
     let t = title.trim();
@@ -1735,7 +2041,7 @@ fn push_recurring(out: &mut Vec<(RecurringKey, Pointer)>, key: RecurringKey, poi
     }
 }
 
-/// Extract bounded, normalized, allowlisted Wave 27–29 recurring failure keys
+/// Extract bounded, normalized, allowlisted Wave 27–34 recurring failure keys
 /// from one event's output streams.
 fn recurring_failures_in_event(cmd: &Cmd, event: &Event) -> Vec<(RecurringKey, Pointer)> {
     let words = events::unwrap(&cmd.argv);
@@ -1743,7 +2049,10 @@ fn recurring_failures_in_event(cmd: &Cmd, event: &Event) -> Vec<(RecurringKey, P
         return Vec::new();
     };
     let program = basename(first);
-    let sub = words.get(1).map(String::as_str);
+    let cargo_tail = (program == "cargo").then(|| skip_cargo_global_flags(words));
+    let sub = cargo_tail
+        .and_then(|tail| tail.first().map(String::as_str))
+        .or_else(|| words.get(1).map(String::as_str));
 
     let mut out: Vec<(RecurringKey, Pointer)> = Vec::new();
 
@@ -1819,23 +2128,111 @@ fn recurring_failures_in_event(cmd: &Cmd, event: &Event) -> Vec<(RecurringKey, P
                         &pointer,
                     );
                 }
+                for target in extract_proptest_targets(body) {
+                    push_recurring(
+                        &mut out,
+                        vec![
+                            ("kind", "proptest_failure".to_owned()),
+                            ("stem", "cargo nextest".to_owned()),
+                            ("target", target),
+                        ],
+                        &pointer,
+                    );
+                }
             }
-            ("cargo", Some("test")) if body.contains("Diff < left / right > :") => {
-                let target = RUST_PANIC_TEST
-                    .captures(body)
-                    .or_else(|| RUST_FAIL_HEADER.captures(body))
-                    .map(|c| c[1].to_owned())
-                    .filter(|t| privacy::safe_token(t))
-                    .unwrap_or_default();
-                push_recurring(
-                    &mut out,
-                    vec![
-                        ("kind", "pretty_assertions".to_owned()),
-                        ("stem", "cargo test".to_owned()),
-                        ("target", target),
-                    ],
-                    &pointer,
-                );
+            ("cargo", Some("test")) => {
+                if body.contains("Diff < left / right > :") {
+                    let target = RUST_PANIC_TEST
+                        .captures(body)
+                        .or_else(|| RUST_FAIL_HEADER.captures(body))
+                        .map(|c| c[1].to_owned())
+                        .filter(|t| privacy::safe_token(t))
+                        .unwrap_or_default();
+                    push_recurring(
+                        &mut out,
+                        vec![
+                            ("kind", "pretty_assertions".to_owned()),
+                            ("stem", "cargo test".to_owned()),
+                            ("target", target),
+                        ],
+                        &pointer,
+                    );
+                }
+                for target in extract_proptest_targets(body) {
+                    push_recurring(
+                        &mut out,
+                        vec![
+                            ("kind", "proptest_failure".to_owned()),
+                            ("stem", "cargo test".to_owned()),
+                            ("target", target),
+                        ],
+                        &pointer,
+                    );
+                }
+            }
+            ("cargo", Some("audit")) => {
+                let audit_sub = cargo_tail.and_then(|tail| tail.get(1)).map(String::as_str);
+                if !matches!(audit_sub, Some("fix" | "fetch")) {
+                    for cap in RUSTSEC_ID.captures_iter(body) {
+                        let advisory = cap[1].to_owned();
+                        if privacy::safe_token(&advisory) {
+                            push_recurring(
+                                &mut out,
+                                vec![
+                                    ("kind", "audit_vuln".to_owned()),
+                                    ("stem", "cargo audit".to_owned()),
+                                    ("advisory", advisory),
+                                ],
+                                &pointer,
+                            );
+                        }
+                    }
+                }
+            }
+            ("cargo", Some("deny"))
+                if cargo_tail
+                    .and_then(|tail| tail.get(1..))
+                    .is_some_and(cargo_deny_has_check) =>
+            {
+                for code in extract_cargo_deny_codes(body) {
+                    push_recurring(
+                        &mut out,
+                        vec![
+                            ("kind", "cargo_deny".to_owned()),
+                            ("stem", "cargo deny check".to_owned()),
+                            ("code", code),
+                        ],
+                        &pointer,
+                    );
+                }
+            }
+            ("cargo-deny", _) if cargo_deny_has_check(&words[1..]) => {
+                for code in extract_cargo_deny_codes(body) {
+                    push_recurring(
+                        &mut out,
+                        vec![
+                            ("kind", "cargo_deny".to_owned()),
+                            ("stem", "cargo deny check".to_owned()),
+                            ("code", code),
+                        ],
+                        &pointer,
+                    );
+                }
+            }
+            (prog @ ("kubectl" | "oc"), _) => {
+                if let Some(stem_str) = kubectl_events_stem(prog, words) {
+                    for reason in extract_kubectl_warning_reasons(body) {
+                        push_recurring(
+                            &mut out,
+                            vec![
+                                ("kind", "kubectl_warning".to_owned()),
+                                ("stem", stem_str.to_owned()),
+                                ("reason", reason.to_owned()),
+                            ],
+                            &pointer,
+                        );
+                    }
+                }
             }
             ("trivy", _) => {
                 let stem_str = trivy_stem(words);
@@ -3414,6 +3811,7 @@ const TEST_FAILED: &[&str] = &[
     "SIGSEGV [",
     "TIMEOUT [",
     "Diff < left / right > :",
+    "minimal failing input:",
     "FAILED (",
     "tests failed",
     "Tests failed",
@@ -4150,7 +4548,21 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
             let dir = get("dir");
             let found = match get("kind") {
                 "go_data_race" => find_upward(root, dir, &["go.mod"]),
-                "nextest_failure" | "pretty_assertions" => find_upward(root, dir, &["Cargo.toml"]),
+                "nextest_failure" | "pretty_assertions" | "proptest_failure" => {
+                    find_upward(root, dir, &["Cargo.toml"])
+                }
+                "cargo_deny" => find_upward(root, dir, &["deny.toml", "Cargo.toml"]),
+                "kubectl_warning" => find_upward(
+                    root,
+                    dir,
+                    &[
+                        "Chart.yaml",
+                        "kustomization.yaml",
+                        "kustomization.yml",
+                        "skaffold.yaml",
+                        "helmfile.yaml",
+                    ],
+                ),
                 "trivy_finding" => find_upward(
                     root,
                     dir,
@@ -4176,6 +4588,7 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
                 ),
                 "terraform_validate" => find_tf_manifest(root, dir),
                 "audit_vuln" => match get("stem") {
+                    "cargo audit" => find_upward(root, dir, &["Cargo.lock", "Cargo.toml"]),
                     "bundle-audit" => find_upward(root, dir, &["Gemfile.lock", "Gemfile"]),
                     _ => find_upward(
                         root,
@@ -4612,6 +5025,54 @@ pub fn render(class: Class, slots: &BTreeMap<String, String>, check: &Check) -> 
                     format!(
                         "Recurring `{stem}` advisory `{advisory}`; upgrade or pin a patched dependency version."
                     )
+                }
+                "cargo_deny" => {
+                    let code = get("code");
+                    if !is_cargo_deny_code(code) {
+                        return None;
+                    }
+                    safe(&[code]).then_some(())?;
+                    format!(
+                        "Recurring `cargo deny check` finding `{code}`; update dependencies or `deny.toml` policy."
+                    )
+                }
+                "proptest_failure" => {
+                    let target = get("target");
+                    if target.is_empty() {
+                        format!(
+                            "Recurring `proptest` failure in `{stem}`; inspect `minimal failing input`."
+                        )
+                    } else {
+                        safe(&[target]).then_some(())?;
+                        format!(
+                            "Recurring `proptest` failure in `{stem}` (`{target}`); inspect `minimal failing input`."
+                        )
+                    }
+                }
+                "kubectl_warning" => {
+                    let reason = get("reason");
+                    let hint = match reason {
+                        "FailedScheduling" => {
+                            "check resource requests, taints, and selectors"
+                        }
+                        "CrashLoopBackOff" => {
+                            "inspect previous container logs and startup config"
+                        }
+                        "OOMKilled" => {
+                            "raise container memory limits or profile usage"
+                        }
+                        "FailedMount" => {
+                            "verify volume mounts, PVCs, and referenced ConfigMaps"
+                        }
+                        "BackOff" => {
+                            "inspect container exit status and restart logs"
+                        }
+                        "Unhealthy" => {
+                            "check probe endpoints and startup delays"
+                        }
+                        _ => return None,
+                    };
+                    format!("Recurring `{stem}` `Warning` `{reason}`; {hint}.")
                 }
                 _ => return None,
             }
@@ -6939,6 +7400,263 @@ mod tests {
                 *sessions, 2,
                 "expected 2 clustered sessions for {expected_text:?}"
             );
+            assert_eq!(chk, &expected_check, "check mismatch for {expected_text:?}");
+        }
+    }
+
+    #[test]
+    fn wave_34_recurring_failure_mining_covers_audit_deny_proptest_and_kubectl_events_safely() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(root.join("Cargo.lock"), "version = 3\n").unwrap();
+        std::fs::write(root.join("deny.toml"), "[advisories]\n").unwrap();
+        std::fs::write(root.join("Chart.yaml"), "apiVersion: v2\nname: demo\n").unwrap();
+
+        let mk = |thread: &str, time_ms: u64, argv: &[&str], code: i32, body: &str| {
+            let cmd = Cmd {
+                checkout: String::new(),
+                dir: String::new(),
+                argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+                masked: false,
+            };
+            Event {
+                thread: thread.to_owned(),
+                session: thread.to_owned(),
+                transcript: false,
+                codex: false,
+                time_ms,
+                raw: argv.join(" "),
+                env: Vec::new(),
+                shape: events::Shape::Simple(cmd),
+                status: Status::Code(code),
+                texts: vec![events::Text {
+                    run: Some(format!("run-{thread}-{time_ms}")),
+                    stream: "stdout",
+                    body: body.to_owned(),
+                }],
+                tests: events::Tests::default(),
+                failure_bytes: body.len() as u64,
+                pointer: Pointer::Run {
+                    id: format!("run-{thread}-{time_ms}"),
+                    stream: "stdout",
+                },
+            }
+        };
+
+        let gh_token = ["ghp", "_7kQ9mN2pR5tV8wX1yZ4bC6dF0hJ3lM9nP2qS"].concat();
+        let events = vec![
+            // 1. cargo audit RUSTSEC-YYYY-NNNN (including +nightly and behind mise exec --)
+            mk(
+                "s1",
+                1_000,
+                &["mise", "exec", "--", "cargo", "audit"],
+                1,
+                "Crate:     openssl\nVersion:   0.10.45\nID:        RUSTSEC-2024-0357\nerror: 1 vulnerability found!\n",
+            ),
+            mk(
+                "s2",
+                2_000,
+                &["cargo", "+nightly", "audit"],
+                1,
+                "[high] openssl 0.10.45 (RUSTSEC-2024-0357)\nerror: 1 vulnerability found!\n",
+            ),
+            // 2. cargo deny check + standalone cargo-deny check across all 4 check categories,
+            //    ignoring non-allowlisted / secret-shaped bracket codes.
+            mk(
+                "s1",
+                3_000,
+                &["cargo", "deny", "check"],
+                1,
+                &format!(
+                    "error[unlicensed]: failed to satisfy license requirements\n\
+                     error[RUSTSEC-2023-0071]: Marvin Attack\n\
+                     error[source-not-allowed]: git source disallowed\n\
+                     error[banned]: crate is banned\n\
+                     error[{gh_token}]: bogus secret code\n\
+                     advisories FAILED, bans FAILED, licenses FAILED, sources FAILED\n"
+                ),
+            ),
+            mk(
+                "s2",
+                4_000,
+                &["cargo-deny", "-L", "warn", "check"],
+                1,
+                "error unlicensed ×2\n\
+                 error RUSTSEC-2023-0071 ×1\n\
+                 error source-not-allowed ×1\n\
+                 error banned ×1\n\
+                 advisories FAILED, bans FAILED, licenses FAILED, sources FAILED\n",
+            ),
+            // 3. cargo test proptest shrunk failure with secret inside minimal failing input
+            //    (must attribute the right test after an unrelated test and NEVER leak input!).
+            mk(
+                "s1",
+                5_000,
+                &["cargo", "test"],
+                101,
+                &format!(
+                    "---- other::unrelated_test stdout ----\n\
+                     thread 'other::unrelated_test' panicked at src/other.rs:10:5:\n\
+                     assertion failed\n\n\
+                     ---- pricing::tests::discount_bounds stdout ----\n\
+                     thread 'pricing::tests::discount_bounds' panicked at src/pricing.rs:88:5:\n\
+                     Test failed: discount exceeded subtotal.\n\
+                     minimal failing input: key = \"{gh_token}\", cents = 100\n"
+                ),
+            ),
+            mk(
+                "s2",
+                6_000,
+                &["cargo", "test"],
+                101,
+                "---- pricing::tests::discount_bounds stdout ----\n\
+                 thread 'pricing::tests::discount_bounds' panicked at src/pricing.rs:94:5:\n\
+                 Test failed: discount exceeded subtotal.\n\
+                 minimal failing input: key = \"other\", cents = 250\n",
+            ),
+            // 4. kubectl events (exit 0!) closed canonical Warning reasons, ignoring Normal rows,
+            //    unknown custom reasons, pod names, namespaces, and message secrets.
+            mk(
+                "s1",
+                7_000,
+                &["kubectl", "-n", "prod", "events"],
+                0,
+                &format!(
+                    "NAMESPACE   LAST SEEN        TYPE      REASON             OBJECT                    MESSAGE\n\
+                     prod        12m              Normal    Scheduled          Pod/api-secret-pod-0      Warning OOMKilled mentioned in normal msg\n\
+                     prod        6m               Warning   FailedScheduling   Pod/ml-secret-pod-0       0/5 nodes available token={gh_token}\n\
+                     prod        4m (x3 over 8m)  Warning   CrashLoopBackOff   Pod/pay-secret-pod-1      back-off restarting container\n\
+                     prod        2m               Warning   CustomSecretReason Pod/secret-pod-2          custom non-allowlisted reason\n"
+                ),
+            ),
+            mk(
+                "s2",
+                8_000,
+                &["kubectl", "events", "-A"],
+                0,
+                "prod 1m Warning FailedScheduling Pod/other-pod-9 Insufficient cpu\n\
+                 prod 30s Warning CrashLoopBackOff Pod/other-pod-8 Back-off\n",
+            ),
+            // 5. kubectl events clean exit 0 contradicts an earlier recurring warning (Unhealthy).
+            mk(
+                "s1",
+                9_000,
+                &["oc", "events"],
+                0,
+                "prod 20s Warning Unhealthy Pod/ingress-0 Readiness probe failed\n",
+            ),
+            mk(
+                "s2",
+                10_000,
+                &["oc", "events"],
+                0,
+                "prod 15s Warning Unhealthy Pod/ingress-0 Readiness probe failed\n",
+            ),
+            mk(
+                "s3",
+                11_000,
+                &["oc", "events"],
+                0,
+                "prod 5s Normal Started Pod/ingress-0 Started container ingress\n",
+            ),
+            // 6. Unsafe dev-env wrapper MUST NOT unwrap or mine!
+            mk(
+                "s1",
+                12_000,
+                &["mise", "exec", "python@3.12", "--", "cargo", "audit"],
+                1,
+                "ID:        RUSTSEC-2026-9999\n",
+            ),
+            mk(
+                "s2",
+                13_000,
+                &["mise", "exec", "python@3.12", "--", "cargo", "audit"],
+                1,
+                "ID:        RUSTSEC-2026-9999\n",
+            ),
+        ];
+
+        let analysis = analyze(root, &events);
+        let env = Env {
+            path: None,
+            shell: None,
+        };
+        let mut active = Vec::new();
+        let mut contradicted = Vec::new();
+        for c in &analysis.candidates {
+            let chk = check(root, &env, c.class, &c.slots);
+            let text = render(c.class, &c.slots, &chk).expect("renderable Wave 34 rule");
+            for forbidden in [
+                gh_token.as_str(),
+                "ml-secret-pod",
+                "pay-secret-pod",
+                "CustomSecretReason",
+                "RUSTSEC-2026-9999",
+                "OOMKilled",
+                "other::unrelated_test",
+                "cents = 100",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "leaked `{forbidden}` in mined rule: {text}"
+                );
+            }
+            if c.contradicted {
+                contradicted.push(text);
+            } else {
+                active.push((c.class, chk, text, c.sessions.len()));
+            }
+        }
+
+        assert!(
+            contradicted
+                .iter()
+                .any(|t| t.contains("`oc events` `Warning` `Unhealthy`")),
+            "expected oc events Unhealthy to be contradicted, got contradicted={contradicted:#?} active={active:#?}"
+        );
+
+        for (expected_text, expected_check) in [
+            (
+                "Recurring `cargo audit` advisory `RUSTSEC-2024-0357`; upgrade or pin a patched dependency version.",
+                Check::Verified("Cargo.lock".into()),
+            ),
+            (
+                "Recurring `cargo deny check` finding `unlicensed`; update dependencies or `deny.toml` policy.",
+                Check::Verified("deny.toml".into()),
+            ),
+            (
+                "Recurring `cargo deny check` finding `RUSTSEC-2023-0071`; update dependencies or `deny.toml` policy.",
+                Check::Verified("deny.toml".into()),
+            ),
+            (
+                "Recurring `cargo deny check` finding `source-not-allowed`; update dependencies or `deny.toml` policy.",
+                Check::Verified("deny.toml".into()),
+            ),
+            (
+                "Recurring `cargo deny check` finding `banned`; update dependencies or `deny.toml` policy.",
+                Check::Verified("deny.toml".into()),
+            ),
+            (
+                "Recurring `proptest` failure in `cargo test` (`pricing::tests::discount_bounds`); inspect `minimal failing input`.",
+                Check::Verified("Cargo.toml".into()),
+            ),
+            (
+                "Recurring `kubectl events` `Warning` `FailedScheduling`; check resource requests, taints, and selectors.",
+                Check::Verified("Chart.yaml".into()),
+            ),
+            (
+                "Recurring `kubectl events` `Warning` `CrashLoopBackOff`; inspect previous container logs and startup config.",
+                Check::Verified("Chart.yaml".into()),
+            ),
+        ] {
+            let found = active
+                .iter()
+                .find(|(cls, _, text, _)| *cls == Class::RecurringFailure && text == expected_text);
+            let Some((_, chk, _, sessions)) = found else {
+                panic!("missing expected Wave 34 rule {expected_text:?} in:\n{active:#?}");
+            };
+            assert_eq!(*sessions, 2, "expected 2 sessions for {expected_text:?}");
             assert_eq!(chk, &expected_check, "check mismatch for {expected_text:?}");
         }
     }

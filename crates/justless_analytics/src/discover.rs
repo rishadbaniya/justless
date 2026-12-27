@@ -356,6 +356,7 @@ const DISCOVER_KUBECTL_RESOURCES: &[&str] = &[
     "nodes",
     "no",
     "events",
+    "event",
     "ev",
     "svc",
     "services",
@@ -369,11 +370,36 @@ const DISCOVER_KUBECTL_RESOURCES: &[&str] = &[
 
 fn skip_kubectl_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
     while let Some((&arg, tail)) = rest.split_first() {
-        if matches!(arg, "-n" | "--namespace" | "--context")
+        if matches!(
+            arg,
+            "-n" | "--namespace" | "--context" | "--kubeconfig" | "--cluster"
+        ) && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            rest = &tail[1..];
+        } else if matches!(arg, "--insecure-skip-tls-verify")
+            || arg.starts_with("--namespace=")
+            || arg.starts_with("--context=")
+            || arg.starts_with("--kubeconfig=")
+            || arg.starts_with("--cluster=")
+        {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn skip_gh_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((&arg, tail)) = rest.split_first() {
+        if matches!(arg, "-R" | "--repo" | "--hostname")
             && tail.first().is_some_and(|v| !v.starts_with('-'))
         {
             rest = &tail[1..];
-        } else if arg.starts_with("--namespace=") || arg.starts_with("--context=") {
+        } else if arg.starts_with("--repo=")
+            || arg.starts_with("--hostname=")
+            || (arg.starts_with("-R") && arg.len() > 2)
+        {
             rest = tail;
         } else {
             break;
@@ -806,6 +832,18 @@ pub(crate) fn refine_stage_label(words: &[&str]) -> Option<String> {
             }
             _ => None,
         },
+        "cargo-deny" => {
+            if cargo_deny_has_check(rest) {
+                Some("cargo-deny check".into())
+            } else {
+                Some("cargo-deny".into())
+            }
+        }
+        "gh" => match skip_gh_flags(rest) {
+            [sub @ ("pr" | "issue" | "run"), "list" | "ls", ..] => Some(format!("gh {sub} list")),
+            [sub @ ("pr" | "issue" | "run"), ..] => Some(format!("gh {sub}")),
+            _ => None,
+        },
         "poetry" => match skip_poetry_flags(rest) {
             ["show", tail @ ..] if has_tree_flag(tail) => Some("poetry show --tree".into()),
             ["show", ..] => Some("poetry show".into()),
@@ -845,7 +883,7 @@ pub(crate) fn refine_stage_label(words: &[&str]) -> Option<String> {
                 Some(format!("{program} rollout {sub}"))
             }
             [
-                sub @ ("describe" | "diff" | "logs" | "rollout" | "status"),
+                sub @ ("describe" | "diff" | "events" | "logs" | "rollout" | "status"),
                 ..,
             ] => Some(format!("{program} {sub}")),
             _ => None,
@@ -1007,6 +1045,7 @@ fn has_supported_tool_prefix(command: &str, routes: &impl Fn(&str, &Exclusions) 
             "terraform" | "tofu" | "terragrunt" => skip_terraform_flags(rest),
             "gcloud" => skip_gcloud_flags(rest),
             "az" => skip_az_flags(rest),
+            "gh" => skip_gh_flags(rest),
             _ => rest,
         };
         if let [a, b, c, ..] = normalized_rest
@@ -1933,6 +1972,16 @@ pub fn discover_label(command: &str) -> String {
             return "other".into();
         }
     }
+    // Collapse secret-bearing and rejected dev-env wrapper subcommands so
+    // `discover` never exposes credential-adjacent nouns or wrapper arguments.
+    let collapse_private = |label: String| match label.as_str() {
+        "gh auth" | "gh secret" | "gh ssh-key" | "gh gpg-key" => "gh".to_owned(),
+        "mise set" | "mise env" | "mise exec" | "mise x" => "mise".to_owned(),
+        "volta run" => "volta".to_owned(),
+        "asdf exec" => "asdf".to_owned(),
+        _ => label,
+    };
+    let base = collapse_private(base);
     let needs_refine = matches!(
         base.as_str(),
         "python"
@@ -1950,6 +1999,11 @@ pub fn discover_label(command: &str) -> String {
             | "podman container"
             | "cargo"
             | "cargo deny"
+            | "cargo-deny"
+            | "gh"
+            | "gh pr"
+            | "gh issue"
+            | "gh run"
             | "bazel"
             | "bazelisk"
             | "rails"
@@ -2009,7 +2063,7 @@ pub fn discover_label(command: &str) -> String {
         {
             return sanitize_discover_label(refined);
         }
-        let refined = justless_state::history::label(&refs);
+        let refined = collapse_private(justless_state::history::label(&refs));
         if refined
             .strip_prefix(&base)
             .is_some_and(|rest| rest.starts_with(' '))
@@ -5411,6 +5465,18 @@ fn is_safe_plan_suggestion_label(label: &str) -> bool {
         "aws",
         "gcloud",
         "az",
+        "gh",
+        "gh auth",
+        "gh secret",
+        "mise",
+        "mise set",
+        "mise env",
+        "mise exec",
+        "mise x",
+        "volta",
+        "volta run",
+        "asdf",
+        "asdf exec",
         "kubectl rollout",
         "oc rollout",
         "gitleaks",
@@ -7606,6 +7672,175 @@ mod wave28_discover_tests {
             assert!(
                 !is_safe_plan_suggestion_label(&label),
                 "bare cloud/rollout label `{label}` must never get plan routing suggestions"
+            );
+        }
+    }
+
+    #[test]
+    fn wave_34_dev_env_wrappers_views_and_secret_exclusions_stay_strict_and_private() {
+        let none = Exclusions::default();
+        let secret = ["ghp", "_7kQ9mN2pR5tV8wX1yZ4bC6dF0hJ3lM9nP2qS"].concat();
+
+        // 1. Safe dev-env wrappers roll up cleanly under their inner command family,
+        //    and Wave 34 tools refine without ever leaking namespaces, repos, or flags.
+        for (command, expected_label) in [
+            ("mise exec -- cargo test", "cargo test"),
+            ("mise exec -q -- cargo test --all", "cargo test"),
+            (
+                "mise x -C packages/api -- cargo deny check",
+                "cargo deny check",
+            ),
+            ("mise x --cd=apps/web -- vitest run", "vitest run"),
+            ("asdf exec cargo test", "cargo test"),
+            ("asdf exec cargo +nightly audit", "cargo audit"),
+            ("volta run --node 20 jest", "jest"),
+            (
+                "volta run --node 20 gh -R acme/secret-repo issue list",
+                "gh issue list",
+            ),
+            ("kubectl events -A", "kubectl events"),
+            (
+                "kubectl -n prod-secret events --for pod/api-0",
+                "kubectl events",
+            ),
+            (
+                "mise exec -- kubectl --context prod events -A",
+                "kubectl events",
+            ),
+            ("oc --context prod events", "oc events"),
+            ("kubectl get event -n prod-secret", "kubectl get event"),
+            ("cargo audit --deny warnings", "cargo audit"),
+            ("mise exec -- cargo audit", "cargo audit"),
+            ("cargo deny -L warn check bans", "cargo deny check"),
+            ("cargo-deny check", "cargo-deny check"),
+            ("cargo-deny -L warn check advisories", "cargo-deny check"),
+            ("mise exec -- cargo-deny check", "cargo-deny check"),
+            ("gh pr list --state open", "gh pr list"),
+            ("gh -R acme/secret-repo pr ls", "gh pr list"),
+            ("gh issue list --assignee octocat", "gh issue list"),
+            ("gh -R acme/secret-repo run list -L 50", "gh run list"),
+            ("mise exec -- gh run ls", "gh run list"),
+            ("helm -n prod-secret status billing-release", "helm status"),
+            ("mise exec -- helm status billing-release", "helm status"),
+            // Unsafe/env-bearing wrapper forms and secret-bearing commands stay private
+            // and never expose tool@version specs, env secrets, or inner commands.
+            ("mise exec python@3.12 -- cargo test", "mise"),
+            ("mise x -E prod -- cargo test", "mise"),
+            ("mise x -C ../outside -- cargo test", "mise"),
+            ("mise set API_KEY=supersecret", "mise"),
+            (&format!("volta run --env TOKEN={secret} jest"), "volta"),
+            (&format!("volta run --env=TOKEN={secret} npm test"), "volta"),
+            ("gh auth token", "gh"),
+            ("gh auth login --with-token", "gh"),
+            ("gh -R acme/secret-repo auth status", "gh"),
+            ("gh secret set DB_PASS", "gh"),
+            ("kubectl -n prod-secret get secret db-creds", "kubectl get"),
+            ("kubectl get secrets db-creds", "kubectl get"),
+            ("cargo-deny fetch", "cargo-deny"),
+        ] {
+            let label = discover_label(command);
+            assert_eq!(label, expected_label, "command={command}");
+            for forbidden in [
+                "secret",
+                "supersecret",
+                "prod",
+                "billing",
+                "acme",
+                "python@3.12",
+                "API_KEY",
+                "TOKEN",
+                "DB_PASS",
+                "db-creds",
+                "auth",
+                &secret,
+            ] {
+                assert!(
+                    !label.contains(forbidden),
+                    "leaked `{forbidden}` in label `{label}` for `{command}`"
+                );
+            }
+        }
+
+        // 2. Display-oriented Wave 34 commands (standalone and behind safe wrappers) route.
+        for supported in [
+            "mise exec -- cargo test",
+            "mise x -C packages/api -- cargo deny check",
+            "asdf exec cargo audit",
+            "volta run --node 20 gh issue list",
+            "kubectl events -A",
+            "oc events",
+            "cargo audit",
+            "cargo-deny check",
+            "gh pr list",
+            "gh issue list",
+            "gh run list",
+            "helm status billing",
+        ] {
+            let label = discover_label(supported);
+            assert_eq!(
+                Route::unrouted(
+                    supported,
+                    &label,
+                    &none,
+                    true,
+                    justless_hooks::agents::would_route,
+                ),
+                Route::SupportedNotRouted,
+                "expected SupportedNotRouted for `{supported}` (label `{label}`)"
+            );
+        }
+
+        // 3. Machine/watch/mutating modes pass through cleanly.
+        for passthrough in [
+            "kubectl events -o json",
+            "kubectl events -w",
+            "oc events --output yaml",
+            "cargo audit --json",
+            "cargo audit fix",
+            "cargo-deny check --format json",
+            "gh pr list --web",
+            "gh run list --json databaseId --jq '.[].databaseId'",
+            "helm status billing -o json",
+        ] {
+            let label = discover_label(passthrough);
+            assert_eq!(
+                Route::unrouted(
+                    passthrough,
+                    &label,
+                    &none,
+                    true,
+                    justless_hooks::agents::would_route,
+                ),
+                Route::PassedThrough,
+                "expected PassedThrough for `{passthrough}` (label `{label}`)"
+            );
+        }
+
+        // 4. Unsafe wrappers and secret-bearing commands stay NotSupported and are
+        //    never offered as `discover --plan` suggestions.
+        for blocked in [
+            "gh auth token",
+            "gh secret set DB_PASS",
+            "kubectl get secret db-creds",
+            "mise set API_KEY=supersecret",
+            "mise exec python@3.12 -- cargo test",
+            "volta run --env TOKEN=abc jest",
+        ] {
+            let label = discover_label(blocked);
+            assert_eq!(
+                Route::unrouted(
+                    blocked,
+                    &label,
+                    &none,
+                    true,
+                    justless_hooks::agents::would_route,
+                ),
+                Route::NotSupported,
+                "expected NotSupported for `{blocked}` (label `{label}`)"
+            );
+            assert!(
+                !is_safe_plan_suggestion_label(&label),
+                "blocked/private label `{label}` must never get plan routing suggestions"
             );
         }
     }

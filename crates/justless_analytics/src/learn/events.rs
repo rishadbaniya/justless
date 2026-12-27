@@ -676,7 +676,7 @@ pub fn runs(
         let (runner, kubectl) = match &shape {
             Shape::Simple(cmd) => (
                 runner(&cmd.argv).is_some(),
-                basename(cmd.program()) == "kubectl",
+                matches!(basename(cmd.program()), "kubectl" | "oc"),
             ),
             _ => (false, false),
         };
@@ -1092,6 +1092,7 @@ impl<'a> Normalizer<'a> {
         env: &mut Vec<String>,
         depth: u8,
     ) -> Option<Parsed> {
+        let mut dir = dir.to_owned();
         let mut words = words;
         while let Some(word) = words.first()
             && assignment(word)
@@ -1135,12 +1136,52 @@ impl<'a> Normalizer<'a> {
                         None => break,
                     }
                 }
+                "mise" if matches!(words.get(1).map(String::as_str), Some("exec" | "x")) => {
+                    let refs: Vec<&str> = words[2..].iter().map(String::as_str).collect();
+                    let Some(inner) = justless_shell::wrappers::mise_exec_rest(&refs) else {
+                        break;
+                    };
+                    let consumed = refs.len() - inner.len();
+                    let mut i = 0;
+                    while i < consumed {
+                        match refs[i] {
+                            "-C" | "--cd" => {
+                                if let Some(&target) = refs.get(i + 1) {
+                                    dir = self.join(&dir, target)?;
+                                }
+                                i += 2;
+                            }
+                            flag if flag.starts_with("--cd=") => {
+                                dir = self.join(&dir, &flag["--cd=".len()..])?;
+                                i += 1;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    &words[2 + consumed..]
+                }
+                "asdf" if words.get(1).map(String::as_str) == Some("exec") => {
+                    let refs: Vec<&str> = words[2..].iter().map(String::as_str).collect();
+                    let Some(inner) = justless_shell::wrappers::shim_exec_rest(&refs) else {
+                        break;
+                    };
+                    let consumed = refs.len() - inner.len();
+                    &words[2 + consumed..]
+                }
+                "volta" if words.get(1).map(String::as_str) == Some("run") => {
+                    let refs: Vec<&str> = words[2..].iter().map(String::as_str).collect();
+                    let Some(inner) = justless_shell::wrappers::volta_run_rest(&refs) else {
+                        break;
+                    };
+                    let consumed = refs.len() - inner.len();
+                    &words[2 + consumed..]
+                }
                 "sh" | "bash" | "zsh" if words.len() == 3 && words[1] == "-c" => {
                     if depth >= 2 {
                         return None;
                     }
                     let pieces = lex(&words[2]).and_then(pieces)?;
-                    return self.parse(dir, &pieces, env, depth + 1);
+                    return self.parse(&dir, &pieces, env, depth + 1);
                 }
                 _ => break,
             };
@@ -1152,7 +1193,6 @@ impl<'a> Normalizer<'a> {
         if Path::new(&argv[0]).is_absolute() {
             argv[0] = basename(&argv[0]).to_owned();
         }
-        let mut dir = dir.to_owned();
         self.fold(&mut dir, &mut argv)?;
         Some(Parsed::Simple(Seg {
             dir,
@@ -1444,6 +1484,25 @@ mod tests {
                 "api: python3 -m pytest x",
             ),
             ("", "git -C lib commit -C HEAD", "lib: git commit -C HEAD"),
+            ("", "mise exec -- cargo audit", ": cargo audit"),
+            (
+                "",
+                "mise x -C packages/api -- cargo deny check",
+                "packages/api: cargo deny check",
+            ),
+            ("", "asdf exec kubectl events -A", ": kubectl events -A"),
+            ("", "volta run --node 20 cargo test", ": cargo test"),
+            // Unsafe dev-env wrapper forms stay un-unwrapped.
+            (
+                "",
+                "mise exec python@3.12 -- cargo audit",
+                ": mise exec python@3.12 -- cargo audit",
+            ),
+            (
+                "",
+                "volta run --env SECRET=1 cargo test",
+                ": volta run --env SECRET=1 cargo test",
+            ),
         ] {
             assert_eq!(shown(cwd, text), expected, "{text}");
         }

@@ -1106,26 +1106,95 @@ fn held(request: &Value, model: Option<&str>) -> Option<&'static str> {
     }
 }
 
+fn is_non_empty_value(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+        _ => true,
+    }
+}
+
+/// Whether a tool-call/result wrapper envelope carries protected provider
+/// reasoning metadata (Anthropic `thinking`/`redacted_thinking`, OpenAI
+/// Responses `reasoning`/`encrypted_content`, Gemini `thought`/
+/// `thoughtSignature`/`thought_signature`, OpenCode `providerOptions`/
+/// `providerMetadata`/`metadata`), matching `integrations/opencode.js`.
+/// Deliberately skips arbitrary user payload fields (`response`, `output`,
+/// `input`, `content`) so normal tool outputs containing a `"signature"` key
+/// are never falsely protected.
+fn has_protected_reasoning_envelope(node: &Value, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let Some(map) = node.as_object() else {
+        return node.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| has_protected_reasoning_envelope(item, depth + 1))
+        });
+    };
+    if matches!(
+        map.get("type").and_then(Value::as_str),
+        Some("thinking" | "redacted_thinking" | "reasoning")
+    ) || map.get("thought") == Some(&Value::Bool(true))
+        || [
+            "thoughtSignature",
+            "thought_signature",
+            "encrypted_content",
+            "reasoning_details",
+            "thinking_blocks",
+            "reasoningEncryptedContent",
+        ]
+        .iter()
+        .any(|k| map.get(*k).is_some_and(is_non_empty_value))
+        || (depth > 0 && map.get("signature").is_some_and(is_non_empty_value))
+    {
+        return true;
+    }
+    for key in [
+        "providerOptions",
+        "providerMetadata",
+        "metadata",
+        "anthropic",
+        "google",
+        "openai",
+    ] {
+        if let Some(child) = map.get(key)
+            && has_protected_reasoning_envelope(child, depth + 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a model-less request carries reasoning tied to its history.
 fn reasoning_present(request: &Value) -> bool {
-    let non_empty_field = |item: &Value, key: &str| {
-        item.get(key)
-            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+    let non_empty_field = |item: &Value, key: &str| item.get(key).is_some_and(is_non_empty_value);
+    let block_has_reasoning = |block: &Value| {
+        matches!(
+            block["type"].as_str(),
+            Some("thinking" | "redacted_thinking" | "reasoning")
+        ) || block["thought"] == true
+            || non_empty_field(block, "thoughtSignature")
+            || non_empty_field(block, "thought_signature")
+            || non_empty_field(block, "encrypted_content")
+            || non_empty_field(block, "reasoningEncryptedContent")
     };
     let messages = request["messages"].as_array().into_iter().flatten();
     let input = request["input"].as_array().into_iter().flatten();
     if messages.chain(input).any(|item| {
-        item["type"] == "reasoning"
+        block_has_reasoning(item)
             || non_empty_field(item, "reasoning_details")
             || non_empty_field(item, "thinking_blocks")
-            || item["content"].as_array().is_some_and(|blocks| {
-                blocks.iter().any(|block| {
-                    matches!(
-                        block["type"].as_str(),
-                        Some("thinking" | "redacted_thinking")
-                    )
-                })
-            })
+            || item["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(block_has_reasoning))
+            || item["parts"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|p| has_protected_reasoning_envelope(p, 0)))
     }) {
         return true;
     }
@@ -1135,13 +1204,9 @@ fn reasoning_present(request: &Value) -> bool {
         .flatten()
         .any(|content| {
             content["parts"].as_array().is_some_and(|parts| {
-                parts.iter().any(|part| {
-                    part["thought"] == true
-                        || part
-                            .get("thoughtSignature")
-                            .or_else(|| part.get("thought_signature"))
-                            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-                })
+                parts
+                    .iter()
+                    .any(|part| has_protected_reasoning_envelope(part, 0))
             })
         })
 }
@@ -1837,12 +1902,24 @@ struct Output {
 }
 
 fn direct_cache_control(value: &Value) -> bool {
-    value.get("cache_control").is_some_and(|v| !v.is_null())
-        || value
-            .get("providerOptions")
-            .and_then(|p| p.get("anthropic"))
-            .and_then(|a| a.get("cacheControl"))
-            .is_some_and(|v| !v.is_null())
+    let non_null = |v: Option<&Value>| v.is_some_and(|v| !v.is_null());
+    non_null(value.get("cache_control"))
+        || non_null(value.get("cacheControl"))
+        || ["providerOptions", "providerMetadata", "metadata"]
+            .iter()
+            .any(|container| {
+                let Some(obj) = value.get(*container) else {
+                    return false;
+                };
+                non_null(obj.get("cache_control"))
+                    || non_null(obj.get("cacheControl"))
+                    || obj.get("anthropic").is_some_and(|a| {
+                        non_null(a.get("cacheControl")) || non_null(a.get("cache_control"))
+                    })
+                    || obj
+                        .get("bedrock")
+                        .is_some_and(|b| non_null(b.get("cachePoint")))
+            })
 }
 
 fn value_has_cache_control(value: &Value) -> bool {
@@ -2116,6 +2193,8 @@ fn gemini_outputs(contents: &[Value]) -> Vec<Output> {
                     || map.get("error").is_some_and(is_truthy_error_value)
             });
             let media = value_has_media(fr);
+            let reasoning = has_protected_reasoning_envelope(part, 0)
+                || has_protected_reasoning_envelope(fr, 0);
             let cache_protected = gemini_response_has_cache_control(content, part);
             let failed_exit = response_map.is_some_and(has_nonzero_exit_code);
 
@@ -2123,7 +2202,7 @@ fn gemini_outputs(contents: &[Value]) -> Vec<Output> {
                 path,
                 call: call_id,
                 tool: tool_name,
-                protected: non_object || fr_is_error || resp_is_error || media,
+                protected: non_object || fr_is_error || resp_is_error || media || reasoning,
                 cache_protected,
                 target,
                 shape,
@@ -2192,7 +2271,7 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                     format!("{base}/output"),
                     &m["call_id"],
                     &Value::Null,
-                    m["status"] == "incomplete",
+                    m["status"] == "incomplete" || has_protected_reasoning_envelope(m, 0),
                     msg_before_cc || msg_at_cc,
                     None,
                 ),
@@ -2217,6 +2296,8 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                 if matches!(state["status"].as_str(), Some("completed" | "error")) {
                     let attached = !matches!(state.get("attachments"), None | Some(Value::Null))
                         && !state["attachments"].as_array().is_some_and(Vec::is_empty);
+                    let reasoning = has_protected_reasoning_envelope(p, 0)
+                        || has_protected_reasoning_envelope(state, 0);
                     let cache_protected = msg_before_cc
                         || msg_direct_cc
                         || last_cc_part.is_some_and(|cc_j| j <= cc_j);
@@ -2224,7 +2305,7 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                         format!("{base}/parts/{j}/state/output"),
                         &p["callID"],
                         &p["tool"],
-                        attached || state["status"] == "error",
+                        attached || state["status"] == "error" || reasoning,
                         cache_protected,
                         state.get("input").or_else(|| p.get("input")),
                     );
@@ -2283,11 +2364,19 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                         Some("error") => (Some(format!("{base}/content/{j}/result/value")), true),
                         _ => (Some(format!("{base}/content/{j}/result")), true),
                     };
+                    let reasoning = has_protected_reasoning_envelope(b, 0);
                     let cache_protected = msg_before_cc
                         || msg_direct_cc
                         || last_cc_block.is_some_and(|cc_j| j <= cc_j);
                     if let Some(path) = path {
-                        add(path, &b["id"], &b["name"], protected, cache_protected, None);
+                        add(
+                            path,
+                            &b["id"],
+                            &b["name"],
+                            protected || reasoning,
+                            cache_protected,
+                            None,
+                        );
                     }
                 }
             } else {
@@ -2295,7 +2384,7 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                     format!("{base}/content"),
                     &m["tool_call_id"],
                     &m["name"],
-                    false,
+                    has_protected_reasoning_envelope(m, 0),
                     msg_before_cc || msg_at_cc,
                     None,
                 );
@@ -2319,7 +2408,7 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                     format!("{base}/content/{j}/content"),
                     &b["tool_use_id"],
                     &Value::Null,
-                    b["is_error"] == true,
+                    b["is_error"] == true || has_protected_reasoning_envelope(b, 0),
                     cache_protected,
                     None,
                 );
@@ -6431,5 +6520,186 @@ mod tests {
         assert_eq!(resp_delta, -resp_saved);
         let resp_restored_wire = encode_request(&resp_restored, resp_surr2.as_ref()).unwrap();
         assert_eq!(resp_restored_wire, responses_bytes);
+    }
+
+    #[test]
+    fn reasoning_and_thought_blocks_stay_byte_identical_through_mask_and_restore() {
+        let (_dir, ws) = test_workspace();
+        let out_old = "turn one verbose command output\n".repeat(120);
+        let out_mid = "turn two verbose command output\n".repeat(120);
+        let out_new = "turn three latest command output\n".repeat(120);
+        let mut restore_opts = default_opts(1);
+        restore_opts.restore = true;
+
+        // 1. Anthropic Messages: `thinking` (with signature) + `redacted_thinking` blocks
+        //    both before AND after retired `tool_result` blocks remain byte-identical through
+        //    `mask` and `restore`, while model-less and preserved-thinking models hold back.
+        let anth_original = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                {"role": "user", "content": "audit the workspace"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Step 1: run cargo audit first.", "signature": "ErUBCkYIBBgCIkA_sig_turn_1"},
+                    {"type": "redacted_thinking", "data": "Cm0K_opaque_redacted_blob_turn_1=="},
+                    {"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "cargo audit"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": out_old}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Step 2: check deny policy.", "signature": "ErUBCkYIBBgCIkA_sig_turn_2"},
+                    {"type": "redacted_thinking", "data": "Cm0K_opaque_redacted_blob_turn_2=="},
+                    {"type": "tool_use", "id": "tu_2", "name": "Bash", "input": {"command": "cargo deny check"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_2", "content": out_new}
+                ]}
+            ]
+        });
+        assert_eq!(held(&anth_original, None), None);
+        assert_eq!(
+            held(&anth_original, Some("claude-opus-5-5")),
+            Some("preserved-thinking")
+        );
+        let mut anth_modelless = anth_original.clone();
+        anth_modelless.as_object_mut().unwrap().remove("model");
+        assert_eq!(held(&anth_modelless, None), Some("reasoning-present"));
+
+        let anth_bytes = serde_json::to_vec(&anth_original).unwrap();
+        let (mut anth_masked, _) = decode_request(&anth_bytes).unwrap();
+        let (anth_changed, _) =
+            mask_request(&ws, &mut anth_masked, None, &default_opts(1)).unwrap();
+        assert_eq!(anth_changed, 1);
+        assert!(marker(&anth_masked["messages"][2]["content"][0]["content"]).is_some());
+        // Both thinking/redacted_thinking turns stay byte-identical.
+        assert_eq!(
+            serde_json::to_vec(&anth_masked["messages"][1]).unwrap(),
+            serde_json::to_vec(&anth_original["messages"][1]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&anth_masked["messages"][3]).unwrap(),
+            serde_json::to_vec(&anth_original["messages"][3]).unwrap()
+        );
+        let anth_masked_wire = encode_request(&anth_masked, None).unwrap();
+        let (mut anth_restored, _) = decode_request(&anth_masked_wire).unwrap();
+        mask_request(&ws, &mut anth_restored, None, &restore_opts).unwrap();
+        assert_eq!(encode_request(&anth_restored, None).unwrap(), anth_bytes);
+
+        // 2. OpenAI Responses: `reasoning` items (with `id`, `status`, `summary`,
+        //    `encrypted_content`) before & after retired `function_call_output` stay
+        //    byte-identical through `mask` + `restore`, and hold back when model is absent.
+        let resp_original = json!({
+            "model": "gpt-5.5",
+            "input": [
+                {"type": "reasoning", "id": "rs_turn_1", "status": "completed", "summary": [{"type": "summary_text", "text": "Checking kubectl events"}], "encrypted_content": "gAAAAAB_enc_turn_1=="},
+                {"type": "function_call", "call_id": "fc_1", "name": "shell", "arguments": "{\"command\":\"kubectl events -A\"}"},
+                {"type": "function_call_output", "call_id": "fc_1", "output": out_old},
+                {"type": "reasoning", "id": "rs_turn_2", "status": "completed", "summary": [{"type": "summary_text", "text": "Checking helm status"}], "encrypted_content": "gAAAAAB_enc_turn_2=="},
+                {"type": "function_call", "call_id": "fc_2", "name": "shell", "arguments": "{\"command\":\"helm status web\"}"},
+                {"type": "function_call_output", "call_id": "fc_2", "output": out_new}
+            ]
+        });
+        assert_eq!(held(&resp_original, None), None);
+        let mut resp_modelless = resp_original.clone();
+        resp_modelless.as_object_mut().unwrap().remove("model");
+        assert_eq!(held(&resp_modelless, None), Some("reasoning-present"));
+
+        let resp_bytes = serde_json::to_vec(&resp_original).unwrap();
+        let (mut resp_masked, _) = decode_request(&resp_bytes).unwrap();
+        let (resp_changed, _) =
+            mask_request(&ws, &mut resp_masked, None, &default_opts(1)).unwrap();
+        assert_eq!(resp_changed, 1);
+        assert!(marker(&resp_masked["input"][2]["output"]).is_some());
+        assert_eq!(
+            serde_json::to_vec(&resp_masked["input"][0]).unwrap(),
+            serde_json::to_vec(&resp_original["input"][0]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&resp_masked["input"][3]).unwrap(),
+            serde_json::to_vec(&resp_original["input"][3]).unwrap()
+        );
+        let resp_masked_wire = encode_request(&resp_masked, None).unwrap();
+        let (mut resp_restored, _) = decode_request(&resp_masked_wire).unwrap();
+        mask_request(&ws, &mut resp_restored, None, &restore_opts).unwrap();
+        assert_eq!(encode_request(&resp_restored, None).unwrap(), resp_bytes);
+
+        // 3. Gemini GenerateContent: `thought: true`, `thoughtSignature` (camelCase),
+        //    `thought_signature` (snake_case), signed `functionResponse` parts, AND user
+        //    payload objects that merely happen to contain a `"signature"` key!
+        let gem_original = json!({
+            "model": "gemini-2.5-pro",
+            "contents": [
+                {"role": "model", "parts": [
+                    {"thought": true, "text": "Plan step 1: inspect function and logs."},
+                    {"thoughtSignature": "gem_sig_camel_01==", "functionCall": {"id": "g_1", "name": "inspect_fn", "args": {"name": "foo"}}},
+                    {"thought_signature": "gem_sig_snake_02==", "functionCall": {"id": "g_signed", "name": "signed_tool", "args": {}}},
+                    {"functionCall": {"id": "g_2", "name": "read_file", "args": {"path": "src/lib.rs"}}}
+                ]},
+                {"role": "user", "parts": [
+                    // Normal payload containing a user-data "signature" key MUST still be eligible to retire.
+                    {"functionResponse": {"id": "g_1", "name": "inspect_fn", "response": {"signature": "pub fn foo() -> usize", "body": out_old}}},
+                    // A functionResponse part carrying a provider thoughtSignature MUST stay protected.
+                    {"thoughtSignature": "gem_resp_sig_03==", "functionResponse": {"id": "g_signed", "name": "signed_tool", "response": {"output": out_mid}}},
+                    {"functionResponse": {"id": "g_2", "name": "read_file", "response": {"output": out_new}}}
+                ]}
+            ]
+        });
+        assert_eq!(held(&gem_original, None), None);
+        let mut gem_modelless = gem_original.clone();
+        gem_modelless.as_object_mut().unwrap().remove("model");
+        assert_eq!(held(&gem_modelless, None), Some("reasoning-present"));
+
+        let gem_bytes = serde_json::to_vec(&gem_original).unwrap();
+        let (mut gem_masked, _) = decode_request(&gem_bytes).unwrap();
+        let (gem_changed, _) = mask_request(&ws, &mut gem_masked, None, &default_opts(1)).unwrap();
+        assert_eq!(gem_changed, 1);
+        // g_1's dominant `body` field retired while `signature` stayed; g_signed stayed untouched!
+        assert!(
+            marker(&gem_masked["contents"][1]["parts"][0]["functionResponse"]["response"]["body"])
+                .is_some()
+        );
+        assert_eq!(
+            gem_masked["contents"][1]["parts"][0]["functionResponse"]["response"]["signature"],
+            json!("pub fn foo() -> usize")
+        );
+        assert_eq!(
+            serde_json::to_vec(&gem_masked["contents"][0]).unwrap(),
+            serde_json::to_vec(&gem_original["contents"][0]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&gem_masked["contents"][1]["parts"][1]).unwrap(),
+            serde_json::to_vec(&gem_original["contents"][1]["parts"][1]).unwrap()
+        );
+        let gem_masked_wire = encode_request(&gem_masked, None).unwrap();
+        let (mut gem_restored, _) = decode_request(&gem_masked_wire).unwrap();
+        mask_request(&ws, &mut gem_restored, None, &restore_opts).unwrap();
+        assert_eq!(encode_request(&gem_restored, None).unwrap(), gem_bytes);
+
+        // 4. OpenCode v1 parity: sibling `reasoning` parts stay byte-identical and any tool
+        //    part carrying `providerOptions` reasoning metadata stays protected.
+        let mut oc_original = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                {
+                    "info": {"role": "assistant"},
+                    "parts": [
+                        {"type": "reasoning", "text": "Internal reasoning", "providerOptions": {"anthropic": {"signature": "oc_sig_1"}}},
+                        {"type": "tool", "callID": "oc_1", "tool": "bash", "state": {"status": "completed", "output": out_old}},
+                        {"type": "tool", "callID": "oc_prot", "tool": "bash", "providerOptions": {"google": {"thoughtSignature": "oc_ts_2"}}, "state": {"status": "completed", "output": out_mid}},
+                        {"type": "tool", "callID": "oc_2", "tool": "bash", "state": {"status": "completed", "output": out_new}}
+                    ]
+                }
+            ]
+        });
+        let oc_bytes = serde_json::to_vec(&oc_original).unwrap();
+        let (oc_changed, _) = mask_request(&ws, &mut oc_original, None, &default_opts(1)).unwrap();
+        assert_eq!(oc_changed, 1);
+        assert!(marker(&oc_original["messages"][0]["parts"][1]["state"]["output"]).is_some());
+        assert_eq!(
+            oc_original["messages"][0]["parts"][2]["state"]["output"],
+            json!(out_mid)
+        );
+        mask_request(&ws, &mut oc_original, None, &restore_opts).unwrap();
+        assert_eq!(serde_json::to_vec(&oc_original).unwrap(), oc_bytes);
     }
 }

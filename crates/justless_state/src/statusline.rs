@@ -41,7 +41,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::history::{net_bytes, now_ms, utc_date};
-use justless_core::text::{open_regular, read_regular, read_regular_to_string};
+use justless_core::text::{
+    open_regular, open_regular_nofollow, read_regular, read_regular_to_string,
+};
 use justless_core::tokens_core::Content;
 use justless_core::workspace::{Workspace, lock_state, private_dir, write_json, write_text};
 
@@ -101,10 +103,14 @@ pub fn run(root: Option<&Path>) {
 }
 
 fn single_line(text: String) -> String {
-    if !text.contains(['\n', '\r']) {
+    if !text.chars().any(char::is_control) {
         return text;
     }
-    text.replace(['\r', '\n'], " ").trim().to_owned()
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 fn read_input() -> Value {
@@ -118,10 +124,19 @@ fn read_input() -> Value {
 
 fn parse_input(reader: impl Read) -> Value {
     let mut bytes = Vec::new();
-    if reader.take(STDIN_SCAN).read_to_end(&mut bytes).is_err() {
+    if reader
+        .take(STDIN_SCAN.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > STDIN_SCAN
+    {
         return Value::Null;
     }
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+fn is_real_state_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// What this session's hooks kept out of context, and what came back later.
@@ -248,7 +263,7 @@ fn workspaces(root: Option<&Path>, input: &Value, digest: Option<&str>) -> Vec<(
     let mut found: Vec<(Workspace, bool)> = Vec::new();
     if root.is_some() || start_count == 0 {
         if let Ok(workspace) = Workspace::discover(root) {
-            let has_state = workspace.state.is_dir();
+            let has_state = is_real_state_dir(&workspace.state);
             found.push((workspace, has_state));
         }
     } else {
@@ -256,7 +271,7 @@ fn workspaces(root: Option<&Path>, input: &Value, digest: Option<&str>) -> Vec<(
             if let Ok(workspace) = Workspace::discover_from(start)
                 && !found.iter().any(|(known, _)| known.root == workspace.root)
             {
-                let has_state = workspace.state.is_dir();
+                let has_state = is_real_state_dir(&workspace.state);
                 found.push((workspace, has_state));
             }
         }
@@ -279,7 +294,7 @@ fn workspaces(root: Option<&Path>, input: &Value, digest: Option<&str>) -> Vec<(
         path_buf.push(&found[index].0.state);
         path_buf.push("sessions");
         path_buf.push(&roots_name);
-        let Ok(file) = open_regular(&path_buf) else {
+        let Ok(file) = open_regular_nofollow(&path_buf) else {
             continue;
         };
         listed.clear();
@@ -312,7 +327,7 @@ fn workspaces(root: Option<&Path>, input: &Value, digest: Option<&str>) -> Vec<(
                 && workspace.root.starts_with(parent_root)
                 && !found.iter().any(|(known, _)| known.root == workspace.root)
             {
-                let has_state = workspace.state.is_dir();
+                let has_state = is_real_state_dir(&workspace.state);
                 found.push((workspace, has_state));
             }
         }
@@ -332,9 +347,9 @@ fn session_start(input: &Value, now: u64) -> Option<u64> {
         let duration = &input["cost"]["total_duration_ms"];
         let running = duration.as_u64().or_else(|| {
             let ms = duration.as_f64()?;
-            (ms.is_finite() && ms >= 0.0).then_some(ms as u64)
+            (ms.is_finite() && ms >= 0.0 && ms <= now as f64).then_some(ms as u64)
         })?;
-        Some(now.saturating_sub(running))
+        now.checked_sub(running)
     })
 }
 
@@ -504,13 +519,13 @@ impl Tally {
             return;
         };
         for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
                 continue;
             }
             path.push(entry.file_name());
             path.push("record.json");
             let matched = (|| {
-                let metadata = fs::metadata(&*path).ok()?;
+                let metadata = fs::symlink_metadata(&*path).ok()?;
                 if !metadata.is_file() || metadata.len() > RECORD_SCAN {
                     return None;
                 }
@@ -519,7 +534,7 @@ impl Tally {
                     return None;
                 }
                 buf.clear();
-                open_regular(&*path)
+                open_regular_nofollow(&*path)
                     .ok()?
                     .take(RECORD_SCAN.saturating_add(1))
                     .read_to_end(buf)
@@ -603,7 +618,11 @@ impl Tally {
         let Ok(listing) = fs::read_dir(&*path) else {
             return false;
         };
-        let first_file = start.map(|ms| format!("requests-{}.jsonl", &utc_date(ms)[..7]));
+        let first_file = start.and_then(|ms| {
+            let date = utc_date(ms);
+            let (ym, _) = date.rsplit_once('-')?;
+            Some(format!("requests-{ym}.jsonl"))
+        });
         let mut files: Vec<String> = listing
             .flatten()
             .filter_map(|entry| {
@@ -627,7 +646,7 @@ impl Tally {
         let mut added = false;
         for name in files.into_iter().skip(skip) {
             path.push(&name);
-            let opened = open_regular(&*path);
+            let opened = open_regular_nofollow(&*path);
             path.pop();
             let Ok(mut file) = opened else {
                 continue;
@@ -713,7 +732,7 @@ impl Tally {
         path.push(&workspace.state);
         path.push("sessions");
         path.push(ledger_name);
-        let Ok(file) = open_regular(&*path) else {
+        let Ok(file) = open_regular_nofollow(&*path) else {
             return;
         };
         let mut reader = BufReader::new(file.take(8 << 20));
@@ -2543,5 +2562,94 @@ mod tests {
             "expected cap at {MAX_NESTED_WORKSPACES} runs: {out}"
         );
         assert!(!root.join(".justless/setup.lock").exists());
+    }
+
+    #[test]
+    fn edge_case_hardening_rejects_oversized_valid_prefix_absurd_durations_and_symlinks() {
+        // 1. Valid JSON followed by trailing padding pushing stdin past STDIN_SCAN is rejected cleanly.
+        let mut over_cap = Vec::with_capacity((STDIN_SCAN as usize) + 64);
+        over_cap.extend_from_slice(br#"{"session_id":"s1"}"#);
+        over_cap.resize((STDIN_SCAN as usize) + 16, b' ');
+        assert_eq!(parse_input(over_cap.as_slice()), Value::Null);
+
+        // 2. `single_line` strips control characters (newlines, tabs, NUL, ANSI ESC) cleanly.
+        assert_eq!(
+            single_line("justless\r\n·\tready\x00\x1b".into()),
+            "justless  · ready"
+        );
+
+        // 3. Absurd duration > `now` yields `None` instead of saturating to epoch 0 and sweeping history.
+        let now = 1_770_000_000_000u64;
+        assert_eq!(
+            session_start(&json!({"cost": {"total_duration_ms": 1e30}}), now),
+            None
+        );
+        assert_eq!(
+            session_start(&json!({"cost": {"total_duration_ms": u64::MAX}}), now),
+            None
+        );
+        assert_eq!(
+            session_start(&json!({"cost": {"total_duration_ms": 5_000}}), now),
+            Some(now - 5_000)
+        );
+
+        // 4. Symlinked `.justless`, run dir, `record.json`, session ledger, and proxy ledger are skipped
+        //    with zero writes and single-line output.
+        #[cfg(unix)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let project = base.join("proj");
+            let decoy = base.join("decoy");
+            fs::create_dir_all(&project).unwrap();
+            fs::create_dir_all(decoy.join("runs/run-decoy")).unwrap();
+            fs::write(project.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+            let digest = session_digest("sess-sym");
+            fs::write(
+                decoy.join("runs/run-decoy/record.json"),
+                json!({
+                    "completed_ms": now - 1_000,
+                    "raw_bytes": 99_000,
+                    "preview_bytes": 1_000,
+                    "footer_bytes": 0,
+                    "hook": true,
+                    "session": digest,
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            // Symlinked `.justless/` dir is ignored cleanly.
+            std::os::unix::fs::symlink(&decoy, project.join(".justless")).unwrap();
+            let input = json!({
+                "session_id": "sess-sym",
+                "cwd": project,
+                "workspace": {"current_dir": project, "project_dir": project},
+                "cost": {"total_duration_ms": 5_000},
+            });
+            assert_eq!(
+                line(None, &input, now, None).as_deref(),
+                Some("justless · ready")
+            );
+            fs::remove_file(project.join(".justless")).unwrap();
+
+            // Real `.justless/` containing symlinked run dir and symlinked `record.json` ignores both.
+            fs::create_dir_all(project.join(".justless/runs/run-sym-file")).unwrap();
+            std::os::unix::fs::symlink(
+                decoy.join("runs/run-decoy"),
+                project.join(".justless/runs/run-sym-dir"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                decoy.join("runs/run-decoy/record.json"),
+                project.join(".justless/runs/run-sym-file/record.json"),
+            )
+            .unwrap();
+            assert_eq!(
+                line(None, &input, now, None).as_deref(),
+                Some("justless · ready")
+            );
+            assert!(!project.join(".justless/setup.lock").exists());
+        }
     }
 }

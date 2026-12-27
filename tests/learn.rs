@@ -2227,3 +2227,119 @@ fn learn_mines_wave_27_to_29_recurring_failures_and_redacts_secrets() {
     assert!(!json_str.contains(secret), "{json_str}");
     assert!(!json_str.contains("CVE-2024-8888"), "{json_str}");
 }
+
+#[test]
+fn learn_mines_wave_34_recurring_failures_normalizes_wrappers_and_blocks_secrets() {
+    let lab = Lab::new();
+    lab.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+    lab.write("Cargo.lock", "version = 3\n");
+    lab.write("deny.toml", "[advisories]\n");
+    lab.write("Chart.yaml", "apiVersion: v2\nname: demo\n");
+
+    let secret = ["ghp", "_7kQ9mN2pR5tV8wX1yZ4bC6dF0hJ3lM9nP2qS"].concat();
+
+    let s1 = calls(&[
+        // Dev-env wrapper (`mise exec -- cargo audit`) clusters with bare `cargo audit` in s2.
+        "mise exec -- cargo audit => 1: Crate:     openssl\nVersion:   0.10.45\nID:        RUSTSEC-2024-0357\nerror: 1 vulnerability found!",
+        // `mise x -- cargo-deny check` clusters with `cargo deny check` in s2 across advisories/bans/licenses/sources.
+        "mise x -- cargo-deny check => 1: error[unlicensed]: failed to satisfy license requirements\nerror[banned]: crate is banned\nerror[source-not-allowed]: git source disallowed\nerror[RUSTSEC-2023-0071]: Marvin Attack\nadvisories FAILED, bans FAILED, licenses FAILED, sources FAILED",
+        // `cargo test` proptest shrunk failure carrying a secret in `minimal failing input:`
+        &format!(
+            "cargo test => 101: ---- parser::tests::roundtrips_header stdout ----\nthread 'parser::tests::roundtrips_header' panicked at src/parser.rs:42:5:\nTest failed: header roundtrip mismatch.\nminimal failing input: header = \"Bearer {secret}\""
+        ),
+        // `asdf exec kubectl events` (exit 0!) with closed canonical Warning reasons and pod/secret noise.
+        &format!(
+            "asdf exec kubectl events -A => NAMESPACE   LAST SEEN        TYPE      REASON             OBJECT                    MESSAGE\nprod        12m              Normal    Scheduled          Pod/api-secret-pod-0      Warning OOMKilled inside normal text\nprod        6m               Warning   FailedScheduling   Pod/ml-secret-pod-0       0/5 nodes available token={secret}\nprod        4m (x3 over 9m)  Warning   BackOff            Pod/pay-secret-pod-1      Back-off restarting container\nprod        2m               Warning   FailedMount        Pod/db-secret-pod-2       MountVolume.SetUp failed for secret-vol\nprod        1m               Warning   CustomPrivateWhy   Pod/priv-pod-3            never allowlist this reason"
+        ),
+        // Secret-bearing command line must drop as a credential.
+        &format!("cargo audit --db {secret} => 1: ID:        RUSTSEC-2026-8888"),
+        // Unsafe dev-env wrapper form must NOT unwrap or mine.
+        "mise exec python@3.12 -- cargo audit => 1: ID:        RUSTSEC-2026-7777",
+    ]);
+    let s2 = calls(&[
+        "cargo audit => 1: [high] openssl 0.10.45 (RUSTSEC-2024-0357)\nerror: 1 vulnerability found!",
+        "cargo deny check => 1: error[unlicensed]: failed to satisfy license requirements\nerror[banned]: crate is banned\nerror[source-not-allowed]: git source disallowed\nerror[RUSTSEC-2023-0071]: Marvin Attack\nadvisories FAILED, bans FAILED, licenses FAILED, sources FAILED",
+        "cargo test => 101: ---- parser::tests::roundtrips_header stdout ----\nthread 'parser::tests::roundtrips_header' panicked at src/parser.rs:58:5:\nTest failed: header roundtrip mismatch.\nminimal failing input: header = \"x\"",
+        "kubectl events -A => prod 5m Warning FailedScheduling Pod/other-pod-0 Insufficient gpu\nprod 3m Warning BackOff Pod/other-pod-1 Back-off\nprod 1m Warning FailedMount Pod/other-pod-2 MountVolume failed",
+        "mise exec python@3.12 -- cargo audit => 1: ID:        RUSTSEC-2026-7777",
+    ]);
+
+    lab.transcript("w34_1.jsonl", "w34_1", now_ms() - 2 * DAY, s1);
+    lab.transcript("w34_2.jsonl", "w34_2", now_ms() - DAY, s2);
+
+    let report = lab.json(&["--limit", "16"]);
+    let rules = &report["rules"];
+    for (expected_text, expected_detail) in [
+        (
+            "Recurring `cargo audit` advisory `RUSTSEC-2024-0357`; upgrade or pin a patched dependency version.",
+            "Cargo.lock",
+        ),
+        (
+            "Recurring `cargo deny check` finding `unlicensed`; update dependencies or `deny.toml` policy.",
+            "deny.toml",
+        ),
+        (
+            "Recurring `cargo deny check` finding `banned`; update dependencies or `deny.toml` policy.",
+            "deny.toml",
+        ),
+        (
+            "Recurring `cargo deny check` finding `source-not-allowed`; update dependencies or `deny.toml` policy.",
+            "deny.toml",
+        ),
+        (
+            "Recurring `cargo deny check` finding `RUSTSEC-2023-0071`; update dependencies or `deny.toml` policy.",
+            "deny.toml",
+        ),
+        (
+            "Recurring `proptest` failure in `cargo test` (`parser::tests::roundtrips_header`); inspect `minimal failing input`.",
+            "Cargo.toml",
+        ),
+        (
+            "Recurring `kubectl events` `Warning` `FailedScheduling`; check resource requests, taints, and selectors.",
+            "Chart.yaml",
+        ),
+        (
+            "Recurring `kubectl events` `Warning` `BackOff`; inspect container exit status and restart logs.",
+            "Chart.yaml",
+        ),
+        (
+            "Recurring `kubectl events` `Warning` `FailedMount`; verify volume mounts, PVCs, and referenced ConfigMaps.",
+            "Chart.yaml",
+        ),
+    ] {
+        let found = rule(rules, expected_text);
+        assert_eq!(found["class"], "recurring_failure", "{found:#}");
+        assert_eq!(found["failures"], 2, "{found:#}");
+        assert_eq!(found["sessions"], 2, "{found:#}");
+        assert_eq!(found["check"]["state"], "verified", "{found:#}");
+        assert_eq!(found["check"]["detail"], expected_detail, "{found:#}");
+    }
+    assert_eq!(report["skipped"]["credentials"], 1, "{report:#}");
+
+    // Deterministic output across repeated runs and zero secret / pod / private-input leakage.
+    let report_again = lab.json(&["--limit", "16"]);
+    assert_eq!(report, report_again);
+
+    let text = lab.text(&["--limit", "16"]);
+    let json_str = report.to_string();
+    for forbidden in [
+        secret.as_str(),
+        "RUSTSEC-2026-8888",
+        "RUSTSEC-2026-7777",
+        "ml-secret-pod",
+        "pay-secret-pod",
+        "db-secret-pod",
+        "CustomPrivateWhy",
+        "OOMKilled",
+        "Bearer ",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "leaked `{forbidden}` in text:\n{text}"
+        );
+        assert!(
+            !json_str.contains(forbidden),
+            "leaked `{forbidden}` in JSON:\n{json_str}"
+        );
+    }
+}
