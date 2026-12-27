@@ -948,6 +948,11 @@ impl Grammar {
         if self == Self::Ruby {
             tags.push_str(RUBY_TEST_TAGS);
         }
+        if self == Self::Php {
+            tags.push_str(
+                "\n(nullsafe_member_call_expression name: (name) @name) @reference.call\n",
+            );
+        }
         if matches!(self, Self::C | Self::Cpp | Self::ObjectiveC) {
             tags.push_str("\n(call_expression function: (identifier) @name) @reference.call\n");
         }
@@ -2551,20 +2556,39 @@ fn insert_unique<K: Eq + std::hash::Hash, V: Eq>(map: &mut HashMap<K, Option<V>>
 }
 
 /// Pre-indexed per-file type environment used for bounded same-file return,
-/// field, and embedding resolution in TypeScript/JavaScript, Python, and Go.
+/// field, superclass, and embedding resolution across polyglot languages.
 enum FileTypeEnv {
     None,
     JsTs(JsTsFileEnv),
     Python(PyFileEnv),
     Go(GoFileEnv),
+    Java(JavaFileEnv),
+    Kotlin(KotlinFileEnv),
+    CSharp(CSharpFileEnv),
+    Swift(SwiftFileEnv),
+    Dart(DartFileEnv),
+    Ruby(RubyFileEnv),
+    Php(PhpFileEnv),
 }
 
 impl FileTypeEnv {
     fn build(grammar: Grammar, root: Node<'_>, source: &str) -> Self {
-        match grammar.family() {
-            Grammar::JavaScript => Self::JsTs(JsTsFileEnv::build(root, source)),
+        match grammar {
+            Grammar::JavaScript
+            | Grammar::TypeScript
+            | Grammar::Tsx
+            | Grammar::Vue
+            | Grammar::Svelte
+            | Grammar::Astro => Self::JsTs(JsTsFileEnv::build(root, source)),
             Grammar::Python => Self::Python(PyFileEnv::build(root, source)),
             Grammar::Go => Self::Go(GoFileEnv::build(root, source)),
+            Grammar::Java => Self::Java(JavaFileEnv::build(root, source)),
+            Grammar::Kotlin => Self::Kotlin(KotlinFileEnv::build(root, source)),
+            Grammar::CSharp => Self::CSharp(CSharpFileEnv::build(root, source)),
+            Grammar::Swift => Self::Swift(SwiftFileEnv::build(root, source)),
+            Grammar::Dart => Self::Dart(DartFileEnv::build(root, source)),
+            Grammar::Ruby => Self::Ruby(RubyFileEnv::build(root, source)),
+            Grammar::Php => Self::Php(PhpFileEnv::build(root, source)),
             _ => Self::None,
         }
     }
@@ -2615,8 +2639,16 @@ fn polyglot_call_qualifier(
     imported_qualifiers: &HashSet<String>,
     type_env: &FileTypeEnv,
 ) -> Option<String> {
-    match (grammar.family(), type_env) {
-        (Grammar::JavaScript, FileTypeEnv::JsTs(env)) => {
+    match (grammar, type_env) {
+        (
+            Grammar::JavaScript
+            | Grammar::TypeScript
+            | Grammar::Tsx
+            | Grammar::Vue
+            | Grammar::Svelte
+            | Grammar::Astro,
+            FileTypeEnv::JsTs(env),
+        ) => {
             let ctx = JsCtx {
                 source,
                 imported_qualifiers,
@@ -2640,14 +2672,28 @@ fn polyglot_call_qualifier(
             };
             go_receiver_type(name_node, ctx)
         }
-        (Grammar::Java, _) if grammar == Grammar::Java => java_receiver_type(name_node, source),
-        (Grammar::Java, _) if grammar == Grammar::Kotlin => kotlin_receiver_type(name_node, source),
-        (Grammar::CSharp, _) => csharp_call_receiver_type(name_node, source),
-        (Grammar::Swift, _) => swift_receiver_type(name_node, source),
-        (Grammar::Php, _) => php_receiver_type(name_node, source),
-        (Grammar::Ruby, _) => ruby_receiver_type(name_node, source),
-        (Grammar::Dart, _) => dart_receiver_type(name_node, source),
-        (Grammar::C, _) if grammar == Grammar::Cpp => cpp_receiver_type(name_node, source),
+        (Grammar::Java, FileTypeEnv::Java(env)) => {
+            java_receiver_type(name_node, JavaCtx { source, env })
+        }
+        (Grammar::Kotlin, FileTypeEnv::Kotlin(env)) => {
+            kotlin_receiver_type(name_node, KotlinCtx { source, env })
+        }
+        (Grammar::CSharp, FileTypeEnv::CSharp(env)) => {
+            csharp_call_receiver_type(name_node, CSharpCtx { source, env })
+        }
+        (Grammar::Swift, FileTypeEnv::Swift(env)) => {
+            swift_receiver_type(name_node, SwiftCtx { source, env })
+        }
+        (Grammar::Php, FileTypeEnv::Php(env)) => {
+            php_receiver_type(name_node, PhpCtx { source, env })
+        }
+        (Grammar::Ruby, FileTypeEnv::Ruby(env)) => {
+            ruby_receiver_type(name_node, RubyCtx { source, env })
+        }
+        (Grammar::Dart, FileTypeEnv::Dart(env)) => {
+            dart_receiver_type(name_node, DartCtx { source, env })
+        }
+        (Grammar::Cpp, _) => cpp_receiver_type(name_node, source),
         _ => None,
     }
 }
@@ -6163,9 +6209,265 @@ fn go_binding_type(from: Node<'_>, name: &str, ctx: GoCtx<'_>, depth: u8) -> Bin
 // Java receiver resolution
 // ---------------------------------------------------------------------------
 
-fn java_type_name(mut node: Node<'_>, source: &str) -> Option<String> {
-    loop {
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum JavaType {
+    Named(String),
+    Optional(Box<JavaType>),
+    Future(Box<JavaType>),
+    Collection(Box<JavaType>),
+}
+
+impl JavaType {
+    fn as_named(&self) -> Option<&str> {
+        match self {
+            Self::Named(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct JavaFileEnv {
+    method_returns: HashMap<(String, String), Option<JavaType>>,
+    class_fields: HashMap<(String, String), Option<JavaType>>,
+    superclasses: HashMap<String, Option<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct JavaCtx<'a> {
+    source: &'a str,
+    env: &'a JavaFileEnv,
+}
+
+impl JavaFileEnv {
+    fn build(root: Node<'_>, source: &str) -> Self {
+        let mut env = Self::default();
+        walk(root, |node| {
+            if !matches!(
+                node.kind(),
+                "class_declaration"
+                    | "record_declaration"
+                    | "interface_declaration"
+                    | "enum_declaration"
+            ) {
+                return;
+            }
+            let Some(owner) = node
+                .child_by_field_name("name")
+                .map(|n| text(n, source))
+                .filter(|n| !n.is_empty())
+            else {
+                return;
+            };
+            if node.kind() == "class_declaration"
+                && let Some(sup) = java_superclass_from_decl(node, source)
+            {
+                insert_unique(&mut env.superclasses, owner.to_owned(), sup);
+            }
+            if node.kind() == "record_declaration"
+                && let Some(params) = node.child_by_field_name("parameters")
+            {
+                let mut pcur = params.walk();
+                for param in params.named_children(&mut pcur) {
+                    if param.kind() == "formal_parameter"
+                        && let Some(pname) = param
+                            .child_by_field_name("name")
+                            .map(|n| text(n, source))
+                            .filter(|n| !n.is_empty())
+                        && let Some(ty) = param
+                            .child_by_field_name("type")
+                            .and_then(|t| java_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                    {
+                        insert_unique(
+                            &mut env.class_fields,
+                            (owner.to_owned(), pname.to_owned()),
+                            ty.clone(),
+                        );
+                        insert_unique(
+                            &mut env.method_returns,
+                            (owner.to_owned(), pname.to_owned()),
+                            ty,
+                        );
+                    }
+                }
+            }
+            let Some(body) = node.child_by_field_name("body") else {
+                return;
+            };
+            let mut bcur = body.walk();
+            for member in body.named_children(&mut bcur) {
+                if member.kind() == "enum_body_declarations" {
+                    let mut ecur = member.walk();
+                    for inner in member.named_children(&mut ecur) {
+                        env.index_member(owner, inner, source);
+                    }
+                } else {
+                    env.index_member(owner, member, source);
+                }
+            }
+        });
+        env
+    }
+
+    fn index_member(&mut self, owner: &str, member: Node<'_>, source: &str) {
+        match member.kind() {
+            "field_declaration" | "constant_declaration" => {
+                let Some(ty) = member
+                    .child_by_field_name("type")
+                    .and_then(|t| java_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                else {
+                    return;
+                };
+                let mut dcur = member.walk();
+                for decl in member.children_by_field_name("declarator", &mut dcur) {
+                    if let Some(fname) = decl
+                        .child_by_field_name("name")
+                        .map(|n| text(n, source))
+                        .filter(|n| !n.is_empty())
+                    {
+                        let effective_ty = if decl.child_by_field_name("dimensions").is_some() {
+                            JavaType::Collection(Box::new(ty.clone()))
+                        } else {
+                            ty.clone()
+                        };
+                        insert_unique(
+                            &mut self.class_fields,
+                            (owner.to_owned(), fname.to_owned()),
+                            effective_ty,
+                        );
+                    }
+                }
+            }
+            "method_declaration" => {
+                let Some(mname) = member
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source))
+                    .filter(|n| !n.is_empty())
+                else {
+                    return;
+                };
+                if let Some(ty) = member
+                    .child_by_field_name("type")
+                    .and_then(|t| java_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                {
+                    let effective_ty = if member.child_by_field_name("dimensions").is_some() {
+                        JavaType::Collection(Box::new(ty))
+                    } else {
+                        ty
+                    };
+                    insert_unique(
+                        &mut self.method_returns,
+                        (owner.to_owned(), mname.to_owned()),
+                        effective_ty,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lookup_method(&self, owner: &str, method: &str) -> Option<JavaType> {
+        let mut cur = owner;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_RECEIVER_DEPTH {
+            if !visited.insert(cur) {
+                break;
+            }
+            if let Some(entry) = self
+                .method_returns
+                .get(&(cur.to_owned(), method.to_owned()))
+            {
+                return entry.clone();
+            }
+            match self.superclasses.get(cur) {
+                Some(Some(sup)) => cur = sup.as_str(),
+                _ => break,
+            }
+        }
+        None
+    }
+
+    fn lookup_field(&self, owner: &str, field: &str) -> Option<JavaType> {
+        let mut cur = owner;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_RECEIVER_DEPTH {
+            if !visited.insert(cur) {
+                break;
+            }
+            if let Some(entry) = self.class_fields.get(&(cur.to_owned(), field.to_owned())) {
+                return entry.clone();
+            }
+            match self.superclasses.get(cur) {
+                Some(Some(sup)) => cur = sup.as_str(),
+                _ => break,
+            }
+        }
+        None
+    }
+}
+
+fn java_is_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "var"
+            | "void"
+            | "boolean"
+            | "byte"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "char"
+            | "Object"
+            | "String"
+            | "CharSequence"
+            | "Boolean"
+            | "Byte"
+            | "Short"
+            | "Integer"
+            | "Long"
+            | "Float"
+            | "Double"
+            | "Character"
+            | "Number"
+            | "Void"
+            | "Class"
+            | "Optional"
+            | "CompletableFuture"
+            | "CompletionStage"
+            | "Future"
+            | "List"
+            | "Set"
+            | "Collection"
+            | "Iterable"
+            | "Iterator"
+            | "Stream"
+            | "Map"
+            | "ArrayList"
+            | "LinkedList"
+            | "HashSet"
+            | "TreeSet"
+            | "LinkedHashSet"
+            | "Queue"
+            | "Deque"
+            | "ArrayDeque"
+            | "CopyOnWriteArrayList"
+            | "NavigableSet"
+            | "SortedSet"
+            | "EnumSet"
+    )
+}
+
+fn java_leaf_type_name<'a>(mut node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    for _ in 0..8 {
         match node.kind() {
+            "annotated_type" => {
+                let mut cur = node.walk();
+                node = node
+                    .named_children(&mut cur)
+                    .find(|c| !matches!(c.kind(), "annotation" | "marker_annotation"))?;
+            }
             "generic_type" => node = node.named_child(0)?,
             "scoped_type_identifier" => {
                 let mut cur = node.walk();
@@ -6176,11 +6478,102 @@ fn java_type_name(mut node: Node<'_>, source: &str) -> Option<String> {
             }
             "type_identifier" => {
                 let name = text(node, source);
-                return (name != "var" && !name.is_empty()).then(|| name.to_owned());
+                return (!name.is_empty()).then_some(name);
             }
             _ => return None,
         }
     }
+    None
+}
+
+fn java_type_from_node(node: Node<'_>, source: &str, depth: u8) -> Option<JavaType> {
+    if depth == 0 {
+        return None;
+    }
+    match node.kind() {
+        "annotated_type" => {
+            let mut cur = node.walk();
+            let inner = node
+                .named_children(&mut cur)
+                .find(|c| !matches!(c.kind(), "annotation" | "marker_annotation"))?;
+            java_type_from_node(inner, source, depth - 1)
+        }
+        "array_type" => {
+            let elem = node.child_by_field_name("element")?;
+            let inner = java_type_from_node(elem, source, depth - 1)?;
+            Some(JavaType::Collection(Box::new(inner)))
+        }
+        "generic_type" => {
+            let base = java_leaf_type_name(node.named_child(0)?, source)?;
+            let mut cur = node.walk();
+            let first_arg = node
+                .named_children(&mut cur)
+                .find(|c| c.kind() == "type_arguments")
+                .and_then(|ta| ta.named_child(0));
+            match base {
+                "Optional" => {
+                    let inner = java_type_from_node(first_arg?, source, depth - 1)?;
+                    Some(JavaType::Optional(Box::new(inner)))
+                }
+                "CompletableFuture" | "CompletionStage" | "Future" => {
+                    let inner = java_type_from_node(first_arg?, source, depth - 1)?;
+                    Some(JavaType::Future(Box::new(inner)))
+                }
+                "List"
+                | "Set"
+                | "Collection"
+                | "Iterable"
+                | "Iterator"
+                | "Stream"
+                | "ArrayList"
+                | "LinkedList"
+                | "HashSet"
+                | "TreeSet"
+                | "LinkedHashSet"
+                | "Queue"
+                | "Deque"
+                | "ArrayDeque"
+                | "CopyOnWriteArrayList"
+                | "NavigableSet"
+                | "SortedSet"
+                | "EnumSet" => {
+                    let inner = java_type_from_node(first_arg?, source, depth - 1)?;
+                    Some(JavaType::Collection(Box::new(inner)))
+                }
+                other => (!java_is_builtin_type(other)).then(|| JavaType::Named(other.to_owned())),
+            }
+        }
+        "scoped_type_identifier" | "type_identifier" => {
+            let leaf = java_leaf_type_name(node, source)?;
+            (!java_is_builtin_type(leaf)).then(|| JavaType::Named(leaf.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn java_superclass_from_decl(class_decl: Node<'_>, source: &str) -> Option<String> {
+    let sup = class_decl.child_by_field_name("superclass")?;
+    let mut cur = sup.walk();
+    let ty = sup.named_children(&mut cur).next()?;
+    let leaf = java_leaf_type_name(ty, source)?;
+    (!java_is_builtin_type(leaf)).then(|| leaf.to_owned())
+}
+
+fn java_superclass_of(from: Node<'_>, source: &str) -> Option<String> {
+    let mut node = from;
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "class_declaration" {
+            return java_superclass_from_decl(parent, source);
+        }
+        if matches!(
+            parent.kind(),
+            "record_declaration" | "enum_declaration" | "interface_declaration"
+        ) {
+            return None;
+        }
+        node = parent;
+    }
+    None
 }
 
 fn enclosing_java_type(from: Node<'_>, source: &str) -> Option<String> {
@@ -6202,90 +6595,218 @@ fn enclosing_java_type(from: Node<'_>, source: &str) -> Option<String> {
     None
 }
 
-fn java_field_type(from: Node<'_>, field: &str, source: &str) -> Option<String> {
-    let mut node = from;
-    let body = loop {
-        node = node.parent()?;
-        if matches!(node.kind(), "class_body" | "enum_body_declarations") {
-            break node;
+fn java_unwrap_transparent(mut node: Node<'_>) -> Node<'_> {
+    for _ in 0..16 {
+        if node.kind() == "parenthesized_expression" {
+            let Some(inner) = node.named_child(0) else {
+                break;
+            };
+            node = inner;
+        } else {
+            break;
         }
-    };
-    let mut cursor = body.walk();
-    for member in body.named_children(&mut cursor) {
-        if member.kind() != "field_declaration" {
-            continue;
+    }
+    node
+}
+
+fn java_callback_element_type(lambda: Node<'_>, ctx: JavaCtx<'_>, depth: u8) -> Option<JavaType> {
+    if depth == 0 {
+        return None;
+    }
+    let mut arg = lambda;
+    while let Some(parent) = arg
+        .parent()
+        .filter(|p| p.kind() == "parenthesized_expression")
+    {
+        arg = parent;
+    }
+    let args = arg.parent().filter(|p| p.kind() == "argument_list")?;
+    if args.named_child(0) != Some(arg) {
+        return None;
+    }
+    let call = args.parent().filter(|p| {
+        p.kind() == "method_invocation" && p.child_by_field_name("arguments") == Some(args)
+    })?;
+    let method = text(call.child_by_field_name("name")?, ctx.source);
+    let obj = call.child_by_field_name("object")?;
+    let recv_ty = java_expr_type(obj, call, ctx, depth - 1)?;
+    match recv_ty {
+        JavaType::Collection(inner)
+            if matches!(
+                method,
+                "map"
+                    | "flatMap"
+                    | "filter"
+                    | "forEach"
+                    | "forEachOrdered"
+                    | "peek"
+                    | "anyMatch"
+                    | "allMatch"
+                    | "noneMatch"
+                    | "takeWhile"
+                    | "dropWhile"
+                    | "removeIf"
+            ) =>
+        {
+            Some(*inner)
         }
-        let mut dcur = member.walk();
-        for decl in member.children_by_field_name("declarator", &mut dcur) {
-            if decl
-                .child_by_field_name("name")
-                .is_some_and(|n| text(n, source) == field)
-            {
-                return member
-                    .child_by_field_name("type")
-                    .and_then(|t| java_type_name(t, source));
-            }
+        JavaType::Optional(inner)
+            if matches!(
+                method,
+                "map" | "flatMap" | "filter" | "ifPresent" | "ifPresentOrElse"
+            ) =>
+        {
+            Some(*inner)
+        }
+        JavaType::Future(inner)
+            if matches!(
+                method,
+                "thenApply"
+                    | "thenApplyAsync"
+                    | "thenAccept"
+                    | "thenAcceptAsync"
+                    | "thenCompose"
+                    | "thenComposeAsync"
+            ) =>
+        {
+            Some(*inner)
+        }
+        _ => None,
+    }
+}
+
+fn java_var_decl_lookup(
+    decl_stmt: Node<'_>,
+    name: &str,
+    ctx: JavaCtx<'_>,
+    depth: u8,
+) -> Option<BindingLookup<JavaType>> {
+    let source = ctx.source;
+    let mut dcur = decl_stmt.walk();
+    for decl in decl_stmt.children_by_field_name("declarator", &mut dcur) {
+        if decl
+            .child_by_field_name("name")
+            .is_some_and(|n| text(n, source) == name)
+        {
+            let explicit = decl_stmt
+                .child_by_field_name("type")
+                .and_then(|t| java_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                .map(|ty| {
+                    if decl.child_by_field_name("dimensions").is_some() {
+                        JavaType::Collection(Box::new(ty))
+                    } else {
+                        ty
+                    }
+                });
+            let ty = explicit.or_else(|| {
+                let val = decl.child_by_field_name("value")?;
+                if depth > 0 {
+                    java_expr_type(val, decl_stmt, ctx, depth - 1)
+                } else {
+                    (val.kind() == "object_creation_expression")
+                        .then(|| val.child_by_field_name("type"))
+                        .flatten()
+                        .and_then(|t| java_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                }
+            });
+            return Some(match ty {
+                Some(t) => BindingLookup::Typed(t),
+                None => BindingLookup::UntypedLocal,
+            });
         }
     }
     None
 }
 
-fn java_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLookup {
+fn java_binding_type(
+    from: Node<'_>,
+    name: &str,
+    ctx: JavaCtx<'_>,
+    depth: u8,
+) -> BindingLookup<JavaType> {
+    let source = ctx.source;
     let mut child = from;
     while let Some(scope) = child.parent() {
         match scope.kind() {
-            "block" => {
+            "block" | "switch_block_statement_group" => {
                 let mut cursor = scope.walk();
-                let mut matched: Option<BindingLookup> = None;
+                let mut matched: Option<BindingLookup<JavaType>> = None;
                 for stmt in scope.named_children(&mut cursor) {
                     if stmt.start_byte() >= child.start_byte() {
                         break;
                     }
-                    if stmt.kind() != "local_variable_declaration" {
-                        continue;
-                    }
-                    let mut dcur = stmt.walk();
-                    for decl in stmt.children_by_field_name("declarator", &mut dcur) {
-                        if decl
-                            .child_by_field_name("name")
-                            .is_some_and(|n| text(n, source) == name)
-                        {
-                            let ty = stmt
-                                .child_by_field_name("type")
-                                .and_then(|t| java_type_name(t, source))
-                                .or_else(|| {
-                                    let val = decl.child_by_field_name("value")?;
-                                    (val.kind() == "object_creation_expression")
-                                        .then(|| val.child_by_field_name("type"))
-                                        .flatten()
-                                        .and_then(|t| java_type_name(t, source))
-                                });
-                            matched = Some(match ty {
-                                Some(t) => BindingLookup::Typed(t),
-                                None => BindingLookup::UntypedLocal,
-                            });
-                        }
+                    if stmt.kind() == "local_variable_declaration"
+                        && let Some(res) = java_var_decl_lookup(stmt, name, ctx, depth)
+                    {
+                        matched = Some(res);
                     }
                 }
                 if let Some(found) = matched {
                     return found;
                 }
             }
-            "method_declaration" | "constructor_declaration" => {
-                if let Some(params) = scope.child_by_field_name("parameters")
-                    && params != child
-                {
-                    let mut cursor = params.walk();
-                    for param in params.named_children(&mut cursor) {
-                        if param.kind() == "formal_parameter"
-                            && param
+            "enhanced_for_statement"
+                if scope.child_by_field_name("value") != Some(child)
+                    && scope
+                        .child_by_field_name("name")
+                        .is_some_and(|n| text(n, source) == name) =>
+            {
+                let explicit = scope
+                    .child_by_field_name("type")
+                    .and_then(|t| java_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                    .map(|ty| {
+                        if scope.child_by_field_name("dimensions").is_some() {
+                            JavaType::Collection(Box::new(ty))
+                        } else {
+                            ty
+                        }
+                    });
+                let ty = explicit.or_else(|| {
+                    if depth == 0 {
+                        return None;
+                    }
+                    let val = scope.child_by_field_name("value")?;
+                    match java_expr_type(val, scope, ctx, depth - 1)? {
+                        JavaType::Collection(inner) => Some(*inner),
+                        _ => None,
+                    }
+                });
+                return match ty {
+                    Some(t) => BindingLookup::Typed(t),
+                    None => BindingLookup::UntypedLocal,
+                };
+            }
+            "for_statement" if scope.child_by_field_name("body") == Some(child) => {
+                let mut cur = scope.walk();
+                for init in scope.children_by_field_name("init", &mut cur) {
+                    if init.kind() == "local_variable_declaration"
+                        && let Some(res) = java_var_decl_lookup(init, name, ctx, depth)
+                    {
+                        return res;
+                    }
+                }
+            }
+            "try_with_resources_statement"
+                if scope.child_by_field_name("resources") != Some(child) =>
+            {
+                if let Some(resources) = scope.child_by_field_name("resources") {
+                    let mut rcur = resources.walk();
+                    for res in resources.named_children(&mut rcur) {
+                        if res.kind() == "resource"
+                            && res
                                 .child_by_field_name("name")
                                 .is_some_and(|n| text(n, source) == name)
                         {
-                            return match param
+                            let ty = res
                                 .child_by_field_name("type")
-                                .and_then(|t| java_type_name(t, source))
-                            {
+                                .and_then(|t| java_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                                .or_else(|| {
+                                    let val = res.child_by_field_name("value")?;
+                                    (depth > 0)
+                                        .then(|| java_expr_type(val, scope, ctx, depth - 1))
+                                        .flatten()
+                                });
+                            return match ty {
                                 Some(t) => BindingLookup::Typed(t),
                                 None => BindingLookup::UntypedLocal,
                             };
@@ -6293,8 +6814,148 @@ fn java_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLookup 
                     }
                 }
             }
-            "class_body" => {
-                if let Some(ty) = java_field_type(from, name, source) {
+            "catch_clause" => {
+                let mut cur = scope.walk();
+                for ch in scope.named_children(&mut cur) {
+                    if ch.kind() == "catch_formal_parameter"
+                        && ch != child
+                        && ch
+                            .child_by_field_name("name")
+                            .is_some_and(|n| text(n, source) == name)
+                    {
+                        let mut ccur = ch.walk();
+                        let catch_ty = ch
+                            .named_children(&mut ccur)
+                            .find(|c| c.kind() == "catch_type");
+                        let ty = catch_ty.and_then(|ct| {
+                            let mut tcur = ct.walk();
+                            let tys: Vec<Node<'_>> = ct.named_children(&mut tcur).collect();
+                            (tys.len() == 1)
+                                .then(|| java_type_from_node(tys[0], source, MAX_TYPE_UNWRAP_DEPTH))
+                                .flatten()
+                        });
+                        return match ty {
+                            Some(t) => BindingLookup::Typed(t),
+                            None => BindingLookup::UntypedLocal,
+                        };
+                    }
+                }
+            }
+            "lambda_expression" if scope.child_by_field_name("parameters") != Some(child) => {
+                if let Some(params) = scope.child_by_field_name("parameters") {
+                    match params.kind() {
+                        "identifier" if text(params, source) == name => {
+                            return match java_callback_element_type(scope, ctx, depth) {
+                                Some(ty) => BindingLookup::Typed(ty),
+                                None => BindingLookup::UntypedLocal,
+                            };
+                        }
+                        "inferred_parameters" => {
+                            let mut pcur = params.walk();
+                            let ids: Vec<Node<'_>> = params
+                                .named_children(&mut pcur)
+                                .filter(|c| c.kind() == "identifier")
+                                .collect();
+                            if let Some(pos) = ids.iter().position(|n| text(*n, source) == name) {
+                                let inferred = (pos == 0 && ids.len() == 1)
+                                    .then(|| java_callback_element_type(scope, ctx, depth))
+                                    .flatten();
+                                return match inferred {
+                                    Some(ty) => BindingLookup::Typed(ty),
+                                    None => BindingLookup::UntypedLocal,
+                                };
+                            }
+                        }
+                        "formal_parameters" => {
+                            let mut pcur = params.walk();
+                            for param in params.named_children(&mut pcur) {
+                                if param.kind() == "formal_parameter"
+                                    && param
+                                        .child_by_field_name("name")
+                                        .is_some_and(|n| text(n, source) == name)
+                                {
+                                    let ty = param.child_by_field_name("type").and_then(|t| {
+                                        java_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH)
+                                    });
+                                    return match ty {
+                                        Some(t) => BindingLookup::Typed(t),
+                                        None => BindingLookup::UntypedLocal,
+                                    };
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "method_declaration"
+            | "constructor_declaration"
+            | "compact_constructor_declaration" => {
+                if let Some(params) = scope.child_by_field_name("parameters")
+                    && params != child
+                {
+                    let mut cursor = params.walk();
+                    for param in params.named_children(&mut cursor) {
+                        match param.kind() {
+                            "formal_parameter"
+                                if param
+                                    .child_by_field_name("name")
+                                    .is_some_and(|n| text(n, source) == name) =>
+                            {
+                                let ty = param
+                                    .child_by_field_name("type")
+                                    .and_then(|t| {
+                                        java_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH)
+                                    })
+                                    .map(|ty| {
+                                        if param.child_by_field_name("dimensions").is_some() {
+                                            JavaType::Collection(Box::new(ty))
+                                        } else {
+                                            ty
+                                        }
+                                    });
+                                return match ty {
+                                    Some(t) => BindingLookup::Typed(t),
+                                    None => BindingLookup::UntypedLocal,
+                                };
+                            }
+                            "spread_parameter" => {
+                                let mut scur = param.walk();
+                                let decl = param
+                                    .named_children(&mut scur)
+                                    .find(|c| c.kind() == "variable_declarator");
+                                if decl
+                                    .and_then(|d| d.child_by_field_name("name"))
+                                    .is_some_and(|n| text(n, source) == name)
+                                {
+                                    let mut tcur = param.walk();
+                                    let ty = param
+                                        .named_children(&mut tcur)
+                                        .find_map(|c| {
+                                            java_type_from_node(c, source, MAX_TYPE_UNWRAP_DEPTH)
+                                        })
+                                        .map(|elem| JavaType::Collection(Box::new(elem)));
+                                    return match ty {
+                                        Some(t) => BindingLookup::Typed(t),
+                                        None => BindingLookup::UntypedLocal,
+                                    };
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "class_declaration"
+            | "record_declaration"
+            | "enum_declaration"
+            | "interface_declaration" => {
+                if let Some(owner) = scope
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source))
+                    .filter(|n| !n.is_empty())
+                    && let Some(ty) = ctx.env.lookup_field(owner, name)
+                {
                     return BindingLookup::Typed(ty);
                 }
             }
@@ -6305,7 +6966,128 @@ fn java_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLookup 
     BindingLookup::NotBound
 }
 
-fn java_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
+fn java_expr_type(
+    expr: Node<'_>,
+    context: Node<'_>,
+    ctx: JavaCtx<'_>,
+    depth: u8,
+) -> Option<JavaType> {
+    let expr = java_unwrap_transparent(expr);
+    let source = ctx.source;
+    match expr.kind() {
+        "this" => enclosing_java_type(context, source).map(JavaType::Named),
+        "super" => java_superclass_of(context, source).map(JavaType::Named),
+        "object_creation_expression" => java_type_from_node(
+            expr.child_by_field_name("type")?,
+            source,
+            MAX_TYPE_UNWRAP_DEPTH,
+        ),
+        "cast_expression" => java_type_from_node(
+            expr.child_by_field_name("type")?,
+            source,
+            MAX_TYPE_UNWRAP_DEPTH,
+        ),
+        "array_access" => {
+            if depth == 0 {
+                return None;
+            }
+            let arr = expr.child_by_field_name("array")?;
+            match java_expr_type(arr, context, ctx, depth - 1)? {
+                JavaType::Collection(inner) => Some(*inner),
+                _ => None,
+            }
+        }
+        "identifier" => {
+            let name = text(expr, source);
+            match java_binding_type(context, name, ctx, depth) {
+                BindingLookup::Typed(ty) => Some(ty),
+                BindingLookup::UntypedLocal => None,
+                BindingLookup::NotBound => (is_upper_ident(name) && !java_is_builtin_type(name))
+                    .then(|| JavaType::Named(name.to_owned())),
+            }
+        }
+        "field_access" => {
+            if depth == 0 {
+                return None;
+            }
+            let obj = expr.child_by_field_name("object")?;
+            let field = text(expr.child_by_field_name("field")?, source);
+            let owner_ty = java_expr_type(obj, context, ctx, depth - 1)?;
+            let owner = owner_ty.as_named()?;
+            ctx.env.lookup_field(owner, field)
+        }
+        "method_invocation" => {
+            if depth == 0 {
+                return None;
+            }
+            let mname = text(expr.child_by_field_name("name")?, source);
+            if let Some(obj) = expr.child_by_field_name("object") {
+                let recv_ty = java_expr_type(obj, context, ctx, depth - 1)?;
+                match recv_ty {
+                    JavaType::Optional(inner) => match mname {
+                        "get" | "orElseThrow" | "orElse" | "orElseGet" => Some(*inner),
+                        "filter" | "or" => Some(JavaType::Optional(inner)),
+                        "stream" => Some(JavaType::Collection(inner)),
+                        _ => None,
+                    },
+                    JavaType::Future(inner) => match mname {
+                        "join" | "get" | "getNow" | "resultNow" => Some(*inner),
+                        "orTimeout" | "completeOnTimeout" | "exceptionally" => {
+                            Some(JavaType::Future(inner))
+                        }
+                        _ => None,
+                    },
+                    JavaType::Collection(inner) => match mname {
+                        "stream" | "parallelStream" | "filter" | "sorted" | "distinct"
+                        | "limit" | "skip" | "takeWhile" | "dropWhile" | "unordered"
+                        | "sequential" | "parallel" | "subList" | "toList" | "reversed"
+                        | "iterator" | "spliterator" => Some(JavaType::Collection(inner)),
+                        "peek" => {
+                            let arg_count = expr
+                                .child_by_field_name("arguments")
+                                .map_or(0, |a| a.named_child_count());
+                            if arg_count == 0 {
+                                Some(*inner)
+                            } else {
+                                Some(JavaType::Collection(inner))
+                            }
+                        }
+                        "findFirst" | "findAny" | "min" | "max" => Some(JavaType::Optional(inner)),
+                        "get" | "getFirst" | "getLast" | "first" | "last" | "next" | "poll"
+                        | "pollFirst" | "pollLast" | "remove" | "removeFirst" | "removeLast"
+                        | "element" => Some(*inner),
+                        _ => None,
+                    },
+                    JavaType::Named(owner) => ctx.env.lookup_method(&owner, mname),
+                }
+            } else {
+                // Bare call inside a class/record/interface/enum (`getService().getRepo().save()`).
+                let mut cur = context;
+                while let Some(parent) = cur.parent() {
+                    if matches!(
+                        parent.kind(),
+                        "class_declaration"
+                            | "record_declaration"
+                            | "enum_declaration"
+                            | "interface_declaration"
+                    ) && let Some(owner) = parent
+                        .child_by_field_name("name")
+                        .map(|n| text(n, source))
+                        .filter(|n| !n.is_empty())
+                        && let Some(ret) = ctx.env.lookup_method(owner, mname)
+                    {
+                        return Some(ret);
+                    }
+                    cur = parent;
+                }
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn java_receiver_type(name_node: Node<'_>, ctx: JavaCtx<'_>) -> Option<String> {
     let call = name_node
         .parent()
         .filter(|n| n.kind() == "method_invocation")?;
@@ -6313,63 +7095,490 @@ fn java_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
         return None;
     }
     let object = call.child_by_field_name("object")?;
-    match object.kind() {
-        "this" => enclosing_java_type(call, source),
-        "object_creation_expression" => java_type_name(object.child_by_field_name("type")?, source),
-        "field_access"
-            if object
-                .child_by_field_name("object")
-                .is_some_and(|o| o.kind() == "this") =>
-        {
-            let field = text(object.child_by_field_name("field")?, source);
-            java_field_type(call, field, source)
-        }
-        "identifier" => {
-            let obj_name = text(object, source);
-            match java_binding_type(call, obj_name, source) {
-                BindingLookup::Typed(ty) => Some(ty),
-                BindingLookup::UntypedLocal => None,
-                BindingLookup::NotBound => is_upper_ident(obj_name).then(|| obj_name.to_owned()),
-            }
-        }
-        _ => None,
-    }
+    java_expr_type(object, call, ctx, MAX_RECEIVER_DEPTH)?
+        .as_named()
+        .map(str::to_owned)
 }
 
 // ---------------------------------------------------------------------------
 // C# call receiver resolution
 // ---------------------------------------------------------------------------
 
-fn csharp_type_name(mut node: Node<'_>, source: &str) -> Option<String> {
-    loop {
-        match node.kind() {
-            "nullable_type" => node = node.named_child(0)?,
-            "generic_name" => node = node.named_child(0)?,
-            "qualified_name" | "alias_qualified_name" => node = node.child_by_field_name("name")?,
-            "identifier" => {
-                let name = text(node, source);
-                return (name != "var" && !name.is_empty()).then(|| name.to_owned());
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CSharpType {
+    Named(String),
+    Task(Box<CSharpType>),
+    Nullable(Box<CSharpType>),
+    Collection(Box<CSharpType>),
+}
+
+impl CSharpType {
+    fn unwrap_nullable(&self) -> &Self {
+        let mut cur = self;
+        for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
+            match cur {
+                Self::Nullable(inner) => cur = inner,
+                _ => break,
             }
-            _ => return None,
+        }
+        cur
+    }
+
+    fn as_named(&self) -> Option<&str> {
+        match self.unwrap_nullable() {
+            Self::Named(name) => Some(name),
+            _ => None,
         }
     }
 }
 
-fn enclosing_csharp_type(from: Node<'_>, source: &str) -> Option<String> {
-    let mut parts = Vec::new();
+#[derive(Default)]
+struct CSharpFileEnv {
+    method_returns: HashMap<(String, String), Option<CSharpType>>,
+    member_fields: HashMap<(String, String), Option<CSharpType>>,
+    base_classes: HashMap<String, Option<String>>,
+    interfaces: HashSet<String>,
+}
+
+#[derive(Clone, Copy)]
+struct CSharpCtx<'a> {
+    source: &'a str,
+    env: &'a CSharpFileEnv,
+}
+
+impl CSharpFileEnv {
+    fn build(root: Node<'_>, source: &str) -> Self {
+        let mut env = Self::default();
+        // First pass: collect interface names declared in this file so `base_list`
+        // can tell classes apart from interfaces.
+        walk(root, |node| {
+            if node.kind() == "interface_declaration"
+                && let Some(name) = csharp_decl_owner_name(node, source)
+            {
+                if let Some(leaf) = name.rsplit('.').next() {
+                    env.interfaces.insert(leaf.to_owned());
+                }
+                env.interfaces.insert(name);
+            }
+        });
+        walk(root, |node| {
+            if !matches!(
+                node.kind(),
+                "class_declaration"
+                    | "struct_declaration"
+                    | "record_declaration"
+                    | "interface_declaration"
+            ) {
+                return;
+            }
+            let Some(owner) = csharp_decl_owner_name(node, source) else {
+                return;
+            };
+            if matches!(node.kind(), "class_declaration" | "record_declaration")
+                && let Some(base) = csharp_base_from_decl(node, source, &env.interfaces)
+            {
+                insert_unique(&mut env.base_classes, owner.clone(), base);
+            }
+            // Primary constructor / positional record parameters (`class C(OrderRepo repo)` / `record R(OrderRepo Repo)`).
+            let mut ncur = node.walk();
+            for ch in node.named_children(&mut ncur) {
+                if ch.kind() == "parameter_list" {
+                    let mut pcur = ch.walk();
+                    for param in ch.named_children(&mut pcur) {
+                        if param.kind() == "parameter"
+                            && let Some(pname) = param
+                                .child_by_field_name("name")
+                                .map(|n| text(n, source))
+                                .filter(|n| !n.is_empty())
+                            && let Some(ty) = param.child_by_field_name("type").and_then(|t| {
+                                csharp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH)
+                            })
+                        {
+                            insert_unique(
+                                &mut env.member_fields,
+                                (owner.clone(), pname.to_owned()),
+                                ty,
+                            );
+                        }
+                    }
+                }
+            }
+            let Some(body) = node.child_by_field_name("body") else {
+                return;
+            };
+            let mut bcur = body.walk();
+            for member in body.named_children(&mut bcur) {
+                match member.kind() {
+                    "field_declaration" => {
+                        let mut fcur = member.walk();
+                        for child in member.named_children(&mut fcur) {
+                            if child.kind() != "variable_declaration" {
+                                continue;
+                            }
+                            let Some(ty) = child.child_by_field_name("type").and_then(|t| {
+                                csharp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH)
+                            }) else {
+                                continue;
+                            };
+                            let mut dcur = child.walk();
+                            for decl in child.named_children(&mut dcur) {
+                                if decl.kind() == "variable_declarator"
+                                    && let Some(fname) = decl
+                                        .child_by_field_name("name")
+                                        .map(|n| text(n, source))
+                                        .filter(|n| !n.is_empty())
+                                {
+                                    insert_unique(
+                                        &mut env.member_fields,
+                                        (owner.clone(), fname.to_owned()),
+                                        ty.clone(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    "property_declaration" => {
+                        if let Some(pname) = member
+                            .child_by_field_name("name")
+                            .map(|n| text(n, source))
+                            .filter(|n| !n.is_empty())
+                            && let Some(ty) = member.child_by_field_name("type").and_then(|t| {
+                                csharp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH)
+                            })
+                        {
+                            insert_unique(
+                                &mut env.member_fields,
+                                (owner.clone(), pname.to_owned()),
+                                ty,
+                            );
+                        }
+                    }
+                    "method_declaration" => {
+                        if let Some(mname) = member
+                            .child_by_field_name("name")
+                            .map(|n| text(n, source))
+                            .filter(|n| !n.is_empty())
+                            && let Some(ty) = member.child_by_field_name("returns").and_then(|t| {
+                                csharp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH)
+                            })
+                        {
+                            insert_unique(
+                                &mut env.method_returns,
+                                (owner.clone(), mname.to_owned()),
+                                ty,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        env
+    }
+
+    fn lookup_method(&self, owner: &str, method: &str) -> Option<CSharpType> {
+        let mut cur = owner;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_RECEIVER_DEPTH {
+            if !visited.insert(cur) {
+                break;
+            }
+            if let Some(entry) = self
+                .method_returns
+                .get(&(cur.to_owned(), method.to_owned()))
+            {
+                return entry.clone();
+            }
+            if let Some(short) = cur.rsplit('.').next()
+                && short != cur
+                && let Some(entry) = self
+                    .method_returns
+                    .get(&(short.to_owned(), method.to_owned()))
+            {
+                return entry.clone();
+            }
+            match self.base_classes.get(cur) {
+                Some(Some(sup)) => cur = sup.as_str(),
+                _ => break,
+            }
+        }
+        None
+    }
+
+    fn lookup_field(&self, owner: &str, field: &str) -> Option<CSharpType> {
+        let mut cur = owner;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_RECEIVER_DEPTH {
+            if !visited.insert(cur) {
+                break;
+            }
+            if let Some(entry) = self.member_fields.get(&(cur.to_owned(), field.to_owned())) {
+                return entry.clone();
+            }
+            if let Some(short) = cur.rsplit('.').next()
+                && short != cur
+                && let Some(entry) = self
+                    .member_fields
+                    .get(&(short.to_owned(), field.to_owned()))
+            {
+                return entry.clone();
+            }
+            match self.base_classes.get(cur) {
+                Some(Some(sup)) => cur = sup.as_str(),
+                _ => break,
+            }
+        }
+        None
+    }
+}
+
+fn csharp_is_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "var"
+            | "void"
+            | "object"
+            | "string"
+            | "bool"
+            | "byte"
+            | "sbyte"
+            | "short"
+            | "ushort"
+            | "int"
+            | "uint"
+            | "long"
+            | "ulong"
+            | "float"
+            | "double"
+            | "decimal"
+            | "char"
+            | "dynamic"
+            | "nint"
+            | "nuint"
+            | "Object"
+            | "String"
+            | "Boolean"
+            | "Int16"
+            | "Int32"
+            | "Int64"
+            | "Single"
+            | "Double"
+            | "Decimal"
+            | "Void"
+            | "Task"
+            | "ValueTask"
+            | "Nullable"
+            | "List"
+            | "IList"
+            | "IEnumerable"
+            | "IReadOnlyList"
+            | "ICollection"
+            | "IReadOnlyCollection"
+            | "ISet"
+            | "IReadOnlySet"
+            | "HashSet"
+            | "SortedSet"
+            | "Collection"
+            | "ObservableCollection"
+            | "Queue"
+            | "Stack"
+            | "LinkedList"
+            | "IQueryable"
+            | "IOrderedEnumerable"
+            | "IOrderedQueryable"
+            | "ImmutableList"
+            | "ImmutableArray"
+            | "ImmutableHashSet"
+            | "Span"
+            | "ReadOnlySpan"
+            | "Memory"
+            | "ReadOnlyMemory"
+            | "ArraySegment"
+            | "IAsyncEnumerable"
+            | "Dictionary"
+            | "IDictionary"
+            | "IReadOnlyDictionary"
+            | "Action"
+            | "Func"
+            | "Type"
+            | "Guid"
+            | "DateTime"
+            | "TimeSpan"
+    )
+}
+
+fn csharp_is_interface_name(name: &str, interfaces: &HashSet<String>) -> bool {
+    let leaf = name.rsplit('.').next().unwrap_or(name);
+    if interfaces.contains(name) || interfaces.contains(leaf) {
+        return true;
+    }
+    let mut chars = leaf.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('I'), Some(c)) if c.is_ascii_uppercase()
+    )
+}
+
+fn csharp_leaf_type_name<'a>(mut node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    for _ in 0..8 {
+        match node.kind() {
+            "nullable_type" => {
+                node = node
+                    .child_by_field_name("type")
+                    .or_else(|| node.named_child(0))?;
+            }
+            "generic_name" => node = node.named_child(0)?,
+            "qualified_name" | "alias_qualified_name" => {
+                node = node.child_by_field_name("name")?;
+            }
+            "primary_constructor_base_type" => node = node.child_by_field_name("type")?,
+            "identifier" => {
+                let name = text(node, source);
+                return (!name.is_empty()).then_some(name);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn csharp_base_from_decl(
+    decl: Node<'_>,
+    source: &str,
+    interfaces: &HashSet<String>,
+) -> Option<String> {
+    let mut cur = decl.walk();
+    let base_list = decl
+        .named_children(&mut cur)
+        .find(|c| c.kind() == "base_list")?;
+    let mut bcur = base_list.walk();
+    let first = base_list.named_children(&mut bcur).next()?;
+    if first.kind() == "primary_constructor_base_type" {
+        let leaf = csharp_leaf_type_name(first, source)?;
+        return (!csharp_is_builtin_type(leaf)).then(|| leaf.to_owned());
+    }
+    let leaf = csharp_leaf_type_name(first, source)?;
+    if csharp_is_builtin_type(leaf) || csharp_is_interface_name(leaf, interfaces) {
+        return None;
+    }
+    Some(leaf.to_owned())
+}
+
+fn csharp_base_of(from: Node<'_>, ctx: CSharpCtx<'_>) -> Option<String> {
     let mut node = from;
     while let Some(parent) = node.parent() {
+        if matches!(parent.kind(), "class_declaration" | "record_declaration") {
+            return csharp_base_from_decl(parent, ctx.source, &ctx.env.interfaces);
+        }
         if matches!(
             parent.kind(),
+            "struct_declaration" | "interface_declaration"
+        ) {
+            return None;
+        }
+        node = parent;
+    }
+    None
+}
+
+fn csharp_type_from_node(node: Node<'_>, source: &str, depth: u8) -> Option<CSharpType> {
+    if depth == 0 {
+        return None;
+    }
+    match node.kind() {
+        "nullable_type" => {
+            let inner_node = node
+                .child_by_field_name("type")
+                .or_else(|| node.named_child(0))?;
+            let inner = csharp_type_from_node(inner_node, source, depth - 1)?;
+            Some(match inner {
+                CSharpType::Nullable(_) => inner,
+                other => CSharpType::Nullable(Box::new(other)),
+            })
+        }
+        "array_type" => {
+            let elem = node.child_by_field_name("type")?;
+            let inner = csharp_type_from_node(elem, source, depth - 1)?;
+            Some(CSharpType::Collection(Box::new(inner)))
+        }
+        "qualified_name" | "alias_qualified_name" => {
+            csharp_type_from_node(node.child_by_field_name("name")?, source, depth - 1)
+        }
+        "generic_name" => {
+            let base = text(node.named_child(0)?, source);
+            let mut cur = node.walk();
+            let first_arg = node
+                .named_children(&mut cur)
+                .find(|c| c.kind() == "type_argument_list")
+                .and_then(|ta| ta.named_child(0));
+            match base {
+                "Task" | "ValueTask" => {
+                    let inner = csharp_type_from_node(first_arg?, source, depth - 1)?;
+                    Some(CSharpType::Task(Box::new(inner)))
+                }
+                "Nullable" => {
+                    let inner = csharp_type_from_node(first_arg?, source, depth - 1)?;
+                    Some(CSharpType::Nullable(Box::new(inner)))
+                }
+                "List"
+                | "IList"
+                | "IEnumerable"
+                | "IReadOnlyList"
+                | "ICollection"
+                | "IReadOnlyCollection"
+                | "ISet"
+                | "IReadOnlySet"
+                | "HashSet"
+                | "SortedSet"
+                | "Collection"
+                | "ObservableCollection"
+                | "Queue"
+                | "Stack"
+                | "LinkedList"
+                | "IQueryable"
+                | "IOrderedEnumerable"
+                | "IOrderedQueryable"
+                | "ImmutableList"
+                | "ImmutableArray"
+                | "ImmutableHashSet"
+                | "Span"
+                | "ReadOnlySpan"
+                | "Memory"
+                | "ReadOnlyMemory"
+                | "ArraySegment"
+                | "IAsyncEnumerable" => {
+                    let inner = csharp_type_from_node(first_arg?, source, depth - 1)?;
+                    Some(CSharpType::Collection(Box::new(inner)))
+                }
+                other => {
+                    (!csharp_is_builtin_type(other)).then(|| CSharpType::Named(other.to_owned()))
+                }
+            }
+        }
+        "identifier" => {
+            let name = text(node, source);
+            (!name.is_empty() && !csharp_is_builtin_type(name))
+                .then(|| CSharpType::Named(name.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn csharp_decl_owner_name(decl: Node<'_>, source: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut cur = Some(decl);
+    while let Some(node) = cur {
+        if matches!(
+            node.kind(),
             "class_declaration"
                 | "struct_declaration"
                 | "record_declaration"
                 | "interface_declaration"
-        ) && let Some(name) = parent.child_by_field_name("name")
+        ) && let Some(name) = node.child_by_field_name("name")
         {
             parts.push(text(name, source));
         }
-        node = parent;
+        cur = node.parent();
     }
     if parts.is_empty() {
         return None;
@@ -6378,87 +7587,326 @@ fn enclosing_csharp_type(from: Node<'_>, source: &str) -> Option<String> {
     Some(parts.join("."))
 }
 
-fn csharp_member_type(from: Node<'_>, member_name: &str, source: &str) -> Option<String> {
+fn enclosing_csharp_type(from: Node<'_>, source: &str) -> Option<String> {
     let mut node = from;
-    let decl_list = loop {
-        node = node.parent()?;
-        if node.kind() == "declaration_list" {
-            break node;
+    while let Some(parent) = node.parent() {
+        if matches!(
+            parent.kind(),
+            "class_declaration"
+                | "struct_declaration"
+                | "record_declaration"
+                | "interface_declaration"
+        ) {
+            return csharp_decl_owner_name(parent, source);
         }
-    };
-    let mut cursor = decl_list.walk();
-    for item in decl_list.named_children(&mut cursor) {
-        match item.kind() {
-            "field_declaration" => {
-                let mut fcur = item.walk();
-                for child in item.named_children(&mut fcur) {
-                    if child.kind() == "variable_declaration" {
-                        let mut dcur = child.walk();
-                        for decl in child.named_children(&mut dcur) {
-                            if decl.kind() == "variable_declarator"
-                                && decl
-                                    .child_by_field_name("name")
-                                    .is_some_and(|n| text(n, source) == member_name)
-                            {
-                                return child
-                                    .child_by_field_name("type")
-                                    .and_then(|t| csharp_type_name(t, source));
-                            }
-                        }
-                    }
-                }
-            }
-            "property_declaration"
-                if item
-                    .child_by_field_name("name")
-                    .is_some_and(|n| text(n, source) == member_name) =>
-            {
-                return item
-                    .child_by_field_name("type")
-                    .and_then(|t| csharp_type_name(t, source));
-            }
-            _ => {}
-        }
+        node = parent;
     }
     None
 }
 
-fn csharp_var_decl_lookup(decl: Node<'_>, name: &str, source: &str) -> Option<BindingLookup> {
+fn csharp_unwrap_transparent(mut node: Node<'_>) -> Node<'_> {
+    for _ in 0..16 {
+        match node.kind() {
+            "parenthesized_expression" => {
+                let Some(inner) = node.named_child(0) else {
+                    break;
+                };
+                node = inner;
+            }
+            "postfix_unary_expression" => {
+                let is_null_forgiving = {
+                    let mut cur = node.walk();
+                    node.children(&mut cur)
+                        .any(|c| !c.is_named() && c.kind() == "!")
+                };
+                if !is_null_forgiving {
+                    break;
+                }
+                let Some(inner) = node.named_child(0) else {
+                    break;
+                };
+                node = inner;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn csharp_is_task_builtin_method(method: &str) -> bool {
+    matches!(
+        method,
+        "ConfigureAwait"
+            | "Wait"
+            | "ContinueWith"
+            | "GetAwaiter"
+            | "AsTask"
+            | "Preserve"
+            | "Dispose"
+            | "Equals"
+            | "GetHashCode"
+            | "ToString"
+            | "GetType"
+    )
+}
+
+fn csharp_is_directly_awaited(mut node: Node<'_>) -> bool {
+    for _ in 0..4 {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        match parent.kind() {
+            "await_expression" => return true,
+            "parenthesized_expression" => node = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn csharp_callback_element_type(
+    lambda: Node<'_>,
+    ctx: CSharpCtx<'_>,
+    depth: u8,
+) -> Option<CSharpType> {
+    if depth == 0 {
+        return None;
+    }
+    let mut arg = lambda;
+    while let Some(parent) = arg
+        .parent()
+        .filter(|p| p.kind() == "parenthesized_expression")
+    {
+        arg = parent;
+    }
+    if let Some(parent) = arg.parent().filter(|p| p.kind() == "argument") {
+        arg = parent;
+    }
+    let args = arg.parent().filter(|p| p.kind() == "argument_list")?;
+    if args.named_child(0) != Some(arg) {
+        return None;
+    }
+    let call = args.parent().filter(|p| {
+        p.kind() == "invocation_expression" && p.child_by_field_name("arguments") == Some(args)
+    })?;
+    let func = csharp_unwrap_transparent(call.child_by_field_name("function")?);
+    let (recv, method) = csharp_call_target_parts(func, ctx.source)?;
+    if !matches!(
+        method,
+        "Select"
+            | "SelectMany"
+            | "Where"
+            | "ForEach"
+            | "Any"
+            | "All"
+            | "Count"
+            | "LongCount"
+            | "First"
+            | "FirstOrDefault"
+            | "Last"
+            | "LastOrDefault"
+            | "Single"
+            | "SingleOrDefault"
+            | "OrderBy"
+            | "OrderByDescending"
+            | "ThenBy"
+            | "ThenByDescending"
+            | "GroupBy"
+            | "TakeWhile"
+            | "SkipWhile"
+            | "Find"
+            | "FindAll"
+            | "FindIndex"
+            | "Exists"
+            | "TrueForAll"
+            | "RemoveAll"
+            | "MinBy"
+            | "MaxBy"
+            | "DistinctBy"
+    ) {
+        return None;
+    }
+    let recv_ty = csharp_expr_type(recv, call, ctx, depth - 1)?;
+    match recv_ty.unwrap_nullable() {
+        CSharpType::Collection(inner) => Some((**inner).clone()),
+        _ => None,
+    }
+}
+
+fn csharp_call_target_parts<'a>(func: Node<'a>, source: &'a str) -> Option<(Node<'a>, &'a str)> {
+    match func.kind() {
+        "member_access_expression" => {
+            let expr = func.child_by_field_name("expression")?;
+            let name_node = func.child_by_field_name("name")?;
+            let mname = if name_node.kind() == "generic_name" {
+                text(name_node.named_child(0)?, source)
+            } else {
+                text(name_node, source)
+            };
+            Some((expr, mname))
+        }
+        "conditional_access_expression" => {
+            let cond = func
+                .child_by_field_name("condition")
+                .or_else(|| func.named_child(0))?;
+            let mut cur = func.walk();
+            let binding = func
+                .named_children(&mut cur)
+                .find(|c| c.kind() == "member_binding_expression")?;
+            let name_node = binding.child_by_field_name("name")?;
+            let mname = if name_node.kind() == "generic_name" {
+                text(name_node.named_child(0)?, source)
+            } else {
+                text(name_node, source)
+            };
+            Some((cond, mname))
+        }
+        _ => None,
+    }
+}
+
+fn csharp_var_decl_lookup(
+    decl: Node<'_>,
+    stmt_ctx: Node<'_>,
+    name: &str,
+    ctx: CSharpCtx<'_>,
+    depth: u8,
+) -> Option<BindingLookup<CSharpType>> {
+    let source = ctx.source;
     let mut cursor = decl.walk();
     for child in decl.named_children(&mut cursor) {
         if child.kind() != "variable_declarator" {
             continue;
         }
-        if child
-            .child_by_field_name("name")
-            .is_some_and(|n| text(n, source) == name)
-        {
-            let ty = decl
-                .child_by_field_name("type")
-                .and_then(|t| csharp_type_name(t, source))
-                .or_else(|| {
-                    let mut vcur = child.walk();
-                    let val = child
-                        .named_children(&mut vcur)
-                        .find(|c| c.kind() == "object_creation_expression")?;
-                    csharp_type_name(val.child_by_field_name("type")?, source)
-                });
-            return Some(match ty {
-                Some(t) => BindingLookup::Typed(t),
-                None => BindingLookup::UntypedLocal,
-            });
+        let Some(name_node) = child.child_by_field_name("name") else {
+            continue;
+        };
+        if text(name_node, source) != name {
+            continue;
         }
+        let ty = decl
+            .child_by_field_name("type")
+            .and_then(|t| csharp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+            .or_else(|| {
+                let mut vcur = child.walk();
+                let init = child.named_children(&mut vcur).find(|c| {
+                    *c != name_node
+                        && !matches!(c.kind(), "bracketed_argument_list" | "tuple_pattern")
+                })?;
+                if depth > 0 {
+                    csharp_expr_type(init, stmt_ctx, ctx, depth - 1)
+                } else {
+                    (init.kind() == "object_creation_expression")
+                        .then(|| init.child_by_field_name("type"))
+                        .flatten()
+                        .and_then(|t| csharp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                }
+            });
+        return Some(match ty {
+            Some(t) => BindingLookup::Typed(t),
+            None => BindingLookup::UntypedLocal,
+        });
     }
     None
 }
 
-fn csharp_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLookup {
+fn csharp_pattern_binding_in_condition(
+    cond: Node<'_>,
+    name: &str,
+    source: &str,
+    budget: u8,
+) -> Option<CSharpType> {
+    if budget == 0 {
+        return None;
+    }
+    match cond.kind() {
+        "parenthesized_expression" => {
+            csharp_pattern_binding_in_condition(cond.named_child(0)?, name, source, budget - 1)
+        }
+        "binary_expression" => {
+            let op = cond.child_by_field_name("operator")?;
+            if text(op, source) != "&&" {
+                return None;
+            }
+            csharp_pattern_binding_in_condition(
+                cond.child_by_field_name("left")?,
+                name,
+                source,
+                budget - 1,
+            )
+            .or_else(|| {
+                csharp_pattern_binding_in_condition(
+                    cond.child_by_field_name("right")?,
+                    name,
+                    source,
+                    budget - 1,
+                )
+            })
+        }
+        "is_pattern_expression" => {
+            let pat = cond.child_by_field_name("pattern")?;
+            if pat.kind() == "declaration_pattern"
+                && pat
+                    .child_by_field_name("name")
+                    .is_some_and(|n| text(n, source) == name)
+            {
+                return pat
+                    .child_by_field_name("type")
+                    .and_then(|t| csharp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn csharp_local_fn_return_type(
+    from: Node<'_>,
+    name: &str,
+    source: &str,
+) -> Option<Option<CSharpType>> {
+    let mut child = from;
+    while let Some(scope) = child.parent() {
+        if scope.kind() == "block" {
+            let mut cur = scope.walk();
+            for stmt in scope.named_children(&mut cur) {
+                if stmt.kind() == "local_function_statement"
+                    && stmt
+                        .child_by_field_name("name")
+                        .is_some_and(|n| text(n, source) == name)
+                {
+                    let ret = stmt
+                        .child_by_field_name("type")
+                        .or_else(|| stmt.child_by_field_name("returns"))
+                        .and_then(|t| csharp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH));
+                    return Some(ret);
+                }
+            }
+        }
+        if matches!(
+            scope.kind(),
+            "method_declaration" | "constructor_declaration" | "class_declaration"
+        ) {
+            break;
+        }
+        child = scope;
+    }
+    None
+}
+
+fn csharp_binding_type(
+    from: Node<'_>,
+    name: &str,
+    ctx: CSharpCtx<'_>,
+    depth: u8,
+) -> BindingLookup<CSharpType> {
+    let source = ctx.source;
     let mut child = from;
     while let Some(scope) = child.parent() {
         match scope.kind() {
-            "block" => {
+            "block" | "switch_section" | "global_statement" => {
                 let mut cursor = scope.walk();
-                let mut matched: Option<BindingLookup> = None;
+                let mut matched: Option<BindingLookup<CSharpType>> = None;
                 for stmt in scope.named_children(&mut cursor) {
                     if stmt.start_byte() >= child.start_byte() {
                         break;
@@ -6467,7 +7915,8 @@ fn csharp_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLooku
                         let mut scur = stmt.walk();
                         for inner in stmt.named_children(&mut scur) {
                             if inner.kind() == "variable_declaration"
-                                && let Some(found) = csharp_var_decl_lookup(inner, name, source)
+                                && let Some(found) =
+                                    csharp_var_decl_lookup(inner, stmt, name, ctx, depth)
                             {
                                 matched = Some(found);
                             }
@@ -6476,6 +7925,87 @@ fn csharp_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLooku
                 }
                 if let Some(found) = matched {
                     return found;
+                }
+            }
+            "foreach_statement"
+                if scope.child_by_field_name("right") != Some(child)
+                    && scope
+                        .child_by_field_name("left")
+                        .is_some_and(|l| l.kind() == "identifier" && text(l, source) == name) =>
+            {
+                let ty = scope
+                    .child_by_field_name("type")
+                    .and_then(|t| csharp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                    .or_else(|| {
+                        if depth == 0 {
+                            return None;
+                        }
+                        let right = scope.child_by_field_name("right")?;
+                        let rty = csharp_expr_type(right, scope, ctx, depth - 1)?;
+                        match rty.unwrap_nullable() {
+                            CSharpType::Collection(inner) => Some((**inner).clone()),
+                            _ => None,
+                        }
+                    });
+                return match ty {
+                    Some(t) => BindingLookup::Typed(t),
+                    None => BindingLookup::UntypedLocal,
+                };
+            }
+            "for_statement" | "using_statement"
+                if scope.child_by_field_name("body") == Some(child) =>
+            {
+                let mut cur = scope.walk();
+                for part in scope.named_children(&mut cur) {
+                    if part.kind() == "variable_declaration"
+                        && let Some(found) = csharp_var_decl_lookup(part, scope, name, ctx, depth)
+                    {
+                        return found;
+                    }
+                }
+            }
+            "if_statement" if scope.child_by_field_name("consequence") == Some(child) => {
+                if let Some(cond) = scope.child_by_field_name("condition")
+                    && let Some(ty) = csharp_pattern_binding_in_condition(cond, name, source, 8)
+                {
+                    return BindingLookup::Typed(ty);
+                }
+            }
+            "lambda_expression" if scope.child_by_field_name("parameters") != Some(child) => {
+                if let Some(params) = scope.child_by_field_name("parameters") {
+                    match params.kind() {
+                        "implicit_parameter" if text(params, source) == name => {
+                            return match csharp_callback_element_type(scope, ctx, depth) {
+                                Some(ty) => BindingLookup::Typed(ty),
+                                None => BindingLookup::UntypedLocal,
+                            };
+                        }
+                        "parameter_list" => {
+                            let mut pcur = params.walk();
+                            let plist: Vec<Node<'_>> = params
+                                .named_children(&mut pcur)
+                                .filter(|c| c.kind() == "parameter")
+                                .collect();
+                            if let Some((idx, param)) = plist.iter().enumerate().find(|(_, p)| {
+                                p.child_by_field_name("name")
+                                    .is_some_and(|n| text(n, source) == name)
+                            }) {
+                                let explicit = param.child_by_field_name("type").and_then(|t| {
+                                    csharp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH)
+                                });
+                                let ty = explicit.or_else(|| {
+                                    (idx == 0)
+                                        .then(|| csharp_callback_element_type(scope, ctx, depth))
+                                        .flatten()
+                                });
+                                return match ty {
+                                    Some(t) => BindingLookup::Typed(t),
+                                    None => BindingLookup::UntypedLocal,
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             "method_declaration" | "constructor_declaration" | "local_function_statement" => {
@@ -6489,10 +8019,9 @@ fn csharp_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLooku
                                 .child_by_field_name("name")
                                 .is_some_and(|n| text(n, source) == name)
                         {
-                            return match param
-                                .child_by_field_name("type")
-                                .and_then(|t| csharp_type_name(t, source))
-                            {
+                            return match param.child_by_field_name("type").and_then(|t| {
+                                csharp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH)
+                            }) {
                                 Some(t) => BindingLookup::Typed(t),
                                 None => BindingLookup::UntypedLocal,
                             };
@@ -6500,8 +8029,13 @@ fn csharp_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLooku
                     }
                 }
             }
-            "declaration_list" => {
-                if let Some(ty) = csharp_member_type(from, name, source) {
+            "class_declaration"
+            | "struct_declaration"
+            | "record_declaration"
+            | "interface_declaration" => {
+                if let Some(owner) = csharp_decl_owner_name(scope, source)
+                    && let Some(ty) = ctx.env.lookup_field(&owner, name)
+                {
                     return BindingLookup::Typed(ty);
                 }
             }
@@ -6512,7 +8046,165 @@ fn csharp_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLooku
     BindingLookup::NotBound
 }
 
-fn csharp_call_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
+fn csharp_leftmost_ident<'a>(mut node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    for _ in 0..16 {
+        match node.kind() {
+            "identifier" => return Some(text(node, source)),
+            "member_access_expression" => node = node.child_by_field_name("expression")?,
+            "qualified_name" => node = node.child_by_field_name("qualifier")?,
+            "generic_name" => node = node.named_child(0)?,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn csharp_expr_type(
+    expr: Node<'_>,
+    context: Node<'_>,
+    ctx: CSharpCtx<'_>,
+    depth: u8,
+) -> Option<CSharpType> {
+    let expr = csharp_unwrap_transparent(expr);
+    let source = ctx.source;
+    match expr.kind() {
+        "this" | "this_expression" => enclosing_csharp_type(context, source).map(CSharpType::Named),
+        "base" | "base_expression" => csharp_base_of(context, ctx).map(CSharpType::Named),
+        "object_creation_expression" => csharp_type_from_node(
+            expr.child_by_field_name("type")?,
+            source,
+            MAX_TYPE_UNWRAP_DEPTH,
+        ),
+        "cast_expression" => csharp_type_from_node(
+            expr.child_by_field_name("type")?,
+            source,
+            MAX_TYPE_UNWRAP_DEPTH,
+        ),
+        "as_expression" => csharp_type_from_node(
+            expr.child_by_field_name("right")?,
+            source,
+            MAX_TYPE_UNWRAP_DEPTH,
+        ),
+        "await_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let inner_expr = expr.named_child(0)?;
+            let ty = csharp_expr_type(inner_expr, context, ctx, depth - 1)?;
+            Some(match ty {
+                CSharpType::Task(inner) => *inner,
+                other => other,
+            })
+        }
+        "element_access_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let obj = expr.child_by_field_name("expression")?;
+            let ty = csharp_expr_type(obj, context, ctx, depth - 1)?;
+            match ty.unwrap_nullable() {
+                CSharpType::Collection(inner) => Some((**inner).clone()),
+                _ => None,
+            }
+        }
+        "identifier" => {
+            let name = text(expr, source);
+            match csharp_binding_type(context, name, ctx, depth) {
+                BindingLookup::Typed(ty) => Some(ty),
+                BindingLookup::UntypedLocal => None,
+                BindingLookup::NotBound => (is_upper_ident(name) && !csharp_is_builtin_type(name))
+                    .then(|| CSharpType::Named(name.to_owned())),
+            }
+        }
+        "member_access_expression" | "conditional_access_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let (inner, prop) = csharp_call_target_parts(expr, source)?;
+            let owner_ty = csharp_expr_type(inner, context, ctx, depth - 1)?;
+            match owner_ty {
+                CSharpType::Nullable(inner_ty) if prop == "Value" => Some(*inner_ty),
+                CSharpType::Task(inner_ty) if prop == "Result" => Some(*inner_ty),
+                other => {
+                    let owner = other.as_named()?;
+                    ctx.env.lookup_field(owner, prop)
+                }
+            }
+        }
+        "invocation_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let func = csharp_unwrap_transparent(expr.child_by_field_name("function")?);
+            match func.kind() {
+                "identifier" | "generic_name" => {
+                    let fname = if func.kind() == "generic_name" {
+                        text(func.named_child(0)?, source)
+                    } else {
+                        text(func, source)
+                    };
+                    if let Some(local_ret) = csharp_local_fn_return_type(context, fname, source) {
+                        return local_ret;
+                    }
+                    let mut cur = context;
+                    while let Some(parent) = cur.parent() {
+                        if matches!(
+                            parent.kind(),
+                            "class_declaration"
+                                | "struct_declaration"
+                                | "record_declaration"
+                                | "interface_declaration"
+                        ) && let Some(owner) = csharp_decl_owner_name(parent, source)
+                            && let Some(ret) = ctx.env.lookup_method(&owner, fname)
+                        {
+                            return Some(ret);
+                        }
+                        cur = parent;
+                    }
+                    None
+                }
+                "member_access_expression" | "conditional_access_expression" => {
+                    let (recv, mname) = csharp_call_target_parts(func, source)?;
+                    let recv_ty = csharp_expr_type(recv, context, ctx, depth - 1)?;
+                    match recv_ty {
+                        CSharpType::Nullable(inner) if mname == "GetValueOrDefault" => Some(*inner),
+                        CSharpType::Task(inner) => match mname {
+                            "ConfigureAwait" | "GetAwaiter" | "AsTask" | "Preserve" => {
+                                Some(CSharpType::Task(inner))
+                            }
+                            "GetResult" => Some(*inner),
+                            _ => None,
+                        },
+                        other => match other.unwrap_nullable() {
+                            CSharpType::Collection(inner) => match mname {
+                                "Where" | "OrderBy" | "OrderByDescending" | "ThenBy"
+                                | "ThenByDescending" | "Distinct" | "DistinctBy" | "Take"
+                                | "Skip" | "TakeWhile" | "SkipWhile" | "Reverse" | "ToList"
+                                | "ToArray" | "ToHashSet" | "AsEnumerable" | "AsQueryable"
+                                | "AsReadOnly" | "Concat" | "Union" | "Intersect" | "Except"
+                                | "FindAll" | "GetRange" => {
+                                    Some(CSharpType::Collection(inner.clone()))
+                                }
+                                "First" | "FirstOrDefault" | "Last" | "LastOrDefault"
+                                | "Single" | "SingleOrDefault" | "ElementAt"
+                                | "ElementAtOrDefault" | "Find" | "FindLast" | "MinBy"
+                                | "MaxBy" => Some((**inner).clone()),
+                                _ => None,
+                            },
+                            CSharpType::Named(owner) => ctx.env.lookup_method(owner, mname),
+                            _ => None,
+                        },
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn csharp_call_receiver_type(name_node: Node<'_>, ctx: CSharpCtx<'_>) -> Option<String> {
+    let source = ctx.source;
     let mut node = name_node;
     if node.parent()?.kind() == "generic_name" {
         node = node.parent()?;
@@ -6541,91 +8233,372 @@ fn csharp_call_receiver_type(name_node: Node<'_>, source: &str) -> Option<String
     } else {
         return None;
     };
-    match expr.kind() {
-        "this_expression" => enclosing_csharp_type(call, source),
-        "object_creation_expression" => csharp_type_name(expr.child_by_field_name("type")?, source),
-        "member_access_expression"
-            if expr
-                .child_by_field_name("expression")
-                .is_some_and(|e| e.kind() == "this_expression") =>
-        {
-            let prop = text(expr.child_by_field_name("name")?, source);
-            csharp_member_type(call, prop, source)
-        }
-        "identifier" => {
-            let obj_name = text(expr, source);
-            match csharp_binding_type(call, obj_name, source) {
-                BindingLookup::Typed(ty) => Some(ty),
-                BindingLookup::UntypedLocal => None,
-                BindingLookup::NotBound => is_upper_ident(obj_name).then(|| obj_name.to_owned()),
+    let method_name = text(name_node, source);
+    if let Some(ty) = csharp_expr_type(expr, call, ctx, MAX_RECEIVER_DEPTH) {
+        let unwrapped = match ty.unwrap_nullable() {
+            CSharpType::Task(inner)
+                if csharp_is_directly_awaited(call)
+                    && !csharp_is_task_builtin_method(method_name) =>
+            {
+                inner.unwrap_nullable()
             }
-        }
-        _ => {
-            let mut parts = Vec::new();
-            csharp_name_parts(expr, source, &mut parts)?;
-            parts
-                .last()
-                .filter(|last| is_upper_ident(last))
-                .map(|_| parts.join("."))
-        }
+            other => other,
+        };
+        return unwrapped.as_named().map(str::to_owned);
     }
+    // Preserve static / namespace-qualified calls (`App.Billing.InvoiceService.Charge(...)`)
+    // only when the leftmost identifier is not a local variable or parameter.
+    if let Some(root) = csharp_leftmost_ident(expr, source)
+        && matches!(
+            csharp_binding_type(call, root, ctx, 0),
+            BindingLookup::NotBound
+        )
+    {
+        let mut parts = Vec::new();
+        csharp_name_parts(expr, source, &mut parts)?;
+        return parts
+            .last()
+            .filter(|last| is_upper_ident(last))
+            .map(|_| parts.join("."));
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
 // Kotlin receiver resolution
 // ---------------------------------------------------------------------------
 
-fn kotlin_type_name(node: Node<'_>, source: &str) -> Option<String> {
-    let mut found = None;
-    let mut cur = Some(node);
-    while let Some(n) = cur {
-        match n.kind() {
-            "nullable_type" | "parenthesized_type" => cur = n.named_child(0),
-            "user_type" => {
-                let mut ucur = n.walk();
-                found = n
-                    .named_children(&mut ucur)
-                    .filter(|c| c.kind() == "identifier")
-                    .last()
-                    .map(|c| text(c, source).to_owned());
-                break;
-            }
-            "identifier" => {
-                found = Some(text(n, source).to_owned());
-                break;
-            }
-            _ => {
-                let mut ucur = n.walk();
-                cur = n
-                    .named_children(&mut ucur)
-                    .find(|c| matches!(c.kind(), "user_type" | "nullable_type"));
-            }
-        }
-    }
-    found.filter(|s| !s.is_empty())
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum KotlinType {
+    Named(String),
+    Collection(Box<KotlinType>),
 }
 
-fn kotlin_ctor_call_type(node: Node<'_>, source: &str) -> Option<String> {
-    if node.kind() != "call_expression" {
+impl KotlinType {
+    fn as_named(&self) -> Option<&str> {
+        match self {
+            Self::Named(name) => Some(name),
+            Self::Collection(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct KotlinFileEnv {
+    fn_returns: HashMap<String, Option<KotlinType>>,
+    member_returns: HashMap<(String, String), Option<KotlinType>>,
+    member_fields: HashMap<(String, String), Option<KotlinType>>,
+    top_level_props: HashMap<String, Option<KotlinType>>,
+    superclasses: HashMap<String, Option<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct KotlinCtx<'a> {
+    source: &'a str,
+    env: &'a KotlinFileEnv,
+}
+
+impl KotlinFileEnv {
+    fn build(root: Node<'_>, source: &str) -> Self {
+        let mut env = Self::default();
+        let mut rcur = root.walk();
+        for item in root.named_children(&mut rcur) {
+            match item.kind() {
+                "function_declaration" => {
+                    if let Some(name) = item
+                        .child_by_field_name("name")
+                        .map(|n| text(n, source))
+                        .filter(|n| !n.is_empty())
+                        && let Some(ret) = kotlin_fn_return_type(item, source)
+                    {
+                        insert_unique(&mut env.fn_returns, name.to_owned(), ret);
+                    }
+                }
+                "property_declaration" => {
+                    if let Some((pname, Some(ty))) = kotlin_prop_simple_info(item, source) {
+                        insert_unique(&mut env.top_level_props, pname, ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        walk(root, |node| {
+            if !matches!(node.kind(), "class_declaration" | "object_declaration") {
+                return;
+            }
+            let Some(owner) = node
+                .child_by_field_name("name")
+                .map(|n| text(n, source))
+                .filter(|n| !n.is_empty())
+            else {
+                return;
+            };
+            if let Some(sup) = kotlin_superclass_from_decl(node, source) {
+                insert_unique(&mut env.superclasses, owner.to_owned(), sup);
+            }
+            let mut ccur = node.walk();
+            for child in node.named_children(&mut ccur) {
+                match child.kind() {
+                    "primary_constructor" => {
+                        walk(child, |param| {
+                            if param.kind() != "class_parameter" {
+                                return;
+                            }
+                            if let Some((pname, Some(ty))) = kotlin_param_info(param, source) {
+                                insert_unique(
+                                    &mut env.member_fields,
+                                    (owner.to_owned(), pname),
+                                    ty,
+                                );
+                            }
+                        });
+                    }
+                    "class_body" | "enum_class_body" => {
+                        env.index_body(owner, child, source);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        env
+    }
+
+    fn index_body(&mut self, owner: &str, body: Node<'_>, source: &str) {
+        let mut bcur = body.walk();
+        for member in body.named_children(&mut bcur) {
+            match member.kind() {
+                "function_declaration" => {
+                    if let Some(mname) = member
+                        .child_by_field_name("name")
+                        .map(|n| text(n, source))
+                        .filter(|n| !n.is_empty())
+                        && let Some(ret) = kotlin_fn_return_type(member, source)
+                    {
+                        insert_unique(
+                            &mut self.member_returns,
+                            (owner.to_owned(), mname.to_owned()),
+                            ret,
+                        );
+                    }
+                }
+                "property_declaration" => {
+                    if let Some((pname, Some(ty))) = kotlin_prop_simple_info(member, source) {
+                        insert_unique(&mut self.member_fields, (owner.to_owned(), pname), ty);
+                    }
+                }
+                "companion_object" => {
+                    let mut ccur = member.walk();
+                    if let Some(cbody) = member
+                        .named_children(&mut ccur)
+                        .find(|c| c.kind() == "class_body")
+                    {
+                        self.index_body(owner, cbody, source);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn lookup_method(&self, owner: &str, method: &str) -> Option<KotlinType> {
+        let mut cur = owner;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_RECEIVER_DEPTH {
+            if !visited.insert(cur) {
+                break;
+            }
+            if let Some(entry) = self
+                .member_returns
+                .get(&(cur.to_owned(), method.to_owned()))
+            {
+                return entry.clone();
+            }
+            match self.superclasses.get(cur) {
+                Some(Some(sup)) => cur = sup.as_str(),
+                _ => break,
+            }
+        }
+        None
+    }
+
+    fn lookup_field(&self, owner: &str, field: &str) -> Option<KotlinType> {
+        let mut cur = owner;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_RECEIVER_DEPTH {
+            if !visited.insert(cur) {
+                break;
+            }
+            if let Some(entry) = self.member_fields.get(&(cur.to_owned(), field.to_owned())) {
+                return entry.clone();
+            }
+            match self.superclasses.get(cur) {
+                Some(Some(sup)) => cur = sup.as_str(),
+                _ => break,
+            }
+        }
+        None
+    }
+}
+
+fn kotlin_is_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "Any"
+            | "Unit"
+            | "Nothing"
+            | "String"
+            | "CharSequence"
+            | "Boolean"
+            | "Byte"
+            | "Short"
+            | "Int"
+            | "Long"
+            | "UByte"
+            | "UShort"
+            | "UInt"
+            | "ULong"
+            | "Float"
+            | "Double"
+            | "Char"
+            | "Number"
+            | "Pair"
+            | "Triple"
+            | "Map"
+            | "MutableMap"
+            | "HashMap"
+            | "LinkedHashMap"
+            | "List"
+            | "MutableList"
+            | "Set"
+            | "MutableSet"
+            | "Collection"
+            | "MutableCollection"
+            | "Iterable"
+            | "MutableIterable"
+            | "Sequence"
+            | "Array"
+            | "ArrayList"
+            | "LinkedList"
+            | "HashSet"
+            | "LinkedHashSet"
+            | "ArrayDeque"
+    )
+}
+
+fn kotlin_leaf_user_type<'a>(mut node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    for _ in 0..8 {
+        match node.kind() {
+            "nullable_type" | "parenthesized_type" | "type_projection" => {
+                let mut cur = node.walk();
+                node = node.named_children(&mut cur).find(|c| {
+                    matches!(
+                        c.kind(),
+                        "user_type" | "nullable_type" | "parenthesized_type" | "type_projection"
+                    )
+                })?;
+            }
+            "user_type" => {
+                let mut cur = node.walk();
+                let leaf = node
+                    .named_children(&mut cur)
+                    .filter(|c| c.kind() == "identifier")
+                    .last()?;
+                let name = text(leaf, source);
+                return (!name.is_empty()).then_some(name);
+            }
+            "identifier" => {
+                let name = text(node, source);
+                return (!name.is_empty()).then_some(name);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn kotlin_type_from_node(node: Node<'_>, source: &str, depth: u8) -> Option<KotlinType> {
+    if depth == 0 {
         return None;
     }
-    let callee = node.named_child(0)?;
-    match callee.kind() {
-        "identifier" => {
-            let name = text(callee, source);
-            is_upper_ident(name).then(|| name.to_owned())
+    match node.kind() {
+        "nullable_type" | "parenthesized_type" | "type_projection" => {
+            let mut cur = node.walk();
+            let inner = node.named_children(&mut cur).find(|c| {
+                matches!(
+                    c.kind(),
+                    "user_type" | "nullable_type" | "parenthesized_type" | "type_projection"
+                )
+            })?;
+            kotlin_type_from_node(inner, source, depth - 1)
         }
-        "navigation_expression" => {
-            let mut cur = callee.walk();
-            let last = callee.named_children(&mut cur).last()?;
-            let name = text(last, source);
-            is_upper_ident(name).then(|| name.to_owned())
+        "user_type" => {
+            let base = kotlin_leaf_user_type(node, source)?;
+            let mut cur = node.walk();
+            let first_arg = node
+                .named_children(&mut cur)
+                .find(|c| c.kind() == "type_arguments")
+                .and_then(|ta| ta.named_child(0));
+            match base {
+                "List" | "MutableList" | "Set" | "MutableSet" | "Collection"
+                | "MutableCollection" | "Iterable" | "MutableIterable" | "Sequence" | "Array"
+                | "ArrayList" | "LinkedList" | "HashSet" | "LinkedHashSet" | "ArrayDeque" => {
+                    let inner = kotlin_type_from_node(first_arg?, source, depth - 1)?;
+                    Some(KotlinType::Collection(Box::new(inner)))
+                }
+                other => {
+                    (!kotlin_is_builtin_type(other)).then(|| KotlinType::Named(other.to_owned()))
+                }
+            }
+        }
+        "identifier" => {
+            let name = text(node, source);
+            (!name.is_empty() && !kotlin_is_builtin_type(name))
+                .then(|| KotlinType::Named(name.to_owned()))
         }
         _ => None,
     }
 }
 
-fn kotlin_prop_decl_lookup(prop: Node<'_>, name: &str, source: &str) -> Option<BindingLookup> {
+fn kotlin_fn_return_type(func: Node<'_>, source: &str) -> Option<KotlinType> {
+    let mut cur = func.walk();
+    let params = func
+        .named_children(&mut cur)
+        .find(|c| c.kind() == "function_value_parameters")?;
+    let mut rcur = func.walk();
+    let ty_node = func.named_children(&mut rcur).find(|c| {
+        c.start_byte() >= params.end_byte()
+            && matches!(
+                c.kind(),
+                "user_type" | "nullable_type" | "parenthesized_type"
+            )
+    })?;
+    kotlin_type_from_node(ty_node, source, MAX_TYPE_UNWRAP_DEPTH)
+}
+
+fn kotlin_param_info(param: Node<'_>, source: &str) -> Option<(String, Option<KotlinType>)> {
+    let mut cur = param.walk();
+    let mut ident = None;
+    let mut ty_node = None;
+    for ch in param.named_children(&mut cur) {
+        if ident.is_none() && ch.kind() == "identifier" {
+            ident = Some(ch);
+        } else if matches!(
+            ch.kind(),
+            "user_type" | "nullable_type" | "parenthesized_type"
+        ) {
+            ty_node = Some(ch);
+        }
+    }
+    let name = text(ident?, source);
+    if name.is_empty() {
+        return None;
+    }
+    let ty = ty_node.and_then(|t| kotlin_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH));
+    Some((name.to_owned(), ty))
+}
+
+fn kotlin_prop_parts<'a>(prop: Node<'a>) -> Option<(Node<'a>, Option<Node<'a>>, Option<Node<'a>>)> {
     let mut pcur = prop.walk();
     let var_decl = prop
         .named_children(&mut pcur)
@@ -6636,24 +8609,188 @@ fn kotlin_prop_decl_lookup(prop: Node<'_>, name: &str, source: &str) -> Option<B
     for child in var_decl.named_children(&mut vcur) {
         if ident.is_none() && child.kind() == "identifier" {
             ident = Some(child);
-        } else if matches!(child.kind(), "user_type" | "nullable_type") {
+        } else if matches!(
+            child.kind(),
+            "user_type" | "nullable_type" | "parenthesized_type"
+        ) {
             ty_node = Some(child);
         }
     }
-    if ident.is_none_or(|i| text(i, source) != name) {
+    let ident = ident?;
+    let mut ecur = prop.walk();
+    let init = prop.named_children(&mut ecur).find(|c| {
+        c.start_byte() >= var_decl.end_byte()
+            && !matches!(
+                c.kind(),
+                "getter"
+                    | "setter"
+                    | "property_delegate"
+                    | "type_constraints"
+                    | "modifiers"
+                    | "variable_declaration"
+                    | "multi_variable_declaration"
+            )
+    });
+    Some((ident, ty_node, init))
+}
+
+fn kotlin_simple_value_type(value: Node<'_>, source: &str) -> Option<KotlinType> {
+    let value = kotlin_unwrap_transparent(value);
+    match value.kind() {
+        "call_expression" => kotlin_ctor_call_type(value, source),
+        "as_expression" => kotlin_type_from_node(
+            value.child_by_field_name("right")?,
+            source,
+            MAX_TYPE_UNWRAP_DEPTH,
+        ),
+        _ => None,
+    }
+}
+
+fn kotlin_prop_simple_info(prop: Node<'_>, source: &str) -> Option<(String, Option<KotlinType>)> {
+    let (ident, ty_node, init) = kotlin_prop_parts(prop)?;
+    let name = text(ident, source);
+    if name.is_empty() {
         return None;
     }
     let ty = ty_node
-        .and_then(|t| kotlin_type_name(t, source))
-        .or_else(|| {
-            let mut ecur = prop.walk();
-            prop.named_children(&mut ecur)
-                .find_map(|c| kotlin_ctor_call_type(c, source))
-        });
-    Some(match ty {
-        Some(t) => BindingLookup::Typed(t),
-        None => BindingLookup::UntypedLocal,
-    })
+        .and_then(|t| kotlin_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+        .or_else(|| init.and_then(|v| kotlin_simple_value_type(v, source)));
+    Some((name.to_owned(), ty))
+}
+
+fn kotlin_superclass_from_decl(decl: Node<'_>, source: &str) -> Option<String> {
+    let mut cur = decl.walk();
+    let specs = decl
+        .named_children(&mut cur)
+        .find(|c| c.kind() == "delegation_specifiers")?;
+    let mut scur = specs.walk();
+    let items: Vec<Node<'_>> = specs
+        .named_children(&mut scur)
+        .filter(|c| c.kind() == "delegation_specifier")
+        .collect();
+    let mut ctor_bases = Vec::new();
+    let mut bare_types = Vec::new();
+    for item in &items {
+        let mut icur = item.walk();
+        for ch in item.named_children(&mut icur) {
+            match ch.kind() {
+                "constructor_invocation" => {
+                    let mut ucur = ch.walk();
+                    if let Some(ut) = ch
+                        .named_children(&mut ucur)
+                        .find(|c| c.kind() == "user_type")
+                        && let Some(leaf) = kotlin_leaf_user_type(ut, source)
+                        && !kotlin_is_builtin_type(leaf)
+                    {
+                        ctor_bases.push(leaf.to_owned());
+                    }
+                }
+                "user_type" => {
+                    if let Some(leaf) = kotlin_leaf_user_type(ch, source)
+                        && !kotlin_is_builtin_type(leaf)
+                    {
+                        bare_types.push(leaf.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if ctor_bases.len() == 1 {
+        return ctor_bases.into_iter().next();
+    }
+    if ctor_bases.is_empty() && items.len() == 1 && bare_types.len() == 1 {
+        return bare_types.into_iter().next();
+    }
+    None
+}
+
+fn kotlin_superclass_of(from: Node<'_>, source: &str) -> Option<String> {
+    let mut node = from;
+    while let Some(parent) = node.parent() {
+        if matches!(parent.kind(), "class_declaration" | "object_declaration") {
+            return kotlin_superclass_from_decl(parent, source);
+        }
+        node = parent;
+    }
+    None
+}
+
+fn kotlin_unwrap_transparent(mut node: Node<'_>) -> Node<'_> {
+    for _ in 0..16 {
+        match node.kind() {
+            "parenthesized_expression" => {
+                let Some(inner) = node.named_child(0) else {
+                    break;
+                };
+                node = inner;
+            }
+            "unary_expression" => {
+                let is_non_null = {
+                    let mut cur = node.walk();
+                    node.children(&mut cur)
+                        .any(|c| !c.is_named() && c.kind() == "!!")
+                };
+                if !is_non_null {
+                    break;
+                }
+                let Some(inner) = node
+                    .child_by_field_name("argument")
+                    .or_else(|| node.named_child(0))
+                else {
+                    break;
+                };
+                node = inner;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn kotlin_ctor_call_type(node: Node<'_>, source: &str) -> Option<KotlinType> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let callee = node.named_child(0)?;
+    match callee.kind() {
+        "identifier" => {
+            let name = text(callee, source);
+            if matches!(
+                name,
+                "listOf"
+                    | "mutableListOf"
+                    | "arrayListOf"
+                    | "setOf"
+                    | "mutableSetOf"
+                    | "hashSetOf"
+                    | "linkedSetOf"
+                    | "arrayOf"
+                    | "sequenceOf"
+                    | "emptyList"
+                    | "emptySet"
+            ) {
+                let mut cur = node.walk();
+                let arg = node
+                    .named_children(&mut cur)
+                    .find(|c| c.kind() == "type_arguments")
+                    .and_then(|ta| ta.named_child(0))?;
+                let inner = kotlin_type_from_node(arg, source, MAX_TYPE_UNWRAP_DEPTH)?;
+                return Some(KotlinType::Collection(Box::new(inner)));
+            }
+            (is_upper_ident(name) && !kotlin_is_builtin_type(name))
+                .then(|| KotlinType::Named(name.to_owned()))
+        }
+        "navigation_expression" => {
+            let mut cur = callee.walk();
+            let last = callee.named_children(&mut cur).last()?;
+            let name = text(last, source);
+            (is_upper_ident(name) && !kotlin_is_builtin_type(name))
+                .then(|| KotlinType::Named(name.to_owned()))
+        }
+        _ => None,
+    }
 }
 
 fn enclosing_kotlin_type(from: Node<'_>, source: &str) -> Option<String> {
@@ -6669,61 +8806,149 @@ fn enclosing_kotlin_type(from: Node<'_>, source: &str) -> Option<String> {
     None
 }
 
-fn kotlin_class_member_type(from: Node<'_>, name: &str, source: &str) -> Option<String> {
-    let mut node = from;
-    let class_node = loop {
-        node = node.parent()?;
-        if matches!(node.kind(), "class_declaration" | "object_declaration") {
-            break node;
+fn kotlin_enclosing_lambda_call<'a>(
+    lambda: Node<'a>,
+    source: &'a str,
+) -> Option<(Node<'a>, Node<'a>, &'a str)> {
+    let mut arg = lambda;
+    if let Some(parent) = arg.parent().filter(|p| p.kind() == "annotated_lambda") {
+        arg = parent;
+    } else if let Some(va) = arg.parent().filter(|p| p.kind() == "value_argument") {
+        let vargs = va.parent().filter(|p| p.kind() == "value_arguments")?;
+        if vargs.named_child(0) != Some(va) {
+            return None;
         }
-    };
-    let mut ccur = class_node.walk();
-    for child in class_node.named_children(&mut ccur) {
-        if child.kind() == "primary_constructor" {
-            let mut found = None;
-            walk(child, |param| {
-                if found.is_some() || param.kind() != "class_parameter" {
-                    return;
-                }
-                let mut ic = param.walk();
-                let id = param
-                    .named_children(&mut ic)
-                    .find(|c| c.kind() == "identifier");
-                if id.is_some_and(|i| text(i, source) == name) {
-                    found = kotlin_type_name(param, source);
-                }
-            });
-            if found.is_some() {
-                return found;
-            }
-        } else if child.kind() == "class_body" {
-            let mut bcur = child.walk();
-            for member in child.named_children(&mut bcur) {
-                if member.kind() == "property_declaration"
-                    && let Some(BindingLookup::Typed(ty)) =
-                        kotlin_prop_decl_lookup(member, name, source)
-                {
-                    return Some(ty);
-                }
-            }
-        }
+        arg = vargs;
+    }
+    let call = arg.parent().filter(|p| p.kind() == "call_expression")?;
+    let callee = kotlin_unwrap_transparent(call.named_child(0)?);
+    if callee.kind() != "navigation_expression" {
+        return None;
+    }
+    let mut cur = callee.walk();
+    let children: Vec<Node<'a>> = callee.named_children(&mut cur).collect();
+    if children.len() < 2 {
+        return None;
+    }
+    let method = text(*children.last()?, source);
+    Some((call, callee, method))
+}
+
+fn kotlin_lambda_param_type(lambda: Node<'_>, ctx: KotlinCtx<'_>, depth: u8) -> Option<KotlinType> {
+    if depth == 0 {
+        return None;
+    }
+    let (call, callee, method) = kotlin_enclosing_lambda_call(lambda, ctx.source)?;
+    let recv_ty = kotlin_nav_receiver_type(callee, call, ctx, depth - 1)?;
+    if matches!(method, "let" | "also" | "takeIf" | "takeUnless") {
+        return Some(recv_ty);
+    }
+    if matches!(
+        method,
+        "map"
+            | "mapNotNull"
+            | "flatMap"
+            | "flatMapIterable"
+            | "filter"
+            | "filterNot"
+            | "forEach"
+            | "onEach"
+            | "find"
+            | "findLast"
+            | "first"
+            | "firstOrNull"
+            | "last"
+            | "lastOrNull"
+            | "single"
+            | "singleOrNull"
+            | "any"
+            | "all"
+            | "none"
+            | "count"
+            | "associateBy"
+            | "groupBy"
+            | "sortedBy"
+            | "sortedByDescending"
+            | "minBy"
+            | "minByOrNull"
+            | "maxBy"
+            | "maxByOrNull"
+            | "takeWhile"
+            | "dropWhile"
+            | "partition"
+    ) && let KotlinType::Collection(inner) = recv_ty
+    {
+        return Some(*inner);
     }
     None
 }
 
-fn kotlin_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLookup {
+fn kotlin_this_type(from: Node<'_>, ctx: KotlinCtx<'_>, depth: u8) -> Option<KotlinType> {
+    let mut node = from;
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "lambda_literal" {
+            if depth > 0
+                && let Some((call, callee, method)) =
+                    kotlin_enclosing_lambda_call(parent, ctx.source)
+                && matches!(method, "apply" | "run")
+            {
+                return kotlin_nav_receiver_type(callee, call, ctx, depth - 1);
+            }
+        } else if matches!(parent.kind(), "class_declaration" | "object_declaration") {
+            return parent
+                .child_by_field_name("name")
+                .map(|n| KotlinType::Named(text(n, ctx.source).to_owned()));
+        }
+        node = parent;
+    }
+    None
+}
+
+fn kotlin_prop_decl_lookup(
+    prop: Node<'_>,
+    name: &str,
+    ctx: KotlinCtx<'_>,
+    depth: u8,
+) -> Option<BindingLookup<KotlinType>> {
+    let (ident, ty_node, init) = kotlin_prop_parts(prop)?;
+    if text(ident, ctx.source) != name {
+        return None;
+    }
+    let ty = ty_node
+        .and_then(|t| kotlin_type_from_node(t, ctx.source, MAX_TYPE_UNWRAP_DEPTH))
+        .or_else(|| {
+            let val = init?;
+            if depth > 0 {
+                kotlin_expr_type(val, prop, ctx, depth - 1)
+            } else {
+                kotlin_simple_value_type(val, ctx.source)
+            }
+        });
+    Some(match ty {
+        Some(t) => BindingLookup::Typed(t),
+        None => BindingLookup::UntypedLocal,
+    })
+}
+
+fn kotlin_binding_type(
+    from: Node<'_>,
+    name: &str,
+    ctx: KotlinCtx<'_>,
+    depth: u8,
+) -> BindingLookup<KotlinType> {
+    let source = ctx.source;
     let mut child = from;
     while let Some(scope) = child.parent() {
         match scope.kind() {
             "block" | "statements" | "function_body" | "source_file" => {
                 let mut cursor = scope.walk();
-                let mut matched: Option<BindingLookup> = None;
+                let mut matched: Option<BindingLookup<KotlinType>> = None;
                 for stmt in scope.named_children(&mut cursor) {
-                    if stmt.start_byte() >= child.start_byte() {
+                    if scope.kind() != "source_file" && stmt.start_byte() >= child.start_byte() {
                         break;
                     }
                     if stmt.kind() == "property_declaration"
-                        && let Some(res) = kotlin_prop_decl_lookup(stmt, name, source)
+                        && let Some(res) = kotlin_prop_decl_lookup(stmt, name, ctx, depth)
                     {
                         matched = Some(res);
                     }
@@ -6732,30 +8957,111 @@ fn kotlin_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLooku
                     return found;
                 }
             }
+            "for_statement" => {
+                let mut fcur = scope.walk();
+                let children: Vec<Node<'_>> = scope
+                    .named_children(&mut fcur)
+                    .filter(|c| !matches!(c.kind(), "annotation" | "label"))
+                    .collect();
+                if children.len() >= 3
+                    && children.last() == Some(&child)
+                    && children[0].kind() == "variable_declaration"
+                    && let Some((vname, explicit_ty)) = kotlin_param_info(children[0], source)
+                    && vname == name
+                {
+                    let ty = explicit_ty.or_else(|| {
+                        if depth == 0 {
+                            return None;
+                        }
+                        let coll = children[children.len() - 2];
+                        match kotlin_expr_type(coll, scope, ctx, depth - 1)? {
+                            KotlinType::Collection(inner) => Some(*inner),
+                            _ => None,
+                        }
+                    });
+                    return match ty {
+                        Some(t) => BindingLookup::Typed(t),
+                        None => BindingLookup::UntypedLocal,
+                    };
+                }
+            }
+            "lambda_literal" => {
+                // Preceding property declarations inside the lambda body.
+                let mut lcur = scope.walk();
+                let mut matched: Option<BindingLookup<KotlinType>> = None;
+                let mut lambda_params = None;
+                for stmt in scope.named_children(&mut lcur) {
+                    if stmt.kind() == "lambda_parameters" {
+                        lambda_params = Some(stmt);
+                        continue;
+                    }
+                    if stmt.start_byte() >= child.start_byte() {
+                        break;
+                    }
+                    if stmt.kind() == "property_declaration"
+                        && let Some(res) = kotlin_prop_decl_lookup(stmt, name, ctx, depth)
+                    {
+                        matched = Some(res);
+                    }
+                }
+                if let Some(found) = matched {
+                    return found;
+                }
+                if let Some(lparams) = lambda_params {
+                    if lparams != child {
+                        let mut pcur = lparams.walk();
+                        let decls: Vec<Node<'_>> = lparams
+                            .named_children(&mut pcur)
+                            .filter(|c| c.kind() == "variable_declaration")
+                            .collect();
+                        if let Some((idx, vd)) = decls.iter().enumerate().find(|(_, vd)| {
+                            kotlin_param_info(**vd, source).is_some_and(|(pname, _)| pname == name)
+                        }) {
+                            let explicit = kotlin_param_info(*vd, source).and_then(|(_, ty)| ty);
+                            let ty = explicit.or_else(|| {
+                                (idx == 0 && decls.len() == 1)
+                                    .then(|| kotlin_lambda_param_type(scope, ctx, depth))
+                                    .flatten()
+                            });
+                            return match ty {
+                                Some(t) => BindingLookup::Typed(t),
+                                None => BindingLookup::UntypedLocal,
+                            };
+                        }
+                    }
+                } else if name == "it" {
+                    return match kotlin_lambda_param_type(scope, ctx, depth) {
+                        Some(t) => BindingLookup::Typed(t),
+                        None => BindingLookup::UntypedLocal,
+                    };
+                }
+            }
             "function_declaration" => {
                 let mut fcur = scope.walk();
                 for ch in scope.named_children(&mut fcur) {
                     if ch.kind() == "function_value_parameters" && ch != child {
                         let mut pcur = ch.walk();
                         for param in ch.named_children(&mut pcur) {
-                            if param.kind() == "parameter" {
-                                let mut ic = param.walk();
-                                let id = param
-                                    .named_children(&mut ic)
-                                    .find(|c| c.kind() == "identifier");
-                                if id.is_some_and(|i| text(i, source) == name) {
-                                    return match kotlin_type_name(param, source) {
-                                        Some(t) => BindingLookup::Typed(t),
-                                        None => BindingLookup::UntypedLocal,
-                                    };
-                                }
+                            if param.kind() == "parameter"
+                                && let Some((pname, ty)) = kotlin_param_info(param, source)
+                                && pname == name
+                            {
+                                return match ty {
+                                    Some(t) => BindingLookup::Typed(t),
+                                    None => BindingLookup::UntypedLocal,
+                                };
                             }
                         }
                     }
                 }
             }
             "class_declaration" | "object_declaration" => {
-                if let Some(ty) = kotlin_class_member_type(from, name, source) {
+                if let Some(owner) = scope
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source))
+                    .filter(|n| !n.is_empty())
+                    && let Some(ty) = ctx.env.lookup_field(owner, name)
+                {
                     return BindingLookup::Typed(ty);
                 }
             }
@@ -6766,7 +9072,161 @@ fn kotlin_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLooku
     BindingLookup::NotBound
 }
 
-fn kotlin_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
+fn kotlin_nav_receiver_type(
+    nav: Node<'_>,
+    context: Node<'_>,
+    ctx: KotlinCtx<'_>,
+    depth: u8,
+) -> Option<KotlinType> {
+    let mut cur = nav.walk();
+    let children: Vec<Node<'_>> = nav.named_children(&mut cur).collect();
+    if children.len() < 2 {
+        return None;
+    }
+    let mut ty = kotlin_expr_type(children[0], context, ctx, depth)?;
+    for &seg in &children[1..children.len() - 1] {
+        let field = text(seg, ctx.source);
+        let owner = ty.as_named()?;
+        ty = ctx.env.lookup_field(owner, field)?;
+    }
+    Some(ty)
+}
+
+fn kotlin_expr_type(
+    expr: Node<'_>,
+    context: Node<'_>,
+    ctx: KotlinCtx<'_>,
+    depth: u8,
+) -> Option<KotlinType> {
+    let expr = kotlin_unwrap_transparent(expr);
+    let source = ctx.source;
+    match expr.kind() {
+        "this_expression" => kotlin_this_type(context, ctx, depth),
+        "super_expression" => {
+            let mut cur = expr.walk();
+            if let Some(ut) = expr
+                .named_children(&mut cur)
+                .find(|c| c.kind() == "user_type")
+            {
+                return kotlin_type_from_node(ut, source, MAX_TYPE_UNWRAP_DEPTH);
+            }
+            kotlin_superclass_of(context, source).map(KotlinType::Named)
+        }
+        "as_expression" => kotlin_type_from_node(
+            expr.child_by_field_name("right")?,
+            source,
+            MAX_TYPE_UNWRAP_DEPTH,
+        ),
+        "identifier" => {
+            let obj_name = text(expr, source);
+            match kotlin_binding_type(context, obj_name, ctx, depth) {
+                BindingLookup::Typed(ty) => Some(ty),
+                BindingLookup::UntypedLocal => None,
+                BindingLookup::NotBound => ctx
+                    .env
+                    .top_level_props
+                    .get(obj_name)
+                    .and_then(|o| o.clone())
+                    .or_else(|| {
+                        (is_upper_ident(obj_name) && !kotlin_is_builtin_type(obj_name))
+                            .then(|| KotlinType::Named(obj_name.to_owned()))
+                    }),
+            }
+        }
+        "navigation_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let mut cur = expr.walk();
+            let children: Vec<Node<'_>> = expr.named_children(&mut cur).collect();
+            if children.len() < 2 {
+                return None;
+            }
+            let mut ty = kotlin_expr_type(children[0], context, ctx, depth - 1)?;
+            for &seg in &children[1..] {
+                let field = text(seg, source);
+                let owner = ty.as_named()?;
+                ty = ctx.env.lookup_field(owner, field)?;
+            }
+            Some(ty)
+        }
+        "call_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let callee = kotlin_unwrap_transparent(expr.named_child(0)?);
+            match callee.kind() {
+                "identifier" => {
+                    let fname = text(callee, source);
+                    if let Some(coll) = kotlin_ctor_call_type(expr, source)
+                        && matches!(coll, KotlinType::Collection(_))
+                    {
+                        return Some(coll);
+                    }
+                    // Same-class / enclosing-class method first.
+                    if let Some(owner) = enclosing_kotlin_type(context, source)
+                        && let Some(ret) = ctx.env.lookup_method(&owner, fname)
+                    {
+                        return Some(ret);
+                    }
+                    // Top-level function return type (when not shadowed by a local).
+                    if matches!(
+                        kotlin_binding_type(context, fname, ctx, 0),
+                        BindingLookup::NotBound
+                    ) {
+                        if let Some(ret) = ctx.env.fn_returns.get(fname).and_then(|o| o.clone()) {
+                            return Some(ret);
+                        }
+                        if is_upper_ident(fname) && !kotlin_is_builtin_type(fname) {
+                            return Some(KotlinType::Named(fname.to_owned()));
+                        }
+                    }
+                    None
+                }
+                "navigation_expression" => {
+                    let mut cur = callee.walk();
+                    let children: Vec<Node<'_>> = callee.named_children(&mut cur).collect();
+                    if children.len() < 2 {
+                        return None;
+                    }
+                    let method = text(*children.last()?, source);
+                    if let Some(recv_ty) = kotlin_nav_receiver_type(callee, context, ctx, depth - 1)
+                    {
+                        if matches!(method, "also" | "apply" | "takeIf" | "takeUnless") {
+                            return Some(recv_ty);
+                        }
+                        match recv_ty {
+                            KotlinType::Collection(inner) => match method {
+                                "filter" | "filterNot" | "filterNotNull" | "onEach" | "sorted"
+                                | "sortedBy" | "sortedByDescending" | "reversed" | "distinct"
+                                | "distinctBy" | "take" | "drop" | "takeWhile" | "dropWhile"
+                                | "asSequence" | "toList" | "toMutableList" | "toSet"
+                                | "toMutableSet" | "subList" => Some(KotlinType::Collection(inner)),
+                                "first" | "firstOrNull" | "last" | "lastOrNull" | "single"
+                                | "singleOrNull" | "find" | "findLast" | "get" | "elementAt"
+                                | "elementAtOrNull" | "random" | "randomOrNull" => Some(*inner),
+                                _ => None,
+                            },
+                            KotlinType::Named(owner) => {
+                                ctx.env.lookup_method(&owner, method).or_else(|| {
+                                    (is_upper_ident(method) && !kotlin_is_builtin_type(method))
+                                        .then(|| KotlinType::Named(method.to_owned()))
+                                })
+                            }
+                        }
+                    } else {
+                        (is_upper_ident(method) && !kotlin_is_builtin_type(method))
+                            .then(|| KotlinType::Named(method.to_owned()))
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn kotlin_receiver_type(name_node: Node<'_>, ctx: KotlinCtx<'_>) -> Option<String> {
     let nav = name_node
         .parent()
         .filter(|n| n.kind() == "navigation_expression")?;
@@ -6778,82 +9238,498 @@ fn kotlin_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
     if children.len() < 2 || children.last() != Some(&name_node) {
         return None;
     }
-    let receiver = children[children.len() - 2];
-    match receiver.kind() {
-        "this_expression" => enclosing_kotlin_type(call, source),
-        "call_expression" => kotlin_ctor_call_type(receiver, source),
-        "navigation_expression" => {
-            let mut rcur = receiver.walk();
-            let rch: Vec<Node<'_>> = receiver.named_children(&mut rcur).collect();
-            if rch.len() == 2 && rch[0].kind() == "this_expression" {
-                kotlin_class_member_type(call, text(rch[1], source), source)
-            } else {
-                None
-            }
-        }
-        "identifier" => {
-            let obj_name = text(receiver, source);
-            match kotlin_binding_type(call, obj_name, source) {
-                BindingLookup::Typed(ty) => Some(ty),
-                BindingLookup::UntypedLocal => None,
-                BindingLookup::NotBound => is_upper_ident(obj_name).then(|| obj_name.to_owned()),
-            }
-        }
-        _ => None,
-    }
+    kotlin_nav_receiver_type(nav, call, ctx, MAX_RECEIVER_DEPTH)?
+        .as_named()
+        .map(str::to_owned)
 }
 
 // ---------------------------------------------------------------------------
 // Swift receiver resolution
 // ---------------------------------------------------------------------------
 
-fn swift_type_name(mut node: Node<'_>, source: &str) -> Option<String> {
-    loop {
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SwiftType {
+    Named(String),
+    Collection(Box<SwiftType>),
+}
+
+impl SwiftType {
+    fn as_named(&self) -> Option<&str> {
+        match self {
+            Self::Named(name) => Some(name),
+            Self::Collection(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SwiftFileEnv {
+    fn_returns: HashMap<String, Option<SwiftType>>,
+    member_returns: HashMap<(String, String), Option<SwiftType>>,
+    member_fields: HashMap<(String, String), Option<SwiftType>>,
+    top_level_props: HashMap<String, Option<SwiftType>>,
+    superclasses: HashMap<String, Option<String>>,
+    protocols: HashSet<String>,
+}
+
+#[derive(Clone, Copy)]
+struct SwiftCtx<'a> {
+    source: &'a str,
+    env: &'a SwiftFileEnv,
+}
+
+impl SwiftFileEnv {
+    fn build(root: Node<'_>, source: &str) -> Self {
+        let mut env = Self::default();
+        walk(root, |node| {
+            if node.kind() == "protocol_declaration"
+                && let Some(name) = node
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source))
+                    .filter(|n| !n.is_empty())
+            {
+                env.protocols.insert(name.to_owned());
+            }
+        });
+        let mut rcur = root.walk();
+        for item in root.named_children(&mut rcur) {
+            match item.kind() {
+                "function_declaration" => {
+                    if let Some(name) = item
+                        .child_by_field_name("name")
+                        .map(|n| text(n, source))
+                        .filter(|n| !n.is_empty())
+                        && let Some(ret) = item
+                            .child_by_field_name("return_type")
+                            .and_then(|t| swift_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                    {
+                        insert_unique(&mut env.fn_returns, name.to_owned(), ret);
+                    }
+                }
+                "property_declaration" => {
+                    if let Some((pname, Some(ty))) = swift_prop_simple_info(item, source) {
+                        insert_unique(&mut env.top_level_props, pname, ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(root, |node| match node.kind() {
+            "class_declaration" => {
+                let Some(owner) = swift_decl_owner_name(node, source) else {
+                    return;
+                };
+                if node
+                    .child_by_field_name("declaration_kind")
+                    .is_some_and(|k| text(k, source) == "class")
+                    && let Some(sup) = swift_superclass_from_decl(node, source, &env.protocols)
+                {
+                    insert_unique(&mut env.superclasses, owner.clone(), sup);
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    env.index_body(&owner, body, source);
+                }
+            }
+            "protocol_declaration" => {
+                let Some(owner) = node
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source))
+                    .filter(|n| !n.is_empty())
+                else {
+                    return;
+                };
+                if let Some(body) = node.child_by_field_name("body") {
+                    env.index_body(owner, body, source);
+                }
+            }
+            _ => {}
+        });
+        env
+    }
+
+    fn index_body(&mut self, owner: &str, body: Node<'_>, source: &str) {
+        let mut cur = body.walk();
+        for member in body.named_children(&mut cur) {
+            match member.kind() {
+                "property_declaration" => {
+                    if let Some((pname, Some(ty))) = swift_prop_simple_info(member, source) {
+                        insert_unique(&mut self.member_fields, (owner.to_owned(), pname), ty);
+                    }
+                }
+                "function_declaration" | "protocol_function_declaration" => {
+                    if let Some(mname) = member
+                        .child_by_field_name("name")
+                        .map(|n| text(n, source))
+                        .filter(|n| !n.is_empty())
+                        && let Some(ret) = member
+                            .child_by_field_name("return_type")
+                            .and_then(|t| swift_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                    {
+                        insert_unique(
+                            &mut self.member_returns,
+                            (owner.to_owned(), mname.to_owned()),
+                            ret,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn lookup_method(&self, owner: &str, method: &str) -> Option<SwiftType> {
+        let mut cur = owner;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_RECEIVER_DEPTH {
+            if !visited.insert(cur) {
+                break;
+            }
+            if let Some(entry) = self
+                .member_returns
+                .get(&(cur.to_owned(), method.to_owned()))
+            {
+                return entry.clone();
+            }
+            match self.superclasses.get(cur) {
+                Some(Some(sup)) => cur = sup.as_str(),
+                _ => break,
+            }
+        }
+        None
+    }
+
+    fn lookup_field(&self, owner: &str, field: &str) -> Option<SwiftType> {
+        let mut cur = owner;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_RECEIVER_DEPTH {
+            if !visited.insert(cur) {
+                break;
+            }
+            if let Some(entry) = self.member_fields.get(&(cur.to_owned(), field.to_owned())) {
+                return entry.clone();
+            }
+            match self.superclasses.get(cur) {
+                Some(Some(sup)) => cur = sup.as_str(),
+                _ => break,
+            }
+        }
+        None
+    }
+}
+
+fn swift_is_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "Any"
+            | "AnyObject"
+            | "Void"
+            | "Never"
+            | "Self"
+            | "String"
+            | "Substring"
+            | "Character"
+            | "Bool"
+            | "Int"
+            | "Int8"
+            | "Int16"
+            | "Int32"
+            | "Int64"
+            | "UInt"
+            | "UInt8"
+            | "UInt16"
+            | "UInt32"
+            | "UInt64"
+            | "Float"
+            | "Double"
+            | "Optional"
+            | "Array"
+            | "Set"
+            | "Dictionary"
+            | "ArraySlice"
+            | "ContiguousArray"
+            | "AnySequence"
+            | "AnyCollection"
+            | "OrderedSet"
+    )
+}
+
+fn swift_is_stdlib_protocol(name: &str) -> bool {
+    matches!(
+        name,
+        "Equatable"
+            | "Hashable"
+            | "Comparable"
+            | "Codable"
+            | "Encodable"
+            | "Decodable"
+            | "Error"
+            | "LocalizedError"
+            | "Sendable"
+            | "Identifiable"
+            | "ObservableObject"
+            | "CustomStringConvertible"
+            | "CustomDebugStringConvertible"
+            | "CaseIterable"
+            | "RawRepresentable"
+            | "Sequence"
+            | "Collection"
+            | "IteratorProtocol"
+            | "View"
+            | "AnyObject"
+            | "Actor"
+    )
+}
+
+fn swift_leaf_type_name<'a>(mut node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    for _ in 0..8 {
         match node.kind() {
-            "type_annotation" | "optional_type" => node = node.named_child(0)?,
+            "type_annotation" => node = node.named_child(0)?,
+            "optional_type" => {
+                node = node
+                    .child_by_field_name("wrapped")
+                    .or_else(|| node.named_child(0))?;
+            }
             "user_type" => {
                 let mut cur = node.walk();
                 let last = node
                     .named_children(&mut cur)
                     .filter(|c| c.kind() == "type_identifier")
                     .last()?;
-                return Some(text(last, source).to_owned());
+                let name = text(last, source);
+                return (!name.is_empty()).then_some(name);
             }
-            "type_identifier" => return Some(text(node, source).to_owned()),
+            "type_identifier" => {
+                let name = text(node, source);
+                return (!name.is_empty()).then_some(name);
+            }
             _ => return None,
         }
     }
+    None
 }
 
-fn swift_ctor_call_type(node: Node<'_>, source: &str) -> Option<String> {
-    if node.kind() != "call_expression" {
+fn swift_type_from_node(node: Node<'_>, source: &str, depth: u8) -> Option<SwiftType> {
+    if depth == 0 {
         return None;
     }
-    let callee = node.named_child(0)?;
-    match callee.kind() {
-        "simple_identifier" => {
-            let name = text(callee, source);
-            is_upper_ident(name).then(|| name.to_owned())
+    match node.kind() {
+        "type_annotation" => swift_type_from_node(node.named_child(0)?, source, depth - 1),
+        "optional_type" => {
+            let inner = node
+                .child_by_field_name("wrapped")
+                .or_else(|| node.named_child(0))?;
+            swift_type_from_node(inner, source, depth - 1)
         }
-        "user_type" => swift_type_name(callee, source),
+        "array_type" => {
+            let elem = node
+                .child_by_field_name("element")
+                .or_else(|| node.named_child(0))?;
+            let inner = swift_type_from_node(elem, source, depth - 1)?;
+            Some(SwiftType::Collection(Box::new(inner)))
+        }
+        "user_type" => {
+            let base = swift_leaf_type_name(node, source)?;
+            let mut cur = node.walk();
+            let first_arg = node
+                .named_children(&mut cur)
+                .find(|c| c.kind() == "type_arguments")
+                .and_then(|ta| ta.named_child(0));
+            match base {
+                "Optional" => swift_type_from_node(first_arg?, source, depth - 1),
+                "Array" | "Set" | "ArraySlice" | "ContiguousArray" | "AnySequence"
+                | "AnyCollection" | "OrderedSet" => {
+                    let inner = swift_type_from_node(first_arg?, source, depth - 1)?;
+                    Some(SwiftType::Collection(Box::new(inner)))
+                }
+                other => {
+                    (!swift_is_builtin_type(other)).then(|| SwiftType::Named(other.to_owned()))
+                }
+            }
+        }
+        "type_identifier" => {
+            let name = text(node, source);
+            (!name.is_empty() && !swift_is_builtin_type(name))
+                .then(|| SwiftType::Named(name.to_owned()))
+        }
         _ => None,
     }
 }
 
-fn swift_prop_decl_lookup(prop: Node<'_>, name: &str, source: &str) -> Option<BindingLookup> {
+fn swift_decl_owner_name(decl: Node<'_>, source: &str) -> Option<String> {
+    let name_node = decl.child_by_field_name("name")?;
+    swift_leaf_type_name(name_node, source).map(str::to_owned)
+}
+
+fn swift_superclass_from_decl(
+    decl: Node<'_>,
+    source: &str,
+    protocols: &HashSet<String>,
+) -> Option<String> {
+    let mut cur = decl.walk();
+    let first = decl
+        .named_children(&mut cur)
+        .find(|c| c.kind() == "inheritance_specifier")?;
+    let inh = first
+        .child_by_field_name("inherits_from")
+        .or_else(|| first.named_child(0))?;
+    let leaf = swift_leaf_type_name(inh, source)?;
+    if swift_is_builtin_type(leaf) || swift_is_stdlib_protocol(leaf) || protocols.contains(leaf) {
+        return None;
+    }
+    Some(leaf.to_owned())
+}
+
+fn swift_superclass_of(from: Node<'_>, ctx: SwiftCtx<'_>) -> Option<String> {
+    let mut node = from;
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "class_declaration" {
+            if parent
+                .child_by_field_name("declaration_kind")
+                .is_some_and(|k| text(k, ctx.source) == "class")
+            {
+                return swift_superclass_from_decl(parent, ctx.source, &ctx.env.protocols);
+            }
+            if let Some(owner) = swift_decl_owner_name(parent, ctx.source) {
+                return ctx.env.superclasses.get(&owner).and_then(|o| o.clone());
+            }
+            return None;
+        }
+        node = parent;
+    }
+    None
+}
+
+fn enclosing_swift_type(from: Node<'_>, source: &str) -> Option<String> {
+    let mut node = from;
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "class_declaration" {
+            return swift_decl_owner_name(parent, source);
+        }
+        node = parent;
+    }
+    None
+}
+
+fn swift_unwrap_transparent(mut node: Node<'_>) -> Node<'_> {
+    for _ in 0..16 {
+        match node.kind() {
+            "tuple_expression" if node.named_child_count() == 1 => {
+                let Some(inner) = node.named_child(0) else {
+                    break;
+                };
+                node = inner;
+            }
+            "try_expression" | "await_expression" => {
+                let Some(inner) = node.child_by_field_name("expr").or_else(|| {
+                    let mut cur = node.walk();
+                    node.named_children(&mut cur)
+                        .find(|c| c.kind() != "try_operator")
+                }) else {
+                    break;
+                };
+                node = inner;
+            }
+            "postfix_expression"
+                if node
+                    .child_by_field_name("operation")
+                    .is_some_and(|op| op.kind() == "bang") =>
+            {
+                let Some(inner) = node
+                    .child_by_field_name("target")
+                    .or_else(|| node.named_child(0))
+                else {
+                    break;
+                };
+                node = inner;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn swift_as_target_type<'a>(node: Node<'a>) -> Option<Node<'a>> {
+    node.child_by_field_name("type").or_else(|| {
+        let mut cur = node.walk();
+        node.named_children(&mut cur)
+            .filter(|c| c.kind() != "as_operator")
+            .last()
+    })
+}
+
+fn swift_simple_value_type(value: Node<'_>, source: &str) -> Option<SwiftType> {
+    let value = swift_unwrap_transparent(value);
+    match value.kind() {
+        "call_expression" => swift_ctor_call_type(value, source),
+        "as_expression" => {
+            swift_type_from_node(swift_as_target_type(value)?, source, MAX_TYPE_UNWRAP_DEPTH)
+        }
+        _ => None,
+    }
+}
+
+fn swift_ctor_call_type(node: Node<'_>, source: &str) -> Option<SwiftType> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let callee = swift_unwrap_transparent(node.named_child(0)?);
+    match callee.kind() {
+        "simple_identifier" => {
+            let name = text(callee, source);
+            (is_upper_ident(name) && !swift_is_builtin_type(name))
+                .then(|| SwiftType::Named(name.to_owned()))
+        }
+        "user_type" => swift_type_from_node(callee, source, MAX_TYPE_UNWRAP_DEPTH),
+        _ => None,
+    }
+}
+
+fn swift_prop_simple_info(prop: Node<'_>, source: &str) -> Option<(String, Option<SwiftType>)> {
     let pat = prop.child_by_field_name("name")?;
-    let bound = pat.child_by_field_name("bound_identifier")?;
-    if text(bound, source) != name {
+    let bound = pat
+        .child_by_field_name("bound_identifier")
+        .or_else(|| (pat.kind() == "simple_identifier").then_some(pat))?;
+    let name = text(bound, source);
+    if name.is_empty() {
         return None;
     }
     let mut pcur = prop.walk();
     let ty = prop
         .named_children(&mut pcur)
         .find(|c| c.kind() == "type_annotation")
-        .and_then(|t| swift_type_name(t, source))
+        .and_then(|t| swift_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
         .or_else(|| {
             prop.child_by_field_name("value")
-                .and_then(|v| swift_ctor_call_type(v, source))
+                .and_then(|v| swift_simple_value_type(v, source))
+        });
+    Some((name.to_owned(), ty))
+}
+
+fn swift_prop_decl_lookup(
+    prop: Node<'_>,
+    name: &str,
+    ctx: SwiftCtx<'_>,
+    depth: u8,
+) -> Option<BindingLookup<SwiftType>> {
+    let pat = prop.child_by_field_name("name")?;
+    let bound = pat
+        .child_by_field_name("bound_identifier")
+        .or_else(|| (pat.kind() == "simple_identifier").then_some(pat))?;
+    if text(bound, ctx.source) != name {
+        return None;
+    }
+    let mut pcur = prop.walk();
+    let ty = prop
+        .named_children(&mut pcur)
+        .find(|c| c.kind() == "type_annotation")
+        .and_then(|t| swift_type_from_node(t, ctx.source, MAX_TYPE_UNWRAP_DEPTH))
+        .or_else(|| {
+            let val = prop.child_by_field_name("value")?;
+            if depth > 0 {
+                swift_expr_type(val, prop, ctx, depth - 1)
+            } else {
+                swift_simple_value_type(val, ctx.source)
+            }
         });
     Some(match ty {
         Some(t) => BindingLookup::Typed(t),
@@ -6861,70 +9737,339 @@ fn swift_prop_decl_lookup(prop: Node<'_>, name: &str, source: &str) -> Option<Bi
     })
 }
 
-fn enclosing_swift_type(from: Node<'_>, source: &str) -> Option<String> {
+/// Extracts `(bound_ident, optional_type_annotation, optional_init_expr)` clauses
+/// from a Swift `if_statement` or `guard_statement` (handles `if let s = opt`,
+/// shorthand `if let opt`, and multi-clause `if let s = opt, let r = s.repo`).
+fn swift_binding_clauses<'a>(
+    stmt: Node<'a>,
+) -> Vec<(Node<'a>, Option<Node<'a>>, Option<Node<'a>>)> {
+    let mut clauses = Vec::new();
+    let count = stmt.child_count();
+    let mut i = 0usize;
+    while i < count {
+        let Some(ch) = stmt.child(i as u32) else {
+            break;
+        };
+        if matches!(ch.kind(), "statements" | "else" | "if_statement") {
+            break;
+        }
+        if ch.kind() == "value_binding_pattern" {
+            let mut j = i + 1;
+            let mut ident = None;
+            let mut ty_ann = None;
+            let mut init = None;
+            while j < count {
+                let Some(next) = stmt.child(j as u32) else {
+                    break;
+                };
+                if matches!(
+                    next.kind(),
+                    "statements" | "else" | "if_statement" | "value_binding_pattern" | ","
+                ) {
+                    break;
+                }
+                if ident.is_none()
+                    && (stmt.field_name_for_child(j as u32) == Some("bound_identifier")
+                        || next.kind() == "simple_identifier")
+                {
+                    ident = Some(next);
+                } else if ident.is_none() && next.kind() == "pattern" {
+                    ident = next.child_by_field_name("bound_identifier");
+                } else if next.kind() == "type_annotation" && ty_ann.is_none() {
+                    ty_ann = Some(next);
+                } else if !next.is_named() && next.kind() == "=" {
+                    // Take the first named expression child after `=`.
+                    let mut k = j + 1;
+                    while k < count {
+                        let Some(rhs) = stmt.child(k as u32) else {
+                            break;
+                        };
+                        if matches!(
+                            rhs.kind(),
+                            "statements" | "else" | "if_statement" | "value_binding_pattern" | ","
+                        ) {
+                            break;
+                        }
+                        if rhs.is_named() {
+                            init = Some(rhs);
+                            j = k;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(id) = ident {
+                clauses.push((id, ty_ann, init));
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    clauses
+}
+
+fn swift_callback_element_type(
+    lambda: Node<'_>,
+    ctx: SwiftCtx<'_>,
+    depth: u8,
+) -> Option<SwiftType> {
+    if depth == 0 {
+        return None;
+    }
+    let mut arg = lambda;
+    if let Some(va) = arg.parent().filter(|p| p.kind() == "value_argument") {
+        let vargs = va.parent().filter(|p| p.kind() == "value_arguments")?;
+        if vargs.named_child(0) != Some(va) {
+            return None;
+        }
+        arg = vargs;
+    }
+    let suffix = arg.parent().filter(|p| p.kind() == "call_suffix")?;
+    let call = suffix.parent().filter(|p| p.kind() == "call_expression")?;
+    let callee = swift_unwrap_transparent(call.named_child(0)?);
+    if callee.kind() != "navigation_expression" {
+        return None;
+    }
+    let method_node = callee
+        .child_by_field_name("suffix")?
+        .child_by_field_name("suffix")?;
+    let method = text(method_node, ctx.source);
+    if !matches!(
+        method,
+        "map"
+            | "compactMap"
+            | "flatMap"
+            | "filter"
+            | "forEach"
+            | "first"
+            | "last"
+            | "contains"
+            | "allSatisfy"
+            | "firstIndex"
+            | "lastIndex"
+            | "removeAll"
+            | "drop"
+            | "prefix"
+    ) {
+        return None;
+    }
+    let target = callee.child_by_field_name("target")?;
+    let recv_ty = swift_expr_type(target, call, ctx, depth - 1)?;
+    match recv_ty {
+        SwiftType::Collection(inner) => Some(*inner),
+        _ => None,
+    }
+}
+
+fn swift_lambda_params<'a>(lambda: Node<'a>) -> Vec<Node<'a>> {
+    let mut out = Vec::new();
+    let Some(ft) = lambda
+        .child_by_field_name("type")
+        .filter(|n| n.kind() == "lambda_function_type")
+    else {
+        return out;
+    };
+    let mut cur = ft.walk();
+    for ch in ft.named_children(&mut cur) {
+        if ch.kind() == "lambda_function_type_parameters" {
+            let mut pcur = ch.walk();
+            for p in ch.named_children(&mut pcur) {
+                if p.kind() == "lambda_parameter" {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn swift_shorthand_arg_type(from: Node<'_>, ctx: SwiftCtx<'_>, depth: u8) -> Option<SwiftType> {
     let mut node = from;
     while let Some(parent) = node.parent() {
-        if parent.kind() == "class_declaration" {
-            return parent
-                .child_by_field_name("name")
-                .map(|n| text(n, source).to_owned());
+        if parent.kind() == "lambda_literal" {
+            if !swift_lambda_params(parent).is_empty() {
+                return None;
+            }
+            return swift_callback_element_type(parent, ctx, depth);
+        }
+        if matches!(
+            parent.kind(),
+            "function_declaration" | "init_declaration" | "class_declaration"
+        ) {
+            return None;
         }
         node = parent;
     }
     None
 }
 
-fn swift_member_type(from: Node<'_>, name: &str, source: &str) -> Option<String> {
-    let mut node = from;
-    let body = loop {
-        node = node.parent()?;
-        if matches!(node.kind(), "class_body" | "enum_class_body") {
-            break node;
-        }
-    };
-    let mut cur = body.walk();
-    for member in body.named_children(&mut cur) {
-        if member.kind() == "property_declaration"
-            && let Some(BindingLookup::Typed(ty)) = swift_prop_decl_lookup(member, name, source)
-        {
-            return Some(ty);
-        }
-    }
-    None
-}
-
-fn swift_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLookup {
+fn swift_binding_type(
+    from: Node<'_>,
+    name: &str,
+    ctx: SwiftCtx<'_>,
+    depth: u8,
+) -> BindingLookup<SwiftType> {
+    let source = ctx.source;
     let mut child = from;
     while let Some(scope) = child.parent() {
         match scope.kind() {
             "block" | "statements" | "function_body" | "source_file" => {
                 let mut cur = scope.walk();
-                let mut matched: Option<BindingLookup> = None;
+                let mut matched: Option<BindingLookup<SwiftType>> = None;
                 for stmt in scope.named_children(&mut cur) {
-                    if stmt.start_byte() >= child.start_byte() {
+                    if scope.kind() != "source_file" && stmt.start_byte() >= child.start_byte() {
                         break;
                     }
-                    if stmt.kind() == "property_declaration"
-                        && let Some(res) = swift_prop_decl_lookup(stmt, name, source)
-                    {
-                        matched = Some(res);
+                    match stmt.kind() {
+                        "property_declaration" => {
+                            if let Some(res) = swift_prop_decl_lookup(stmt, name, ctx, depth) {
+                                matched = Some(res);
+                            }
+                        }
+                        "guard_statement" => {
+                            let clauses = swift_binding_clauses(stmt);
+                            for (ident, ty_ann, init) in clauses {
+                                if text(ident, source) == name {
+                                    let ty = ty_ann
+                                        .and_then(|t| {
+                                            swift_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH)
+                                        })
+                                        .or_else(|| {
+                                            if depth == 0 {
+                                                return None;
+                                            }
+                                            if let Some(init_expr) = init {
+                                                swift_expr_type(
+                                                    init_expr,
+                                                    init_expr,
+                                                    ctx,
+                                                    depth - 1,
+                                                )
+                                            } else {
+                                                // Shorthand `guard let optSvc else { return }`.
+                                                match swift_binding_type(stmt, name, ctx, depth - 1)
+                                                {
+                                                    BindingLookup::Typed(t) => Some(t),
+                                                    _ => None,
+                                                }
+                                            }
+                                        });
+                                    matched = Some(match ty {
+                                        Some(t) => BindingLookup::Typed(t),
+                                        None => BindingLookup::UntypedLocal,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(found) = matched {
                     return found;
                 }
             }
+            "if_statement" | "guard_statement" => {
+                let else_start = (0..scope.child_count())
+                    .filter_map(|i| scope.child(i as u32))
+                    .find(|c| c.kind() == "else")
+                    .map(|c| c.start_byte());
+                let in_else = else_start.is_some_and(|es| child.start_byte() >= es);
+                if !in_else {
+                    let clauses = swift_binding_clauses(scope);
+                    for (ident, ty_ann, init) in clauses.into_iter().rev() {
+                        let clause_end = init.map_or(ident.end_byte(), |e| e.end_byte());
+                        if child.start_byte() <= clause_end {
+                            continue;
+                        }
+                        if text(ident, source) == name {
+                            let ty = ty_ann
+                                .and_then(|t| {
+                                    swift_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH)
+                                })
+                                .or_else(|| {
+                                    if depth == 0 {
+                                        return None;
+                                    }
+                                    if let Some(init_expr) = init {
+                                        swift_expr_type(init_expr, init_expr, ctx, depth - 1)
+                                    } else {
+                                        match swift_binding_type(scope, name, ctx, depth - 1) {
+                                            BindingLookup::Typed(t) => Some(t),
+                                            _ => None,
+                                        }
+                                    }
+                                });
+                            return match ty {
+                                Some(t) => BindingLookup::Typed(t),
+                                None => BindingLookup::UntypedLocal,
+                            };
+                        }
+                    }
+                }
+            }
+            "for_statement" if scope.child_by_field_name("collection") != Some(child) => {
+                let item = scope.child_by_field_name("item").and_then(|p| {
+                    p.child_by_field_name("bound_identifier")
+                        .or_else(|| (p.kind() == "simple_identifier").then_some(p))
+                });
+                if item.is_some_and(|id| text(id, source) == name) {
+                    let mut fcur = scope.walk();
+                    let ty = scope
+                        .named_children(&mut fcur)
+                        .find(|c| c.kind() == "type_annotation")
+                        .and_then(|t| swift_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                        .or_else(|| {
+                            if depth == 0 {
+                                return None;
+                            }
+                            let coll = scope.child_by_field_name("collection")?;
+                            match swift_expr_type(coll, scope, ctx, depth - 1)? {
+                                SwiftType::Collection(inner) => Some(*inner),
+                                _ => None,
+                            }
+                        });
+                    return match ty {
+                        Some(t) => BindingLookup::Typed(t),
+                        None => BindingLookup::UntypedLocal,
+                    };
+                }
+            }
+            "lambda_literal" => {
+                let params = swift_lambda_params(scope);
+                if let Some((idx, param)) = params.iter().enumerate().find(|(_, p)| {
+                    p.child_by_field_name("name")
+                        .is_some_and(|n| text(n, source) == name)
+                }) {
+                    let explicit = param
+                        .child_by_field_name("type")
+                        .and_then(|t| swift_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH));
+                    let ty = explicit.or_else(|| {
+                        (idx == 0 && params.len() == 1)
+                            .then(|| swift_callback_element_type(scope, ctx, depth))
+                            .flatten()
+                    });
+                    return match ty {
+                        Some(t) => BindingLookup::Typed(t),
+                        None => BindingLookup::UntypedLocal,
+                    };
+                }
+            }
             "function_declaration" | "init_declaration" => {
                 let mut fcur = scope.walk();
                 for ch in scope.named_children(&mut fcur) {
                     if ch.kind() == "parameter"
+                        && ch != child
                         && ch
                             .child_by_field_name("name")
                             .is_some_and(|n| text(n, source) == name)
                     {
                         return match ch
                             .child_by_field_name("type")
-                            .and_then(|t| swift_type_name(t, source))
+                            .and_then(|t| swift_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
                         {
                             Some(t) => BindingLookup::Typed(t),
                             None => BindingLookup::UntypedLocal,
@@ -6932,8 +10077,10 @@ fn swift_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLookup
                     }
                 }
             }
-            "class_body" | "enum_class_body" => {
-                if let Some(ty) = swift_member_type(from, name, source) {
+            "class_declaration" => {
+                if let Some(owner) = swift_decl_owner_name(scope, source)
+                    && let Some(ty) = ctx.env.lookup_field(&owner, name)
+                {
                     return BindingLookup::Typed(ty);
                 }
             }
@@ -6944,7 +10091,116 @@ fn swift_binding_type(from: Node<'_>, name: &str, source: &str) -> BindingLookup
     BindingLookup::NotBound
 }
 
-fn swift_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
+fn swift_expr_type(
+    expr: Node<'_>,
+    context: Node<'_>,
+    ctx: SwiftCtx<'_>,
+    depth: u8,
+) -> Option<SwiftType> {
+    let expr = swift_unwrap_transparent(expr);
+    let source = ctx.source;
+    match expr.kind() {
+        "self_expression" => enclosing_swift_type(context, source).map(SwiftType::Named),
+        "super_expression" => swift_superclass_of(context, ctx).map(SwiftType::Named),
+        "as_expression" => {
+            swift_type_from_node(swift_as_target_type(expr)?, source, MAX_TYPE_UNWRAP_DEPTH)
+        }
+        "simple_identifier" => {
+            let obj_name = text(expr, source);
+            if obj_name == "$0" {
+                return swift_shorthand_arg_type(context, ctx, depth);
+            }
+            if obj_name.starts_with('$') {
+                return None;
+            }
+            match swift_binding_type(context, obj_name, ctx, depth) {
+                BindingLookup::Typed(ty) => Some(ty),
+                BindingLookup::UntypedLocal => None,
+                BindingLookup::NotBound => ctx
+                    .env
+                    .top_level_props
+                    .get(obj_name)
+                    .and_then(|o| o.clone())
+                    .or_else(|| {
+                        (is_upper_ident(obj_name) && !swift_is_builtin_type(obj_name))
+                            .then(|| SwiftType::Named(obj_name.to_owned()))
+                    }),
+            }
+        }
+        "navigation_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let target = expr.child_by_field_name("target")?;
+            let prop = text(
+                expr.child_by_field_name("suffix")?
+                    .child_by_field_name("suffix")?,
+                source,
+            );
+            let owner_ty = swift_expr_type(target, context, ctx, depth - 1)?;
+            match owner_ty {
+                SwiftType::Collection(inner) if matches!(prop, "first" | "last") => Some(*inner),
+                SwiftType::Named(owner) => ctx.env.lookup_field(&owner, prop),
+                _ => None,
+            }
+        }
+        "call_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let callee = swift_unwrap_transparent(expr.named_child(0)?);
+            match callee.kind() {
+                "simple_identifier" => {
+                    let fname = text(callee, source);
+                    if let Some(owner) = enclosing_swift_type(context, source)
+                        && let Some(ret) = ctx.env.lookup_method(&owner, fname)
+                    {
+                        return Some(ret);
+                    }
+                    if matches!(
+                        swift_binding_type(context, fname, ctx, 0),
+                        BindingLookup::NotBound
+                    ) {
+                        if let Some(ret) = ctx.env.fn_returns.get(fname).and_then(|o| o.clone()) {
+                            return Some(ret);
+                        }
+                        if is_upper_ident(fname) && !swift_is_builtin_type(fname) {
+                            return Some(SwiftType::Named(fname.to_owned()));
+                        }
+                    }
+                    None
+                }
+                "user_type" => swift_type_from_node(callee, source, MAX_TYPE_UNWRAP_DEPTH),
+                "navigation_expression" => {
+                    let target = callee.child_by_field_name("target")?;
+                    let method = text(
+                        callee
+                            .child_by_field_name("suffix")?
+                            .child_by_field_name("suffix")?,
+                        source,
+                    );
+                    let recv_ty = swift_expr_type(target, context, ctx, depth - 1)?;
+                    match recv_ty {
+                        SwiftType::Collection(inner) => match method {
+                            "filter" | "sorted" | "reversed" | "dropFirst" | "dropLast"
+                            | "prefix" | "suffix" | "shuffled" => {
+                                Some(SwiftType::Collection(inner))
+                            }
+                            "first" | "last" | "popLast" | "removeFirst" | "removeLast"
+                            | "randomElement" => Some(*inner),
+                            _ => None,
+                        },
+                        SwiftType::Named(owner) => ctx.env.lookup_method(&owner, method),
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn swift_receiver_type(name_node: Node<'_>, ctx: SwiftCtx<'_>) -> Option<String> {
     let suffix = name_node
         .parent()
         .filter(|n| n.kind() == "navigation_suffix")?;
@@ -6955,79 +10211,364 @@ fn swift_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
         .parent()
         .filter(|n| n.kind() == "call_expression" && n.named_child(0) == Some(nav))?;
     let target = nav.child_by_field_name("target")?;
-    match target.kind() {
-        "self_expression" => enclosing_swift_type(call, source),
-        "call_expression" => swift_ctor_call_type(target, source),
-        "navigation_expression"
-            if target
-                .child_by_field_name("target")
-                .is_some_and(|t| t.kind() == "self_expression") =>
-        {
-            let prop = target
-                .child_by_field_name("suffix")?
-                .child_by_field_name("suffix")?;
-            swift_member_type(call, text(prop, source), source)
-        }
-        "simple_identifier" => {
-            let obj_name = text(target, source);
-            match swift_binding_type(call, obj_name, source) {
-                BindingLookup::Typed(ty) => Some(ty),
-                BindingLookup::UntypedLocal => None,
-                BindingLookup::NotBound => is_upper_ident(obj_name).then(|| obj_name.to_owned()),
-            }
-        }
-        _ => None,
-    }
+    swift_expr_type(target, call, ctx, MAX_RECEIVER_DEPTH)?
+        .as_named()
+        .map(str::to_owned)
 }
 
 // ---------------------------------------------------------------------------
 // PHP receiver resolution
 // ---------------------------------------------------------------------------
 
-fn php_type_name(mut node: Node<'_>, source: &str) -> Option<String> {
-    loop {
-        match node.kind() {
-            "optional_type" => node = node.named_child(0)?,
-            "named_type" => node = node.named_child(0)?,
-            "qualified_name" => {
-                let mut cur = node.walk();
-                let last = node
-                    .named_children(&mut cur)
-                    .filter(|c| c.kind() == "name")
-                    .last()?;
-                return Some(text(last, source).to_owned());
+#[derive(Default)]
+struct PhpFileEnv {
+    fn_returns: HashMap<String, Option<String>>,
+    method_returns: HashMap<(String, String), Option<String>>,
+    class_props: HashMap<(String, String), Option<String>>,
+    superclasses: HashMap<String, Option<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct PhpCtx<'a> {
+    source: &'a str,
+    env: &'a PhpFileEnv,
+}
+
+impl PhpFileEnv {
+    fn build(root: Node<'_>, source: &str) -> Self {
+        let mut env = Self::default();
+        walk(root, |node| match node.kind() {
+            "function_definition" => {
+                if let Some(fname) = node
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source))
+                    .filter(|n| !n.is_empty())
+                    && let Some(ret) = node
+                        .child_by_field_name("return_type")
+                        .and_then(|t| php_type_from_node(t, source, None, MAX_TYPE_UNWRAP_DEPTH))
+                {
+                    insert_unique(&mut env.fn_returns, fname.to_owned(), ret);
+                }
             }
-            "name" => {
-                let name = text(node, source);
-                return (!matches!(
-                    name,
-                    "self"
-                        | "static"
-                        | "parent"
-                        | "int"
-                        | "string"
-                        | "bool"
-                        | "float"
-                        | "array"
-                        | "mixed"
-                        | "void"
-                        | "object"
-                        | "callable"
-                ))
-                .then(|| name.to_owned());
+            "class_declaration"
+            | "interface_declaration"
+            | "trait_declaration"
+            | "enum_declaration" => {
+                let Some(owner) = node
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source))
+                    .filter(|n| !n.is_empty())
+                else {
+                    return;
+                };
+                if node.kind() == "class_declaration"
+                    && let Some(sup) = php_superclass_from_decl(node, source)
+                {
+                    insert_unique(&mut env.superclasses, owner.to_owned(), sup);
+                }
+                let Some(body) = node.child_by_field_name("body") else {
+                    return;
+                };
+                let mut bcur = body.walk();
+                for member in body.named_children(&mut bcur) {
+                    match member.kind() {
+                        "property_declaration" => {
+                            let Some(ty) = member.child_by_field_name("type").and_then(|t| {
+                                php_type_from_node(t, source, Some(owner), MAX_TYPE_UNWRAP_DEPTH)
+                            }) else {
+                                continue;
+                            };
+                            let mut pcur = member.walk();
+                            for child in member.named_children(&mut pcur) {
+                                if child.kind() == "property_element"
+                                    && let Some(raw) =
+                                        child.child_by_field_name("name").map(|n| text(n, source))
+                                {
+                                    let prop = raw.trim_start_matches('$');
+                                    if !prop.is_empty() {
+                                        insert_unique(
+                                            &mut env.class_props,
+                                            (owner.to_owned(), prop.to_owned()),
+                                            ty.clone(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        "method_declaration" => {
+                            let Some(mname) = member
+                                .child_by_field_name("name")
+                                .map(|n| text(n, source))
+                                .filter(|n| !n.is_empty())
+                            else {
+                                continue;
+                            };
+                            if let Some(ret) =
+                                member.child_by_field_name("return_type").and_then(|t| {
+                                    php_type_from_node(
+                                        t,
+                                        source,
+                                        Some(owner),
+                                        MAX_TYPE_UNWRAP_DEPTH,
+                                    )
+                                })
+                            {
+                                insert_unique(
+                                    &mut env.method_returns,
+                                    (owner.to_owned(), mname.to_owned()),
+                                    ret,
+                                );
+                            }
+                            if mname == "__construct" {
+                                let mut param_types: HashMap<&str, String> = HashMap::new();
+                                if let Some(params) = member.child_by_field_name("parameters") {
+                                    let mut pcur = params.walk();
+                                    for param in params.named_children(&mut pcur) {
+                                        let pname = param
+                                            .child_by_field_name("name")
+                                            .map(|n| text(n, source));
+                                        let pty = param.child_by_field_name("type").and_then(|t| {
+                                            php_type_from_node(
+                                                t,
+                                                source,
+                                                Some(owner),
+                                                MAX_TYPE_UNWRAP_DEPTH,
+                                            )
+                                        });
+                                        if let (Some(pn), Some(pt)) = (pname, pty) {
+                                            if param.kind() == "property_promotion_parameter" {
+                                                let prop = pn.trim_start_matches('$');
+                                                if !prop.is_empty() {
+                                                    insert_unique(
+                                                        &mut env.class_props,
+                                                        (owner.to_owned(), prop.to_owned()),
+                                                        pt.clone(),
+                                                    );
+                                                }
+                                            }
+                                            param_types.insert(pn, pt);
+                                        }
+                                    }
+                                }
+                                if let Some(mbody) = member.child_by_field_name("body") {
+                                    walk(mbody, |n| {
+                                        if n.kind() != "assignment_expression" {
+                                            return;
+                                        }
+                                        let (Some(left), Some(right)) = (
+                                            n.child_by_field_name("left"),
+                                            n.child_by_field_name("right"),
+                                        ) else {
+                                            return;
+                                        };
+                                        if left.kind() == "member_access_expression"
+                                            && left
+                                                .child_by_field_name("object")
+                                                .is_some_and(|o| text(o, source) == "$this")
+                                            && let Some(prop) = left
+                                                .child_by_field_name("name")
+                                                .map(|m| text(m, source))
+                                                .filter(|p| !p.is_empty())
+                                        {
+                                            let right = php_unwrap_transparent(right);
+                                            let ty = php_new_expr_type(right, source, Some(owner))
+                                                .or_else(|| {
+                                                    (right.kind() == "variable_name")
+                                                        .then(|| {
+                                                            param_types
+                                                                .get(text(right, source))
+                                                                .cloned()
+                                                        })
+                                                        .flatten()
+                                                });
+                                            if let Some(ty) = ty {
+                                                insert_unique(
+                                                    &mut env.class_props,
+                                                    (owner.to_owned(), prop.to_owned()),
+                                                    ty,
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
-            _ => return None,
+            _ => {}
+        });
+        env
+    }
+
+    fn lookup_method(&self, owner: &str, method: &str) -> Option<String> {
+        let mut cur = owner;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_RECEIVER_DEPTH {
+            if !visited.insert(cur) {
+                break;
+            }
+            if let Some(entry) = self
+                .method_returns
+                .get(&(cur.to_owned(), method.to_owned()))
+            {
+                return entry.clone();
+            }
+            match self.superclasses.get(cur) {
+                Some(Some(sup)) => cur = sup.as_str(),
+                _ => break,
+            }
         }
+        None
+    }
+
+    fn lookup_prop(&self, owner: &str, prop: &str) -> Option<String> {
+        let mut cur = owner;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_RECEIVER_DEPTH {
+            if !visited.insert(cur) {
+                break;
+            }
+            if let Some(entry) = self.class_props.get(&(cur.to_owned(), prop.to_owned())) {
+                return entry.clone();
+            }
+            match self.superclasses.get(cur) {
+                Some(Some(sup)) => cur = sup.as_str(),
+                _ => break,
+            }
+        }
+        None
     }
 }
 
-fn php_new_expr_type(node: Node<'_>, source: &str) -> Option<String> {
+fn php_is_null_type(node: Node<'_>, source: &str) -> bool {
+    let raw = text(node, source);
+    raw.eq_ignore_ascii_case("null")
+}
+
+fn php_is_builtin_type(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "parent"
+            | "int"
+            | "integer"
+            | "string"
+            | "bool"
+            | "boolean"
+            | "float"
+            | "double"
+            | "array"
+            | "mixed"
+            | "void"
+            | "object"
+            | "callable"
+            | "iterable"
+            | "null"
+            | "never"
+            | "false"
+            | "true"
+            | "resource"
+    )
+}
+
+fn php_type_from_node(
+    node: Node<'_>,
+    source: &str,
+    self_class: Option<&str>,
+    depth: u8,
+) -> Option<String> {
+    if depth == 0 {
+        return None;
+    }
+    match node.kind() {
+        "optional_type" | "named_type" => {
+            php_type_from_node(node.named_child(0)?, source, self_class, depth - 1)
+        }
+        "union_type" => {
+            let mut cur = node.walk();
+            let mut non_null = node
+                .named_children(&mut cur)
+                .filter(|c| !php_is_null_type(*c, source));
+            let only = non_null.next()?;
+            if non_null.next().is_some() {
+                return None;
+            }
+            php_type_from_node(only, source, self_class, depth - 1)
+        }
+        "qualified_name" | "relative_name" => {
+            let mut cur = node.walk();
+            let last = node
+                .named_children(&mut cur)
+                .filter(|c| c.kind() == "name")
+                .last()?;
+            php_type_from_node(last, source, self_class, depth - 1)
+        }
+        "name" => {
+            let name = text(node, source);
+            if matches!(name, "self" | "static") {
+                return self_class.map(str::to_owned);
+            }
+            (!name.is_empty() && !php_is_builtin_type(name)).then(|| name.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn php_superclass_from_decl(class_decl: Node<'_>, source: &str) -> Option<String> {
+    let mut cur = class_decl.walk();
+    let clause = class_decl
+        .named_children(&mut cur)
+        .find(|c| c.kind() == "base_clause")?;
+    let mut bcur = clause.walk();
+    let bases: Vec<Node<'_>> = clause.named_children(&mut bcur).collect();
+    if bases.len() != 1 {
+        return None;
+    }
+    php_type_from_node(bases[0], source, None, MAX_TYPE_UNWRAP_DEPTH)
+}
+
+fn php_superclass_of(from: Node<'_>, source: &str) -> Option<String> {
+    let mut node = from;
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "class_declaration" {
+            return php_superclass_from_decl(parent, source);
+        }
+        if matches!(
+            parent.kind(),
+            "interface_declaration" | "trait_declaration" | "enum_declaration"
+        ) {
+            return None;
+        }
+        node = parent;
+    }
+    None
+}
+
+fn php_unwrap_transparent(mut node: Node<'_>) -> Node<'_> {
+    for _ in 0..16 {
+        if node.kind() == "parenthesized_expression" {
+            let Some(inner) = node.named_child(0) else {
+                break;
+            };
+            node = inner;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+fn php_new_expr_type(node: Node<'_>, source: &str, self_class: Option<&str>) -> Option<String> {
     if node.kind() != "object_creation_expression" {
         return None;
     }
     let mut cur = node.walk();
     for child in node.named_children(&mut cur) {
-        if let Some(ty) = php_type_name(child, source) {
+        if child.kind() == "arguments" {
+            break;
+        }
+        if let Some(ty) = php_type_from_node(child, source, self_class, MAX_TYPE_UNWRAP_DEPTH) {
             return Some(ty);
         }
     }
@@ -7039,7 +10580,10 @@ fn enclosing_php_type(from: Node<'_>, source: &str) -> Option<String> {
     while let Some(parent) = node.parent() {
         if matches!(
             parent.kind(),
-            "class_declaration" | "trait_declaration" | "enum_declaration"
+            "class_declaration"
+                | "interface_declaration"
+                | "trait_declaration"
+                | "enum_declaration"
         ) {
             return parent
                 .child_by_field_name("name")
@@ -7050,97 +10594,20 @@ fn enclosing_php_type(from: Node<'_>, source: &str) -> Option<String> {
     None
 }
 
-fn php_property_type(from: Node<'_>, prop_name: &str, source: &str) -> Option<String> {
-    let mut node = from;
-    let body = loop {
-        node = node.parent()?;
-        if node.kind() == "declaration_list" {
-            break node;
-        }
-    };
-    let dollar_prop = format!("${prop_name}");
-    let mut cur = body.walk();
-    for member in body.named_children(&mut cur) {
-        match member.kind() {
-            "property_declaration" => {
-                let mut pcur = member.walk();
-                let has_prop = member.named_children(&mut pcur).any(|c| {
-                    c.kind() == "property_element"
-                        && c.child_by_field_name("name")
-                            .is_some_and(|n| text(n, source) == dollar_prop)
-                });
-                if has_prop {
-                    return member
-                        .child_by_field_name("type")
-                        .and_then(|t| php_type_name(t, source));
-                }
-            }
-            "method_declaration"
-                if member
-                    .child_by_field_name("name")
-                    .is_some_and(|n| text(n, source) == "__construct") =>
-            {
-                let mut param_types: HashMap<&str, String> = HashMap::new();
-                if let Some(params) = member.child_by_field_name("parameters") {
-                    let mut pcur = params.walk();
-                    for param in params.named_children(&mut pcur) {
-                        let pname = param.child_by_field_name("name").map(|n| text(n, source));
-                        let pty = param
-                            .child_by_field_name("type")
-                            .and_then(|t| php_type_name(t, source));
-                        if let (Some(pn), Some(pt)) = (pname, &pty) {
-                            param_types.insert(pn, pt.clone());
-                            if param.kind() == "property_promotion_parameter" && pn == dollar_prop {
-                                return Some(pt.clone());
-                            }
-                        }
-                    }
-                }
-                if let Some(mbody) = member.child_by_field_name("body") {
-                    let mut found = None;
-                    walk(mbody, |n| {
-                        if found.is_some() || n.kind() != "assignment_expression" {
-                            return;
-                        }
-                        let Some(left) = n.child_by_field_name("left") else {
-                            return;
-                        };
-                        let Some(right) = n.child_by_field_name("right") else {
-                            return;
-                        };
-                        if left.kind() == "member_access_expression"
-                            && left
-                                .child_by_field_name("object")
-                                .is_some_and(|o| text(o, source) == "$this")
-                            && left
-                                .child_by_field_name("name")
-                                .is_some_and(|m| text(m, source) == prop_name)
-                        {
-                            found = php_new_expr_type(right, source).or_else(|| {
-                                (right.kind() == "variable_name")
-                                    .then(|| param_types.get(text(right, source)).cloned())
-                                    .flatten()
-                            });
-                        }
-                    });
-                    if found.is_some() {
-                        return found;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn php_binding_type(from: Node<'_>, var_name: &str, source: &str) -> BindingLookup {
+fn php_binding_type(
+    from: Node<'_>,
+    var_name: &str,
+    ctx: PhpCtx<'_>,
+    depth: u8,
+) -> BindingLookup<String> {
+    let source = ctx.source;
+    let self_cls = enclosing_php_type(from, source);
     let mut child = from;
     while let Some(scope) = child.parent() {
         match scope.kind() {
             "compound_statement" | "program" => {
                 let mut cur = scope.walk();
-                let mut matched: Option<BindingLookup> = None;
+                let mut matched: Option<BindingLookup<String>> = None;
                 for stmt in scope.named_children(&mut cur) {
                     if stmt.start_byte() >= child.start_byte() {
                         break;
@@ -7158,22 +10625,31 @@ fn php_binding_type(from: Node<'_>, var_name: &str, source: &str) -> BindingLook
                         .child_by_field_name("left")
                         .is_some_and(|l| l.kind() == "variable_name" && text(l, source) == var_name)
                     {
-                        matched = Some(
-                            match assign
-                                .child_by_field_name("right")
-                                .and_then(|r| php_new_expr_type(r, source))
-                            {
-                                Some(ty) => BindingLookup::Typed(ty),
-                                None => BindingLookup::UntypedLocal,
-                            },
-                        );
+                        let ty = assign.child_by_field_name("right").and_then(|r| {
+                            if depth > 0 {
+                                php_expr_type(r, stmt, ctx, depth - 1)
+                            } else {
+                                php_new_expr_type(
+                                    php_unwrap_transparent(r),
+                                    source,
+                                    self_cls.as_deref(),
+                                )
+                            }
+                        });
+                        matched = Some(match ty {
+                            Some(ty) => BindingLookup::Typed(ty),
+                            None => BindingLookup::UntypedLocal,
+                        });
                     }
                 }
                 if let Some(found) = matched {
                     return found;
                 }
             }
-            "method_declaration" | "function_definition" => {
+            "method_declaration"
+            | "function_definition"
+            | "anonymous_function_creation_expression"
+            | "arrow_function" => {
                 if let Some(params) = scope.child_by_field_name("parameters")
                     && params != child
                 {
@@ -7186,10 +10662,14 @@ fn php_binding_type(from: Node<'_>, var_name: &str, source: &str) -> BindingLook
                             .child_by_field_name("name")
                             .is_some_and(|n| text(n, source) == var_name)
                         {
-                            return match param
-                                .child_by_field_name("type")
-                                .and_then(|t| php_type_name(t, source))
-                            {
+                            return match param.child_by_field_name("type").and_then(|t| {
+                                php_type_from_node(
+                                    t,
+                                    source,
+                                    self_cls.as_deref(),
+                                    MAX_TYPE_UNWRAP_DEPTH,
+                                )
+                            }) {
                                 Some(t) => BindingLookup::Typed(t),
                                 None => BindingLookup::UntypedLocal,
                             };
@@ -7204,47 +10684,96 @@ fn php_binding_type(from: Node<'_>, var_name: &str, source: &str) -> BindingLook
     BindingLookup::NotBound
 }
 
-fn php_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
+fn php_expr_type(expr: Node<'_>, context: Node<'_>, ctx: PhpCtx<'_>, depth: u8) -> Option<String> {
+    let expr = php_unwrap_transparent(expr);
+    let source = ctx.source;
+    let self_cls = enclosing_php_type(context, source);
+    match expr.kind() {
+        "object_creation_expression" => php_new_expr_type(expr, source, self_cls.as_deref()),
+        "variable_name" => {
+            let var = text(expr, source);
+            if var == "$this" {
+                self_cls
+            } else if let BindingLookup::Typed(ty) = php_binding_type(context, var, ctx, depth) {
+                Some(ty)
+            } else {
+                None
+            }
+        }
+        "member_access_expression" | "nullsafe_member_access_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let obj = expr.child_by_field_name("object")?;
+            let prop = text(expr.child_by_field_name("name")?, source);
+            let owner = php_expr_type(obj, context, ctx, depth - 1)?;
+            ctx.env.lookup_prop(&owner, prop)
+        }
+        "member_call_expression" | "nullsafe_member_call_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let obj = expr.child_by_field_name("object")?;
+            let method = text(expr.child_by_field_name("name")?, source);
+            let owner = php_expr_type(obj, context, ctx, depth - 1)?;
+            ctx.env.lookup_method(&owner, method)
+        }
+        "scoped_call_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let scope = expr.child_by_field_name("scope")?;
+            let method = text(expr.child_by_field_name("name")?, source);
+            let raw = text(scope, source);
+            let owner = match raw {
+                "self" | "static" => self_cls?,
+                "parent" => php_superclass_of(context, source)?,
+                _ => php_type_from_node(scope, source, self_cls.as_deref(), MAX_TYPE_UNWRAP_DEPTH)?,
+            };
+            ctx.env.lookup_method(&owner, method)
+        }
+        "function_call_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let func = expr.child_by_field_name("function")?;
+            let fname = match func.kind() {
+                "name" => text(func, source),
+                "qualified_name" => {
+                    let mut cur = func.walk();
+                    text(
+                        func.named_children(&mut cur)
+                            .filter(|c| c.kind() == "name")
+                            .last()?,
+                        source,
+                    )
+                }
+                _ => return None,
+            };
+            ctx.env.fn_returns.get(fname).and_then(|o| o.clone())
+        }
+        _ => None,
+    }
+}
+
+fn php_receiver_type(name_node: Node<'_>, ctx: PhpCtx<'_>) -> Option<String> {
+    let source = ctx.source;
     let parent = name_node.parent()?;
     match parent.kind() {
         "scoped_call_expression" if parent.child_by_field_name("name") == Some(name_node) => {
             let scope = parent.child_by_field_name("scope")?;
             let raw = text(scope, source);
-            if matches!(raw, "self" | "static") {
-                enclosing_php_type(parent, source)
-            } else {
-                php_type_name(scope, source)
+            match raw {
+                "self" | "static" => enclosing_php_type(parent, source),
+                "parent" => php_superclass_of(parent, source),
+                _ => php_type_from_node(scope, source, None, MAX_TYPE_UNWRAP_DEPTH),
             }
         }
         "member_call_expression" | "nullsafe_member_call_expression"
             if parent.child_by_field_name("name") == Some(name_node) =>
         {
-            let mut obj = parent.child_by_field_name("object")?;
-            while obj.kind() == "parenthesized_expression" {
-                obj = obj.named_child(0)?;
-            }
-            match obj.kind() {
-                "variable_name" => {
-                    let var = text(obj, source);
-                    if var == "$this" {
-                        enclosing_php_type(parent, source)
-                    } else if let BindingLookup::Typed(ty) = php_binding_type(parent, var, source) {
-                        Some(ty)
-                    } else {
-                        None
-                    }
-                }
-                "member_access_expression"
-                    if obj
-                        .child_by_field_name("object")
-                        .is_some_and(|o| text(o, source) == "$this") =>
-                {
-                    let prop = text(obj.child_by_field_name("name")?, source);
-                    php_property_type(parent, prop, source)
-                }
-                "object_creation_expression" => php_new_expr_type(obj, source),
-                _ => None,
-            }
+            let obj = parent.child_by_field_name("object")?;
+            php_expr_type(obj, parent, ctx, MAX_RECEIVER_DEPTH)
         }
         _ => None,
     }
@@ -7254,80 +10783,706 @@ fn php_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
 // Ruby / Dart / C++ receiver resolution
 // ---------------------------------------------------------------------------
 
-fn ruby_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
+#[derive(Default)]
+struct RubyFileEnv {
+    class_ivars: HashMap<(String, String), Option<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct RubyCtx<'a> {
+    source: &'a str,
+    env: &'a RubyFileEnv,
+}
+
+impl RubyFileEnv {
+    fn build(root: Node<'_>, source: &str) -> Self {
+        let mut env = Self::default();
+        walk(root, |node| {
+            if !matches!(node.kind(), "assignment" | "operator_assignment") {
+                return;
+            }
+            let Some(left) = node.child_by_field_name("left") else {
+                return;
+            };
+            if left.kind() != "instance_variable" {
+                return;
+            }
+            let Some(right) = node.child_by_field_name("right") else {
+                return;
+            };
+            let Some(owner) = enclosing_ruby_type(node, source) else {
+                return;
+            };
+            let ivar = text(left, source);
+            if ivar.is_empty() {
+                return;
+            }
+            if let Some(ty) = ruby_new_call_type(ruby_unwrap_transparent(right), source) {
+                insert_unique(&mut env.class_ivars, (owner, ivar.to_owned()), ty);
+            } else {
+                // Any non-ctor assignment to the same ivar makes its class-wide type ambiguous.
+                env.class_ivars.insert((owner, ivar.to_owned()), None);
+            }
+        });
+        env
+    }
+}
+
+fn ruby_unwrap_transparent(mut node: Node<'_>) -> Node<'_> {
+    for _ in 0..16 {
+        if node.kind() == "parenthesized_statements" && node.named_child_count() == 1 {
+            let Some(inner) = node.named_child(0) else {
+                break;
+            };
+            node = inner;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+fn ruby_const_leaf(node: Node<'_>, source: &str) -> Option<String> {
+    match node.kind() {
+        "constant" => {
+            let name = text(node, source);
+            (!name.is_empty()).then(|| name.to_owned())
+        }
+        "scope_resolution" => node
+            .child_by_field_name("name")
+            .map(|n| text(n, source))
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn ruby_new_call_type(node: Node<'_>, source: &str) -> Option<String> {
+    if node.kind() != "call" {
+        return None;
+    }
+    let method = text(node.child_by_field_name("method")?, source);
+    if method != "new" {
+        return None;
+    }
+    ruby_const_leaf(node.child_by_field_name("receiver")?, source)
+}
+
+fn enclosing_ruby_type(from: Node<'_>, source: &str) -> Option<String> {
+    let mut node = from;
+    while let Some(parent) = node.parent() {
+        if matches!(parent.kind(), "class" | "module")
+            && let Some(name) = parent.child_by_field_name("name")
+        {
+            let raw = text(name, source);
+            let leaf = raw.rsplit("::").next().unwrap_or(raw);
+            return (!leaf.is_empty()).then(|| leaf.to_owned());
+        }
+        if parent.kind() == "singleton_class"
+            && let Some(val) = parent.child_by_field_name("value")
+            && let Some(leaf) = ruby_const_leaf(val, source)
+        {
+            return Some(leaf);
+        }
+        node = parent;
+    }
+    None
+}
+
+fn ruby_local_binding_type(
+    from: Node<'_>,
+    var: &str,
+    var_kind: &str,
+    ctx: RubyCtx<'_>,
+    depth: u8,
+) -> Option<String> {
+    let source = ctx.source;
+    let mut child = from;
+    while let Some(scope) = child.parent() {
+        if matches!(
+            scope.kind(),
+            "body_statement" | "program" | "do_block" | "block"
+        ) {
+            let mut cur = scope.walk();
+            let mut matched: Option<BindingLookup<String>> = None;
+            for stmt in scope.named_children(&mut cur) {
+                if stmt.start_byte() >= child.start_byte() {
+                    break;
+                }
+                if matches!(stmt.kind(), "assignment" | "operator_assignment")
+                    && stmt
+                        .child_by_field_name("left")
+                        .is_some_and(|l| l.kind() == var_kind && text(l, source) == var)
+                {
+                    let ty = stmt.child_by_field_name("right").and_then(|r| {
+                        if depth > 0 {
+                            ruby_expr_type(r, stmt, ctx, depth - 1)
+                        } else {
+                            ruby_new_call_type(ruby_unwrap_transparent(r), source)
+                        }
+                    });
+                    matched = Some(match ty {
+                        Some(t) => BindingLookup::Typed(t),
+                        None => BindingLookup::UntypedLocal,
+                    });
+                }
+            }
+            if let Some(found) = matched {
+                return match found {
+                    BindingLookup::Typed(ty) => Some(ty),
+                    _ => None,
+                };
+            }
+        }
+        child = scope;
+    }
+    None
+}
+
+fn ruby_expr_type(
+    expr: Node<'_>,
+    context: Node<'_>,
+    ctx: RubyCtx<'_>,
+    depth: u8,
+) -> Option<String> {
+    let expr = ruby_unwrap_transparent(expr);
+    let source = ctx.source;
+    match expr.kind() {
+        "self" => enclosing_ruby_type(context, source),
+        "constant" | "scope_resolution" => ruby_const_leaf(expr, source),
+        "call" => ruby_new_call_type(expr, source),
+        "instance_variable" => {
+            let ivar = text(expr, source);
+            if let Some(owner) = enclosing_ruby_type(context, source) {
+                ctx.env
+                    .class_ivars
+                    .get(&(owner, ivar.to_owned()))
+                    .and_then(|o| o.clone())
+            } else {
+                ruby_local_binding_type(context, ivar, "instance_variable", ctx, depth)
+            }
+        }
+        "identifier" => {
+            let var = text(expr, source);
+            ruby_local_binding_type(context, var, "identifier", ctx, depth)
+        }
+        _ => None,
+    }
+}
+
+fn ruby_receiver_type(name_node: Node<'_>, ctx: RubyCtx<'_>) -> Option<String> {
     let call = name_node.parent().filter(|n| n.kind() == "call")?;
     if call.child_by_field_name("method") != Some(name_node) {
         return None;
     }
     let receiver = call.child_by_field_name("receiver")?;
-    match receiver.kind() {
-        "self" => {
-            let mut node = call;
-            while let Some(parent) = node.parent() {
-                if matches!(parent.kind(), "class" | "module")
-                    && let Some(name) = parent.child_by_field_name("name")
-                {
-                    let raw = text(name, source);
-                    return Some(raw.rsplit("::").next().unwrap_or(raw).to_owned());
-                }
-                node = parent;
-            }
-            None
+    ruby_expr_type(receiver, call, ctx, MAX_RECEIVER_DEPTH)
+}
+
+// ---------------------------------------------------------------------------
+// Dart receiver resolution
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DartType {
+    Named(String),
+    Future(Box<DartType>),
+    Collection(Box<DartType>),
+}
+
+impl DartType {
+    fn as_named(&self) -> Option<&str> {
+        match self {
+            Self::Named(name) => Some(name),
+            _ => None,
         }
-        "constant" => Some(text(receiver, source).to_owned()),
-        "scope_resolution" => receiver
-            .child_by_field_name("name")
-            .map(|n| text(n, source).to_owned()),
-        "identifier" => {
-            let var = text(receiver, source);
-            let mut child = call;
-            while let Some(scope) = child.parent() {
-                if matches!(
-                    scope.kind(),
-                    "body_statement" | "program" | "do_block" | "block"
-                ) {
-                    let mut cur = scope.walk();
-                    let mut matched: Option<BindingLookup> = None;
-                    for stmt in scope.named_children(&mut cur) {
-                        if stmt.start_byte() >= child.start_byte() {
-                            break;
+    }
+}
+
+#[derive(Default)]
+struct DartFileEnv {
+    fn_returns: HashMap<String, Option<DartType>>,
+    member_returns: HashMap<(String, String), Option<DartType>>,
+    member_fields: HashMap<(String, String), Option<DartType>>,
+    top_level_vars: HashMap<String, Option<DartType>>,
+    superclasses: HashMap<String, Option<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct DartCtx<'a> {
+    source: &'a str,
+    env: &'a DartFileEnv,
+}
+
+impl DartFileEnv {
+    fn build(root: Node<'_>, source: &str) -> Self {
+        let mut env = Self::default();
+        let mut rcur = root.walk();
+        for item in root.named_children(&mut rcur) {
+            match item.kind() {
+                "function_declaration" => {
+                    if let Some(sig) = item.child_by_field_name("signature") {
+                        match sig.kind() {
+                            "function_signature" => {
+                                if let Some(fname) = sig
+                                    .child_by_field_name("name")
+                                    .map(|n| text(n, source))
+                                    .filter(|n| !n.is_empty())
+                                    && let Some(ret) =
+                                        sig.child_by_field_name("return_type").and_then(|t| {
+                                            dart_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH)
+                                        })
+                                {
+                                    insert_unique(&mut env.fn_returns, fname.to_owned(), ret);
+                                }
+                            }
+                            "getter_signature" => {
+                                if let Some(gname) = sig
+                                    .child_by_field_name("name")
+                                    .map(|n| text(n, source))
+                                    .filter(|n| !n.is_empty())
+                                    && let Some(ret) =
+                                        sig.child_by_field_name("return_type").and_then(|t| {
+                                            dart_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH)
+                                        })
+                                {
+                                    insert_unique(&mut env.top_level_vars, gname.to_owned(), ret);
+                                }
+                            }
+                            _ => {}
                         }
-                        if stmt.kind() == "assignment"
-                            && stmt
-                                .child_by_field_name("left")
-                                .is_some_and(|l| l.kind() == "identifier" && text(l, source) == var)
-                        {
-                            let ty = stmt
-                                .child_by_field_name("right")
-                                .filter(|r| r.kind() == "call")
-                                .and_then(|r| {
-                                    let m = text(r.child_by_field_name("method")?, source);
-                                    if m != "new" {
-                                        return None;
-                                    }
-                                    let recv = r.child_by_field_name("receiver")?;
-                                    match recv.kind() {
-                                        "constant" => Some(text(recv, source).to_owned()),
-                                        "scope_resolution" => recv
-                                            .child_by_field_name("name")
-                                            .map(|n| text(n, source).to_owned()),
-                                        _ => None,
-                                    }
-                                });
-                            matched = Some(match ty {
-                                Some(t) => BindingLookup::Typed(t),
-                                None => BindingLookup::UntypedLocal,
-                            });
-                        }
-                    }
-                    if let Some(found) = matched {
-                        return match found {
-                            BindingLookup::Typed(ty) => Some(ty),
-                            _ => None,
-                        };
                     }
                 }
-                child = scope;
+                "top_level_variable_declaration" => {
+                    let explicit = item
+                        .child_by_field_name("type")
+                        .or_else(|| {
+                            let mut tcur = item.walk();
+                            item.named_children(&mut tcur).find(|c| c.kind() == "type")
+                        })
+                        .and_then(|t| dart_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH));
+                    let mut cur = item.walk();
+                    for ch in item.named_children(&mut cur) {
+                        if matches!(
+                            ch.kind(),
+                            "initialized_identifier_list" | "static_final_declaration_list"
+                        ) {
+                            let mut icur = ch.walk();
+                            for decl in ch.named_children(&mut icur) {
+                                if let Some(vname) = decl
+                                    .child_by_field_name("name")
+                                    .map(|n| text(n, source))
+                                    .filter(|n| !n.is_empty())
+                                    && let Some(ty) = explicit.clone().or_else(|| {
+                                        decl.child_by_field_name("value")
+                                            .and_then(|v| dart_simple_value_type(v, source))
+                                    })
+                                {
+                                    insert_unique(&mut env.top_level_vars, vname.to_owned(), ty);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(root, |node| {
+            if !matches!(
+                node.kind(),
+                "class_declaration"
+                    | "mixin_declaration"
+                    | "extension_declaration"
+                    | "enum_declaration"
+            ) {
+                return;
+            }
+            let Some(owner) = dart_decl_owner_name(node, source) else {
+                return;
+            };
+            if node.kind() == "class_declaration"
+                && let Some(sup) = dart_superclass_from_decl(node, source)
+            {
+                insert_unique(&mut env.superclasses, owner.clone(), sup);
+            }
+            let Some(body) = node.child_by_field_name("body") else {
+                return;
+            };
+            let mut bcur = body.walk();
+            for member in body.named_children(&mut bcur) {
+                env.index_member(&owner, member, source);
+            }
+        });
+        env
+    }
+
+    fn index_member(&mut self, owner: &str, member: Node<'_>, source: &str) {
+        match member.kind() {
+            "member_declaration" => {
+                let mut cur = member.walk();
+                for inner in member.named_children(&mut cur) {
+                    self.index_member(owner, inner, source);
+                }
+            }
+            "method_declaration" => {
+                if let Some(msig) = member.child_by_field_name("signature") {
+                    let mut scur = msig.walk();
+                    for sig in msig.named_children(&mut scur) {
+                        self.index_signature(owner, sig, source);
+                    }
+                }
+            }
+            "declaration" => {
+                let mut cur = member.walk();
+                let mut explicit_ty = None;
+                for ch in member.named_children(&mut cur) {
+                    match ch.kind() {
+                        "type" => {
+                            explicit_ty = dart_type_from_node(ch, source, MAX_TYPE_UNWRAP_DEPTH);
+                        }
+                        "function_signature"
+                        | "getter_signature"
+                        | "constructor_signature"
+                        | "constant_constructor_signature"
+                        | "factory_constructor_signature"
+                        | "redirecting_factory_constructor_signature" => {
+                            self.index_signature(owner, ch, source);
+                        }
+                        "initialized_identifier_list" | "static_final_declaration_list" => {
+                            let mut icur = ch.walk();
+                            for decl in ch.named_children(&mut icur) {
+                                if let Some(fname) = decl
+                                    .child_by_field_name("name")
+                                    .map(|n| text(n, source))
+                                    .filter(|n| !n.is_empty())
+                                    && let Some(ty) = explicit_ty.clone().or_else(|| {
+                                        decl.child_by_field_name("value")
+                                            .and_then(|v| dart_simple_value_type(v, source))
+                                    })
+                                {
+                                    insert_unique(
+                                        &mut self.member_fields,
+                                        (owner.to_owned(), fname.to_owned()),
+                                        ty,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn index_signature(&mut self, owner: &str, sig: Node<'_>, source: &str) {
+        match sig.kind() {
+            "function_signature" => {
+                if let Some(mname) = sig
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source))
+                    .filter(|n| !n.is_empty())
+                    && let Some(ret) = sig
+                        .child_by_field_name("return_type")
+                        .and_then(|t| dart_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                {
+                    insert_unique(
+                        &mut self.member_returns,
+                        (owner.to_owned(), mname.to_owned()),
+                        ret,
+                    );
+                }
+            }
+            "getter_signature" => {
+                if let Some(gname) = sig
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source))
+                    .filter(|n| !n.is_empty())
+                    && let Some(ret) = sig
+                        .child_by_field_name("return_type")
+                        .and_then(|t| dart_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                {
+                    insert_unique(
+                        &mut self.member_fields,
+                        (owner.to_owned(), gname.to_owned()),
+                        ret,
+                    );
+                }
+            }
+            "constructor_signature"
+            | "constant_constructor_signature"
+            | "factory_constructor_signature"
+            | "redirecting_factory_constructor_signature" => {
+                // Named constructors (`OrderService.named()`) return `OrderService`.
+                let mut cur = sig.walk();
+                let idents: Vec<&str> = sig
+                    .named_children(&mut cur)
+                    .filter(|c| c.kind() == "identifier")
+                    .map(|c| text(c, source))
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                if idents.len() >= 2 {
+                    let ctor_name = idents[idents.len() - 1];
+                    insert_unique(
+                        &mut self.member_returns,
+                        (owner.to_owned(), ctor_name.to_owned()),
+                        DartType::Named(owner.to_owned()),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lookup_method(&self, owner: &str, method: &str) -> Option<DartType> {
+        let mut cur = owner;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_RECEIVER_DEPTH {
+            if !visited.insert(cur) {
+                break;
+            }
+            if let Some(entry) = self
+                .member_returns
+                .get(&(cur.to_owned(), method.to_owned()))
+            {
+                return entry.clone();
+            }
+            match self.superclasses.get(cur) {
+                Some(Some(sup)) => cur = sup.as_str(),
+                _ => break,
+            }
+        }
+        None
+    }
+
+    fn lookup_field(&self, owner: &str, field: &str) -> Option<DartType> {
+        let mut cur = owner;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_RECEIVER_DEPTH {
+            if !visited.insert(cur) {
+                break;
+            }
+            if let Some(entry) = self.member_fields.get(&(cur.to_owned(), field.to_owned())) {
+                return entry.clone();
+            }
+            match self.superclasses.get(cur) {
+                Some(Some(sup)) => cur = sup.as_str(),
+                _ => break,
+            }
+        }
+        None
+    }
+}
+
+fn dart_is_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "var"
+            | "final"
+            | "const"
+            | "void"
+            | "dynamic"
+            | "Object"
+            | "Null"
+            | "Never"
+            | "String"
+            | "int"
+            | "double"
+            | "num"
+            | "bool"
+            | "Function"
+            | "Type"
+            | "Symbol"
+            | "Future"
+            | "FutureOr"
+            | "Stream"
+            | "List"
+            | "Set"
+            | "Iterable"
+            | "Iterator"
+            | "Queue"
+            | "Map"
+    )
+}
+
+fn dart_is_future_builtin_method(method: &str) -> bool {
+    matches!(
+        method,
+        "then" | "catchError" | "whenComplete" | "timeout" | "asStream"
+    )
+}
+
+fn dart_leaf_type_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    if node.kind() == "type_identifier" {
+        let name = text(node, source);
+        return (!name.is_empty()).then_some(name);
+    }
+    if node.kind() == "type" {
+        let mut cur = node.walk();
+        let leaf = node
+            .named_children(&mut cur)
+            .filter(|c| c.kind() == "type_identifier")
+            .last()?;
+        let name = text(leaf, source);
+        return (!name.is_empty()).then_some(name);
+    }
+    None
+}
+
+fn dart_type_from_node(node: Node<'_>, source: &str, depth: u8) -> Option<DartType> {
+    if depth == 0 {
+        return None;
+    }
+    match node.kind() {
+        "type" => {
+            let base = dart_leaf_type_name(node, source)?;
+            let mut cur = node.walk();
+            let first_arg = node
+                .named_children(&mut cur)
+                .find(|c| c.kind() == "type_arguments")
+                .and_then(|ta| ta.named_child(0));
+            match base {
+                "Future" | "FutureOr" => {
+                    let inner = dart_type_from_node(first_arg?, source, depth - 1)?;
+                    Some(DartType::Future(Box::new(inner)))
+                }
+                "List"
+                | "Set"
+                | "Iterable"
+                | "Queue"
+                | "UnmodifiableListView"
+                | "UnmodifiableSetView" => {
+                    let inner = dart_type_from_node(first_arg?, source, depth - 1)?;
+                    Some(DartType::Collection(Box::new(inner)))
+                }
+                other => (!dart_is_builtin_type(other)).then(|| DartType::Named(other.to_owned())),
+            }
+        }
+        "type_identifier" => {
+            let name = text(node, source);
+            (!name.is_empty() && !dart_is_builtin_type(name))
+                .then(|| DartType::Named(name.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn dart_decl_owner_name(decl: Node<'_>, source: &str) -> Option<String> {
+    if decl.kind() == "extension_declaration"
+        && let Some(ext_cls) = decl.child_by_field_name("class")
+        && let Some(leaf) = dart_leaf_type_name(ext_cls, source)
+    {
+        return Some(leaf.to_owned());
+    }
+    decl.child_by_field_name("name")
+        .map(|n| text(n, source))
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+}
+
+fn dart_superclass_from_decl(decl: Node<'_>, source: &str) -> Option<String> {
+    let sup = decl.child_by_field_name("superclass")?;
+    let ty = sup.child_by_field_name("type")?;
+    let leaf = dart_leaf_type_name(ty, source)?;
+    (!dart_is_builtin_type(leaf)).then(|| leaf.to_owned())
+}
+
+fn dart_superclass_of(from: Node<'_>, source: &str) -> Option<String> {
+    let mut node = from;
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "class_declaration" {
+            return dart_superclass_from_decl(parent, source);
+        }
+        if matches!(
+            parent.kind(),
+            "mixin_declaration" | "extension_declaration" | "enum_declaration"
+        ) {
+            return None;
+        }
+        node = parent;
+    }
+    None
+}
+
+fn enclosing_dart_type(from: Node<'_>, source: &str) -> Option<String> {
+    let mut node = from;
+    while let Some(parent) = node.parent() {
+        if matches!(
+            parent.kind(),
+            "class_declaration"
+                | "mixin_declaration"
+                | "extension_declaration"
+                | "enum_declaration"
+        ) {
+            return dart_decl_owner_name(parent, source);
+        }
+        node = parent;
+    }
+    None
+}
+
+fn dart_unwrap_transparent(mut node: Node<'_>) -> Node<'_> {
+    for _ in 0..16 {
+        match node.kind() {
+            "parenthesized_expression" => {
+                let Some(inner) = node.named_child(0) else {
+                    break;
+                };
+                node = inner;
+            }
+            "null_assertion_expression" => {
+                let Some(inner) = node
+                    .child_by_field_name("value")
+                    .or_else(|| node.named_child(0))
+                else {
+                    break;
+                };
+                node = inner;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn dart_is_directly_awaited(mut node: Node<'_>) -> bool {
+    for _ in 0..4 {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        match parent.kind() {
+            "await_expression" => return true,
+            "parenthesized_expression" | "null_assertion_expression" => node = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn dart_simple_value_type(value: Node<'_>, source: &str) -> Option<DartType> {
+    let value = dart_unwrap_transparent(value);
+    match value.kind() {
+        "new_expression" | "const_object_expression" => dart_type_from_node(
+            value.child_by_field_name("type")?,
+            source,
+            MAX_TYPE_UNWRAP_DEPTH,
+        ),
+        "type_cast_expression" => {
+            let mut cur = value.walk();
+            let tc = value
+                .named_children(&mut cur)
+                .find(|c| c.kind() == "type_cast")?;
+            let mut tcur = tc.walk();
+            let ty = tc.named_children(&mut tcur).find(|c| c.kind() == "type")?;
+            dart_type_from_node(ty, source, MAX_TYPE_UNWRAP_DEPTH)
+        }
+        "call_expression" => {
+            let func = value.child_by_field_name("function")?;
+            if func.kind() == "identifier" {
+                let name = text(func, source);
+                return (is_upper_ident(name) && !dart_is_builtin_type(name))
+                    .then(|| DartType::Named(name.to_owned()));
             }
             None
         }
@@ -7335,41 +11490,445 @@ fn ruby_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
     }
 }
 
-fn dart_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
-    let member = name_node.parent().filter(|n| {
-        matches!(
-            n.kind(),
-            "member_expression" | "null_aware_member_expression"
-        )
-    })?;
-    if member.child_by_field_name("property") != Some(name_node) {
+fn dart_callback_element_type(
+    func_expr: Node<'_>,
+    ctx: DartCtx<'_>,
+    depth: u8,
+) -> Option<DartType> {
+    if depth == 0 {
         return None;
     }
-    let obj = member.child_by_field_name("object")?;
-    match obj.kind() {
-        "this" => {
-            let mut node = member;
-            while let Some(parent) = node.parent() {
-                if matches!(
-                    parent.kind(),
-                    "class_declaration"
-                        | "mixin_declaration"
-                        | "extension_declaration"
-                        | "enum_declaration"
-                ) && let Some(name) = parent.child_by_field_name("name")
-                {
-                    return Some(text(name, source).to_owned());
+    let mut arg = func_expr;
+    while let Some(parent) = arg
+        .parent()
+        .filter(|p| p.kind() == "parenthesized_expression")
+    {
+        arg = parent;
+    }
+    let args = arg.parent().filter(|p| p.kind() == "arguments")?;
+    if args.named_child(0) != Some(arg) {
+        return None;
+    }
+    let call = args.parent().filter(|p| {
+        p.kind() == "call_expression" && p.child_by_field_name("arguments") == Some(args)
+    })?;
+    let func = dart_unwrap_transparent(call.child_by_field_name("function")?);
+    if !matches!(
+        func.kind(),
+        "member_expression" | "null_aware_member_expression"
+    ) {
+        return None;
+    }
+    let method = text(func.child_by_field_name("property")?, ctx.source);
+    let obj = func.child_by_field_name("object")?;
+    let recv_ty = dart_expr_type(obj, call, ctx, depth - 1)?;
+    match recv_ty {
+        DartType::Collection(inner)
+            if matches!(
+                method,
+                "map"
+                    | "where"
+                    | "expand"
+                    | "forEach"
+                    | "any"
+                    | "every"
+                    | "firstWhere"
+                    | "lastWhere"
+                    | "singleWhere"
+                    | "takeWhile"
+                    | "skipWhile"
+                    | "removeWhere"
+                    | "retainWhere"
+                    | "indexWhere"
+                    | "lastIndexWhere"
+            ) =>
+        {
+            Some(*inner)
+        }
+        DartType::Future(inner) if method == "then" => Some(*inner),
+        _ => None,
+    }
+}
+
+fn dart_formal_param_info(param: Node<'_>, source: &str) -> Option<(String, Option<DartType>)> {
+    let mut cur = param.walk();
+    let mut ty_node = None;
+    let mut fallback_ident = None;
+    for ch in param.named_children(&mut cur) {
+        if ch.kind() == "type" && ty_node.is_none() {
+            ty_node = Some(ch);
+        } else if ch.kind() == "identifier" && fallback_ident.is_none() {
+            fallback_ident = Some(ch);
+        }
+    }
+    let name_node = param.child_by_field_name("name").or(fallback_ident)?;
+    let name = text(name_node, source);
+    if name.is_empty() {
+        return None;
+    }
+    let ty = ty_node.and_then(|t| dart_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH));
+    Some((name.to_owned(), ty))
+}
+
+fn dart_local_var_lookup(
+    decl_stmt: Node<'_>,
+    name: &str,
+    ctx: DartCtx<'_>,
+    depth: u8,
+) -> Option<BindingLookup<DartType>> {
+    let source = ctx.source;
+    let mut cur = decl_stmt.walk();
+    for ch in decl_stmt.named_children(&mut cur) {
+        if ch.kind() != "initialized_variable_declaration" {
+            continue;
+        }
+        let mut tcur = ch.walk();
+        let explicit_ty = ch
+            .named_children(&mut tcur)
+            .find(|c| c.kind() == "type")
+            .and_then(|t| dart_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH));
+        if ch
+            .child_by_field_name("name")
+            .is_some_and(|n| text(n, source) == name)
+        {
+            let ty = explicit_ty.or_else(|| {
+                let val = ch.child_by_field_name("value")?;
+                if depth > 0 {
+                    dart_expr_type(val, decl_stmt, ctx, depth - 1)
+                } else {
+                    dart_simple_value_type(val, source)
                 }
-                node = parent;
+            });
+            return Some(match ty {
+                Some(t) => BindingLookup::Typed(t),
+                None => BindingLookup::UntypedLocal,
+            });
+        }
+        let mut icur = ch.walk();
+        for extra in ch.named_children(&mut icur) {
+            if extra.kind() == "initialized_identifier"
+                && extra
+                    .child_by_field_name("name")
+                    .is_some_and(|n| text(n, source) == name)
+            {
+                let ty = explicit_ty.clone().or_else(|| {
+                    let val = extra.child_by_field_name("value")?;
+                    if depth > 0 {
+                        dart_expr_type(val, decl_stmt, ctx, depth - 1)
+                    } else {
+                        dart_simple_value_type(val, source)
+                    }
+                });
+                return Some(match ty {
+                    Some(t) => BindingLookup::Typed(t),
+                    None => BindingLookup::UntypedLocal,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn dart_binding_type(
+    from: Node<'_>,
+    name: &str,
+    ctx: DartCtx<'_>,
+    depth: u8,
+) -> BindingLookup<DartType> {
+    let source = ctx.source;
+    let mut child = from;
+    while let Some(scope) = child.parent() {
+        match scope.kind() {
+            "block" => {
+                let mut cur = scope.walk();
+                let mut matched: Option<BindingLookup<DartType>> = None;
+                for stmt in scope.named_children(&mut cur) {
+                    if stmt.start_byte() >= child.start_byte() {
+                        break;
+                    }
+                    if stmt.kind() == "local_variable_declaration"
+                        && let Some(res) = dart_local_var_lookup(stmt, name, ctx, depth)
+                    {
+                        matched = Some(res);
+                    }
+                }
+                if let Some(found) = matched {
+                    return found;
+                }
+            }
+            "for_statement" | "for_element"
+                if scope.child_by_field_name("value") != Some(child) =>
+            {
+                if scope
+                    .child_by_field_name("name")
+                    .is_some_and(|n| text(n, source) == name)
+                {
+                    let mut fcur = scope.walk();
+                    let explicit = scope
+                        .named_children(&mut fcur)
+                        .find(|c| c.kind() == "type")
+                        .and_then(|t| dart_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH));
+                    let ty = explicit.or_else(|| {
+                        if depth == 0 {
+                            return None;
+                        }
+                        let val = scope.child_by_field_name("value")?;
+                        match dart_expr_type(val, scope, ctx, depth - 1)? {
+                            DartType::Collection(inner) => Some(*inner),
+                            _ => None,
+                        }
+                    });
+                    return match ty {
+                        Some(t) => BindingLookup::Typed(t),
+                        None => BindingLookup::UntypedLocal,
+                    };
+                }
+                if let Some(init) = scope.child_by_field_name("init")
+                    && init != child
+                    && init.kind() == "local_variable_declaration"
+                    && let Some(res) = dart_local_var_lookup(init, name, ctx, depth)
+                {
+                    return res;
+                }
+            }
+            "function_expression" if scope.child_by_field_name("parameters") != Some(child) => {
+                if let Some(params) = scope.child_by_field_name("parameters") {
+                    let mut pcur = params.walk();
+                    let plist: Vec<Node<'_>> = params
+                        .named_children(&mut pcur)
+                        .filter(|c| c.kind() == "formal_parameter")
+                        .collect();
+                    if let Some((idx, param)) = plist.iter().enumerate().find(|(_, p)| {
+                        dart_formal_param_info(**p, source).is_some_and(|(pn, _)| pn == name)
+                    }) {
+                        let explicit = dart_formal_param_info(*param, source).and_then(|(_, t)| t);
+                        let ty = explicit.or_else(|| {
+                            (idx == 0)
+                                .then(|| dart_callback_element_type(scope, ctx, depth))
+                                .flatten()
+                        });
+                        return match ty {
+                            Some(t) => BindingLookup::Typed(t),
+                            None => BindingLookup::UntypedLocal,
+                        };
+                    }
+                }
+            }
+            "method_declaration" | "function_declaration" => {
+                if let Some(sig_outer) = scope.child_by_field_name("signature") {
+                    let sig = if sig_outer.kind() == "method_signature" {
+                        sig_outer.named_child(0)
+                    } else {
+                        Some(sig_outer)
+                    };
+                    if let Some(params) = sig.and_then(|s| s.child_by_field_name("parameters"))
+                        && params != child
+                    {
+                        let mut found = None;
+                        walk(params, |p| {
+                            if found.is_some() || p.kind() != "formal_parameter" {
+                                return;
+                            }
+                            if let Some((pn, ty)) = dart_formal_param_info(p, source)
+                                && pn == name
+                            {
+                                found = Some(match ty {
+                                    Some(t) => BindingLookup::Typed(t),
+                                    None => BindingLookup::UntypedLocal,
+                                });
+                            }
+                        });
+                        if let Some(res) = found {
+                            return res;
+                        }
+                    }
+                }
+            }
+            "class_declaration"
+            | "mixin_declaration"
+            | "extension_declaration"
+            | "enum_declaration" => {
+                if let Some(owner) = dart_decl_owner_name(scope, source)
+                    && let Some(ty) = ctx.env.lookup_field(&owner, name)
+                {
+                    return BindingLookup::Typed(ty);
+                }
+            }
+            _ => {}
+        }
+        child = scope;
+    }
+    BindingLookup::NotBound
+}
+
+fn dart_expr_type(
+    expr: Node<'_>,
+    context: Node<'_>,
+    ctx: DartCtx<'_>,
+    depth: u8,
+) -> Option<DartType> {
+    let expr = dart_unwrap_transparent(expr);
+    let source = ctx.source;
+    match expr.kind() {
+        "this" => enclosing_dart_type(context, source).map(DartType::Named),
+        "super" => dart_superclass_of(context, source).map(DartType::Named),
+        "new_expression" | "const_object_expression" => dart_type_from_node(
+            expr.child_by_field_name("type")?,
+            source,
+            MAX_TYPE_UNWRAP_DEPTH,
+        ),
+        "type_cast_expression" => dart_simple_value_type(expr, source),
+        "await_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let inner_expr = expr.named_child(0)?;
+            let ty = dart_expr_type(inner_expr, context, ctx, depth - 1)?;
+            Some(match ty {
+                DartType::Future(inner) => *inner,
+                other => other,
+            })
+        }
+        "unary_expression" => {
+            let child = expr.named_child(0)?;
+            if child.kind() == "await_expression" {
+                return dart_expr_type(child, context, ctx, depth);
             }
             None
         }
+        "index_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let obj = expr.child_by_field_name("object")?;
+            match dart_expr_type(obj, context, ctx, depth - 1)? {
+                DartType::Collection(inner) => Some(*inner),
+                _ => None,
+            }
+        }
         "identifier" => {
-            let name = text(obj, source);
-            is_upper_ident(name).then(|| name.to_owned())
+            let name = text(expr, source);
+            match dart_binding_type(context, name, ctx, depth) {
+                BindingLookup::Typed(ty) => Some(ty),
+                BindingLookup::UntypedLocal => None,
+                BindingLookup::NotBound => ctx
+                    .env
+                    .top_level_vars
+                    .get(name)
+                    .and_then(|o| o.clone())
+                    .or_else(|| {
+                        (is_upper_ident(name) && !dart_is_builtin_type(name))
+                            .then(|| DartType::Named(name.to_owned()))
+                    }),
+            }
+        }
+        "member_expression" | "null_aware_member_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let obj = expr.child_by_field_name("object")?;
+            let prop = text(expr.child_by_field_name("property")?, source);
+            let owner_ty = dart_expr_type(obj, context, ctx, depth - 1)?;
+            match owner_ty {
+                DartType::Collection(inner) => match prop {
+                    "first" | "last" | "single" | "firstOrNull" | "lastOrNull" | "singleOrNull" => {
+                        Some(*inner)
+                    }
+                    "reversed" => Some(DartType::Collection(inner)),
+                    _ => None,
+                },
+                DartType::Named(owner) => ctx.env.lookup_field(&owner, prop),
+                DartType::Future(_) => None,
+            }
+        }
+        "call_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let func = dart_unwrap_transparent(expr.child_by_field_name("function")?);
+            match func.kind() {
+                "identifier" => {
+                    let fname = text(func, source);
+                    if let Some(owner) = enclosing_dart_type(context, source)
+                        && let Some(ret) = ctx.env.lookup_method(&owner, fname)
+                    {
+                        return Some(ret);
+                    }
+                    if matches!(
+                        dart_binding_type(context, fname, ctx, 0),
+                        BindingLookup::NotBound
+                    ) {
+                        if let Some(ret) = ctx.env.fn_returns.get(fname).and_then(|o| o.clone()) {
+                            return Some(ret);
+                        }
+                        if is_upper_ident(fname) && !dart_is_builtin_type(fname) {
+                            return Some(DartType::Named(fname.to_owned()));
+                        }
+                    }
+                    None
+                }
+                "member_expression" | "null_aware_member_expression" => {
+                    let obj = func.child_by_field_name("object")?;
+                    let method = text(func.child_by_field_name("property")?, source);
+                    let recv_ty = dart_expr_type(obj, context, ctx, depth - 1)?;
+                    match recv_ty {
+                        DartType::Collection(inner) => match method {
+                            "where" | "toList" | "toSet" | "take" | "skip" | "takeWhile"
+                            | "skipWhile" | "followedBy" | "sublist" => {
+                                Some(DartType::Collection(inner))
+                            }
+                            "elementAt" | "firstWhere" | "lastWhere" | "singleWhere"
+                            | "removeLast" | "removeAt" => Some(*inner),
+                            _ => None,
+                        },
+                        DartType::Named(owner) => ctx.env.lookup_method(&owner, method),
+                        DartType::Future(_) => None,
+                    }
+                }
+                _ => None,
+            }
         }
         _ => None,
     }
+}
+
+fn dart_receiver_type(name_node: Node<'_>, ctx: DartCtx<'_>) -> Option<String> {
+    let parent = name_node.parent()?;
+    if parent.kind() == "cascade_call_expression"
+        && parent.child_by_field_name("property") == Some(name_node)
+    {
+        let section = parent.parent().filter(|n| n.kind() == "cascade_section")?;
+        let cascade = section.parent().filter(|n| n.kind() == "cascade")?;
+        let target = cascade.named_child(0)?;
+        return dart_expr_type(target, cascade, ctx, MAX_RECEIVER_DEPTH)?
+            .as_named()
+            .map(str::to_owned);
+    }
+    if !matches!(
+        parent.kind(),
+        "member_expression" | "null_aware_member_expression"
+    ) || parent.child_by_field_name("property") != Some(name_node)
+    {
+        return None;
+    }
+    let call = parent
+        .parent()
+        .filter(|n| {
+            n.kind() == "call_expression" && n.child_by_field_name("function") == Some(parent)
+        })
+        .unwrap_or(parent);
+    let obj = parent.child_by_field_name("object")?;
+    let method_name = text(name_node, ctx.source);
+    let ty = dart_expr_type(obj, call, ctx, MAX_RECEIVER_DEPTH)?;
+    let unwrapped = match ty {
+        DartType::Future(inner)
+            if dart_is_directly_awaited(call) && !dart_is_future_builtin_method(method_name) =>
+        {
+            *inner
+        }
+        other => other,
+    };
+    unwrapped.as_named().map(str::to_owned)
 }
 
 fn cpp_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
@@ -13184,5 +17743,791 @@ mod tests {
             Grammar::Go,
             "package p\ntype A struct { *B }\ntype B struct { *A }\nfunc f() { var a *A; a.Missing(); for _, x := range x { x.Go() } }\n",
         );
+    }
+
+    #[cfg(feature = "lang-jvm")]
+    #[test]
+    fn java_receiver_chains_casts_wrappers_streams_and_super() {
+        let mut parsers = Parsers::default();
+        let java = concat!(
+            "class Client { void send() {} }\n", // 1
+            "class OrderRepo { Client client; Client getClient() { return client; } void save() {} }\n", // 2
+            "class Order { void total() {} boolean isValid() { return true; } void save() {} }\n", // 3
+            "class OtherOrder { void total() {} }\n", // 4
+            "class BaseService {\n",                  // 5
+            "  OrderRepo baseRepo;\n",                // 6
+            "  void baseRun() {}\n",                  // 7
+            "}\n",                                    // 8
+            "record OrderBox(OrderRepo repo) { void flush() { this.repo.save(); } }\n", // 9
+            "class OrderService extends BaseService {\n", // 10
+            "  private final OrderRepo repo;\n",      // 11
+            "  OrderRepo getRepo() { return repo; }\n", // 12
+            "  OrderService getService() { return this; }\n", // 13
+            "  Order ambiguous(int x) { return null; }\n", // 14
+            "  OtherOrder ambiguous(String s) { return null; }\n", // 15
+            "  void create() {}\n",                   // 16
+            "  void demo(\n",                         // 17
+            "    Object obj,\n",                      // 18
+            "    Optional<Order> opt,\n",             // 19
+            "    CompletableFuture<Order> fut,\n",    // 20
+            "    List<Order> listOrders,\n",          // 21
+            "    Set<Order> setOrders,\n",            // 22
+            "    Collection<Order> collOrders,\n",    // 23
+            "    Iterable<Order> iterOrders,\n",      // 24
+            "    Order[] arrOrders\n",                // 25
+            "  ) {\n",                                // 26
+            "    OrderService svc = new OrderService();\n", // 27
+            "    svc.create();\n",                    // 28
+            "    var inferred = new OrderService();\n", // 29
+            "    inferred.create();\n",               // 30
+            "    this.repo.save();\n",                // 31
+            "    repo.save();\n",                     // 32
+            "    new OrderService().create();\n",     // 33
+            "    ((OrderService) obj).create();\n",   // 34
+            "    var castSvc = (OrderService) obj;\n", // 35
+            "    castSvc.create();\n",                // 36
+            "    opt.get().total();\n",               // 37
+            "    opt.orElseThrow().total();\n",       // 38
+            "    opt.orElse(null).total();\n",        // 39
+            "    opt.ifPresent(o -> o.save());\n",    // 40
+            "    fut.join().total();\n",              // 41
+            "    fut.get().total();\n",               // 42
+            "    fut.thenAccept(o -> o.save());\n",   // 43
+            "    for (Order o : listOrders) { o.total(); }\n", // 44
+            "    for (var o : setOrders) { o.total(); }\n", // 45
+            "    for (var o : collOrders) { o.total(); }\n", // 46
+            "    for (var o : iterOrders) { o.total(); }\n", // 47
+            "    for (var o : arrOrders) { o.total(); }\n", // 48
+            "    listOrders.stream().filter(o -> o.isValid()).map(o -> o.total());\n", // 49
+            "    listOrders.forEach(o -> o.save());\n", // 50
+            "    listOrders.forEach((o) -> o.save());\n", // 51
+            "    listOrders.stream().findFirst().orElseThrow().total();\n", // 52
+            "    arrOrders[0].total();\n",            // 53
+            "    getService().getRepo().save();\n",   // 54
+            "    getService().getRepo().getClient().send();\n", // 55
+            "    this.getRepo().save();\n",           // 56
+            "    this.baseRepo.save();\n",            // 57
+            "    super.baseRun();\n",                 // 58
+            "    ambiguous(1).total();\n",            // 59
+            "    obj.create();\n",                    // 60
+            "    listOrders.stream().map(o -> o.total()).forEach(x -> x.save());\n", // 61
+            "  }\n",                                  // 62
+            "}\n",                                    // 63
+        );
+        let facts = parsers.parse(Grammar::Java, java).unwrap();
+        let calls: Vec<(usize, &str, Option<&str>)> = facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| (r.line, r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+
+        for expected in [
+            (9, "save", Some("OrderRepo")),
+            (28, "create", Some("OrderService")),
+            (30, "create", Some("OrderService")),
+            (31, "save", Some("OrderRepo")),
+            (32, "save", Some("OrderRepo")),
+            (33, "create", Some("OrderService")),
+            (34, "create", Some("OrderService")),
+            (36, "create", Some("OrderService")),
+            (37, "total", Some("Order")),
+            (38, "total", Some("Order")),
+            (39, "total", Some("Order")),
+            (40, "save", Some("Order")),
+            (41, "total", Some("Order")),
+            (42, "total", Some("Order")),
+            (43, "save", Some("Order")),
+            (44, "total", Some("Order")),
+            (45, "total", Some("Order")),
+            (46, "total", Some("Order")),
+            (47, "total", Some("Order")),
+            (48, "total", Some("Order")),
+            (49, "isValid", Some("Order")),
+            (49, "total", Some("Order")),
+            (50, "save", Some("Order")),
+            (51, "save", Some("Order")),
+            (52, "total", Some("Order")),
+            (53, "total", Some("Order")),
+            (54, "getRepo", Some("OrderService")),
+            (54, "save", Some("OrderRepo")),
+            (55, "getRepo", Some("OrderService")),
+            (55, "getClient", Some("OrderRepo")),
+            (55, "send", Some("Client")),
+            (56, "getRepo", Some("OrderService")),
+            (56, "save", Some("OrderRepo")),
+            (57, "save", Some("OrderRepo")),
+            (58, "baseRun", Some("BaseService")),
+            (59, "total", None),
+            (60, "create", None),
+            (61, "total", Some("Order")),
+            (61, "save", None),
+        ] {
+            assert!(
+                calls.contains(&expected),
+                "java missing {expected:?} in {calls:?}"
+            );
+        }
+        assert!(
+            !calls
+                .iter()
+                .any(|&(line, name, q)| ((line == 59 || line == 60)
+                    || (line == 61 && name == "save"))
+                    && q.is_some()),
+            "unexpected java qualifier on soundness line in {calls:?}"
+        );
+    }
+
+    #[cfg(feature = "lang-jvm")]
+    #[test]
+    fn kotlin_receiver_chains_safe_calls_casts_collections_scope_fns_and_super() {
+        let mut parsers = Parsers::default();
+        let kt = concat!(
+            "interface Iface { fun ping() }\n",                   // 1
+            "open class BaseService { open fun baseRun() {} }\n", // 2
+            "class Client { fun send() {} }\n",                   // 3
+            "class OrderRepo { val client: Client = Client(); fun save() {} }\n", // 4
+            "class Order { fun total() {} fun isValid(): Boolean = true; fun save() {} }\n", // 5
+            "fun getService(): OrderService = OrderService(OrderRepo())\n", // 6
+            "class OrderService(private val repo: OrderRepo) : Iface, BaseService() {\n", // 7
+            "  fun getRepo(): OrderRepo = repo\n",                // 8
+            "  fun create() {}\n",                                // 9
+            "  fun log() {}\n",                                   // 10
+            "  fun demo(\n",                                      // 11
+            "    raw: Any?,\n",                                   // 12
+            "    opt: OrderService?,\n",                          // 13
+            "    listOrders: List<Order>,\n",                     // 14
+            "    mutOrders: MutableList<Order>,\n",               // 15
+            "    setOrders: Set<Order>,\n",                       // 16
+            "    seqOrders: Sequence<Order>,\n",                  // 17
+            "    arrOrders: Array<Order>\n",                      // 18
+            "  ) {\n",                                            // 19
+            "    val svc: OrderService = OrderService(repo)\n",   // 20
+            "    val ctor = OrderService(repo)\n",                // 21
+            "    svc.create()\n",                                 // 22
+            "    ctor.create()\n",                                // 23
+            "    opt?.create()\n",                                // 24
+            "    opt!!.create()\n",                               // 25
+            "    (raw as OrderService).create()\n",               // 26
+            "    (raw as? OrderService)?.create()\n",             // 27
+            "    val castVal = raw as OrderService\n",            // 28
+            "    castVal.create()\n",                             // 29
+            "    for (o in listOrders) { o.total() }\n",          // 30
+            "    for (o in mutOrders) { o.total() }\n",           // 31
+            "    for (o in setOrders) { o.total() }\n",           // 32
+            "    for (o in seqOrders) { o.total() }\n",           // 33
+            "    for (o in arrOrders) { o.total() }\n",           // 34
+            "    listOrders.map { it.total() }\n",                // 35
+            "    listOrders.forEach { it.save() }\n",             // 36
+            "    listOrders.filter { it.isValid() }.map { o -> o.total() }\n", // 37
+            "    listOrders.map({ it.total() })\n",               // 38
+            "    svc.let { it.create() }\n",                      // 39
+            "    opt?.let { it.create() }\n",                     // 40
+            "    svc.also { it.log() }.create()\n",               // 41
+            "    svc.let { s -> s.create() }\n",                  // 42
+            "    svc.apply { this.create() }\n",                  // 43
+            "    getService().getRepo().save()\n",                // 44
+            "    getService().getRepo().client.send()\n",         // 45
+            "    this.repo.save()\n",                             // 46
+            "    super.baseRun()\n",                              // 47
+            "    raw.create()\n",                                 // 48
+            "    listOrders.map { o -> it.total() }\n",           // 49
+            "  }\n",                                              // 50
+            "}\n",                                                // 51
+            "class AmbigMulti : Iface, OtherIface { fun f() { super.ping() } }\n", // 52
+        );
+        let facts = parsers.parse(Grammar::Kotlin, kt).unwrap();
+        let calls: Vec<(usize, &str, Option<&str>)> = facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| (r.line, r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+
+        for expected in [
+            (22, "create", Some("OrderService")),
+            (23, "create", Some("OrderService")),
+            (24, "create", Some("OrderService")),
+            (25, "create", Some("OrderService")),
+            (26, "create", Some("OrderService")),
+            (27, "create", Some("OrderService")),
+            (29, "create", Some("OrderService")),
+            (30, "total", Some("Order")),
+            (31, "total", Some("Order")),
+            (32, "total", Some("Order")),
+            (33, "total", Some("Order")),
+            (34, "total", Some("Order")),
+            (35, "total", Some("Order")),
+            (36, "save", Some("Order")),
+            (37, "isValid", Some("Order")),
+            (37, "total", Some("Order")),
+            (38, "total", Some("Order")),
+            (39, "create", Some("OrderService")),
+            (40, "create", Some("OrderService")),
+            (41, "log", Some("OrderService")),
+            (41, "create", Some("OrderService")),
+            (42, "create", Some("OrderService")),
+            (43, "create", Some("OrderService")),
+            (44, "getRepo", Some("OrderService")),
+            (44, "save", Some("OrderRepo")),
+            (45, "getRepo", Some("OrderService")),
+            (45, "send", Some("Client")),
+            (46, "save", Some("OrderRepo")),
+            (47, "baseRun", Some("BaseService")),
+            (48, "create", None),
+            (49, "total", None),
+            (52, "ping", None),
+        ] {
+            assert!(
+                calls.contains(&expected),
+                "kotlin missing {expected:?} in {calls:?}"
+            );
+        }
+        assert!(
+            !calls
+                .iter()
+                .any(|&(line, _, q)| matches!(line, 48 | 49 | 52) && q.is_some()),
+            "unexpected kotlin qualifier on soundness line in {calls:?}"
+        );
+    }
+
+    #[cfg(feature = "lang-dotnet")]
+    #[test]
+    fn csharp_receiver_chains_await_nullables_casts_linq_and_base() {
+        let mut parsers = Parsers::default();
+        let cs = concat!(
+            "interface IService { void Ping(); }\n", // 1
+            "class BaseService { public virtual void BaseRun() {} }\n", // 2
+            "class Client { public void Send() {} }\n", // 3
+            "class OrderRepo { public Client Client { get; } public void Save() {} }\n", // 4
+            "class Order { public void Total() {} public bool IsValid() => true; }\n", // 5
+            "class OrderService : BaseService, IService {\n", // 6
+            "  private readonly OrderRepo repo;\n",  // 7
+            "  public OrderRepo Repo { get; }\n",    // 8
+            "  public OrderRepo GetRepo() => repo;\n", // 9
+            "  public OrderService GetService() => this;\n", // 10
+            "  public Task<OrderService> GetServiceAsync() => Task.FromResult(this);\n", // 11
+            "  public void Create() {}\n",           // 12
+            "  public async Task Demo(\n",           // 13
+            "    object obj,\n",                     // 14
+            "    OrderService? opt,\n",              // 15
+            "    Task<Order> orderTask,\n",          // 16
+            "    ValueTask<Order> orderVt,\n",       // 17
+            "    Nullable<Order> nullOrder,\n",      // 18
+            "    List<Order> listOrders,\n",         // 19
+            "    IList<Order> ilistOrders,\n",       // 20
+            "    IEnumerable<Order> enumOrders,\n",  // 21
+            "    IReadOnlyList<Order> roOrders,\n",  // 22
+            "    Order[] arrOrders\n",               // 23
+            "  ) {\n",                               // 24
+            "    OrderService svc = new OrderService();\n", // 25
+            "    var inferred = new OrderService();\n", // 26
+            "    OrderService targetNew = new();\n", // 27
+            "    svc.Create();\n",                   // 28
+            "    inferred.Create();\n",              // 29
+            "    targetNew.Create();\n",             // 30
+            "    opt?.Create();\n",                  // 31
+            "    opt!.Create();\n",                  // 32
+            "    ((OrderService)obj).Create();\n",   // 33
+            "    (obj as OrderService)?.Create();\n", // 34
+            "    if (obj is OrderService patSvc) { patSvc.Create(); }\n", // 35
+            "    await GetServiceAsync().Create();\n", // 36
+            "    (await GetServiceAsync()).Create();\n", // 37
+            "    var o1 = await orderTask;\n",       // 38
+            "    o1.Total();\n",                     // 39
+            "    (await orderVt).Total();\n",        // 40
+            "    nullOrder.Value.Total();\n",        // 41
+            "    nullOrder?.Total();\n",             // 42
+            "    foreach (var o in listOrders) { o.Total(); }\n", // 43
+            "    foreach (Order o in arrOrders) { o.Total(); }\n", // 44
+            "    foreach (var o in ilistOrders) { o.Total(); }\n", // 45
+            "    foreach (var o in enumOrders) { o.Total(); }\n", // 46
+            "    foreach (var o in roOrders) { o.Total(); }\n", // 47
+            "    listOrders.Where(o => o.IsValid()).Select(o => o.Total());\n", // 48
+            "    roOrders.First().Total();\n",       // 49
+            "    GetService().Repo.Save();\n",       // 50
+            "    GetService().GetRepo().Client.Send();\n", // 51
+            "    opt?.Repo?.Save();\n",              // 52
+            "    this.repo.Save();\n",               // 53
+            "    this.Create();\n",                  // 54
+            "    base.BaseRun();\n",                 // 55
+            "    await GetServiceAsync().ConfigureAwait(false);\n", // 56
+            "    obj.Unknown.Create();\n",           // 57
+            "  }\n",                                 // 58
+            "}\n",                                   // 59
+            "class OnlyIface : IService { public void Ping() { base.Ping(); } }\n", // 60
+        );
+        let facts = parsers.parse(Grammar::CSharp, cs).unwrap();
+        let calls: Vec<(usize, &str, Option<&str>)> = facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| (r.line, r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+
+        for expected in [
+            (28, "Create", Some("OrderService")),
+            (29, "Create", Some("OrderService")),
+            (30, "Create", Some("OrderService")),
+            (31, "Create", Some("OrderService")),
+            (32, "Create", Some("OrderService")),
+            (33, "Create", Some("OrderService")),
+            (34, "Create", Some("OrderService")),
+            (35, "Create", Some("OrderService")),
+            (36, "Create", Some("OrderService")),
+            (37, "Create", Some("OrderService")),
+            (39, "Total", Some("Order")),
+            (40, "Total", Some("Order")),
+            (41, "Total", Some("Order")),
+            (42, "Total", Some("Order")),
+            (43, "Total", Some("Order")),
+            (44, "Total", Some("Order")),
+            (45, "Total", Some("Order")),
+            (46, "Total", Some("Order")),
+            (47, "Total", Some("Order")),
+            (48, "IsValid", Some("Order")),
+            (48, "Total", Some("Order")),
+            (49, "Total", Some("Order")),
+            (50, "Save", Some("OrderRepo")),
+            (51, "GetRepo", Some("OrderService")),
+            (51, "Send", Some("Client")),
+            (52, "Save", Some("OrderRepo")),
+            (53, "Save", Some("OrderRepo")),
+            (54, "Create", Some("OrderService")),
+            (55, "BaseRun", Some("BaseService")),
+            (56, "ConfigureAwait", None),
+            (57, "Create", None),
+            (60, "Ping", None),
+        ] {
+            assert!(
+                calls.contains(&expected),
+                "csharp missing {expected:?} in {calls:?}"
+            );
+        }
+        assert!(
+            !calls
+                .iter()
+                .any(|&(line, _, q)| matches!(line, 56 | 57 | 60) && q.is_some()),
+            "unexpected csharp qualifier on soundness line in {calls:?}"
+        );
+    }
+
+    #[cfg(feature = "lang-apple")]
+    #[test]
+    fn swift_receiver_chains_optionals_if_guard_let_async_collections_and_super() {
+        let mut parsers = Parsers::default();
+        let swift = concat!(
+            "protocol Proto { func ping() }\n",          // 1
+            "class BaseService { func baseRun() {} }\n", // 2
+            "class Client { func send() {} }\n",         // 3
+            "class OrderRepo { let client: Client = Client(); func save() {} }\n", // 4
+            "class Order { func total() {} func isValid() -> Bool { true } func save() {} }\n", // 5
+            "func getService() -> OrderService { OrderService() }\n", // 6
+            "func fetchService() async throws -> OrderService { OrderService() }\n", // 7
+            "class OrderService: BaseService, Proto {\n", // 8
+            "  let repo: OrderRepo = OrderRepo()\n",     // 9
+            "  func getRepo() -> OrderRepo { return repo }\n", // 10
+            "  func create() {}\n",                      // 11
+            "  func run() {}\n",                         // 12
+            "  func demo(\n",                            // 13
+            "    raw: Any,\n",                           // 14
+            "    optSvc: OrderService?,\n",              // 15
+            "    ordersBracket: [Order],\n",             // 16
+            "    ordersArray: Array<Order>,\n",          // 17
+            "    ordersSet: Set<Order>\n",               // 18
+            "  ) async throws {\n",                      // 19
+            "    let svc: OrderService = OrderService()\n", // 20
+            "    let ctor = OrderService()\n",           // 21
+            "    svc.create()\n",                        // 22
+            "    ctor.create()\n",                       // 23
+            "    optSvc?.create()\n",                    // 24
+            "    optSvc!.create()\n",                    // 25
+            "    if let s = optSvc { s.create() } else { s.create() }\n", // 26
+            "    if let optSvc { optSvc.create() }\n",   // 27
+            "    if let s = optSvc, let r = s.repo { s.create(); r.save() }\n", // 28
+            "    guard let g = optSvc else { g.create(); return }\n", // 29
+            "    g.create()\n",                          // 30
+            "    try await fetchService().run()\n",      // 31
+            "    (try await fetchService()).run()\n",    // 32
+            "    (raw as? OrderService)?.create()\n",    // 33
+            "    (raw as! OrderService).create()\n",     // 34
+            "    let castSvc = raw as? OrderService\n",  // 35
+            "    castSvc?.create()\n",                   // 36
+            "    for order in ordersBracket { order.total() }\n", // 37
+            "    for order in ordersArray { order.total() }\n", // 38
+            "    for order in ordersSet { order.total() }\n", // 39
+            "    ordersBracket.map { $0.total() }\n",    // 40
+            "    ordersBracket.filter { $0.isValid() }.map { o in o.total() }\n", // 41
+            "    ordersBracket.forEach({ $0.save() })\n", // 42
+            "    ordersBracket.first?.total()\n",        // 43
+            "    getService().repo.save()\n",            // 44
+            "    getService().getRepo().client.send()\n", // 45
+            "    self.repo.save()\n",                    // 46
+            "    super.baseRun()\n",                     // 47
+            "    ordersBracket.map { $1.total() }\n",    // 48
+            "  }\n",                                     // 49
+            "}\n",                                       // 50
+            "extension OrderService { func ext() { self.repo.save() } }\n", // 51
+            "class OnlyProto: Proto { func ping() { super.ping() } }\n", // 52
+        );
+        let facts = parsers.parse(Grammar::Swift, swift).unwrap();
+        let calls: Vec<(usize, &str, Option<&str>)> = facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| (r.line, r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+
+        for expected in [
+            (22, "create", Some("OrderService")),
+            (23, "create", Some("OrderService")),
+            (24, "create", Some("OrderService")),
+            (25, "create", Some("OrderService")),
+            (26, "create", Some("OrderService")),
+            (26, "create", None),
+            (27, "create", Some("OrderService")),
+            (28, "create", Some("OrderService")),
+            (28, "save", Some("OrderRepo")),
+            (29, "create", None),
+            (30, "create", Some("OrderService")),
+            (31, "run", Some("OrderService")),
+            (32, "run", Some("OrderService")),
+            (33, "create", Some("OrderService")),
+            (34, "create", Some("OrderService")),
+            (36, "create", Some("OrderService")),
+            (37, "total", Some("Order")),
+            (38, "total", Some("Order")),
+            (39, "total", Some("Order")),
+            (40, "total", Some("Order")),
+            (41, "isValid", Some("Order")),
+            (41, "total", Some("Order")),
+            (42, "save", Some("Order")),
+            (43, "total", Some("Order")),
+            (44, "save", Some("OrderRepo")),
+            (45, "getRepo", Some("OrderService")),
+            (45, "send", Some("Client")),
+            (46, "save", Some("OrderRepo")),
+            (47, "baseRun", Some("BaseService")),
+            (48, "total", None),
+            (51, "save", Some("OrderRepo")),
+            (52, "ping", None),
+        ] {
+            assert!(
+                calls.contains(&expected),
+                "swift missing {expected:?} in {calls:?}"
+            );
+        }
+        assert!(
+            !calls
+                .iter()
+                .any(|&(line, _, q)| matches!(line, 29 | 48 | 52) && q.is_some()),
+            "unexpected swift qualifier on soundness line in {calls:?}"
+        );
+    }
+
+    #[cfg(feature = "lang-web")]
+    #[test]
+    fn dart_receiver_chains_null_aware_casts_futures_collections_and_super() {
+        let mut parsers = Parsers::default();
+        let dart = concat!(
+            "class BaseService { void baseRun() {} }\n", // 1
+            "class Client { void send() {} }\n",         // 2
+            "class OrderRepo { final Client client = Client(); void save() {} }\n", // 3
+            "class Order { void total() {} bool valid() => true; void save() {} }\n", // 4
+            "OrderService getService() => OrderService();\n", // 5
+            "Future<OrderService> fetchService() async => OrderService();\n", // 6
+            "class OrderService extends BaseService {\n", // 7
+            "  final OrderRepo repo = OrderRepo();\n",   // 8
+            "  OrderRepo get primaryRepo => repo;\n",    // 9
+            "  OrderRepo getRepo() => repo;\n",          // 10
+            "  OrderService();\n",                       // 11
+            "  OrderService.named();\n",                 // 12
+            "  void create() {}\n",                      // 13
+            "  void run() {}\n",                         // 14
+            "  Future<void> demo(\n",                    // 15
+            "    Object raw,\n",                         // 16
+            "    OrderService? opt,\n",                  // 17
+            "    Future<OrderService> fut,\n",           // 18
+            "    FutureOr<OrderService> futOr,\n",       // 19
+            "    List<Order> listOrders,\n",             // 20
+            "    Set<Order> setOrders,\n",               // 21
+            "    Iterable<Order> iterOrders\n",          // 22
+            "  ) async {\n",                             // 23
+            "    final OrderService svc = OrderService();\n", // 24
+            "    final inferred = OrderService();\n",    // 25
+            "    var varSvc = OrderService();\n",        // 26
+            "    svc.create();\n",                       // 27
+            "    inferred.create();\n",                  // 28
+            "    varSvc.create();\n",                    // 29
+            "    opt?.create();\n",                      // 30
+            "    opt!.create();\n",                      // 31
+            "    (raw as OrderService).create();\n",     // 32
+            "    await fetchService().run();\n",         // 33
+            "    (await fetchService()).run();\n",       // 34
+            "    final s1 = await fut;\n",               // 35
+            "    s1.create();\n",                        // 36
+            "    final s2 = await futOr;\n",             // 37
+            "    s2.create();\n",                        // 38
+            "    fut.then((s) => s.create());\n",        // 39
+            "    for (final o in listOrders) { o.total(); }\n", // 40
+            "    for (var o in setOrders) { o.total(); }\n", // 41
+            "    for (final o in iterOrders) { o.total(); }\n", // 42
+            "    listOrders.map((o) => o.total());\n",   // 43
+            "    iterOrders.where((o) => o.valid()).map((o) => o.total());\n", // 44
+            "    listOrders.first.total();\n",           // 45
+            "    listOrders[0].total();\n",              // 46
+            "    getService().repo.save();\n",           // 47
+            "    getService().primaryRepo.save();\n",    // 48
+            "    getService().getRepo().client.send();\n", // 49
+            "    OrderService.named().create();\n",      // 50
+            "    this.repo.save();\n",                   // 51
+            "    this.getRepo().save();\n",              // 52
+            "    super.baseRun();\n",                    // 53
+            "    svc..create()..run();\n",               // 54
+            "    raw.create();\n",                       // 55
+            "  }\n",                                     // 56
+            "}\n",                                       // 57
+        );
+        let facts = parsers.parse(Grammar::Dart, dart).unwrap();
+        let calls: Vec<(usize, &str, Option<&str>)> = facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| (r.line, r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+
+        for expected in [
+            (27, "create", Some("OrderService")),
+            (28, "create", Some("OrderService")),
+            (29, "create", Some("OrderService")),
+            (30, "create", Some("OrderService")),
+            (31, "create", Some("OrderService")),
+            (32, "create", Some("OrderService")),
+            (33, "run", Some("OrderService")),
+            (34, "run", Some("OrderService")),
+            (36, "create", Some("OrderService")),
+            (38, "create", Some("OrderService")),
+            (39, "create", Some("OrderService")),
+            (40, "total", Some("Order")),
+            (41, "total", Some("Order")),
+            (42, "total", Some("Order")),
+            (43, "total", Some("Order")),
+            (44, "valid", Some("Order")),
+            (44, "total", Some("Order")),
+            (45, "total", Some("Order")),
+            (46, "total", Some("Order")),
+            (47, "save", Some("OrderRepo")),
+            (48, "save", Some("OrderRepo")),
+            (49, "getRepo", Some("OrderService")),
+            (49, "send", Some("Client")),
+            (50, "create", Some("OrderService")),
+            (51, "save", Some("OrderRepo")),
+            (52, "getRepo", Some("OrderService")),
+            (52, "save", Some("OrderRepo")),
+            (53, "baseRun", Some("BaseService")),
+            (54, "create", Some("OrderService")),
+            (54, "run", Some("OrderService")),
+            (55, "create", None),
+        ] {
+            assert!(
+                calls.contains(&expected),
+                "dart missing {expected:?} in {calls:?}"
+            );
+        }
+        assert!(
+            !calls.iter().any(|&(line, _, q)| line == 55 && q.is_some()),
+            "unexpected dart qualifier on soundness line in {calls:?}"
+        );
+    }
+
+    #[cfg(feature = "lang-web")]
+    #[test]
+    fn ruby_and_php_receiver_chains_ivars_nullsafe_unions_and_parent() {
+        let mut parsers = Parsers::default();
+
+        let rb = concat!(
+            "class OrderService\n",               // 1
+            "  def initialize\n",                 // 2
+            "    @repo = OrderRepo.new\n",        // 3
+            "    @ambig = OrderRepo.new\n",       // 4
+            "  end\n",                            // 5
+            "  def reset\n",                      // 6
+            "    @ambig = OtherRepo.new\n",       // 7
+            "  end\n",                            // 8
+            "  def demo(raw)\n",                  // 9
+            "    svc = OrderService.new\n",       // 10
+            "    svc.create\n",                   // 11
+            "    svc&.create\n",                  // 12
+            "    @repo.save\n",                   // 13
+            "    @repo&.save\n",                  // 14
+            "    OrderService.new.create\n",      // 15
+            "    Mod::OrderService.new.create\n", // 16
+            "    self.validate\n",                // 17
+            "    @ambig.save\n",                  // 18
+            "    raw.create\n",                   // 19
+            "  end\n",                            // 20
+            "end\n",                              // 21
+        );
+        let rb_facts = parsers.parse(Grammar::Ruby, rb).unwrap();
+        let rb_calls: Vec<(usize, &str, Option<&str>)> = rb_facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| (r.line, r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+
+        for expected in [
+            (11, "create", Some("OrderService")),
+            (12, "create", Some("OrderService")),
+            (13, "save", Some("OrderRepo")),
+            (14, "save", Some("OrderRepo")),
+            (15, "create", Some("OrderService")),
+            (16, "create", Some("OrderService")),
+            (17, "validate", Some("OrderService")),
+            (18, "save", None),
+            (19, "create", None),
+        ] {
+            assert!(
+                rb_calls.contains(&expected),
+                "ruby missing {expected:?} in {rb_calls:?}"
+            );
+        }
+        assert!(
+            !rb_calls
+                .iter()
+                .any(|&(line, _, q)| matches!(line, 18 | 19) && q.is_some()),
+            "unexpected ruby qualifier on soundness line in {rb_calls:?}"
+        );
+
+        let php = concat!(
+            "<?php\n",                                                                      // 1
+            "function getService(): OrderService { return new OrderService(); }\n",         // 2
+            "class BaseService { public function baseRun(): void {} }\n",                   // 3
+            "class Client { public function send(): void {} }\n",                           // 4
+            "class OrderRepo { public Client $client; public function save(): void {} }\n", // 5
+            "class OrderService extends \\App\\BaseService {\n",                            // 6
+            "  private OrderRepo $repo;\n",                                                 // 7
+            "  private ?OrderRepo $optRepo;\n",                                             // 8
+            "  private OrderRepo|null $unionRepo;\n",                                       // 9
+            "  public static function make(): self { return new self(); }\n",               // 10
+            "  public function getRepo(): OrderRepo { return $this->repo; }\n",             // 11
+            "  public function create(): void {}\n",                                        // 12
+            "  public function handle(\n",                                                  // 13
+            "    OrderService $svc,\n",                                                     // 14
+            "    ?OrderService $opt,\n",                                                    // 15
+            "    OrderService|null $un,\n",                                                 // 16
+            "    null|OrderService $revUn,\n",                                              // 17
+            "    OrderService|OtherService $ambig,\n",                                      // 18
+            "    $untyped\n",                                                               // 19
+            "  ): void {\n",                                                                // 20
+            "    $local = new OrderService();\n",                                           // 21
+            "    $local->create();\n",                                                      // 22
+            "    (new OrderService())->create();\n",                                        // 23
+            "    $svc->create();\n",                                                        // 24
+            "    $opt?->create();\n",                                                       // 25
+            "    $un?->create();\n",                                                        // 26
+            "    $revUn?->create();\n",                                                     // 27
+            "    $this->repo->save();\n",                                                   // 28
+            "    $this->optRepo?->save();\n",                                               // 29
+            "    $this->unionRepo?->save();\n",                                             // 30
+            "    $this->getRepo()->save();\n",                                              // 31
+            "    $this->getRepo()->client->send();\n",                                      // 32
+            "    getService()->getRepo()->save();\n",                                       // 33
+            "    self::make()->create();\n",                                                // 34
+            "    static::make()->create();\n",                                              // 35
+            "    parent::baseRun();\n",                                                     // 36
+            "    $ambig->create();\n",                                                      // 37
+            "    $untyped->create();\n",                                                    // 38
+            "  }\n",                                                                        // 39
+            "}\n",                                                                          // 40
+        );
+        let php_facts = parsers.parse(Grammar::Php, php).unwrap();
+        let php_calls: Vec<(usize, &str, Option<&str>)> = php_facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| (r.line, r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+
+        for expected in [
+            (22, "create", Some("OrderService")),
+            (23, "create", Some("OrderService")),
+            (24, "create", Some("OrderService")),
+            (25, "create", Some("OrderService")),
+            (26, "create", Some("OrderService")),
+            (27, "create", Some("OrderService")),
+            (28, "save", Some("OrderRepo")),
+            (29, "save", Some("OrderRepo")),
+            (30, "save", Some("OrderRepo")),
+            (31, "getRepo", Some("OrderService")),
+            (31, "save", Some("OrderRepo")),
+            (32, "send", Some("Client")),
+            (33, "getRepo", Some("OrderService")),
+            (33, "save", Some("OrderRepo")),
+            (34, "make", Some("OrderService")),
+            (34, "create", Some("OrderService")),
+            (35, "make", Some("OrderService")),
+            (35, "create", Some("OrderService")),
+            (36, "baseRun", Some("BaseService")),
+            (37, "create", None),
+            (38, "create", None),
+        ] {
+            assert!(
+                php_calls.contains(&expected),
+                "php missing {expected:?} in {php_calls:?}"
+            );
+        }
+        assert!(
+            !php_calls
+                .iter()
+                .any(|&(line, _, q)| matches!(line, 37 | 38) && q.is_some()),
+            "unexpected php qualifier on soundness line in {php_calls:?}"
+        );
+    }
+
+    #[test]
+    fn enterprise_mobile_receiver_inference_handles_malformed_and_cyclic_inputs_without_panic() {
+        let mut parsers = Parsers::default();
+        #[cfg(feature = "lang-jvm")]
+        {
+            let _ = parsers.parse(
+                Grammar::Java,
+                "class A extends B { A f() { var x = x; (( ) x).m(); for (var o : o) { o.run(); } super.m(); } }\nclass B extends A {}\n",
+            );
+            let _ = parsers.parse(
+                Grammar::Kotlin,
+                "class A : B() { fun f() { val x = x; (x as ).m(); x?.?.m(); x!!.m(); for (o in o) { o.run() }; o.map { it.m() }; super.m() } }\nclass B : A()\n",
+            );
+        }
+        #[cfg(feature = "lang-dotnet")]
+        {
+            let _ = parsers.parse(
+                Grammar::CSharp,
+                "class A : B { void F() { var x = x; (()x).M(); (x as )?.M(); foreach (var o in o) { o.M(); } base.M(); } }\nclass B : A {}\n",
+            );
+        }
+        #[cfg(feature = "lang-apple")]
+        {
+            let _ = parsers.parse(
+                Grammar::Swift,
+                "class A: B { func f() { let x = x; if let a = a { a.m() }; guard let b = b else {}; for o in o { o.m() }; o.map { $0.m() }; super.m() } }\nclass B: A {}\n",
+            );
+        }
+        #[cfg(feature = "lang-web")]
+        {
+            let _ = parsers.parse(
+                Grammar::Dart,
+                "class A extends B { void f() { var x = x; (x as ).m(); for (var o in o) { o.m(); } super.m(); x..m(); } }\nclass B extends A {}\n",
+            );
+            let _ = parsers.parse(
+                Grammar::Ruby,
+                "class A < B\n  def f; x = x; @a = @a; x&.m; @a.m; end\nend\nclass B < A; end\n",
+            );
+            let _ = parsers.parse(
+                Grammar::Php,
+                "<?php class A extends B { function f($x) { $a = $a; $a?->m(); parent::m(); (new )->m(); } } class B extends A {}\n",
+            );
+        }
+        let _ = &mut parsers;
     }
 }
