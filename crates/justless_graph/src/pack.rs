@@ -567,6 +567,7 @@ fn schema_language_aliases(index: &Index, file: &str) -> &'static [&'static str]
         Some(IdlLanguage::GraphQl) => &["graphql", "gql"],
         Some(IdlLanguage::Prisma) => &["prisma"],
         Some(IdlLanguage::OpenApi) => &["openapi", "swagger", "endpoint"],
+        Some(IdlLanguage::AsyncApi) => &["asyncapi", "event", "channel"],
         None if Grammar::for_file(file) == Some(Grammar::Sql) => &["sql"],
         None => &[],
     }

@@ -5302,7 +5302,7 @@ fn is_excluded_unused_file(file: &str, lang: Option<&str>) -> bool {
     };
     if matches!(
         lang,
-        "SQL" | "HCL" | "Protobuf" | "GraphQL" | "Prisma" | "OpenAPI"
+        "SQL" | "HCL" | "Protobuf" | "GraphQL" | "Prisma" | "OpenAPI" | "AsyncAPI"
     ) {
         return true;
     }
@@ -7916,7 +7916,7 @@ const HTML_FOCUS_NEIGHBORS: usize = 60;
 /// multi-layer visual badges and layer filters (`OpenAPI -> Backend -> SQL`, etc.).
 fn html_schema_layer(lang: &str) -> Option<&'static str> {
     match lang {
-        "OpenAPI" | "Protobuf" | "GraphQL" => Some("api"),
+        "OpenAPI" | "AsyncAPI" | "Protobuf" | "GraphQL" => Some("api"),
         "Prisma" | "SQL" => Some("schema"),
         _ => None,
     }
@@ -7927,11 +7927,12 @@ fn html_schema_layer(lang: &str) -> Option<&'static str> {
 fn html_schema_layer_order(lang: &str) -> u8 {
     match lang {
         "OpenAPI" => 0,
-        "GraphQL" => 1,
-        "Protobuf" => 2,
-        "Prisma" => 3,
-        "SQL" => 4,
-        _ => 5,
+        "AsyncAPI" => 1,
+        "GraphQL" => 2,
+        "Protobuf" => 3,
+        "Prisma" => 4,
+        "SQL" => 5,
+        _ => 6,
     }
 }
 
@@ -8771,22 +8772,24 @@ fn build_html_with_workspace(
             *shown_lang_nodes.entry(lang).or_default() += 1;
         }
     }
-    let mut schema_layers: Vec<Value> = ["OpenAPI", "GraphQL", "Protobuf", "Prisma", "SQL"]
-        .into_iter()
-        .filter_map(|lang| {
-            let files = lang_counts.get(lang).copied().unwrap_or(0);
-            let shown = shown_lang_nodes.get(lang).copied().unwrap_or(0);
-            if files == 0 && shown == 0 {
-                return None;
-            }
-            Some(json!({
-                "lang": lang,
-                "layer": html_schema_layer(lang)?,
-                "files": files,
-                "nodes": shown,
-            }))
-        })
-        .collect();
+    let mut schema_layers: Vec<Value> = [
+        "OpenAPI", "AsyncAPI", "GraphQL", "Protobuf", "Prisma", "SQL",
+    ]
+    .into_iter()
+    .filter_map(|lang| {
+        let files = lang_counts.get(lang).copied().unwrap_or(0);
+        let shown = shown_lang_nodes.get(lang).copied().unwrap_or(0);
+        if files == 0 && shown == 0 {
+            return None;
+        }
+        Some(json!({
+            "lang": lang,
+            "layer": html_schema_layer(lang)?,
+            "files": files,
+            "nodes": shown,
+        }))
+    })
+    .collect();
     schema_layers.sort_by_key(|v| html_schema_layer_order(v["lang"].as_str().unwrap_or("")));
     let mut languages: Vec<(&str, usize)> = lang_counts.into_iter().collect();
     languages.sort_by_key(|&(lang, count)| (Reverse(count), lang));
@@ -12986,5 +12989,114 @@ def list_orders():
         let clean_payload = extract_embedded_json(&clean_html);
         assert_eq!(clean_payload["summary"]["cycles"], 0);
         assert_eq!(clean_payload["summary"]["schema_layers"], json!([]));
+    }
+
+    #[test]
+    fn map_asyncapi_language_cycles_html_and_zero_unused_false_positives() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"asyncapi_map\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "src/lib.rs",
+            "fn truly_unused_rust_fn() -> u32 { 1 }\npub fn entry() -> u32 { 2 }\n",
+        );
+        write(
+            "events/orders.yaml",
+            concat!(
+                "asyncapi: 2.6.0\n",
+                "channels:\n",
+                "  orders.created:\n",
+                "    publish:\n",
+                "      operationId: publishOrder\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/OrderEvent'\n",
+                "components:\n",
+                "  messages:\n",
+                "    OrderEvent:\n",
+                "      payload:\n",
+                "        $ref: './billing.yaml#/components/schemas/BillingRef'\n",
+                "  schemas:\n",
+                "    UnusedAsyncSchema:\n",
+                "      type: object\n",
+            ),
+        );
+        write(
+            "events/billing.yaml",
+            concat!(
+                "asyncapi: 2.6.0\n",
+                "components:\n",
+                "  schemas:\n",
+                "    BillingRef:\n",
+                "      $ref: './orders.yaml#/components/schemas/UnusedAsyncSchema'\n",
+            ),
+        );
+        write(
+            "package.json",
+            "{\"name\":\"web\",\"dependencies\":{\"asyncapi\":\"3.0.0\"}}\n",
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        // 1. Language summary counts the 2 AsyncAPI specs only.
+        let (_, _, _, summary) = build(&index, 4096);
+        let langs = summary["languages"].as_object().unwrap();
+        assert_eq!(langs.get("AsyncAPI").and_then(Value::as_u64), Some(2));
+        assert_eq!(langs.get("OpenAPI"), None);
+
+        // 2. `map --cycles` detects circular AsyncAPI `$ref` imports.
+        let (cycle_header, cycle_sections, cycle_summary) = build_cycles(&ws, &index);
+        assert_eq!(cycle_summary["scc_count"].as_u64(), Some(1));
+        assert!(cycle_header[0].contains("1 cycle"), "{cycle_header:?}");
+        assert!(
+            cycle_sections[0].lines[0].contains("events/billing.yaml")
+                && cycle_sections[0].lines[0].contains("events/orders.yaml"),
+            "{:?}",
+            cycle_sections[0].lines
+        );
+
+        // 3. `map --unused` has ZERO false positives on AsyncAPI channels/operations/messages/schemas.
+        let unused_report = build_unused(&ws, &index);
+        let unused_names: BTreeSet<&str> = unused_report
+            .private
+            .iter()
+            .chain(&unused_report.exported)
+            .map(|i| i.name.as_str())
+            .collect();
+        assert!(
+            unused_names.contains("truly_unused_rust_fn"),
+            "real unused Rust helper should still be reported: {unused_names:?}"
+        );
+        for async_sym in [
+            "orders.created",
+            "publishOrder",
+            "OrderEvent",
+            "UnusedAsyncSchema",
+            "BillingRef",
+        ] {
+            assert!(
+                !unused_names.contains(async_sym),
+                "AsyncAPI symbol {async_sym} must not be flagged as unused: {unused_names:?}"
+            );
+        }
+
+        // 4. `map --html` includes AsyncAPI under the `api` schema layer.
+        let html = render_html(&index, "asyncapi-html", "justless", None);
+        let payload = extract_embedded_json(&html);
+        let layers = payload["summary"]["schema_layers"].as_array().unwrap();
+        assert!(
+            layers
+                .iter()
+                .any(|l| l["lang"] == "AsyncAPI" && l["layer"] == "api" && l["files"] == 2),
+            "expected AsyncAPI api layer in HTML summary: {layers:?}"
+        );
     }
 }

@@ -1,10 +1,11 @@
 //! Zero-dependency code-graph fact extractors for IDL & API schema languages:
 //! Protobuf (`.proto`), GraphQL (`.graphql`, `.gql`), Prisma (`.prisma`),
-//! and OpenAPI 3.x / Swagger 2.x (content-sniffed `.yaml`, `.yml`, `.json`).
+//! OpenAPI 3.x / Swagger 2.x, and AsyncAPI 2.x / 3.x (content-sniffed
+//! `.yaml`, `.yml`, `.json`).
 //!
 //! Produces the same [`Definition`], [`Reference`], [`Import`], and [`Route`]
 //! records as [`crate::polyglot`] without Tree-sitter or any external parser
-//! crate, so IDL and OpenAPI schemas stay indexed even under
+//! crate, so IDL, OpenAPI, and AsyncAPI schemas stay indexed even under
 //! `--no-default-features`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,12 +22,13 @@ pub enum IdlLanguage {
     GraphQl,
     Prisma,
     OpenApi,
+    AsyncApi,
 }
 
 impl IdlLanguage {
     /// Detects an extension-unambiguous IDL schema language from a file path's
-    /// extension. Content-sniffed formats such as OpenAPI/Swagger in
-    /// `.yaml`/`.yml`/`.json` return `None` here; use [`Self::detect`] when
+    /// extension. Content-sniffed formats such as OpenAPI/Swagger and AsyncAPI
+    /// in `.yaml`/`.yml`/`.json` return `None` here; use [`Self::detect`] when
     /// source text is available.
     pub fn for_file(file: &str) -> Option<Self> {
         let ext = Path::new(file).extension()?.to_str()?;
@@ -42,10 +44,12 @@ impl IdlLanguage {
     }
 
     /// Detects an IDL or API schema language from both path and source content,
-    /// including content-sniffed OpenAPI 3.x and Swagger 2.x specs in
-    /// `.yaml`, `.yml`, and `.json` files.
+    /// including content-sniffed OpenAPI 3.x / Swagger 2.x and AsyncAPI 2.x /
+    /// 3.x specs in `.yaml`, `.yml`, and `.json` files.
     pub fn detect(file: &str, text: &str) -> Option<Self> {
-        Self::for_file(file).or_else(|| is_openapi_file(file, text).then_some(Self::OpenApi))
+        Self::for_file(file)
+            .or_else(|| is_openapi_file(file, text).then_some(Self::OpenApi))
+            .or_else(|| is_asyncapi_file(file, text).then_some(Self::AsyncApi))
     }
 
     /// Display name used in `map`, `lookup --graph`, `review`, and cross-area
@@ -56,6 +60,7 @@ impl IdlLanguage {
             Self::GraphQl => "GraphQL",
             Self::Prisma => "Prisma",
             Self::OpenApi => "OpenAPI",
+            Self::AsyncApi => "AsyncAPI",
         }
     }
 }
@@ -69,11 +74,16 @@ pub struct IdlFacts {
     pub imports: Vec<Import>,
     #[serde(default)]
     pub routes: Vec<Route>,
+    /// Optional AsyncAPI 3.x channel addresses (`(def_idx, address)`) when a
+    /// channel's broker address differs from its key name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_addresses: Vec<(usize, String)>,
 }
 
-/// Extract definitions, references, imports, and HTTP routes from an IDL or
-/// OpenAPI/Swagger schema file. Malformed or partial input degrades gracefully
-/// and returns all valid facts parsed before/around the malformed region.
+/// Extract definitions, references, imports, and HTTP routes from an IDL,
+/// OpenAPI/Swagger, or AsyncAPI schema file. Malformed or partial input
+/// degrades gracefully and returns all valid facts parsed before/around the
+/// malformed region.
 pub fn parse(language: IdlLanguage, source: &str) -> IdlFacts {
     let lines = source.lines().count().max(1);
     let line_starts = compute_line_starts(source);
@@ -84,12 +94,14 @@ pub fn parse(language: IdlLanguage, source: &str) -> IdlFacts {
         references: Vec::new(),
         imports: Vec::new(),
         routes: Vec::new(),
+        channel_addresses: Vec::new(),
     };
     match language {
         IdlLanguage::Protobuf => parse_proto(source, &line_starts, &mut facts),
         IdlLanguage::GraphQl => parse_graphql(source, &line_starts, &mut facts),
         IdlLanguage::Prisma => parse_prisma(source, &line_starts, &mut facts),
         IdlLanguage::OpenApi => parse_openapi(source, &line_starts, &mut facts),
+        IdlLanguage::AsyncApi => parse_asyncapi(source, &line_starts, &mut facts),
     }
     facts
 }
@@ -865,7 +877,10 @@ fn parse_proto_service_body(
                 // Request: `([stream] ReqType)`
                 if *pos < tokens.len() && tokens[*pos].is_punct(b'(') {
                     *pos += 1;
-                    if *pos < tokens.len() && tokens[*pos].is_kw(source, "stream") {
+                    if *pos + 1 < tokens.len()
+                        && tokens[*pos].is_kw(source, "stream")
+                        && (tokens[*pos + 1].is_ident() || tokens[*pos + 1].is_punct(b'.'))
+                    {
                         *pos += 1;
                     }
                     if let Some(r) = parse_proto_type_ref(source, line_starts, tokens, pos) {
@@ -890,7 +905,10 @@ fn parse_proto_service_body(
                     *pos += 1;
                     if *pos < tokens.len() && tokens[*pos].is_punct(b'(') {
                         *pos += 1;
-                        if *pos < tokens.len() && tokens[*pos].is_kw(source, "stream") {
+                        if *pos + 1 < tokens.len()
+                            && tokens[*pos].is_kw(source, "stream")
+                            && (tokens[*pos + 1].is_ident() || tokens[*pos + 1].is_punct(b'.'))
+                        {
                             *pos += 1;
                         }
                         if let Some(r) = parse_proto_type_ref(source, line_starts, tokens, pos) {
@@ -1280,6 +1298,12 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
     let tokens = lex_graphql(source);
     let roots = discover_graphql_roots(source, &tokens);
     let mut pos = 0usize;
+    // Tracks non-root `extend type|interface|input|union` blocks:
+    // `(extended_name, header_ref_idx, body_refs_start, body_refs_end)` so
+    // same-file extensions attach to their local base definition and
+    // cross-file extensions (e.g. Apollo Federation subgraphs) tag their body
+    // references with the extended type name.
+    let mut extend_records: Vec<(String, usize, usize, usize)> = Vec::new();
 
     while pos < tokens.len() {
         // Skip standalone descriptions before declarations.
@@ -1345,8 +1369,18 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                 pos += 1;
             }
             if pos < tokens.len() && tokens[pos].is_punct(b'(') {
-                // Collect argument type references on directive definitions if any, or skip cleanly.
-                parse_graphql_arg_refs(source, line_starts, &tokens, &mut pos, &mut Vec::new());
+                let mut arg_refs = Vec::new();
+                parse_graphql_arg_refs(source, line_starts, &tokens, &mut pos, &mut arg_refs);
+                for (ref_name, line) in arg_refs {
+                    facts.references.push(Reference {
+                        name: ref_name,
+                        from: None,
+                        line,
+                        kind: Kind::Reference,
+                        qualifier: None,
+                        target: None,
+                    });
+                }
             }
             if pos < tokens.len() && tokens[pos].is_kw(source, "repeatable") {
                 pos += 1;
@@ -1442,7 +1476,9 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                 .then(|| roots.get(type_name.as_str()).copied())
                 .flatten();
 
+            let mut extend_header_idx = None;
             let owner = if is_extend {
+                let idx = facts.references.len();
                 facts.references.push(Reference {
                     name: type_name.clone(),
                     from: None,
@@ -1451,6 +1487,9 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                     qualifier: None,
                     target: None,
                 });
+                if root_op_kind.is_none() {
+                    extend_header_idx = Some(idx);
+                }
                 None
             } else {
                 let def_id = facts.definitions.len();
@@ -1469,6 +1508,7 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                 Some(def_id)
             };
 
+            let body_refs_start = facts.references.len();
             for (iface, line) in implemented {
                 facts.references.push(Reference {
                     name: iface,
@@ -1498,6 +1538,9 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                         span_end_line(line_starts, start_byte, end_byte);
                 }
             }
+            if let Some(hdr_idx) = extend_header_idx {
+                extend_records.push((type_name, hdr_idx, body_refs_start, facts.references.len()));
+            }
             continue;
         }
 
@@ -1514,15 +1557,18 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
             if let Some(dir_end) = skip_graphql_directives(&tokens, &mut pos) {
                 header_end = dir_end;
             }
+            let mut extend_header_idx = None;
             let owner = if is_extend {
+                let idx = facts.references.len();
                 facts.references.push(Reference {
-                    name: input_name,
+                    name: input_name.clone(),
                     from: None,
                     line: line_of(line_starts, name_tok.start),
                     kind: Kind::Reference,
                     qualifier: None,
                     target: None,
                 });
+                extend_header_idx = Some(idx);
                 None
             } else {
                 let def_id = facts.definitions.len();
@@ -1532,7 +1578,7 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                     header_end,
                     name: input_name.clone(),
                     kind: "input".to_owned(),
-                    path: input_name,
+                    path: input_name.clone(),
                     start: line_of(line_starts, start_byte),
                     end: span_end_line(line_starts, start_byte, header_end),
                     declaration: line_of(line_starts, name_tok.start),
@@ -1540,6 +1586,7 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                 });
                 Some(def_id)
             };
+            let body_refs_start = facts.references.len();
             if pos < tokens.len() && tokens[pos].is_punct(b'{') {
                 pos += 1;
                 let end_byte = parse_graphql_input_fields(
@@ -1555,6 +1602,9 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                     facts.definitions[def_id].end =
                         span_end_line(line_starts, start_byte, end_byte);
                 }
+            }
+            if let Some(hdr_idx) = extend_header_idx {
+                extend_records.push((input_name, hdr_idx, body_refs_start, facts.references.len()));
             }
             continue;
         }
@@ -1646,15 +1696,18 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                     }
                 }
             }
+            let mut extend_header_idx = None;
             let owner = if is_extend {
+                let idx = facts.references.len();
                 facts.references.push(Reference {
-                    name: union_name,
+                    name: union_name.clone(),
                     from: None,
                     line: line_of(line_starts, name_tok.start),
                     kind: Kind::Reference,
                     qualifier: None,
                     target: None,
                 });
+                extend_header_idx = Some(idx);
                 None
             } else {
                 let def_id = facts.definitions.len();
@@ -1664,7 +1717,7 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                     header_end,
                     name: union_name.clone(),
                     kind: "union".to_owned(),
-                    path: union_name,
+                    path: union_name.clone(),
                     start: line_of(line_starts, start_byte),
                     end: span_end_line(line_starts, start_byte, end_byte),
                     declaration: line_of(line_starts, name_tok.start),
@@ -1672,6 +1725,7 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                 });
                 Some(def_id)
             };
+            let body_refs_start = facts.references.len();
             for (member, line) in members {
                 facts.references.push(Reference {
                     name: member,
@@ -1681,6 +1735,9 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                     qualifier: None,
                     target: None,
                 });
+            }
+            if let Some(hdr_idx) = extend_header_idx {
+                extend_records.push((union_name, hdr_idx, body_refs_start, facts.references.len()));
             }
             continue;
         }
@@ -1862,6 +1919,43 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
             scan_graphql_selection_refs(source, line_starts, &tokens, &mut pos, None, facts);
         } else {
             pos += 1;
+        }
+    }
+
+    if !extend_records.is_empty() {
+        let mut top_defs = HashMap::<&str, Option<usize>>::new();
+        for (id, def) in facts.definitions.iter().enumerate() {
+            if def.name == def.path {
+                top_defs
+                    .entry(def.name.as_str())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(id));
+            }
+        }
+        let mut remove_indices = HashSet::<usize>::new();
+        for (target_name, hdr_idx, body_start, body_end) in extend_records {
+            if let Some(&Some(def_id)) = top_defs.get(target_name.as_str()) {
+                for r in &mut facts.references[body_start..body_end] {
+                    if r.from.is_none() {
+                        r.from = Some(def_id);
+                    }
+                }
+                remove_indices.insert(hdr_idx);
+            } else {
+                for r in &mut facts.references[body_start..body_end] {
+                    if r.from.is_none() && r.qualifier.is_none() {
+                        r.qualifier = Some(target_name.clone());
+                    }
+                }
+            }
+        }
+        if !remove_indices.is_empty() {
+            let mut idx = 0usize;
+            facts.references.retain(|_| {
+                let keep = !remove_indices.contains(&idx);
+                idx += 1;
+                keep
+            });
         }
     }
 }
@@ -4497,6 +4591,1666 @@ fn collect_openapi_json(source: &str, bom: usize, line_starts: &[usize]) -> Open
     out
 }
 
+// ---------------------------------------------------------------------------
+// AsyncAPI 2.x & 3.x (content-sniffed `.yaml`, `.yml`, `.json`)
+// ---------------------------------------------------------------------------
+
+/// Fast, strict content-sniffed check for AsyncAPI 2.x and 3.x event-driven
+/// specs in `.yaml`, `.yml`, and `.json` files. Ordinary configuration files
+/// (`package.json`, `tsconfig.json`, GitHub workflows, `docker-compose.yml`,
+/// Kubernetes manifests, OpenAPI/Swagger specs, etc.) bail out in microseconds
+/// and never match.
+pub fn is_asyncapi_file(file: &str, text: &str) -> bool {
+    let Some(ext) = Path::new(file).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let is_yaml = ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml");
+    let is_json = ext.eq_ignore_ascii_case("json");
+    if !is_yaml && !is_json {
+        return false;
+    }
+    // Fast substring prefilter: avoids scanning ordinary YAML/JSON files.
+    if !text.contains("asyncapi") {
+        return false;
+    }
+    let body = &text[bom_len(text)..];
+    if is_json || body.trim_start().starts_with('{') {
+        is_asyncapi_json(body)
+    } else {
+        is_asyncapi_yaml(body)
+    }
+}
+
+fn is_asyncapi_version(val: &str) -> bool {
+    (val.starts_with("2.") || val.starts_with("3."))
+        && val.as_bytes().get(2).is_some_and(u8::is_ascii_digit)
+}
+
+fn is_asyncapi_yaml(body: &str) -> bool {
+    let mut has_spec = false;
+    let mut has_structure = false;
+    for raw_line in body.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() || line.starts_with([' ', '\t', '#']) {
+            continue;
+        }
+        if line == "---" || line.starts_with("--- ") || line.starts_with("---\t") {
+            has_spec = false;
+            has_structure = false;
+            continue;
+        }
+        if line == "..." || line.starts_with('%') {
+            continue;
+        }
+        let Some((key, rest)) = split_yaml_key_val(line) else {
+            continue;
+        };
+        let val_raw = strip_yaml_inline_comment(rest).trim();
+        match key.as_str() {
+            "asyncapi" => {
+                if let Some(val) = unquote_yaml_scalar(val_raw)
+                    && is_asyncapi_version(&val)
+                {
+                    has_spec = true;
+                }
+            }
+            "channels" | "operations" | "components" => {
+                if val_raw.is_empty() || val_raw.starts_with('{') {
+                    has_structure = true;
+                }
+            }
+            _ => {}
+        }
+        if has_spec && has_structure {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_asyncapi_json(body: &str) -> bool {
+    let mut cur = JsonCursor::new(body);
+    cur.skip_ws();
+    if cur.peek() != Some(b'{') {
+        return false;
+    }
+    cur.pos += 1;
+    let mut has_spec = false;
+    let mut has_structure = false;
+    loop {
+        cur.skip_ws();
+        match cur.peek() {
+            Some(b'}') | None => break,
+            Some(b'"') => {}
+            _ => return false,
+        }
+        let Some((key, _, _)) = cur.parse_string() else {
+            return false;
+        };
+        cur.skip_ws();
+        if cur.peek() != Some(b':') {
+            return false;
+        }
+        cur.pos += 1;
+        cur.skip_ws();
+        match key.as_str() {
+            "asyncapi" => {
+                if cur.peek() == Some(b'"') {
+                    let Some((val, _, _)) = cur.parse_string() else {
+                        return false;
+                    };
+                    if is_asyncapi_version(&val) {
+                        has_spec = true;
+                    }
+                } else if !cur.skip_value(0) {
+                    return false;
+                }
+            }
+            "channels" | "operations" | "components" => {
+                if cur.peek() == Some(b'{') {
+                    has_structure = true;
+                    if has_spec {
+                        return true;
+                    }
+                }
+                if !cur.skip_value(0) {
+                    return false;
+                }
+            }
+            _ => {
+                if !cur.skip_value(0) {
+                    return false;
+                }
+            }
+        }
+        if has_spec && has_structure {
+            return true;
+        }
+        cur.skip_ws();
+        match cur.peek() {
+            Some(b',') => cur.pos += 1,
+            Some(b'}') => break,
+            _ => return false,
+        }
+    }
+    has_spec && has_structure
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum AsyncApiSection {
+    Channel,
+    Operation,
+    Message,
+    Schema,
+}
+
+impl AsyncApiSection {
+    const fn kind_str(self) -> &'static str {
+        match self {
+            Self::Channel => "channel",
+            Self::Operation => "operation",
+            Self::Message => "message",
+            Self::Schema => "schema",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ParsedAsyncApiRef {
+    InternalTarget {
+        section: AsyncApiSection,
+        in_components: bool,
+        name: String,
+    },
+    InternalChannelMessage {
+        in_components: bool,
+        channel: String,
+        msg_key: String,
+    },
+    InternalAlias(String, String),
+    ExternalSymbol {
+        file: String,
+        section: Option<AsyncApiSection>,
+        name: String,
+    },
+    ExternalFile(String),
+}
+
+fn parse_asyncapi_internal_fragment(frag: &str) -> Option<ParsedAsyncApiRef> {
+    let ptr = frag.strip_prefix('/').unwrap_or(frag);
+    let segs: Vec<&str> = ptr.split('/').filter(|s| !s.is_empty()).collect();
+    match segs.as_slice() {
+        ["components", "schemas", name, ..] => Some(ParsedAsyncApiRef::InternalTarget {
+            section: AsyncApiSection::Schema,
+            in_components: true,
+            name: decode_json_pointer_segment(name),
+        }),
+        ["components", "messages", name, ..] => Some(ParsedAsyncApiRef::InternalTarget {
+            section: AsyncApiSection::Message,
+            in_components: true,
+            name: decode_json_pointer_segment(name),
+        }),
+        ["components", "channels", ch, "messages", msg_key, ..] => {
+            Some(ParsedAsyncApiRef::InternalChannelMessage {
+                in_components: true,
+                channel: decode_json_pointer_segment(ch),
+                msg_key: decode_json_pointer_segment(msg_key),
+            })
+        }
+        ["components", "channels", name, ..] => Some(ParsedAsyncApiRef::InternalTarget {
+            section: AsyncApiSection::Channel,
+            in_components: true,
+            name: decode_json_pointer_segment(name),
+        }),
+        ["components", "operations", name, ..] => Some(ParsedAsyncApiRef::InternalTarget {
+            section: AsyncApiSection::Operation,
+            in_components: true,
+            name: decode_json_pointer_segment(name),
+        }),
+        [
+            "components",
+            sec @ ("parameters" | "messageTraits" | "operationTraits" | "replies"
+            | "replyAddresses"),
+            name,
+            ..,
+        ] => Some(ParsedAsyncApiRef::InternalAlias(
+            (*sec).to_owned(),
+            decode_json_pointer_segment(name),
+        )),
+        ["channels", ch, "messages", msg_key, ..] => {
+            Some(ParsedAsyncApiRef::InternalChannelMessage {
+                in_components: false,
+                channel: decode_json_pointer_segment(ch),
+                msg_key: decode_json_pointer_segment(msg_key),
+            })
+        }
+        ["channels", name, ..] => Some(ParsedAsyncApiRef::InternalTarget {
+            section: AsyncApiSection::Channel,
+            in_components: false,
+            name: decode_json_pointer_segment(name),
+        }),
+        ["operations", name, ..] => Some(ParsedAsyncApiRef::InternalTarget {
+            section: AsyncApiSection::Operation,
+            in_components: false,
+            name: decode_json_pointer_segment(name),
+        }),
+        ["definitions" | "$defs", name, ..] => Some(ParsedAsyncApiRef::InternalTarget {
+            section: AsyncApiSection::Schema,
+            in_components: true,
+            name: decode_json_pointer_segment(name),
+        }),
+        _ => None,
+    }
+}
+
+fn parse_asyncapi_ref(raw: &str) -> Option<ParsedAsyncApiRef> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(frag) = trimmed.strip_prefix('#') {
+        return parse_asyncapi_internal_fragment(frag);
+    }
+    let (file_part, frag_part) = match trimmed.split_once('#') {
+        Some((file, frag)) => (file.trim(), Some(frag)),
+        None => (trimmed, None),
+    };
+    if !is_safe_relative_ref_file(file_part) {
+        return None;
+    }
+    if let Some(frag) = frag_part {
+        match parse_asyncapi_internal_fragment(frag) {
+            Some(ParsedAsyncApiRef::InternalTarget { section, name, .. }) => {
+                return Some(ParsedAsyncApiRef::ExternalSymbol {
+                    file: file_part.to_owned(),
+                    section: Some(section),
+                    name,
+                });
+            }
+            Some(ParsedAsyncApiRef::InternalChannelMessage { channel, .. }) => {
+                return Some(ParsedAsyncApiRef::ExternalSymbol {
+                    file: file_part.to_owned(),
+                    section: Some(AsyncApiSection::Channel),
+                    name: channel,
+                });
+            }
+            _ => {}
+        }
+    }
+    Some(ParsedAsyncApiRef::ExternalFile(file_part.to_owned()))
+}
+
+struct AsyncApiChannelRaw {
+    key: String,
+    address: Option<String>,
+    in_components: bool,
+    start_byte: usize,
+    end_byte: usize,
+    header_end: usize,
+    start_line: usize,
+    end_line: usize,
+    refs: Vec<(usize, String)>,
+}
+
+struct AsyncApiOpRaw {
+    name: String,
+    in_components: bool,
+    /// For AsyncAPI 2.x inline `publish`/`subscribe` operations inside a channel:
+    /// index into `AsyncApiCollected::channels` so we emit `operation -> channel`.
+    enclosing_channel: Option<usize>,
+    start_byte: usize,
+    end_byte: usize,
+    header_end: usize,
+    start_line: usize,
+    end_line: usize,
+    refs: Vec<(usize, String)>,
+}
+
+struct AsyncApiComponentRaw {
+    section: AsyncApiSection,
+    name: String,
+    start_byte: usize,
+    end_byte: usize,
+    header_end: usize,
+    start_line: usize,
+    end_line: usize,
+    refs: Vec<(usize, String)>,
+}
+
+#[derive(Default)]
+struct AsyncApiCollected {
+    channels: Vec<AsyncApiChannelRaw>,
+    ops: Vec<AsyncApiOpRaw>,
+    messages: Vec<AsyncApiComponentRaw>,
+    schemas: Vec<AsyncApiComponentRaw>,
+    component_aliases: HashMap<(String, String), Vec<String>>,
+    channel_message_aliases: HashMap<(bool, String, String), Vec<String>>,
+}
+
+fn parse_asyncapi(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
+    let bom = bom_len(source);
+    let body = &source[bom..];
+    let collected = if body.trim_start().starts_with('{') {
+        collect_asyncapi_json(source, bom, line_starts)
+    } else {
+        collect_asyncapi_yaml(source, bom, line_starts)
+    };
+    finalize_asyncapi(collected, facts);
+}
+
+fn finalize_asyncapi(collected: AsyncApiCollected, facts: &mut IdlFacts) {
+    let mut local_targets = HashMap::<(AsyncApiSection, bool, String), usize>::new();
+    let mut channel_def_ids = Vec::with_capacity(collected.channels.len());
+    for ch in &collected.channels {
+        let def_id = facts.definitions.len();
+        facts.definitions.push(Definition {
+            bytes: ch.start_byte..ch.end_byte,
+            signature_start: ch.start_byte,
+            header_end: ch.header_end,
+            name: ch.key.clone(),
+            kind: "channel".to_owned(),
+            path: ch.key.clone(),
+            start: ch.start_line,
+            end: ch.end_line,
+            declaration: ch.start_line,
+            test: false,
+        });
+        channel_def_ids.push(def_id);
+        local_targets
+            .entry((AsyncApiSection::Channel, ch.in_components, ch.key.clone()))
+            .or_insert(def_id);
+        if let Some(addr) = ch.address.as_deref()
+            && !addr.is_empty()
+            && addr != ch.key
+        {
+            facts.channel_addresses.push((def_id, addr.to_owned()));
+        }
+    }
+
+    let mut op_def_ids = Vec::with_capacity(collected.ops.len());
+    for op in &collected.ops {
+        let def_id = facts.definitions.len();
+        facts.definitions.push(Definition {
+            bytes: op.start_byte..op.end_byte,
+            signature_start: op.start_byte,
+            header_end: op.header_end,
+            name: op.name.clone(),
+            kind: "operation".to_owned(),
+            path: op.name.clone(),
+            start: op.start_line,
+            end: op.end_line,
+            declaration: op.start_line,
+            test: false,
+        });
+        op_def_ids.push(def_id);
+        local_targets
+            .entry((
+                AsyncApiSection::Operation,
+                op.in_components,
+                op.name.clone(),
+            ))
+            .or_insert(def_id);
+    }
+
+    let mut msg_def_ids = Vec::with_capacity(collected.messages.len());
+    for msg in &collected.messages {
+        let def_id = facts.definitions.len();
+        facts.definitions.push(Definition {
+            bytes: msg.start_byte..msg.end_byte,
+            signature_start: msg.start_byte,
+            header_end: msg.header_end,
+            name: msg.name.clone(),
+            kind: msg.section.kind_str().to_owned(),
+            path: msg.name.clone(),
+            start: msg.start_line,
+            end: msg.end_line,
+            declaration: msg.start_line,
+            test: false,
+        });
+        msg_def_ids.push(def_id);
+        local_targets
+            .entry((AsyncApiSection::Message, true, msg.name.clone()))
+            .or_insert(def_id);
+    }
+
+    let mut schema_def_ids = Vec::with_capacity(collected.schemas.len());
+    for schema in &collected.schemas {
+        let def_id = facts.definitions.len();
+        facts.definitions.push(Definition {
+            bytes: schema.start_byte..schema.end_byte,
+            signature_start: schema.start_byte,
+            header_end: schema.header_end,
+            name: schema.name.clone(),
+            kind: schema.section.kind_str().to_owned(),
+            path: schema.name.clone(),
+            start: schema.start_line,
+            end: schema.end_line,
+            declaration: schema.start_line,
+            test: false,
+        });
+        schema_def_ids.push(def_id);
+        local_targets
+            .entry((AsyncApiSection::Schema, true, schema.name.clone()))
+            .or_insert(def_id);
+    }
+
+    let lookup_local =
+        |section: AsyncApiSection, in_components: bool, name: &str| -> Option<usize> {
+            local_targets
+                .get(&(section, in_components, name.to_owned()))
+                .or_else(|| local_targets.get(&(section, !in_components, name.to_owned())))
+                .copied()
+        };
+
+    let mut seen_imports = HashSet::<String>::new();
+    let mut emit_ref = |owner: Option<usize>, line: usize, raw_ref: &str, facts: &mut IdlFacts| {
+        let mut stack = vec![(raw_ref.to_owned(), 0u8)];
+        let mut visited_aliases = HashSet::<String>::new();
+        while let Some((curr, depth)) = stack.pop() {
+            let Some(parsed) = parse_asyncapi_ref(&curr) else {
+                continue;
+            };
+            match parsed {
+                ParsedAsyncApiRef::InternalTarget {
+                    section,
+                    in_components,
+                    name,
+                } => {
+                    let target = lookup_local(section, in_components, &name);
+                    if target.is_some() && target == owner {
+                        continue;
+                    }
+                    facts.references.push(Reference {
+                        name,
+                        from: owner,
+                        line,
+                        kind: Kind::Reference,
+                        qualifier: None,
+                        target,
+                    });
+                }
+                ParsedAsyncApiRef::InternalChannelMessage {
+                    in_components,
+                    channel,
+                    msg_key,
+                } => {
+                    let alias_token =
+                        format!("chmsg:{}:{channel}:{msg_key}", usize::from(in_components));
+                    let mut resolved_any = false;
+                    if depth < 8
+                        && visited_aliases.insert(alias_token)
+                        && let Some(targets) = collected.channel_message_aliases.get(&(
+                            in_components,
+                            channel.clone(),
+                            msg_key,
+                        ))
+                    {
+                        for target in targets {
+                            stack.push((target.clone(), depth + 1));
+                            resolved_any = true;
+                        }
+                    }
+                    if !resolved_any {
+                        let target =
+                            lookup_local(AsyncApiSection::Channel, in_components, &channel);
+                        if !(target.is_some() && target == owner) {
+                            facts.references.push(Reference {
+                                name: channel,
+                                from: owner,
+                                line,
+                                kind: Kind::Reference,
+                                qualifier: None,
+                                target,
+                            });
+                        }
+                    }
+                }
+                ParsedAsyncApiRef::InternalAlias(section, name) => {
+                    let alias_token = format!("alias:{section}:{name}");
+                    if depth < 8
+                        && visited_aliases.insert(alias_token)
+                        && let Some(targets) = collected.component_aliases.get(&(section, name))
+                    {
+                        for target in targets {
+                            stack.push((target.clone(), depth + 1));
+                        }
+                    }
+                }
+                ParsedAsyncApiRef::ExternalSymbol {
+                    file,
+                    section,
+                    name,
+                } => {
+                    if seen_imports.insert(file.clone()) {
+                        facts.imports.push(Import {
+                            path: file.clone(),
+                            line,
+                            bindings: BTreeMap::new(),
+                            reexport: false,
+                            wildcard: false,
+                            namespace: None,
+                        });
+                    }
+                    let qualifier = match section {
+                        Some(sec) => format!("{file}#{}", sec.kind_str()),
+                        None => file,
+                    };
+                    facts.references.push(Reference {
+                        name,
+                        from: owner,
+                        line,
+                        kind: Kind::Reference,
+                        qualifier: Some(qualifier),
+                        target: None,
+                    });
+                }
+                ParsedAsyncApiRef::ExternalFile(file) => {
+                    if seen_imports.insert(file.clone()) {
+                        facts.imports.push(Import {
+                            path: file,
+                            line,
+                            bindings: BTreeMap::new(),
+                            reexport: false,
+                            wildcard: false,
+                            namespace: None,
+                        });
+                    }
+                }
+            }
+        }
+    };
+
+    for (ch, &def_id) in collected.channels.iter().zip(&channel_def_ids) {
+        for (line, raw_ref) in &ch.refs {
+            emit_ref(Some(def_id), *line, raw_ref, facts);
+        }
+    }
+
+    for (op, &def_id) in collected.ops.iter().zip(&op_def_ids) {
+        if let Some(ch_idx) = op.enclosing_channel
+            && let Some(&ch_def_id) = channel_def_ids.get(ch_idx)
+        {
+            facts.references.push(Reference {
+                name: collected.channels[ch_idx].key.clone(),
+                from: Some(def_id),
+                line: op.start_line,
+                kind: Kind::Reference,
+                qualifier: None,
+                target: Some(ch_def_id),
+            });
+        }
+        for (line, raw_ref) in &op.refs {
+            emit_ref(Some(def_id), *line, raw_ref, facts);
+        }
+    }
+
+    for (msg, &def_id) in collected.messages.iter().zip(&msg_def_ids) {
+        for (line, raw_ref) in &msg.refs {
+            emit_ref(Some(def_id), *line, raw_ref, facts);
+        }
+    }
+
+    for (schema, &def_id) in collected.schemas.iter().zip(&schema_def_ids) {
+        for (line, raw_ref) in &schema.refs {
+            emit_ref(Some(def_id), *line, raw_ref, facts);
+        }
+    }
+}
+
+fn collect_asyncapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> AsyncApiCollected {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TopSection {
+        None,
+        Channels,
+        Operations,
+        Components,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CompSub {
+        None,
+        Messages,
+        Schemas,
+        Channels,
+        Operations,
+        Alias(&'static str),
+    }
+
+    struct ActiveChannel {
+        idx: usize,
+        key: String,
+        in_components: bool,
+        chan_indent: usize,
+        child_indent: Option<usize>,
+        in_messages: bool,
+        msg_key_indent: Option<usize>,
+        active_msg_key: Option<String>,
+    }
+
+    struct ActiveOp {
+        verb: Option<String>,
+        channel_key: Option<String>,
+        in_components: bool,
+        enclosing_channel: Option<usize>,
+        operation_id: Option<String>,
+        start_byte: usize,
+        header_end: usize,
+        start_line: usize,
+        last_line: usize,
+        last_byte: usize,
+        op_indent: usize,
+        child_indent: Option<usize>,
+        refs: Vec<(usize, String)>,
+    }
+
+    struct ActiveComponent {
+        section: AsyncApiSection,
+        name: String,
+        start_byte: usize,
+        header_end: usize,
+        start_line: usize,
+        last_line: usize,
+        last_byte: usize,
+        item_indent: usize,
+        refs: Vec<(usize, String)>,
+    }
+
+    let mut out = AsyncApiCollected::default();
+
+    let mut lines_info: Vec<(usize, usize, &str)> = Vec::with_capacity(line_starts.len());
+    for (idx, &start_raw) in line_starts.iter().enumerate() {
+        let start = if idx == 0 { bom } else { start_raw };
+        let next = line_starts.get(idx + 1).copied().unwrap_or(source.len());
+        if start > source.len() || (idx > 0 && start == source.len()) {
+            break;
+        }
+        let mut end = next;
+        if end > start && source.as_bytes()[end - 1] == b'\n' {
+            end -= 1;
+        }
+        if end > start && source.as_bytes()[end - 1] == b'\r' {
+            end -= 1;
+        }
+        lines_info.push((start, end, &source[start..end]));
+    }
+
+    let mut section = TopSection::None;
+    let mut block_scalar_indent: Option<usize> = None;
+
+    let mut chan_indent: Option<usize> = None;
+    let mut active_chan: Option<ActiveChannel> = None;
+    let mut op_indent: Option<usize> = None;
+    let mut active_op: Option<ActiveOp> = None;
+
+    let mut comp_sub_indent: Option<usize> = None;
+    let mut comp_sub = CompSub::None;
+    let mut comp_item_indent: Option<usize> = None;
+    let mut active_comp: Option<ActiveComponent> = None;
+    let mut active_alias: Option<(String, String)> = None;
+
+    let close_op = |active_op: &mut Option<ActiveOp>, out: &mut AsyncApiCollected| {
+        if let Some(op) = active_op.take() {
+            let name = op
+                .operation_id
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| match (op.verb.as_deref(), op.channel_key.as_deref()) {
+                    (Some(verb), Some(ch)) => format!("{verb} {ch}"),
+                    (Some(verb), None) => verb.to_owned(),
+                    (None, Some(ch)) => ch.to_owned(),
+                    (None, None) => String::new(),
+                });
+            if !name.is_empty() {
+                out.ops.push(AsyncApiOpRaw {
+                    name,
+                    in_components: op.in_components,
+                    enclosing_channel: op.enclosing_channel,
+                    start_byte: op.start_byte,
+                    end_byte: op.last_byte.max(op.header_end),
+                    header_end: op.header_end,
+                    start_line: op.start_line,
+                    end_line: op.last_line.max(op.start_line),
+                    refs: op.refs,
+                });
+            }
+        }
+    };
+
+    let close_comp = |active_comp: &mut Option<ActiveComponent>, out: &mut AsyncApiCollected| {
+        if let Some(comp) = active_comp.take() {
+            let raw = AsyncApiComponentRaw {
+                section: comp.section,
+                name: comp.name,
+                start_byte: comp.start_byte,
+                end_byte: comp.last_byte.max(comp.header_end),
+                header_end: comp.header_end,
+                start_line: comp.start_line,
+                end_line: comp.last_line.max(comp.start_line),
+                refs: comp.refs,
+            };
+            match raw.section {
+                AsyncApiSection::Message => out.messages.push(raw),
+                AsyncApiSection::Schema => out.schemas.push(raw),
+                AsyncApiSection::Channel | AsyncApiSection::Operation => {}
+            }
+        }
+    };
+
+    let mut line_refs = Vec::<String>::new();
+
+    for (idx, &(line_start, line_end, line)) in lines_info.iter().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = yaml_indent(line);
+
+        // Inside a YAML block scalar (`|` or `>`): advance active spans only.
+        if let Some(bs_indent) = block_scalar_indent {
+            if indent > bs_indent {
+                if let Some(ch) = active_chan.as_ref() {
+                    out.channels[ch.idx].end_line = line_no;
+                    out.channels[ch.idx].end_byte = line_end;
+                }
+                if let Some(op) = active_op.as_mut() {
+                    op.last_line = line_no;
+                    op.last_byte = line_end;
+                }
+                if let Some(comp) = active_comp.as_mut() {
+                    comp.last_line = line_no;
+                    comp.last_byte = line_end;
+                }
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+
+        if indent == 0 {
+            if trimmed == "---"
+                || trimmed.starts_with("--- ")
+                || trimmed.starts_with("---\t")
+                || trimmed == "..."
+                || trimmed.starts_with('%')
+            {
+                continue;
+            }
+            close_op(&mut active_op, &mut out);
+            close_comp(&mut active_comp, &mut out);
+            active_chan = None;
+            chan_indent = None;
+            op_indent = None;
+            comp_sub_indent = None;
+            comp_sub = CompSub::None;
+            comp_item_indent = None;
+            active_alias = None;
+            section = TopSection::None;
+
+            let Some((key, rest)) = split_yaml_key_val(trimmed) else {
+                continue;
+            };
+            let val_clean = strip_yaml_inline_comment(rest).trim();
+            if is_yaml_block_scalar_header(val_clean) {
+                block_scalar_indent = Some(0);
+                continue;
+            }
+            section = match key.as_str() {
+                "channels" => TopSection::Channels,
+                "operations" => TopSection::Operations,
+                "components" => TopSection::Components,
+                _ => TopSection::None,
+            };
+            continue;
+        }
+
+        match section {
+            TopSection::None => {}
+            TopSection::Channels => {
+                if let Some(op) = active_op.as_ref()
+                    && indent <= op.op_indent
+                {
+                    close_op(&mut active_op, &mut out);
+                }
+                if let Some(ch) = active_chan.as_ref()
+                    && indent <= ch.chan_indent
+                {
+                    active_chan = None;
+                }
+
+                let c_indent = *chan_indent.get_or_insert(indent);
+                if indent < c_indent {
+                    active_chan = None;
+                    continue;
+                }
+                if indent == c_indent {
+                    if let Some((key, rest)) = split_yaml_key_val(trimmed) {
+                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                        let lead_ws = line.len() - trimmed.len();
+                        let start_byte = line_start + lead_ws;
+                        let address = if val_clean.starts_with('{') {
+                            extract_yaml_flow_top_key(val_clean, "address")
+                                .filter(|a| !a.is_empty() && a != "null" && a != "~")
+                        } else {
+                            None
+                        };
+                        line_refs.clear();
+                        extract_yaml_refs_on_line(rest, &mut line_refs);
+                        let refs = line_refs.drain(..).map(|r| (line_no, r)).collect();
+                        let ch_idx = out.channels.len();
+                        out.channels.push(AsyncApiChannelRaw {
+                            key: key.clone(),
+                            address,
+                            in_components: false,
+                            start_byte,
+                            end_byte: line_end,
+                            header_end: line_end,
+                            start_line: line_no,
+                            end_line: line_no,
+                            refs,
+                        });
+                        active_chan = Some(ActiveChannel {
+                            idx: ch_idx,
+                            key,
+                            in_components: false,
+                            chan_indent: indent,
+                            child_indent: None,
+                            in_messages: false,
+                            msg_key_indent: None,
+                            active_msg_key: None,
+                        });
+                        if is_yaml_block_scalar_header(val_clean) {
+                            block_scalar_indent = Some(indent);
+                        }
+                    }
+                    continue;
+                }
+
+                let Some(ch) = active_chan.as_mut() else {
+                    continue;
+                };
+                out.channels[ch.idx].end_line = line_no;
+                out.channels[ch.idx].end_byte = line_end;
+
+                if let Some(op) = active_op.as_mut() {
+                    op.last_line = line_no;
+                    op.last_byte = line_end;
+                    let is_direct_op_child = match op.child_indent {
+                        None if !trimmed.starts_with('-') => {
+                            op.child_indent = Some(indent);
+                            true
+                        }
+                        Some(ci) => indent == ci,
+                        _ => false,
+                    };
+                    if let Some((k, rest)) = split_yaml_key_val(trimmed) {
+                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                        if is_yaml_block_scalar_header(val_clean) {
+                            block_scalar_indent = Some(indent);
+                            continue;
+                        }
+                        if is_direct_op_child
+                            && k == "operationId"
+                            && op.operation_id.is_none()
+                            && let Some(op_id) = unquote_yaml_scalar(val_clean)
+                        {
+                            op.operation_id = Some(op_id);
+                        }
+                    }
+                    line_refs.clear();
+                    extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                    for r in line_refs.drain(..) {
+                        op.refs.push((line_no, r));
+                    }
+                    continue;
+                }
+
+                let is_direct_chan_child = match ch.child_indent {
+                    None if !trimmed.starts_with('-') => {
+                        ch.child_indent = Some(indent);
+                        true
+                    }
+                    Some(ci) => indent == ci,
+                    _ => false,
+                };
+                if is_direct_chan_child {
+                    ch.in_messages = false;
+                    ch.msg_key_indent = None;
+                    ch.active_msg_key = None;
+                    if let Some((key, rest)) = split_yaml_key_val(trimmed) {
+                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                        if is_yaml_block_scalar_header(val_clean) {
+                            block_scalar_indent = Some(indent);
+                            continue;
+                        }
+                        match key.as_str() {
+                            "publish" | "subscribe" => {
+                                let lead_ws = line.len() - trimmed.len();
+                                let start_byte = line_start + lead_ws;
+                                let op_id = if val_clean.starts_with('{') {
+                                    extract_yaml_flow_top_key(val_clean, "operationId")
+                                } else {
+                                    None
+                                };
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(rest, &mut line_refs);
+                                let refs = line_refs.drain(..).map(|r| (line_no, r)).collect();
+                                active_op = Some(ActiveOp {
+                                    verb: Some(key),
+                                    channel_key: Some(ch.key.clone()),
+                                    in_components: false,
+                                    enclosing_channel: Some(ch.idx),
+                                    operation_id: op_id,
+                                    start_byte,
+                                    header_end: line_end,
+                                    start_line: line_no,
+                                    last_line: line_no,
+                                    last_byte: line_end,
+                                    op_indent: indent,
+                                    child_indent: None,
+                                    refs,
+                                });
+                            }
+                            "address" => {
+                                if val_clean != "null"
+                                    && val_clean != "~"
+                                    && let Some(addr) = unquote_yaml_scalar(val_clean)
+                                    && !addr.is_empty()
+                                {
+                                    out.channels[ch.idx].address = Some(addr);
+                                }
+                            }
+                            "messages" => {
+                                ch.in_messages = true;
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(rest, &mut line_refs);
+                                for r in line_refs.drain(..) {
+                                    out.channels[ch.idx].refs.push((line_no, r));
+                                }
+                            }
+                            _ => {
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                                for r in line_refs.drain(..) {
+                                    out.channels[ch.idx].refs.push((line_no, r));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if let Some((_, rest)) = split_yaml_key_val(trimmed) {
+                    let val_clean = strip_yaml_inline_comment(rest).trim();
+                    if is_yaml_block_scalar_header(val_clean) {
+                        block_scalar_indent = Some(indent);
+                        continue;
+                    }
+                }
+                if ch.in_messages {
+                    let m_indent = *ch.msg_key_indent.get_or_insert(indent);
+                    if indent == m_indent {
+                        ch.active_msg_key = None;
+                        if let Some((msg_key, rest)) = split_yaml_key_val(trimmed) {
+                            ch.active_msg_key = Some(msg_key.clone());
+                            line_refs.clear();
+                            extract_yaml_refs_on_line(rest, &mut line_refs);
+                            for r in line_refs.drain(..) {
+                                out.channels[ch.idx].refs.push((line_no, r.clone()));
+                                out.channel_message_aliases
+                                    .entry((ch.in_components, ch.key.clone(), msg_key.clone()))
+                                    .or_default()
+                                    .push(r);
+                            }
+                        }
+                    } else if indent > m_indent {
+                        line_refs.clear();
+                        extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                        for r in line_refs.drain(..) {
+                            out.channels[ch.idx].refs.push((line_no, r.clone()));
+                            if let Some(msg_key) = ch.active_msg_key.as_ref() {
+                                out.channel_message_aliases
+                                    .entry((ch.in_components, ch.key.clone(), msg_key.clone()))
+                                    .or_default()
+                                    .push(r);
+                            }
+                        }
+                    }
+                } else {
+                    line_refs.clear();
+                    extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                    for r in line_refs.drain(..) {
+                        out.channels[ch.idx].refs.push((line_no, r));
+                    }
+                }
+            }
+            TopSection::Operations => {
+                if let Some(op) = active_op.as_ref()
+                    && indent <= op.op_indent
+                {
+                    close_op(&mut active_op, &mut out);
+                }
+                let o_indent = *op_indent.get_or_insert(indent);
+                if indent < o_indent {
+                    continue;
+                }
+                if indent == o_indent {
+                    if let Some((key, rest)) = split_yaml_key_val(trimmed) {
+                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                        let lead_ws = line.len() - trimmed.len();
+                        let start_byte = line_start + lead_ws;
+                        line_refs.clear();
+                        extract_yaml_refs_on_line(rest, &mut line_refs);
+                        let refs = line_refs.drain(..).map(|r| (line_no, r)).collect();
+                        active_op = Some(ActiveOp {
+                            verb: None,
+                            channel_key: None,
+                            in_components: false,
+                            enclosing_channel: None,
+                            operation_id: Some(key),
+                            start_byte,
+                            header_end: line_end,
+                            start_line: line_no,
+                            last_line: line_no,
+                            last_byte: line_end,
+                            op_indent: indent,
+                            child_indent: None,
+                            refs,
+                        });
+                        if is_yaml_block_scalar_header(val_clean) {
+                            block_scalar_indent = Some(indent);
+                        }
+                    }
+                } else if let Some(op) = active_op.as_mut() {
+                    op.last_line = line_no;
+                    op.last_byte = line_end;
+                    if let Some((_, rest)) = split_yaml_key_val(trimmed) {
+                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                        if is_yaml_block_scalar_header(val_clean) {
+                            block_scalar_indent = Some(indent);
+                            continue;
+                        }
+                    }
+                    line_refs.clear();
+                    extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                    for r in line_refs.drain(..) {
+                        op.refs.push((line_no, r));
+                    }
+                }
+            }
+            TopSection::Components => {
+                if let Some(comp) = active_comp.as_ref()
+                    && indent <= comp.item_indent
+                {
+                    close_comp(&mut active_comp, &mut out);
+                }
+                if let Some(op) = active_op.as_ref()
+                    && indent <= op.op_indent
+                {
+                    close_op(&mut active_op, &mut out);
+                }
+                if let Some(ch) = active_chan.as_ref()
+                    && indent <= ch.chan_indent
+                {
+                    active_chan = None;
+                }
+                if let Some(ci) = comp_item_indent
+                    && indent <= ci
+                {
+                    active_alias = None;
+                }
+
+                let sub_indent = *comp_sub_indent.get_or_insert(indent);
+                if indent < sub_indent {
+                    close_comp(&mut active_comp, &mut out);
+                    close_op(&mut active_op, &mut out);
+                    active_chan = None;
+                    comp_item_indent = None;
+                    active_alias = None;
+                    comp_sub = CompSub::None;
+                    continue;
+                }
+                if indent == sub_indent {
+                    close_comp(&mut active_comp, &mut out);
+                    close_op(&mut active_op, &mut out);
+                    active_chan = None;
+                    comp_item_indent = None;
+                    active_alias = None;
+                    comp_sub = CompSub::None;
+                    if let Some((key, rest)) = split_yaml_key_val(trimmed) {
+                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                        if is_yaml_block_scalar_header(val_clean) {
+                            block_scalar_indent = Some(indent);
+                        } else {
+                            comp_sub = match key.as_str() {
+                                "messages" => CompSub::Messages,
+                                "schemas" => CompSub::Schemas,
+                                "channels" => CompSub::Channels,
+                                "operations" => CompSub::Operations,
+                                "parameters" => CompSub::Alias("parameters"),
+                                "messageTraits" => CompSub::Alias("messageTraits"),
+                                "operationTraits" => CompSub::Alias("operationTraits"),
+                                "replies" => CompSub::Alias("replies"),
+                                "replyAddresses" => CompSub::Alias("replyAddresses"),
+                                _ => CompSub::None,
+                            };
+                        }
+                    }
+                    continue;
+                }
+
+                match comp_sub {
+                    CompSub::None => {}
+                    CompSub::Messages | CompSub::Schemas => {
+                        let sec = if comp_sub == CompSub::Messages {
+                            AsyncApiSection::Message
+                        } else {
+                            AsyncApiSection::Schema
+                        };
+                        let item_ind = *comp_item_indent.get_or_insert(indent);
+                        if indent == item_ind {
+                            if let Some((name, rest)) = split_yaml_key_val(trimmed) {
+                                let val_clean = strip_yaml_inline_comment(rest).trim();
+                                let lead_ws = line.len() - trimmed.len();
+                                let start_byte = line_start + lead_ws;
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(rest, &mut line_refs);
+                                let refs = line_refs.drain(..).map(|r| (line_no, r)).collect();
+                                active_comp = Some(ActiveComponent {
+                                    section: sec,
+                                    name,
+                                    start_byte,
+                                    header_end: line_end,
+                                    start_line: line_no,
+                                    last_line: line_no,
+                                    last_byte: line_end,
+                                    item_indent: indent,
+                                    refs,
+                                });
+                                if is_yaml_block_scalar_header(val_clean) {
+                                    block_scalar_indent = Some(indent);
+                                }
+                            }
+                        } else if let Some(comp) = active_comp.as_mut() {
+                            comp.last_line = line_no;
+                            comp.last_byte = line_end;
+                            if let Some((_, rest)) = split_yaml_key_val(trimmed) {
+                                let val_clean = strip_yaml_inline_comment(rest).trim();
+                                if is_yaml_block_scalar_header(val_clean) {
+                                    block_scalar_indent = Some(indent);
+                                    continue;
+                                }
+                            }
+                            line_refs.clear();
+                            extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                            for r in line_refs.drain(..) {
+                                comp.refs.push((line_no, r));
+                            }
+                        }
+                    }
+                    CompSub::Channels => {
+                        let item_ind = *comp_item_indent.get_or_insert(indent);
+                        if indent == item_ind {
+                            if let Some((key, rest)) = split_yaml_key_val(trimmed) {
+                                let val_clean = strip_yaml_inline_comment(rest).trim();
+                                let lead_ws = line.len() - trimmed.len();
+                                let start_byte = line_start + lead_ws;
+                                let address = if val_clean.starts_with('{') {
+                                    extract_yaml_flow_top_key(val_clean, "address")
+                                        .filter(|a| !a.is_empty() && a != "null" && a != "~")
+                                } else {
+                                    None
+                                };
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(rest, &mut line_refs);
+                                let refs = line_refs.drain(..).map(|r| (line_no, r)).collect();
+                                let ch_idx = out.channels.len();
+                                out.channels.push(AsyncApiChannelRaw {
+                                    key: key.clone(),
+                                    address,
+                                    in_components: true,
+                                    start_byte,
+                                    end_byte: line_end,
+                                    header_end: line_end,
+                                    start_line: line_no,
+                                    end_line: line_no,
+                                    refs,
+                                });
+                                active_chan = Some(ActiveChannel {
+                                    idx: ch_idx,
+                                    key,
+                                    in_components: true,
+                                    chan_indent: indent,
+                                    child_indent: None,
+                                    in_messages: false,
+                                    msg_key_indent: None,
+                                    active_msg_key: None,
+                                });
+                                if is_yaml_block_scalar_header(val_clean) {
+                                    block_scalar_indent = Some(indent);
+                                }
+                            }
+                        } else if let Some(ch) = active_chan.as_mut() {
+                            out.channels[ch.idx].end_line = line_no;
+                            out.channels[ch.idx].end_byte = line_end;
+                            let is_direct = match ch.child_indent {
+                                None if !trimmed.starts_with('-') => {
+                                    ch.child_indent = Some(indent);
+                                    true
+                                }
+                                Some(ci) => indent == ci,
+                                _ => false,
+                            };
+                            if is_direct {
+                                ch.in_messages = false;
+                                ch.msg_key_indent = None;
+                                ch.active_msg_key = None;
+                                if let Some((k, rest)) = split_yaml_key_val(trimmed) {
+                                    let val_clean = strip_yaml_inline_comment(rest).trim();
+                                    if is_yaml_block_scalar_header(val_clean) {
+                                        block_scalar_indent = Some(indent);
+                                        continue;
+                                    }
+                                    if k == "address" {
+                                        if val_clean != "null"
+                                            && val_clean != "~"
+                                            && let Some(addr) = unquote_yaml_scalar(val_clean)
+                                            && !addr.is_empty()
+                                        {
+                                            out.channels[ch.idx].address = Some(addr);
+                                        }
+                                        continue;
+                                    }
+                                    if k == "messages" {
+                                        ch.in_messages = true;
+                                        line_refs.clear();
+                                        extract_yaml_refs_on_line(rest, &mut line_refs);
+                                        for r in line_refs.drain(..) {
+                                            out.channels[ch.idx].refs.push((line_no, r));
+                                        }
+                                        continue;
+                                    }
+                                }
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                                for r in line_refs.drain(..) {
+                                    out.channels[ch.idx].refs.push((line_no, r));
+                                }
+                            } else {
+                                if let Some((_, rest)) = split_yaml_key_val(trimmed) {
+                                    let val_clean = strip_yaml_inline_comment(rest).trim();
+                                    if is_yaml_block_scalar_header(val_clean) {
+                                        block_scalar_indent = Some(indent);
+                                        continue;
+                                    }
+                                }
+                                if ch.in_messages {
+                                    let m_indent = *ch.msg_key_indent.get_or_insert(indent);
+                                    if indent == m_indent {
+                                        ch.active_msg_key = None;
+                                        if let Some((msg_key, rest)) = split_yaml_key_val(trimmed) {
+                                            ch.active_msg_key = Some(msg_key.clone());
+                                            line_refs.clear();
+                                            extract_yaml_refs_on_line(rest, &mut line_refs);
+                                            for r in line_refs.drain(..) {
+                                                out.channels[ch.idx]
+                                                    .refs
+                                                    .push((line_no, r.clone()));
+                                                out.channel_message_aliases
+                                                    .entry((true, ch.key.clone(), msg_key.clone()))
+                                                    .or_default()
+                                                    .push(r);
+                                            }
+                                        }
+                                    } else if indent > m_indent {
+                                        line_refs.clear();
+                                        extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                                        for r in line_refs.drain(..) {
+                                            out.channels[ch.idx].refs.push((line_no, r.clone()));
+                                            if let Some(msg_key) = ch.active_msg_key.as_ref() {
+                                                out.channel_message_aliases
+                                                    .entry((true, ch.key.clone(), msg_key.clone()))
+                                                    .or_default()
+                                                    .push(r);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    line_refs.clear();
+                                    extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                                    for r in line_refs.drain(..) {
+                                        out.channels[ch.idx].refs.push((line_no, r));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    CompSub::Operations => {
+                        let item_ind = *comp_item_indent.get_or_insert(indent);
+                        if indent == item_ind {
+                            if let Some((key, rest)) = split_yaml_key_val(trimmed) {
+                                let val_clean = strip_yaml_inline_comment(rest).trim();
+                                let lead_ws = line.len() - trimmed.len();
+                                let start_byte = line_start + lead_ws;
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(rest, &mut line_refs);
+                                let refs = line_refs.drain(..).map(|r| (line_no, r)).collect();
+                                active_op = Some(ActiveOp {
+                                    verb: None,
+                                    channel_key: None,
+                                    in_components: true,
+                                    enclosing_channel: None,
+                                    operation_id: Some(key),
+                                    start_byte,
+                                    header_end: line_end,
+                                    start_line: line_no,
+                                    last_line: line_no,
+                                    last_byte: line_end,
+                                    op_indent: indent,
+                                    child_indent: None,
+                                    refs,
+                                });
+                                if is_yaml_block_scalar_header(val_clean) {
+                                    block_scalar_indent = Some(indent);
+                                }
+                            }
+                        } else if let Some(op) = active_op.as_mut() {
+                            op.last_line = line_no;
+                            op.last_byte = line_end;
+                            if let Some((_, rest)) = split_yaml_key_val(trimmed) {
+                                let val_clean = strip_yaml_inline_comment(rest).trim();
+                                if is_yaml_block_scalar_header(val_clean) {
+                                    block_scalar_indent = Some(indent);
+                                    continue;
+                                }
+                            }
+                            line_refs.clear();
+                            extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                            for r in line_refs.drain(..) {
+                                op.refs.push((line_no, r));
+                            }
+                        }
+                    }
+                    CompSub::Alias(section_name) => {
+                        let a_indent = *comp_item_indent.get_or_insert(indent);
+                        if indent == a_indent {
+                            if let Some((name, rest)) = split_yaml_key_val(trimmed) {
+                                let val_clean = strip_yaml_inline_comment(rest).trim();
+                                active_alias = Some((section_name.to_owned(), name.clone()));
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(rest, &mut line_refs);
+                                if !line_refs.is_empty() {
+                                    out.component_aliases
+                                        .entry((section_name.to_owned(), name))
+                                        .or_default()
+                                        .append(&mut line_refs);
+                                }
+                                if is_yaml_block_scalar_header(val_clean) {
+                                    block_scalar_indent = Some(indent);
+                                }
+                            }
+                        } else if let Some(alias_key) = active_alias.as_ref() {
+                            if let Some((_, rest)) = split_yaml_key_val(trimmed) {
+                                let val_clean = strip_yaml_inline_comment(rest).trim();
+                                if is_yaml_block_scalar_header(val_clean) {
+                                    block_scalar_indent = Some(indent);
+                                    continue;
+                                }
+                            }
+                            line_refs.clear();
+                            extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                            if !line_refs.is_empty() {
+                                out.component_aliases
+                                    .entry(alias_key.clone())
+                                    .or_default()
+                                    .append(&mut line_refs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    close_op(&mut active_op, &mut out);
+    close_comp(&mut active_comp, &mut out);
+    out
+}
+
+fn collect_asyncapi_json_channel(
+    ch_entry: &JsonEntry,
+    in_components: bool,
+    bom: usize,
+    line_starts: &[usize],
+    out: &mut AsyncApiCollected,
+) {
+    let start_byte = bom + ch_entry.key_start;
+    let end_byte = bom + ch_entry.val.end;
+    let header_end = bom + ch_entry.key_end;
+    let ch_idx = out.channels.len();
+    out.channels.push(AsyncApiChannelRaw {
+        key: ch_entry.key.clone(),
+        address: None,
+        in_components,
+        start_byte,
+        end_byte,
+        header_end,
+        start_line: line_of(line_starts, start_byte),
+        end_line: span_end_line(line_starts, start_byte, end_byte),
+        refs: Vec::new(),
+    });
+    let JsonVal::Object(fields) = &ch_entry.val.val else {
+        return;
+    };
+    for field in fields {
+        match field.key.as_str() {
+            "address" => {
+                if let JsonVal::Str(addr) = &field.val.val
+                    && !addr.is_empty()
+                {
+                    out.channels[ch_idx].address = Some(addr.clone());
+                }
+            }
+            "publish" | "subscribe" if !in_components => {
+                if let JsonVal::Object(op_fields) = &field.val.val {
+                    let op_id = op_fields.iter().find_map(|f| {
+                        (f.key == "operationId")
+                            .then(|| match &f.val.val {
+                                JsonVal::Str(s) if !s.trim().is_empty() => Some(s.clone()),
+                                _ => None,
+                            })
+                            .flatten()
+                    });
+                    let name = op_id.unwrap_or_else(|| format!("{} {}", field.key, ch_entry.key));
+                    let mut refs = Vec::new();
+                    collect_json_refs(&field.val, bom, line_starts, &mut refs);
+                    let op_start = bom + field.key_start;
+                    let op_end = bom + field.val.end;
+                    let op_hdr = bom + field.key_end;
+                    out.ops.push(AsyncApiOpRaw {
+                        name,
+                        in_components: false,
+                        enclosing_channel: Some(ch_idx),
+                        start_byte: op_start,
+                        end_byte: op_end,
+                        header_end: op_hdr,
+                        start_line: line_of(line_starts, op_start),
+                        end_line: span_end_line(line_starts, op_start, op_end),
+                        refs,
+                    });
+                }
+            }
+            "messages" => {
+                if let JsonVal::Object(msgs) = &field.val.val {
+                    for m in msgs {
+                        let mut m_refs = Vec::new();
+                        collect_json_refs(&m.val, bom, line_starts, &mut m_refs);
+                        for (line, r) in m_refs {
+                            out.channels[ch_idx].refs.push((line, r.clone()));
+                            out.channel_message_aliases
+                                .entry((in_components, ch_entry.key.clone(), m.key.clone()))
+                                .or_default()
+                                .push(r);
+                        }
+                    }
+                } else {
+                    collect_json_refs(&field.val, bom, line_starts, &mut out.channels[ch_idx].refs);
+                }
+            }
+            "$ref" => {
+                if let JsonVal::Str(r) = &field.val.val {
+                    out.channels[ch_idx]
+                        .refs
+                        .push((line_of(line_starts, bom + field.val.start), r.clone()));
+                }
+            }
+            _ => {
+                collect_json_refs(&field.val, bom, line_starts, &mut out.channels[ch_idx].refs);
+            }
+        }
+    }
+}
+
+fn collect_asyncapi_json(source: &str, bom: usize, line_starts: &[usize]) -> AsyncApiCollected {
+    let mut out = AsyncApiCollected::default();
+    let mut cur = JsonCursor::new(&source[bom..]);
+    let Some(root) = cur.parse_value(0) else {
+        return out;
+    };
+    let JsonVal::Object(root_entries) = root.val else {
+        return out;
+    };
+
+    for entry in &root_entries {
+        match entry.key.as_str() {
+            "channels" => {
+                if let JsonVal::Object(channels) = &entry.val.val {
+                    for ch_entry in channels {
+                        collect_asyncapi_json_channel(ch_entry, false, bom, line_starts, &mut out);
+                    }
+                }
+            }
+            "operations" => {
+                if let JsonVal::Object(ops) = &entry.val.val {
+                    for op_entry in ops {
+                        let mut refs = Vec::new();
+                        collect_json_refs(&op_entry.val, bom, line_starts, &mut refs);
+                        let start_byte = bom + op_entry.key_start;
+                        let end_byte = bom + op_entry.val.end;
+                        let header_end = bom + op_entry.key_end;
+                        out.ops.push(AsyncApiOpRaw {
+                            name: op_entry.key.clone(),
+                            in_components: false,
+                            enclosing_channel: None,
+                            start_byte,
+                            end_byte,
+                            header_end,
+                            start_line: line_of(line_starts, start_byte),
+                            end_line: span_end_line(line_starts, start_byte, end_byte),
+                            refs,
+                        });
+                    }
+                }
+            }
+            "components" => {
+                if let JsonVal::Object(sections) = &entry.val.val {
+                    for sec in sections {
+                        let JsonVal::Object(items) = &sec.val.val else {
+                            continue;
+                        };
+                        match sec.key.as_str() {
+                            "messages" => {
+                                for item in items {
+                                    let mut refs = Vec::new();
+                                    collect_json_refs(&item.val, bom, line_starts, &mut refs);
+                                    let start_byte = bom + item.key_start;
+                                    let end_byte = bom + item.val.end;
+                                    let header_end = bom + item.key_end;
+                                    out.messages.push(AsyncApiComponentRaw {
+                                        section: AsyncApiSection::Message,
+                                        name: item.key.clone(),
+                                        start_byte,
+                                        end_byte,
+                                        header_end,
+                                        start_line: line_of(line_starts, start_byte),
+                                        end_line: span_end_line(line_starts, start_byte, end_byte),
+                                        refs,
+                                    });
+                                }
+                            }
+                            "schemas" => {
+                                for item in items {
+                                    let mut refs = Vec::new();
+                                    collect_json_refs(&item.val, bom, line_starts, &mut refs);
+                                    let start_byte = bom + item.key_start;
+                                    let end_byte = bom + item.val.end;
+                                    let header_end = bom + item.key_end;
+                                    out.schemas.push(AsyncApiComponentRaw {
+                                        section: AsyncApiSection::Schema,
+                                        name: item.key.clone(),
+                                        start_byte,
+                                        end_byte,
+                                        header_end,
+                                        start_line: line_of(line_starts, start_byte),
+                                        end_line: span_end_line(line_starts, start_byte, end_byte),
+                                        refs,
+                                    });
+                                }
+                            }
+                            "channels" => {
+                                for ch_entry in items {
+                                    collect_asyncapi_json_channel(
+                                        ch_entry,
+                                        true,
+                                        bom,
+                                        line_starts,
+                                        &mut out,
+                                    );
+                                }
+                            }
+                            "operations" => {
+                                for op_entry in items {
+                                    let mut refs = Vec::new();
+                                    collect_json_refs(&op_entry.val, bom, line_starts, &mut refs);
+                                    let start_byte = bom + op_entry.key_start;
+                                    let end_byte = bom + op_entry.val.end;
+                                    let header_end = bom + op_entry.key_end;
+                                    out.ops.push(AsyncApiOpRaw {
+                                        name: op_entry.key.clone(),
+                                        in_components: true,
+                                        enclosing_channel: None,
+                                        start_byte,
+                                        end_byte,
+                                        header_end,
+                                        start_line: line_of(line_starts, start_byte),
+                                        end_line: span_end_line(line_starts, start_byte, end_byte),
+                                        refs,
+                                    });
+                                }
+                            }
+                            "parameters" | "messageTraits" | "operationTraits" | "replies"
+                            | "replyAddresses" => {
+                                for item in items {
+                                    let mut refs = Vec::new();
+                                    collect_json_refs(&item.val, bom, line_starts, &mut refs);
+                                    if !refs.is_empty() {
+                                        out.component_aliases
+                                            .entry((sec.key.clone(), item.key.clone()))
+                                            .or_default()
+                                            .extend(refs.into_iter().map(|(_, r)| r));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5367,6 +7121,622 @@ components:
         let _ = parse(
             IdlLanguage::OpenApi,
             "openapi: 3.0.3\npaths:\n  /a:\n    get:\n      operationId: \"unclosed",
+        );
+    }
+
+    #[test]
+    fn asyncapi_detection_accepts_valid_2x_3x_specs_and_rejects_normal_yaml_json_and_openapi() {
+        let async2_yaml = "asyncapi: 2.6.0\ninfo:\n  title: Orders\nchannels:\n  orders.created:\n    publish:\n      operationId: publishOrder\n";
+        let async3_yaml =
+            "---\n'asyncapi': \"3.0.0\"\noperations:\n  sendOrder:\n    action: send\n";
+        let async2_components_only =
+            "asyncapi: 2.0.0\ncomponents:\n  schemas:\n    Money:\n      type: object\n";
+        let async3_json_bom = "\u{feff}{\n  \"channels\": {},\n  \"asyncapi\": \"3.1.0\"\n}\n";
+
+        assert!(is_asyncapi_file("events/orders.yaml", async2_yaml));
+        assert!(is_asyncapi_file("events/SPEC.YML", async3_yaml));
+        assert!(is_asyncapi_file(
+            "events/common.yaml",
+            async2_components_only
+        ));
+        assert!(is_asyncapi_file("events/users.json", async3_json_bom));
+        assert_eq!(
+            IdlLanguage::detect("events/orders.yaml", async2_yaml),
+            Some(IdlLanguage::AsyncApi)
+        );
+        assert_eq!(
+            IdlLanguage::detect("events/users.json", async3_json_bom),
+            Some(IdlLanguage::AsyncApi)
+        );
+        assert_eq!(IdlLanguage::AsyncApi.name(), "AsyncAPI");
+        // Extension-only `for_file` MUST NOT claim ordinary YAML/JSON files.
+        assert_eq!(IdlLanguage::for_file("events/orders.yaml"), None);
+        assert_eq!(IdlLanguage::for_file("events/users.json"), None);
+        // Wrong extension must not match.
+        assert!(!is_asyncapi_file("docs/asyncapi.md", async2_yaml));
+        assert!(!is_asyncapi_file("notes/events.txt", async3_json_bom));
+
+        // OpenAPI / Swagger specs MUST NEVER be misclassified as AsyncAPI.
+        let oas3_yaml = "openapi: 3.0.3\npaths:\n  /orders:\n    get: {}\ncomponents:\n  schemas:\n    Order:\n      type: object\n";
+        let swagger2_json = r#"{"swagger": "2.0", "paths": {}, "definitions": {}}"#;
+        assert!(!is_asyncapi_file("api/openapi.yaml", oas3_yaml));
+        assert!(!is_asyncapi_file("api/swagger.json", swagger2_json));
+        assert_eq!(
+            IdlLanguage::detect("api/openapi.yaml", oas3_yaml),
+            Some(IdlLanguage::OpenApi)
+        );
+        assert_eq!(
+            IdlLanguage::detect("api/swagger.json", swagger2_json),
+            Some(IdlLanguage::OpenApi)
+        );
+
+        // Strict negative cases: normal YAML/JSON/CI/K8s/Docker/incomplete/bad-version files.
+        let package_json = r#"{
+  "name": "event-app",
+  "version": "1.0.0",
+  "dependencies": {
+    "asyncapi": "3.0.0"
+  },
+  "channels": { "x": {} }
+}"#;
+        let tsconfig_json =
+            "{\n  // asyncapi: 3.0.0\n  \"compilerOptions\": { \"strict\": true }\n}\n";
+        let github_ci = "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo 'asyncapi: 2.6.0'\n";
+        let docker_compose = "version: '3.8'\nservices:\n  broker:\n    image: asyncapi/cli\n";
+        let k8s_yaml =
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: asyncapi-worker\n";
+        let no_structure = "asyncapi: 2.6.0\ninfo:\n  title: Stub\n";
+        let bad_ver_1 = "asyncapi: 1.2.0\nchannels:\n  a: {}\n";
+        let bad_ver_4 = "asyncapi: 4.0.0\nchannels:\n  a: {}\n";
+        let indented_asyncapi = "nested:\n  asyncapi: 2.6.0\nchannels:\n  a: {}\n";
+        let multi_doc_split = "---\nasyncapi: 2.6.0\n---\nchannels:\n  a: {}\n";
+        let scalar_channels_json = r#"{"asyncapi": "3.0.0", "channels": "not-an-object"}"#;
+
+        for (file, content) in [
+            ("package.json", package_json),
+            ("tsconfig.json", tsconfig_json),
+            (".github/workflows/ci.yml", github_ci),
+            ("docker-compose.yml", docker_compose),
+            ("k8s/deploy.yaml", k8s_yaml),
+            ("events/stub.yaml", no_structure),
+            ("events/v1.yaml", bad_ver_1),
+            ("events/v4.yaml", bad_ver_4),
+            ("events/indented.yaml", indented_asyncapi),
+            ("events/multidoc.yaml", multi_doc_split),
+            ("events/scalar.json", scalar_channels_json),
+        ] {
+            assert!(
+                !is_asyncapi_file(file, content),
+                "{file} must NOT be detected as AsyncAPI"
+            );
+            assert_eq!(IdlLanguage::detect(file, content), None, "{file}");
+        }
+    }
+
+    #[test]
+    fn parses_asyncapi2_yaml_channels_operations_messages_schemas_refs_and_spans() {
+        let src = "\
+asyncapi: 2.6.0
+info:
+  title: Orders Events
+  version: 1.0.0
+channels:
+  orders.created:
+    description: |
+      Emitted when an order is created.
+      Decoy: $ref: '#/components/schemas/FakeInBlock'
+    publish:
+      operationId: publishOrderCreated # inline comment
+      message:
+        $ref: '#/components/messages/OrderCreated'
+    subscribe:
+      operationId: onOrderCreated
+      message:
+        oneOf:
+          - $ref: '#/components/messages/OrderCreated'
+          - $ref: './common.yaml#/components/messages/AuditEvent'
+  user/signedup:
+    subscribe:
+      message:
+        payload:
+          $ref: '#/components/schemas/UserSignedUpPayload'
+  billing/{tenant}/invoices:
+    parameters:
+      tenant:
+        $ref: '#/components/parameters/TenantParam'
+    publish: { operationId: publishInvoice, message: { $ref: '#/components/messages/InvoiceMsg' } }
+components:
+  parameters:
+    TenantParam:
+      schema:
+        $ref: '#/components/schemas/TenantId'
+  messageTraits:
+    LoopA:
+      $ref: '#/components/messageTraits/LoopB'
+    LoopB:
+      $ref: '#/components/messageTraits/LoopA'
+  messages:
+    OrderCreated:
+      traits:
+        - $ref: '#/components/messageTraits/LoopA'
+      payload:
+        $ref: '#/components/schemas/OrderCreated'
+    InvoiceMsg:
+      payload:
+        $ref: './common.yaml#/components/schemas/Money'
+  schemas:
+    OrderCreated:
+      type: object
+      properties:
+        total:
+          $ref: './common.yaml#/components/schemas/Money'
+    UserSignedUpPayload:
+      type: object
+    TenantId:
+      type: string
+";
+        let facts = parse(IdlLanguage::AsyncApi, src);
+        assert_eq!(facts.language, IdlLanguage::AsyncApi);
+
+        let defs: Vec<(&str, &str, usize, usize)> = facts
+            .definitions
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind.as_str(), d.start, d.end))
+            .collect();
+        assert_eq!(
+            defs,
+            vec![
+                ("orders.created", "channel", 6, 19),
+                ("user/signedup", "channel", 20, 24),
+                ("billing/{tenant}/invoices", "channel", 25, 29),
+                ("publishOrderCreated", "operation", 10, 13),
+                ("onOrderCreated", "operation", 14, 19),
+                ("subscribe user/signedup", "operation", 21, 24),
+                ("publishInvoice", "operation", 29, 29),
+                ("OrderCreated", "message", 41, 45),
+                ("InvoiceMsg", "message", 46, 48),
+                ("OrderCreated", "schema", 50, 54),
+                ("UserSignedUpPayload", "schema", 55, 56),
+                ("TenantId", "schema", 57, 58),
+            ]
+        );
+
+        let def_idx = |name: &str, kind: &str| -> usize {
+            facts
+                .definitions
+                .iter()
+                .position(|d| d.name == name && d.kind == kind)
+                .unwrap_or_else(|| panic!("missing {kind} {name}"))
+        };
+        let refs_of = |owner_idx: usize| -> Vec<(&str, Option<&str>, Option<usize>, usize)> {
+            facts
+                .references
+                .iter()
+                .filter(|r| r.from == Some(owner_idx))
+                .map(|r| (r.name.as_str(), r.qualifier.as_deref(), r.target, r.line))
+                .collect()
+        };
+
+        let ch_orders = def_idx("orders.created", "channel");
+        let ch_billing = def_idx("billing/{tenant}/invoices", "channel");
+        let op_pub = def_idx("publishOrderCreated", "operation");
+        let op_sub = def_idx("onOrderCreated", "operation");
+        let op_user = def_idx("subscribe user/signedup", "operation");
+        let msg_order = def_idx("OrderCreated", "message");
+        let schema_order = def_idx("OrderCreated", "schema");
+        let schema_user = def_idx("UserSignedUpPayload", "schema");
+        let schema_tenant = def_idx("TenantId", "schema");
+
+        // Channel-level parameter alias resolves transitively to TenantId schema.
+        assert_eq!(
+            refs_of(ch_billing),
+            vec![("TenantId", None, Some(schema_tenant), 28)]
+        );
+        // 2.x publish op links both to enclosing channel and to its message target.
+        assert_eq!(
+            refs_of(op_pub),
+            vec![
+                ("orders.created", None, Some(ch_orders), 10),
+                ("OrderCreated", None, Some(msg_order), 13),
+            ]
+        );
+        // 2.x subscribe op links to channel, internal message, and external message.
+        assert_eq!(
+            refs_of(op_sub),
+            vec![
+                ("orders.created", None, Some(ch_orders), 14),
+                ("OrderCreated", None, Some(msg_order), 18),
+                ("AuditEvent", Some("./common.yaml#message"), None, 19),
+            ]
+        );
+        // Fallback operation name links to channel and inline payload schema.
+        assert_eq!(
+            refs_of(op_user),
+            vec![
+                (
+                    "user/signedup",
+                    None,
+                    Some(def_idx("user/signedup", "channel")),
+                    21
+                ),
+                ("UserSignedUpPayload", None, Some(schema_user), 24),
+            ]
+        );
+        // Same-name message `OrderCreated` resolves cleanly to schema `OrderCreated` (and survives LoopA<->LoopB cycle!).
+        assert_eq!(
+            refs_of(msg_order),
+            vec![("OrderCreated", None, Some(schema_order), 45)]
+        );
+        assert_eq!(
+            refs_of(schema_order),
+            vec![("Money", Some("./common.yaml#schema"), None, 54)]
+        );
+        // External import deduplicated once.
+        assert_eq!(facts.imports.len(), 1);
+        assert_eq!(facts.imports[0].path, "./common.yaml");
+        // Block-scalar decoy must never appear.
+        assert!(!facts.references.iter().any(|r| r.name == "FakeInBlock"));
+        // Unsafe external refs are rejected.
+        assert!(parse_asyncapi_ref("https://example.com/a.yaml#/components/schemas/X").is_none());
+        assert!(parse_asyncapi_ref("/etc/passwd#/components/schemas/X").is_none());
+        assert!(parse_asyncapi_ref("C:\\Windows\\a.yaml#/components/schemas/X").is_none());
+    }
+
+    #[test]
+    fn parses_asyncapi3_json_channels_addresses_operations_components_and_refs() {
+        let src = r##"{
+  "asyncapi": "3.0.0",
+  "info": { "title": "Billing Events", "version": "1.0.0" },
+  "channels": {
+    "userSignedup": {
+      "address": "user/signedup",
+      "messages": {
+        "userSignedUp": { "$ref": "#/components/messages/UserSignedUp" }
+      }
+    },
+    "billingInvoices": {
+      "address": "billing/{tenant}/invoices",
+      "messages": {
+        "invoiceIssued": {
+          "payload": { "$ref": "#/components/schemas/InvoiceIssued" }
+        }
+      }
+    },
+    "orders.created": {
+      "address": "orders.created"
+    }
+  },
+  "operations": {
+    "sendUserSignedup": {
+      "action": "send",
+      "channel": { "$ref": "#/channels/userSignedup" },
+      "messages": [
+        { "$ref": "#/channels/userSignedup/messages/userSignedUp" }
+      ]
+    },
+    "receiveInvoiceIssued": {
+      "action": "receive",
+      "channel": { "$ref": "#/channels/billingInvoices" },
+      "messages": [
+        { "$ref": "#/channels/billingInvoices/messages/invoiceIssued" }
+      ],
+      "reply": {
+        "channel": { "$ref": "#/components/channels/invoiceReplies" },
+        "messages": [
+          { "$ref": "#/components/messages/InvoiceAck" }
+        ]
+      }
+    }
+  },
+  "components": {
+    "channels": {
+      "invoiceReplies": {
+        "address": "billing/replies"
+      }
+    },
+    "messages": {
+      "UserSignedUp": {
+        "payload": { "$ref": "#/components/schemas/UserSignedUpPayload" }
+      },
+      "InvoiceAck": {
+        "payload": { "$ref": "./common.yaml#/components/schemas/AckPayload" }
+      }
+    },
+    "schemas": {
+      "UserSignedUpPayload": {
+        "type": "object",
+        "properties": {
+          "total": { "$ref": "./common.yaml#/components/schemas/Money" }
+        }
+      },
+      "InvoiceIssued": {
+        "type": "object",
+        "properties": {
+          "next": { "$ref": "#/components/schemas/CyclePeer" }
+        }
+      },
+      "CyclePeer": {
+        "type": "object",
+        "properties": {
+          "prev": { "$ref": "#/components/schemas/InvoiceIssued" }
+        }
+      }
+    }
+  }
+}
+"##;
+        assert!(is_asyncapi_file("events/billing.json", src));
+        let facts = parse(IdlLanguage::AsyncApi, src);
+
+        let defs: Vec<(&str, &str, usize, usize)> = facts
+            .definitions
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind.as_str(), d.start, d.end))
+            .collect();
+        assert_eq!(
+            defs,
+            vec![
+                ("userSignedup", "channel", 5, 10),
+                ("billingInvoices", "channel", 11, 18),
+                ("orders.created", "channel", 19, 21),
+                ("invoiceReplies", "channel", 47, 49),
+                ("sendUserSignedup", "operation", 24, 30),
+                ("receiveInvoiceIssued", "operation", 31, 43),
+                ("UserSignedUp", "message", 52, 54),
+                ("InvoiceAck", "message", 55, 57),
+                ("UserSignedUpPayload", "schema", 60, 65),
+                ("InvoiceIssued", "schema", 66, 71),
+                ("CyclePeer", "schema", 72, 77),
+            ]
+        );
+
+        // Channel addresses recorded only where `address != key`.
+        assert_eq!(
+            facts.channel_addresses,
+            vec![
+                (0, "user/signedup".to_owned()),
+                (1, "billing/{tenant}/invoices".to_owned()),
+                (3, "billing/replies".to_owned()),
+            ]
+        );
+
+        let refs_of = |owner_name: &str| -> Vec<(&str, Option<&str>, Option<usize>)> {
+            let idx = facts
+                .definitions
+                .iter()
+                .position(|d| d.name == owner_name)
+                .expect("owner exists");
+            facts
+                .references
+                .iter()
+                .filter(|r| r.from == Some(idx))
+                .map(|r| (r.name.as_str(), r.qualifier.as_deref(), r.target))
+                .collect()
+        };
+
+        // 3.0 operations resolve `#/channels/<ch>` AND `#/channels/<ch>/messages/<msg>`!
+        assert_eq!(
+            refs_of("sendUserSignedup"),
+            vec![
+                ("userSignedup", None, Some(0)),
+                ("UserSignedUp", None, Some(6)),
+            ]
+        );
+        assert_eq!(
+            refs_of("receiveInvoiceIssued"),
+            vec![
+                ("billingInvoices", None, Some(1)),
+                ("InvoiceIssued", None, Some(9)),
+                ("invoiceReplies", None, Some(3)),
+                ("InvoiceAck", None, Some(7)),
+            ]
+        );
+        // Circular schema `$ref`s preserved cleanly without infinite loops.
+        assert_eq!(
+            refs_of("InvoiceIssued"),
+            vec![("CyclePeer", None, Some(10))]
+        );
+        assert_eq!(refs_of("CyclePeer"), vec![("InvoiceIssued", None, Some(9))]);
+        assert_eq!(
+            refs_of("UserSignedUpPayload"),
+            vec![("Money", Some("./common.yaml#schema"), None)]
+        );
+        assert_eq!(facts.imports.len(), 1);
+        assert_eq!(facts.imports[0].path, "./common.yaml");
+
+        // Malformed AsyncAPI YAML and JSON never panic.
+        let _ = parse(
+            IdlLanguage::AsyncApi,
+            "{\"asyncapi\": \"3.0.0\", \"channels\": {\"a\": {",
+        );
+        let _ = parse(
+            IdlLanguage::AsyncApi,
+            "asyncapi: 2.6.0\nchannels:\n  orders.created:\n    publish:\n      operationId: \"unclosed",
+        );
+    }
+
+    #[test]
+    fn protobuf_oneof_stream_rpcs_and_import_public_weak_depth() {
+        let src = r#"
+syntax = "proto3";
+package acme.events.v1;
+
+import public "common/envelope.proto";
+import weak "common/optional_meta.proto";
+
+service StreamService {
+  rpc ClientStream(stream .common.Chunk) returns (UploadReceipt);
+  rpc ServerStream(WatchFilter) returns (stream common.EventItem);
+  rpc BidiStream(stream BidiReq) returns (stream BidiResp);
+  rpc NamedStreamMsg(stream) returns (UploadReceipt);
+}
+
+message EventEnvelope {
+  oneof payload {
+    option (acme.required) = true;
+    .common.OrderCreated created = 1 [deprecated = true];
+    common.OrderCancelled cancelled = 2;
+    string raw_text = 3;
+  }
+  message Nested {
+    oneof detail {
+      AuditMeta meta = 1;
+    }
+  }
+}
+"#;
+        let facts = parse(IdlLanguage::Protobuf, src);
+        let imports: Vec<(&str, bool)> = facts
+            .imports
+            .iter()
+            .map(|i| (i.path.as_str(), i.reexport))
+            .collect();
+        assert_eq!(
+            imports,
+            vec![
+                ("common/envelope.proto", true),
+                ("common/optional_meta.proto", false),
+            ]
+        );
+
+        let refs_of = |owner_path: &str| -> Vec<(&str, Option<&str>)> {
+            let idx = facts
+                .definitions
+                .iter()
+                .position(|d| d.path == owner_path)
+                .expect("owner exists");
+            facts
+                .references
+                .iter()
+                .filter(|r| r.from == Some(idx))
+                .map(|r| (r.name.as_str(), r.qualifier.as_deref()))
+                .collect()
+        };
+
+        assert_eq!(
+            refs_of("StreamService::ClientStream"),
+            vec![("Chunk", Some("common")), ("UploadReceipt", None)]
+        );
+        assert_eq!(
+            refs_of("StreamService::ServerStream"),
+            vec![("WatchFilter", None), ("EventItem", Some("common"))]
+        );
+        assert_eq!(
+            refs_of("StreamService::BidiStream"),
+            vec![("BidiReq", None), ("BidiResp", None)]
+        );
+        assert_eq!(
+            refs_of("StreamService::NamedStreamMsg"),
+            vec![("stream", None), ("UploadReceipt", None)]
+        );
+        assert_eq!(
+            refs_of("EventEnvelope"),
+            vec![
+                ("OrderCreated", Some("common")),
+                ("OrderCancelled", Some("common")),
+            ]
+        );
+        assert_eq!(refs_of("EventEnvelope::Nested"), vec![("AuditMeta", None)]);
+    }
+
+    #[test]
+    fn graphql_federation_extend_types_interfaces_inputs_and_directives() {
+        let src = r#"
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@external", "@requires", "@provides", "@shareable"])
+
+directive @auth(requires: Role = USER) on FIELD_DEFINITION | OBJECT
+
+type Order @key(fields: "id") @key(fields: "sku") {
+  id: ID!
+  total: Money!
+}
+
+extend type Order @shareable {
+  shipment: Shipment! @provides(fields: "trackingCode")
+}
+
+extend type User @key(fields: "id") {
+  id: ID! @external
+  orders(filter: OrderFilter): [Order!]! @requires(fields: "id")
+}
+
+extend type Query @shareable {
+  orderById(id: ID!): Order
+}
+
+extend type Mutation {
+  cancelOrder(input: CancelOrderInput!): Order!
+}
+
+extend interface Node @key(fields: "id") {
+  id: ID! @external
+  audit: AuditInfo!
+}
+
+extend input OrderFilter @tag(name: "v2") {
+  currency: CurrencyCode @inaccessible
+}
+"#;
+        let facts = parse(IdlLanguage::GraphQl, src);
+        let defs: Vec<(&str, &str)> = facts
+            .definitions
+            .iter()
+            .map(|d| (d.path.as_str(), d.kind.as_str()))
+            .collect();
+        assert_eq!(
+            defs,
+            vec![
+                ("Order", "type"),
+                ("Query::orderById", "query"),
+                ("Mutation::cancelOrder", "mutation"),
+            ]
+        );
+
+        let refs_of = |owner_path: &str| -> Vec<&str> {
+            let idx = facts
+                .definitions
+                .iter()
+                .position(|d| d.path == owner_path)
+                .expect("owner exists");
+            facts
+                .references
+                .iter()
+                .filter(|r| r.from == Some(idx))
+                .map(|r| r.name.as_str())
+                .collect()
+        };
+
+        // Same-file `extend type Order` attaches `Shipment` directly to `Order` without self-ref.
+        assert_eq!(refs_of("Order"), vec!["Money", "Shipment"]);
+        assert_eq!(refs_of("Query::orderById"), vec!["Order"]);
+        assert_eq!(
+            refs_of("Mutation::cancelOrder"),
+            vec!["CancelOrderInput", "Order"]
+        );
+
+        // Cross-file `extend type User`, `extend interface Node`, and `extend input OrderFilter`
+        // preserve both header refs and qualifier-tagged body field refs!
+        let file_refs: Vec<(&str, Option<&str>)> = facts
+            .references
+            .iter()
+            .filter(|r| r.from.is_none())
+            .map(|r| (r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+        assert_eq!(
+            file_refs,
+            vec![
+                ("Role", None),
+                ("User", None),
+                ("OrderFilter", Some("User")),
+                ("Order", Some("User")),
+                ("Query", None),
+                ("Mutation", None),
+                ("Node", None),
+                ("AuditInfo", Some("Node")),
+                ("OrderFilter", None),
+                ("CurrencyCode", Some("OrderFilter")),
+            ]
         );
     }
 }

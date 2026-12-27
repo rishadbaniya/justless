@@ -19,7 +19,7 @@ use justless_syntax::rust_syntax::{
 };
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 29;
+const FACTS_VERSION: u32 = 30;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -1285,31 +1285,35 @@ impl Index {
                 }
             }
         }
-        if idl_symbols.has_openapi() {
+        if idl_symbols.has_openapi() || idl_symbols.has_asyncapi() {
             let mut rust_route_linked = HashSet::<(usize, usize)>::new();
-            let mut rust_oa_seen = HashSet::<(usize, usize, u8, usize)>::new();
-            for &(method, ref path, handler_id) in &rust_routes {
-                if let Some(ep_id) = idl_symbols.resolve_openapi_route(method, path) {
-                    let hdef = &index.definitions[handler_id];
-                    let file = hdef.location.file.clone();
-                    let line = hdef.declaration;
-                    Self::push_unique_edge(
-                        &mut index.edges,
-                        &mut rust_oa_seen,
-                        &file,
-                        handler_id,
-                        ep_id,
-                        Kind::Route,
-                        line,
-                        true,
-                    );
-                    rust_route_linked.insert((handler_id, ep_id));
+            let mut rust_api_seen = HashSet::<(usize, usize, u8, usize)>::new();
+            if idl_symbols.has_openapi() {
+                for &(method, ref path, handler_id) in &rust_routes {
+                    if let Some(ep_id) = idl_symbols.resolve_openapi_route(method, path) {
+                        let hdef = &index.definitions[handler_id];
+                        let file = hdef.location.file.clone();
+                        let line = hdef.declaration;
+                        Self::push_unique_edge(
+                            &mut index.edges,
+                            &mut rust_api_seen,
+                            &file,
+                            handler_id,
+                            ep_id,
+                            Kind::Route,
+                            line,
+                            true,
+                        );
+                        rust_route_linked.insert((handler_id, ep_id));
+                    }
                 }
             }
             if rust_def_count > 0 {
                 let mut rust_types = BTreeMap::<String, Vec<usize>>::new();
+                let mut rust_types_compact = BTreeMap::<String, Vec<usize>>::new();
                 let mut rust_fns = BTreeMap::<String, Vec<usize>>::new();
                 let mut rust_fns_compact = BTreeMap::<String, Vec<usize>>::new();
+                let mut rust_consts_compact = BTreeMap::<String, Vec<usize>>::new();
                 for id in 0..rust_def_count {
                     let def = &index.definitions[id];
                     if def.test || looks_like_test_file(&def.location.file) {
@@ -1318,9 +1322,22 @@ impl Index {
                     let short = def.qualified.rsplit("::").next().unwrap_or(&def.qualified);
                     if matches!(def.kind.as_str(), "struct" | "enum" | "type" | "trait") {
                         rust_types.entry(short.to_owned()).or_default().push(id);
+                        if idl_symbols.has_asyncapi() {
+                            rust_types_compact
+                                .entry(compact_ident_ascii(short))
+                                .or_default()
+                                .push(id);
+                        }
                     } else if matches!(def.kind.as_str(), "function" | "method") {
                         rust_fns.entry(short.to_owned()).or_default().push(id);
                         rust_fns_compact
+                            .entry(compact_ident_ascii(short))
+                            .or_default()
+                            .push(id);
+                    } else if idl_symbols.has_asyncapi()
+                        && matches!(def.kind.as_str(), "constant" | "static")
+                    {
+                        rust_consts_compact
                             .entry(compact_ident_ascii(short))
                             .or_default()
                             .push(id);
@@ -1339,7 +1356,7 @@ impl Index {
                         let line = def.declaration;
                         Self::push_unique_edge(
                             &mut index.edges,
-                            &mut rust_oa_seen,
+                            &mut rust_api_seen,
                             &file,
                             rust_id,
                             schema_id,
@@ -1370,7 +1387,7 @@ impl Index {
                         let line = def.declaration;
                         Self::push_unique_edge(
                             &mut index.edges,
-                            &mut rust_oa_seen,
+                            &mut rust_api_seen,
                             &file,
                             rust_id,
                             ep_id,
@@ -1378,6 +1395,109 @@ impl Index {
                             line,
                             true,
                         );
+                    }
+                }
+                if idl_symbols.has_asyncapi() {
+                    for (&schema_name, ids) in &idl_symbols.asyncapi_schemas {
+                        let Some(schema_id) = unique(ids.iter().copied()) else {
+                            continue;
+                        };
+                        if is_generic_openapi_schema_name(schema_name) {
+                            continue;
+                        }
+                        if let Some(rust_id) = only(rust_types.get(schema_name)) {
+                            let def = &index.definitions[rust_id];
+                            let file = def.location.file.clone();
+                            let line = def.declaration;
+                            Self::push_unique_edge(
+                                &mut index.edges,
+                                &mut rust_api_seen,
+                                &file,
+                                rust_id,
+                                schema_id,
+                                Kind::Reference,
+                                line,
+                                true,
+                            );
+                        }
+                    }
+                    for (&msg_name, ids) in &idl_symbols.asyncapi_messages {
+                        if idl_symbols.asyncapi_schemas.contains_key(msg_name) {
+                            continue;
+                        }
+                        let Some(msg_id) = unique(ids.iter().copied()) else {
+                            continue;
+                        };
+                        if is_generic_openapi_schema_name(msg_name) {
+                            continue;
+                        }
+                        if let Some(rust_id) = only(rust_types.get(msg_name)) {
+                            let def = &index.definitions[rust_id];
+                            let file = def.location.file.clone();
+                            let line = def.declaration;
+                            Self::push_unique_edge(
+                                &mut index.edges,
+                                &mut rust_api_seen,
+                                &file,
+                                rust_id,
+                                msg_id,
+                                Kind::Reference,
+                                line,
+                                true,
+                            );
+                        }
+                    }
+                    for (&op_name, ids) in &idl_symbols.asyncapi_ops {
+                        let Some(op_id) = unique(ids.iter().copied()) else {
+                            continue;
+                        };
+                        if is_generic_asyncapi_op_name(op_name) {
+                            continue;
+                        }
+                        let compact = compact_ident_ascii(op_name);
+                        let matched = only(rust_fns.get(op_name)).or_else(|| {
+                            (compact.len() >= 5)
+                                .then(|| only(rust_fns_compact.get(&compact)))
+                                .flatten()
+                        });
+                        if let Some(rust_id) = matched {
+                            let def = &index.definitions[rust_id];
+                            let file = def.location.file.clone();
+                            let line = def.declaration;
+                            Self::push_unique_edge(
+                                &mut index.edges,
+                                &mut rust_api_seen,
+                                &file,
+                                rust_id,
+                                op_id,
+                                Kind::Reference,
+                                line,
+                                true,
+                            );
+                        }
+                    }
+                    for (compact_ch, ids) in &idl_symbols.asyncapi_channels_compact {
+                        let Some(ch_id) = unique(ids.iter().copied()) else {
+                            continue;
+                        };
+                        let matched = only(rust_consts_compact.get(compact_ch))
+                            .or_else(|| only(rust_fns_compact.get(compact_ch)))
+                            .or_else(|| only(rust_types_compact.get(compact_ch)));
+                        if let Some(rust_id) = matched {
+                            let def = &index.definitions[rust_id];
+                            let file = def.location.file.clone();
+                            let line = def.declaration;
+                            Self::push_unique_edge(
+                                &mut index.edges,
+                                &mut rust_api_seen,
+                                &file,
+                                rust_id,
+                                ch_id,
+                                Kind::Reference,
+                                line,
+                                true,
+                            );
+                        }
                     }
                 }
             }
@@ -1433,9 +1553,12 @@ impl Index {
         let mut signatures = HashSet::<usize>::new();
         let mut foreign_route_handlers: Vec<(&str, Option<HttpMethod>, String, usize)> = Vec::new();
         let mut foreign_oa_types = BTreeMap::<(Grammar, &str), Vec<usize>>::new();
+        let mut foreign_api_types_compact = BTreeMap::<(Grammar, String), Vec<usize>>::new();
         let mut foreign_oa_callables = BTreeMap::<(Grammar, &str), Vec<usize>>::new();
         let mut foreign_oa_callables_compact = BTreeMap::<(Grammar, String), Vec<usize>>::new();
+        let mut foreign_api_consts_compact = BTreeMap::<(Grammar, String), Vec<usize>>::new();
         let has_openapi = idl_symbols.has_openapi();
+        let has_asyncapi = idl_symbols.has_asyncapi();
 
         let register_route =
             |by_name: &mut BTreeMap<String, Vec<usize>>,
@@ -1565,7 +1688,7 @@ impl Index {
                         ));
                     }
                 }
-                if has_openapi
+                if (has_openapi || has_asyncapi)
                     && !matches!(family, Grammar::Sql | Grammar::Hcl)
                     && !tag.test
                     && !looks_like_test_file(file)
@@ -1578,12 +1701,25 @@ impl Index {
                             .entry((family, tag.name.as_str()))
                             .or_default()
                             .push(id);
+                        if has_asyncapi {
+                            foreign_api_types_compact
+                                .entry((family, compact_ident_ascii(&tag.name)))
+                                .or_default()
+                                .push(id);
+                        }
                     } else if matches!(tag.kind.as_str(), "function" | "method") {
                         foreign_oa_callables
                             .entry((family, tag.name.as_str()))
                             .or_default()
                             .push(id);
                         foreign_oa_callables_compact
+                            .entry((family, compact_ident_ascii(&tag.name)))
+                            .or_default()
+                            .push(id);
+                    } else if has_asyncapi
+                        && matches!(tag.kind.as_str(), "constant" | "static" | "variable")
+                    {
+                        foreign_api_consts_compact
                             .entry((family, compact_ident_ascii(&tag.name)))
                             .or_default()
                             .push(id);
@@ -2119,65 +2255,186 @@ impl Index {
             }
         }
 
-        if has_openapi {
-            let mut oa_def_seen = HashSet::<(usize, usize, u8, usize)>::new();
+        if has_openapi || has_asyncapi {
+            let mut api_def_seen = HashSet::<(usize, usize, u8, usize)>::new();
             for &family in units_by_family.keys() {
                 if matches!(family, Grammar::Sql | Grammar::Hcl) {
                     continue;
                 }
-                for (&schema_name, ids) in &idl_symbols.openapi_schemas {
-                    let Some(schema_id) = unique(ids.iter().copied()) else {
-                        continue;
-                    };
-                    if is_generic_openapi_schema_name(schema_name) {
-                        continue;
+                if has_openapi {
+                    for (&schema_name, ids) in &idl_symbols.openapi_schemas {
+                        let Some(schema_id) = unique(ids.iter().copied()) else {
+                            continue;
+                        };
+                        if is_generic_openapi_schema_name(schema_name) {
+                            continue;
+                        }
+                        if let Some(def_id) = only(foreign_oa_types.get(&(family, schema_name))) {
+                            let def = &self.definitions[def_id];
+                            let file = def.location.file.clone();
+                            let line = def.declaration;
+                            Self::push_unique_edge(
+                                &mut self.edges,
+                                &mut api_def_seen,
+                                &file,
+                                def_id,
+                                schema_id,
+                                Kind::Reference,
+                                line,
+                                true,
+                            );
+                        }
                     }
-                    if let Some(def_id) = only(foreign_oa_types.get(&(family, schema_name))) {
-                        let def = &self.definitions[def_id];
-                        let file = def.location.file.clone();
-                        let line = def.declaration;
-                        Self::push_unique_edge(
-                            &mut self.edges,
-                            &mut oa_def_seen,
-                            &file,
-                            def_id,
-                            schema_id,
-                            Kind::Reference,
-                            line,
-                            true,
-                        );
+                    for (&op_name, ids) in &idl_symbols.openapi_ops {
+                        let Some(ep_id) = unique(ids.iter().copied()) else {
+                            continue;
+                        };
+                        if is_generic_openapi_op_name(op_name) {
+                            continue;
+                        }
+                        let compact = compact_ident_ascii(op_name);
+                        let matched =
+                            only(foreign_oa_callables.get(&(family, op_name))).or_else(|| {
+                                (compact.len() >= 5)
+                                    .then(|| {
+                                        only(foreign_oa_callables_compact.get(&(family, compact)))
+                                    })
+                                    .flatten()
+                            });
+                        if let Some(def_id) = matched
+                            && !oa_route_linked.contains(&(def_id, ep_id))
+                        {
+                            let def = &self.definitions[def_id];
+                            let file = def.location.file.clone();
+                            let line = def.declaration;
+                            Self::push_unique_edge(
+                                &mut self.edges,
+                                &mut api_def_seen,
+                                &file,
+                                def_id,
+                                ep_id,
+                                Kind::Reference,
+                                line,
+                                true,
+                            );
+                        }
                     }
                 }
-                for (&op_name, ids) in &idl_symbols.openapi_ops {
-                    let Some(ep_id) = unique(ids.iter().copied()) else {
-                        continue;
-                    };
-                    if is_generic_openapi_op_name(op_name) {
-                        continue;
+                if has_asyncapi {
+                    for (&schema_name, ids) in &idl_symbols.asyncapi_schemas {
+                        let Some(schema_id) = unique(ids.iter().copied()) else {
+                            continue;
+                        };
+                        if is_generic_openapi_schema_name(schema_name) {
+                            continue;
+                        }
+                        if let Some(def_id) = only(foreign_oa_types.get(&(family, schema_name))) {
+                            let def = &self.definitions[def_id];
+                            let file = def.location.file.clone();
+                            let line = def.declaration;
+                            Self::push_unique_edge(
+                                &mut self.edges,
+                                &mut api_def_seen,
+                                &file,
+                                def_id,
+                                schema_id,
+                                Kind::Reference,
+                                line,
+                                true,
+                            );
+                        }
                     }
-                    let compact = compact_ident_ascii(op_name);
-                    let matched =
-                        only(foreign_oa_callables.get(&(family, op_name))).or_else(|| {
-                            (compact.len() >= 5)
-                                .then(|| only(foreign_oa_callables_compact.get(&(family, compact))))
-                                .flatten()
-                        });
-                    if let Some(def_id) = matched
-                        && !oa_route_linked.contains(&(def_id, ep_id))
-                    {
-                        let def = &self.definitions[def_id];
-                        let file = def.location.file.clone();
-                        let line = def.declaration;
-                        Self::push_unique_edge(
-                            &mut self.edges,
-                            &mut oa_def_seen,
-                            &file,
-                            def_id,
-                            ep_id,
-                            Kind::Reference,
-                            line,
-                            true,
-                        );
+                    for (&msg_name, ids) in &idl_symbols.asyncapi_messages {
+                        if idl_symbols.asyncapi_schemas.contains_key(msg_name) {
+                            continue;
+                        }
+                        let Some(msg_id) = unique(ids.iter().copied()) else {
+                            continue;
+                        };
+                        if is_generic_openapi_schema_name(msg_name) {
+                            continue;
+                        }
+                        if let Some(def_id) = only(foreign_oa_types.get(&(family, msg_name))) {
+                            let def = &self.definitions[def_id];
+                            let file = def.location.file.clone();
+                            let line = def.declaration;
+                            Self::push_unique_edge(
+                                &mut self.edges,
+                                &mut api_def_seen,
+                                &file,
+                                def_id,
+                                msg_id,
+                                Kind::Reference,
+                                line,
+                                true,
+                            );
+                        }
+                    }
+                    for (&op_name, ids) in &idl_symbols.asyncapi_ops {
+                        let Some(op_id) = unique(ids.iter().copied()) else {
+                            continue;
+                        };
+                        if is_generic_asyncapi_op_name(op_name) {
+                            continue;
+                        }
+                        let compact = compact_ident_ascii(op_name);
+                        let matched =
+                            only(foreign_oa_callables.get(&(family, op_name))).or_else(|| {
+                                (compact.len() >= 5)
+                                    .then(|| {
+                                        only(foreign_oa_callables_compact.get(&(family, compact)))
+                                    })
+                                    .flatten()
+                            });
+                        if let Some(def_id) = matched {
+                            let def = &self.definitions[def_id];
+                            let file = def.location.file.clone();
+                            let line = def.declaration;
+                            Self::push_unique_edge(
+                                &mut self.edges,
+                                &mut api_def_seen,
+                                &file,
+                                def_id,
+                                op_id,
+                                Kind::Reference,
+                                line,
+                                true,
+                            );
+                        }
+                    }
+                    for (compact_ch, ids) in &idl_symbols.asyncapi_channels_compact {
+                        let Some(ch_id) = unique(ids.iter().copied()) else {
+                            continue;
+                        };
+                        let matched =
+                            only(foreign_api_consts_compact.get(&(family, compact_ch.clone())))
+                                .or_else(|| {
+                                    only(
+                                        foreign_oa_callables_compact
+                                            .get(&(family, compact_ch.clone())),
+                                    )
+                                })
+                                .or_else(|| {
+                                    only(
+                                        foreign_api_types_compact
+                                            .get(&(family, compact_ch.clone())),
+                                    )
+                                });
+                        if let Some(def_id) = matched {
+                            let def = &self.definitions[def_id];
+                            let file = def.location.file.clone();
+                            let line = def.declaration;
+                            Self::push_unique_edge(
+                                &mut self.edges,
+                                &mut api_def_seen,
+                                &file,
+                                def_id,
+                                ch_id,
+                                Kind::Reference,
+                                line,
+                                true,
+                            );
+                        }
                     }
                 }
             }
@@ -2326,6 +2583,52 @@ impl Index {
                                 .or_default()
                                 .push(id);
                         }
+                    } else if facts.language == IdlLanguage::AsyncApi {
+                        match tag.kind.as_str() {
+                            "schema" => {
+                                symbols
+                                    .asyncapi_schemas
+                                    .entry(tag.name.as_str())
+                                    .or_default()
+                                    .push(id);
+                            }
+                            "message" => {
+                                symbols
+                                    .asyncapi_messages
+                                    .entry(tag.name.as_str())
+                                    .or_default()
+                                    .push(id);
+                            }
+                            "operation" if !tag.name.contains(' ') && !tag.name.contains('/') => {
+                                symbols
+                                    .asyncapi_ops
+                                    .entry(tag.name.as_str())
+                                    .or_default()
+                                    .push(id);
+                                symbols
+                                    .asyncapi_ops_compact
+                                    .entry(compact_ident_ascii(&tag.name))
+                                    .or_default()
+                                    .push(id);
+                            }
+                            "channel" => {
+                                symbols
+                                    .asyncapi_channels
+                                    .entry(tag.name.as_str())
+                                    .or_default()
+                                    .push(id);
+                                if let Some(compact) = compact_topic_ident(&tag.name) {
+                                    let entry = symbols
+                                        .asyncapi_channels_compact
+                                        .entry(compact)
+                                        .or_default();
+                                    if !entry.contains(&id) {
+                                        entry.push(id);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 } else if let Some((owner, member)) = tag.path.rsplit_once("::") {
                     let owner_short = owner.rsplit("::").next().unwrap_or(owner);
@@ -2364,6 +2667,26 @@ impl Index {
                     let n_entry = self.by_name.entry(route.path.clone()).or_default();
                     if !n_entry.contains(&id) {
                         n_entry.push(id);
+                    }
+                }
+            } else if facts.language == IdlLanguage::AsyncApi {
+                for (def_idx, addr) in &facts.channel_addresses {
+                    if *def_idx >= facts.definitions.len() {
+                        continue;
+                    }
+                    let id = origin + *def_idx;
+                    let n_entry = self.by_name.entry(addr.clone()).or_default();
+                    if !n_entry.contains(&id) {
+                        n_entry.push(id);
+                    }
+                    if let Some(compact) = compact_topic_ident(addr) {
+                        let entry = symbols
+                            .asyncapi_channels_compact
+                            .entry(compact)
+                            .or_default();
+                        if !entry.contains(&id) {
+                            entry.push(id);
+                        }
                     }
                 }
             }
@@ -2445,6 +2768,13 @@ impl Index {
                         attach(module, target_module, Kind::Import, import.line, false);
                     }
                 }
+            } else if facts.language == IdlLanguage::AsyncApi {
+                for import in &facts.imports {
+                    if let Some(target) = asyncapi_import_target(file, &import.path, &units) {
+                        let &(target_module, _, _) = &units[target];
+                        attach(module, target_module, Kind::Import, import.line, false);
+                    }
+                }
             }
 
             let lookup_in_imported = |path_or_name: &str| -> Option<usize> {
@@ -2461,103 +2791,141 @@ impl Index {
                 let from = match reference.from {
                     Some(id) if id < facts.definitions.len() => origin + id,
                     Some(_) => continue,
-                    None => module,
+                    None => {
+                        if facts.language == IdlLanguage::GraphQl
+                            && let Some(ext_owner) = reference.qualifier.as_deref()
+                        {
+                            only(by_lang_top.get(&(IdlLanguage::GraphQl, ext_owner)))
+                                .unwrap_or(module)
+                        } else {
+                            module
+                        }
+                    }
                 };
                 let name = reference.name.as_str();
-                let resolution = match reference
-                    .target
-                    .filter(|&target| target < facts.definitions.len())
-                {
-                    Some(target) => Some((origin + target, false)),
-                    None => match facts.language {
-                        IdlLanguage::Protobuf => {
-                            let is_wkt = reference.qualifier.as_deref().is_some_and(|q| {
-                                q == "google.protobuf" || q.starts_with("google.protobuf.")
-                            });
-                            if is_wkt {
-                                let mut matches = Vec::new();
-                                for &imp_file in &imported_files {
-                                    let norm = imp_file.replace('\\', "/");
-                                    if (norm.starts_with("google/protobuf/")
-                                        || norm.contains("/google/protobuf/"))
-                                        && let Some(ids) = by_file_path.get(&(imp_file, name))
-                                    {
-                                        matches.extend_from_slice(ids);
-                                    }
-                                }
-                                unique(matches.into_iter()).map(|id| (id, false))
-                            } else {
-                                let owner_path = reference
-                                    .from
-                                    .and_then(|id| facts.definitions.get(id))
-                                    .map(|def| def.path.as_str());
-                                let mut hit: Option<(usize, bool)> = None;
-                                if let Some(qual) = reference.qualifier.as_deref() {
-                                    // Try progressively stripping leading package segments
-                                    // (e.g. `acme.v1.Outer.Inner` -> `Outer::Inner`).
-                                    let mut tail = Some(qual);
-                                    while let Some(q) = tail {
-                                        let nested_path =
-                                            format!("{}::{name}", q.replace('.', "::"));
-                                        if let Some(id) =
-                                            only(by_file_path.get(&(file, nested_path.as_str())))
+                let resolution =
+                    match reference
+                        .target
+                        .filter(|&target| target < facts.definitions.len())
+                    {
+                        Some(target) => Some((origin + target, false)),
+                        None => match facts.language {
+                            IdlLanguage::Protobuf => {
+                                let is_wkt = reference.qualifier.as_deref().is_some_and(|q| {
+                                    q == "google.protobuf" || q.starts_with("google.protobuf.")
+                                });
+                                if is_wkt {
+                                    let mut matches = Vec::new();
+                                    for &imp_file in &imported_files {
+                                        let norm = imp_file.replace('\\', "/");
+                                        if (norm.starts_with("google/protobuf/")
+                                            || norm.contains("/google/protobuf/"))
+                                            && let Some(ids) = by_file_path.get(&(imp_file, name))
                                         {
-                                            hit = Some((id, false));
-                                            break;
-                                        }
-                                        if let Some(id) = lookup_in_imported(&nested_path) {
-                                            hit = Some((id, false));
-                                            break;
-                                        }
-                                        tail = q.split_once('.').map(|(_, rest)| rest);
-                                    }
-                                } else if let Some(mut scope) = owner_path {
-                                    // Check enclosing nested scopes inside the same file first.
-                                    loop {
-                                        let nested_path = format!("{scope}::{name}");
-                                        if let Some(id) =
-                                            only(by_file_path.get(&(file, nested_path.as_str())))
-                                        {
-                                            hit = Some((id, false));
-                                            break;
-                                        }
-                                        match scope.rsplit_once("::") {
-                                            Some((parent, _)) => scope = parent,
-                                            None => break,
+                                            matches.extend_from_slice(ids);
                                         }
                                     }
+                                    unique(matches.into_iter()).map(|id| (id, false))
+                                } else {
+                                    let owner_path = reference
+                                        .from
+                                        .and_then(|id| facts.definitions.get(id))
+                                        .map(|def| def.path.as_str());
+                                    let mut hit: Option<(usize, bool)> = None;
+                                    if let Some(qual) = reference.qualifier.as_deref() {
+                                        // Try progressively stripping leading package segments
+                                        // (e.g. `acme.v1.Outer.Inner` -> `Outer::Inner`).
+                                        let mut tail = Some(qual);
+                                        while let Some(q) = tail {
+                                            let nested_path =
+                                                format!("{}::{name}", q.replace('.', "::"));
+                                            if let Some(id) = only(
+                                                by_file_path.get(&(file, nested_path.as_str())),
+                                            ) {
+                                                hit = Some((id, false));
+                                                break;
+                                            }
+                                            if let Some(id) = lookup_in_imported(&nested_path) {
+                                                hit = Some((id, false));
+                                                break;
+                                            }
+                                            tail = q.split_once('.').map(|(_, rest)| rest);
+                                        }
+                                    } else if let Some(mut scope) = owner_path {
+                                        // Check enclosing nested scopes inside the same file first.
+                                        loop {
+                                            let nested_path = format!("{scope}::{name}");
+                                            if let Some(id) = only(
+                                                by_file_path.get(&(file, nested_path.as_str())),
+                                            ) {
+                                                hit = Some((id, false));
+                                                break;
+                                            }
+                                            match scope.rsplit_once("::") {
+                                                Some((parent, _)) => scope = parent,
+                                                None => break,
+                                            }
+                                        }
+                                    }
+                                    if hit.is_none() && reference.qualifier.is_none() {
+                                        hit = only(by_file_path.get(&(file, name)))
+                                            .map(|id| (id, false));
+                                    }
+                                    if hit.is_none() {
+                                        hit = lookup_in_imported(name).map(|id| (id, false));
+                                    }
+                                    if hit.is_none() {
+                                        hit = only(by_lang_top.get(&(IdlLanguage::Protobuf, name)))
+                                            .map(|id| (id, true));
+                                    }
+                                    hit
                                 }
-                                if hit.is_none() && reference.qualifier.is_none() {
-                                    hit =
-                                        only(by_file_path.get(&(file, name))).map(|id| (id, false));
-                                }
-                                if hit.is_none() {
-                                    hit = lookup_in_imported(name).map(|id| (id, false));
-                                }
-                                if hit.is_none() {
-                                    hit = only(by_lang_top.get(&(IdlLanguage::Protobuf, name)))
-                                        .map(|id| (id, true));
-                                }
-                                hit
                             }
-                        }
-                        IdlLanguage::GraphQl | IdlLanguage::Prisma => {
-                            only(by_file_path.get(&(file, name)))
-                                .or_else(|| only(by_lang_top.get(&(facts.language, name))))
-                                .or_else(|| only(by_lang_all.get(&(facts.language, name))))
-                                .map(|id| (id, false))
-                        }
-                        IdlLanguage::OpenApi => {
-                            if let Some(ext_path) = reference.qualifier.as_deref() {
-                                openapi_import_target(file, ext_path, &units)
-                                    .and_then(|target| only(by_file_path.get(&(target, name))))
+                            IdlLanguage::GraphQl | IdlLanguage::Prisma => {
+                                only(by_file_path.get(&(file, name)))
+                                    .or_else(|| only(by_lang_top.get(&(facts.language, name))))
+                                    .or_else(|| only(by_lang_all.get(&(facts.language, name))))
                                     .map(|id| (id, false))
-                            } else {
-                                only(by_file_path.get(&(file, name))).map(|id| (id, false))
                             }
-                        }
-                    },
-                };
+                            IdlLanguage::OpenApi => {
+                                if let Some(ext_path) = reference.qualifier.as_deref() {
+                                    openapi_import_target(file, ext_path, &units)
+                                        .and_then(|target| only(by_file_path.get(&(target, name))))
+                                        .map(|id| (id, false))
+                                } else {
+                                    only(by_file_path.get(&(file, name))).map(|id| (id, false))
+                                }
+                            }
+                            IdlLanguage::AsyncApi => {
+                                if let Some(ext_ref) = reference.qualifier.as_deref() {
+                                    let (ext_path, kind_hint) = match ext_ref.rsplit_once('#') {
+                                        Some((p, k))
+                                            if matches!(
+                                                k,
+                                                "channel" | "operation" | "message" | "schema"
+                                            ) =>
+                                        {
+                                            (p, Some(k))
+                                        }
+                                        _ => (ext_ref, None),
+                                    };
+                                    asyncapi_import_target(file, ext_path, &units)
+                                        .and_then(|target| {
+                                            let ids = by_file_path.get(&(target, name))?;
+                                            only(Some(ids)).or_else(|| {
+                                                let want = kind_hint?;
+                                                unique(ids.iter().copied().filter(|&id| {
+                                                    self.definitions[id].kind == want
+                                                }))
+                                            })
+                                        })
+                                        .map(|id| (id, false))
+                                } else {
+                                    only(by_file_path.get(&(file, name))).map(|id| (id, false))
+                                }
+                            }
+                        },
+                    };
                 if let Some((to, inferred)) = resolution
                     && to != from
                 {
@@ -3257,8 +3625,13 @@ impl Index {
                 if !is_call(edge.kind) {
                     let from_schema =
                         self.is_schema_file(&from_def.location.file) && from_def.kind != "file";
-                    let schema_to_code_type =
-                        in_schema && !from_schema && is_type_like(&from_def.kind);
+                    let schema_to_code_type = in_schema
+                        && !from_schema
+                        && (is_type_like(&from_def.kind)
+                            || matches!(
+                                from_def.kind.as_str(),
+                                "constant" | "static" | "variable"
+                            ));
                     if !(from_def.test
                         || is_callable_kind(&from_def.kind)
                         || (in_schema && from_schema)
@@ -3324,6 +3697,7 @@ fn is_type_like(kind: &str) -> bool {
             | "view"
             | "scalar"
             | "schema"
+            | "channel"
     )
 }
 
@@ -3342,6 +3716,7 @@ fn is_callable_kind(kind: &str) -> bool {
             | "mutation"
             | "subscription"
             | "endpoint"
+            | "operation"
     )
 }
 
@@ -3467,6 +3842,107 @@ fn is_generic_openapi_op_name(name: &str) -> bool {
         )
 }
 
+fn is_generic_asyncapi_op_name(name: &str) -> bool {
+    is_generic_openapi_op_name(name)
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "publish"
+                | "subscribe"
+                | "receive"
+                | "emit"
+                | "consume"
+                | "produce"
+                | "notify"
+                | "dispatch"
+                | "broadcast"
+                | "enqueue"
+                | "dequeue"
+                | "listen"
+                | "handler"
+                | "on_event"
+                | "onevent"
+                | "on_message"
+                | "onmessage"
+        )
+}
+
+fn is_generic_asyncapi_channel_name(compact: &str) -> bool {
+    matches!(
+        compact,
+        "events"
+            | "orders"
+            | "messages"
+            | "message"
+            | "event"
+            | "health"
+            | "status"
+            | "default"
+            | "errors"
+            | "error"
+            | "system"
+            | "notify"
+            | "notifications"
+            | "alerts"
+            | "topics"
+            | "queues"
+            | "stream"
+            | "public"
+            | "global"
+            | "internal"
+            | "metrics"
+            | "logging"
+            | "channel"
+            | "channels"
+    )
+}
+
+/// Normalizes an AsyncAPI channel name or address (e.g. `orders.created`,
+/// `user/signedup`, `billing/{tenant}/invoices`, `userSignedup`) into a
+/// compact ASCII identifier for ambiguity-safe cross-language matching.
+/// Single generic lowercase words return `None` to avoid false matches.
+fn compact_topic_ident(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_param = false;
+    let mut sep_count = 0usize;
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut prev_alnum = false;
+    for b in raw.bytes() {
+        match b {
+            b'{' => {
+                in_param = true;
+                if prev_alnum {
+                    sep_count += 1;
+                    prev_alnum = false;
+                }
+            }
+            b'}' => in_param = false,
+            _ if in_param => {}
+            b if b.is_ascii_alphanumeric() => {
+                if b.is_ascii_uppercase() {
+                    has_upper = true;
+                } else if b.is_ascii_lowercase() {
+                    has_lower = true;
+                }
+                out.push(b.to_ascii_lowercase() as char);
+                prev_alnum = true;
+            }
+            b'.' | b'/' | b'-' | b'_' | b':' => {
+                if prev_alnum {
+                    sep_count += 1;
+                    prev_alnum = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.len() < 6 || is_generic_asyncapi_channel_name(&out) {
+        return None;
+    }
+    let is_compound = sep_count > 0 || (has_upper && has_lower);
+    (is_compound || out.len() >= 10).then_some(out)
+}
+
 fn compact_ident_ascii(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for byte in name.bytes() {
@@ -3511,6 +3987,12 @@ struct IdlSymbols<'a> {
     openapi_ops_compact: BTreeMap<String, Vec<usize>>,
     openapi_routes_by_method: BTreeMap<(Option<HttpMethod>, String), Vec<usize>>,
     openapi_routes_by_path: BTreeMap<String, Vec<usize>>,
+    asyncapi_schemas: BTreeMap<&'a str, Vec<usize>>,
+    asyncapi_messages: BTreeMap<&'a str, Vec<usize>>,
+    asyncapi_ops: BTreeMap<&'a str, Vec<usize>>,
+    asyncapi_ops_compact: BTreeMap<String, Vec<usize>>,
+    asyncapi_channels: BTreeMap<&'a str, Vec<usize>>,
+    asyncapi_channels_compact: BTreeMap<String, Vec<usize>>,
 }
 
 impl<'a> IdlSymbols<'a> {
@@ -3519,12 +4001,21 @@ impl<'a> IdlSymbols<'a> {
             && self.member_by_owner.is_empty()
             && self.openapi_ops.is_empty()
             && self.openapi_routes_by_path.is_empty()
+            && self.asyncapi_ops.is_empty()
+            && self.asyncapi_channels.is_empty()
     }
 
     fn has_openapi(&self) -> bool {
         !self.openapi_routes_by_path.is_empty()
             || !self.openapi_schemas.is_empty()
             || !self.openapi_ops.is_empty()
+    }
+
+    fn has_asyncapi(&self) -> bool {
+        !self.asyncapi_schemas.is_empty()
+            || !self.asyncapi_messages.is_empty()
+            || !self.asyncapi_ops.is_empty()
+            || !self.asyncapi_channels.is_empty()
     }
 
     fn resolve_openapi_route(&self, method: Option<HttpMethod>, path: &str) -> Option<usize> {
@@ -3541,15 +4032,27 @@ impl<'a> IdlSymbols<'a> {
     }
 
     fn resolve_operation(&self, name: &str) -> Option<(usize, bool)> {
-        if self.openapi_ops.is_empty() || is_generic_openapi_op_name(name) {
-            return None;
+        if !self.openapi_ops.is_empty() && !is_generic_openapi_op_name(name) {
+            if let Some(id) = only(self.openapi_ops.get(name)) {
+                return Some((id, true));
+            }
+            let compact = compact_ident_ascii(name);
+            if compact.len() >= 5
+                && let Some(id) = only(self.openapi_ops_compact.get(&compact))
+            {
+                return Some((id, true));
+            }
         }
-        if let Some(id) = only(self.openapi_ops.get(name)) {
-            return Some((id, true));
-        }
-        let compact = compact_ident_ascii(name);
-        if compact.len() >= 5 {
-            return only(self.openapi_ops_compact.get(&compact)).map(|id| (id, true));
+        if !self.asyncapi_ops.is_empty() && !is_generic_asyncapi_op_name(name) {
+            if let Some(id) = only(self.asyncapi_ops.get(name)) {
+                return Some((id, true));
+            }
+            let compact = compact_ident_ascii(name);
+            if compact.len() >= 5
+                && let Some(id) = only(self.asyncapi_ops_compact.get(&compact))
+            {
+                return Some((id, true));
+            }
         }
         None
     }
@@ -3561,7 +4064,23 @@ impl<'a> IdlSymbols<'a> {
         if matches!(name, "Query" | "Mutation" | "Subscription") {
             return None;
         }
-        only(self.top_by_name.get(name)).map(|id| (id, true))
+        only(self.top_by_name.get(name))
+            .or_else(|| {
+                // When an AsyncAPI spec defines both a message and a schema with
+                // the same name (e.g. `OrderCreated`), prefer the unique schema if
+                // all colliding top-level symbols belong to that AsyncAPI pair.
+                if is_generic_openapi_schema_name(name) {
+                    return None;
+                }
+                let schema_id = only(self.asyncapi_schemas.get(name))?;
+                let top_ids = self.top_by_name.get(name)?;
+                let msg_ids = self.asyncapi_messages.get(name);
+                let all_asyncapi_pair = top_ids
+                    .iter()
+                    .all(|&id| id == schema_id || msg_ids.is_some_and(|m| m.contains(&id)));
+                all_asyncapi_pair.then_some(schema_id)
+            })
+            .map(|id| (id, true))
     }
 
     fn resolve_member(&self, owner: &str, member: &str) -> Option<(usize, bool)> {
@@ -3638,6 +4157,36 @@ fn openapi_import_target<'a>(
     units
         .get_key_value(resolved.as_str())
         .filter(|(_, (_, _, facts))| facts.language == IdlLanguage::OpenApi)
+        .map(|(&hit, _)| hit)
+}
+
+fn asyncapi_import_target<'a>(
+    file: &str,
+    source: &str,
+    units: &BTreeMap<&'a str, (usize, usize, &'a idl_graph::IdlFacts)>,
+) -> Option<&'a str> {
+    if source.is_empty()
+        || source.contains("://")
+        || source.starts_with('/')
+        || source.starts_with('\\')
+        || source.contains('\0')
+    {
+        return None;
+    }
+    if source.len() >= 2
+        && source.as_bytes()[0].is_ascii_alphabetic()
+        && source.as_bytes()[1] == b':'
+    {
+        return None;
+    }
+    // Path-traversal-safe resolution strictly within workspace-relative units.
+    // Allow AsyncAPI specs to `$ref` shared AsyncAPI or OpenAPI schema files.
+    let resolved = normalize_rel_dir(file, source)?;
+    units
+        .get_key_value(resolved.as_str())
+        .filter(|(_, (_, _, facts))| {
+            matches!(facts.language, IdlLanguage::AsyncApi | IdlLanguage::OpenApi)
+        })
         .map(|(&hit, _)| hit)
 }
 
@@ -4036,8 +4585,9 @@ fn import_target<'a>(
                 exact(with_rb.to_str()?)
             })
         }
-        // `#include "x.h"` and Julia's `include("x.jl")` name a path from the file.
-        Grammar::C | Grammar::Julia => exact(&normalize(&parent.join(source))?),
+        // `#include "x.h"`, Julia's `include("x.jl")`, and Zig's `@import("./x.zig")`
+        // name a path relative to the importing file.
+        Grammar::C | Grammar::Julia | Grammar::Zig => exact(&normalize(&parent.join(source))?),
         Grammar::Hcl if source.starts_with('.') => {
             let dir = normalize_rel_dir(file, source)?;
             let slash_prefix = if dir.is_empty() {
@@ -9455,6 +10005,7 @@ mod binary {
             IdlLanguage::GraphQl => 1,
             IdlLanguage::Prisma => 2,
             IdlLanguage::OpenApi => 3,
+            IdlLanguage::AsyncApi => 4,
         }
     }
 
@@ -9464,6 +10015,7 @@ mod binary {
             1 => IdlLanguage::GraphQl,
             2 => IdlLanguage::Prisma,
             3 => IdlLanguage::OpenApi,
+            4 => IdlLanguage::AsyncApi,
             other => bail!("invalid idl language tag {other}"),
         })
     }
@@ -9483,6 +10035,11 @@ mod binary {
             out.push(encode_opt_http_method(route.method));
             write_varint(out, u64::from(interner.intern(&route.path)));
             write_varint(out, route.handler as u64);
+        }
+        write_varint(out, facts.channel_addresses.len() as u64);
+        for (owner, address) in &facts.channel_addresses {
+            write_varint(out, *owner as u64);
+            write_varint(out, u64::from(interner.intern(address)));
         }
     }
 
@@ -9508,6 +10065,17 @@ mod binary {
                 handler,
             });
         }
+        let addr_count = reader.read_usize()?;
+        let mut channel_addresses = Vec::with_capacity(addr_count.min(reader.remaining() / 2));
+        for _ in 0..addr_count {
+            let owner = reader.read_usize()?;
+            let address = reader.read_interned(strings)?;
+            ensure!(
+                owner < definitions.len(),
+                "invalid idl channel address owner {owner}"
+            );
+            channel_addresses.push((owner, address));
+        }
         Ok(idl_graph::IdlFacts {
             language,
             lines,
@@ -9515,6 +10083,7 @@ mod binary {
             references,
             imports,
             routes,
+            channel_addresses,
         })
     }
 
@@ -10098,6 +10667,88 @@ mod tests {
                 helm: None,
                 idl: None,
                 fingerprint: Fingerprint::default(),
+                stamp: None,
+            },
+        );
+        files.insert(
+            "events/asyncapi.yaml".into(),
+            Parsed {
+                digest: "c".repeat(64),
+                syntax: Syntax::default(),
+                error: None,
+                foreign: None,
+                helm: None,
+                idl: Some(idl_graph::IdlFacts {
+                    language: IdlLanguage::AsyncApi,
+                    lines: 24,
+                    definitions: vec![
+                        polyglot::Definition {
+                            bytes: 0..0,
+                            signature_start: 0,
+                            header_end: 0,
+                            name: "ordersCreated".into(),
+                            kind: "channel".into(),
+                            path: "ordersCreated".into(),
+                            start: 4,
+                            end: 9,
+                            declaration: 4,
+                            test: false,
+                        },
+                        polyglot::Definition {
+                            bytes: 0..0,
+                            signature_start: 0,
+                            header_end: 0,
+                            name: "sendOrderCreated".into(),
+                            kind: "operation".into(),
+                            path: "sendOrderCreated".into(),
+                            start: 11,
+                            end: 15,
+                            declaration: 11,
+                            test: false,
+                        },
+                        polyglot::Definition {
+                            bytes: 0..0,
+                            signature_start: 0,
+                            header_end: 0,
+                            name: "OrderCreatedEvent".into(),
+                            kind: "schema".into(),
+                            path: "OrderCreatedEvent".into(),
+                            start: 18,
+                            end: 24,
+                            declaration: 18,
+                            test: false,
+                        },
+                    ],
+                    references: vec![
+                        polyglot::Reference {
+                            qualifier: None,
+                            target: Some(0),
+                            name: "ordersCreated".into(),
+                            from: Some(1),
+                            line: 13,
+                            kind: Kind::Reference,
+                        },
+                        polyglot::Reference {
+                            qualifier: Some("./common.yaml#schema".into()),
+                            target: None,
+                            name: "Money".into(),
+                            from: Some(2),
+                            line: 22,
+                            kind: Kind::Reference,
+                        },
+                    ],
+                    imports: vec![polyglot::Import {
+                        path: "./common.yaml".into(),
+                        line: 22,
+                        bindings: BTreeMap::new(),
+                        reexport: false,
+                        wildcard: false,
+                        namespace: None,
+                    }],
+                    routes: Vec::new(),
+                    channel_addresses: vec![(0, "orders.created".into())],
+                }),
+                fingerprint: Fingerprint::new("asyncapi: 3.0.0\nchannels:\n  ordersCreated:\n"),
                 stamp: None,
             },
         );
@@ -14153,6 +14804,7 @@ mod related_tests_and_module_tests {
                     }],
                     imports: Vec::new(),
                     routes: Vec::new(),
+                    channel_addresses: Vec::new(),
                 }),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
@@ -14883,6 +15535,7 @@ mod related_tests_and_module_tests {
                         path: "/boom".into(),
                         handler: 99,
                     }],
+                    channel_addresses: Vec::new(),
                 }),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
@@ -15417,5 +16070,685 @@ mod tests {
             err.to_string().contains("invalid trait supertrait symbol"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn asyncapi_2x_and_3x_graph_refs_cycles_cross_language_tests_and_warm_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"ev_xlink\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        // Shared AsyncAPI 2.6 schemas/messages + circular $ref to cycle.yaml
+        write(
+            "events/common.yaml",
+            concat!(
+                "asyncapi: 2.6.0\n",
+                "components:\n",
+                "  messages:\n",
+                "    AuditEvent:\n",
+                "      payload:\n",
+                "        $ref: '#/components/schemas/Money'\n",
+                "  schemas:\n",
+                "    Money:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        amount:\n",
+                "          type: integer\n",
+                "    CycleA:\n",
+                "      $ref: './cycle.yaml#/components/schemas/CycleB'\n",
+            ),
+        );
+        write(
+            "events/cycle.yaml",
+            concat!(
+                "asyncapi: 2.6.0\n",
+                "components:\n",
+                "  schemas:\n",
+                "    CycleB:\n",
+                "      $ref: './common.yaml#/components/schemas/CycleA'\n",
+            ),
+        );
+        // AsyncAPI 2.6 YAML spec with channels, operations, same-name message/schema, traversal decoys
+        write(
+            "events/orders.yaml",
+            concat!(
+                "asyncapi: 2.6.0\n",
+                "info:\n",
+                "  title: Order Events\n",
+                "  version: 1.0.0\n",
+                "channels:\n",
+                "  orders.created:\n",
+                "    publish:\n",
+                "      operationId: publishOrderCreated\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/OrderCreated'\n",
+                "    subscribe:\n",
+                "      operationId: onOrderCreated\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/OrderCreated'\n",
+                "  billing/{tenant}/invoices:\n",
+                "    publish:\n",
+                "      operationId: publishInvoice\n",
+                "      message:\n",
+                "        $ref: './common.yaml#/components/messages/AuditEvent'\n",
+                "components:\n",
+                "  messages:\n",
+                "    OrderCreated:\n",
+                "      payload:\n",
+                "        $ref: '#/components/schemas/OrderCreated'\n",
+                "  schemas:\n",
+                "    OrderCreated:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        total:\n",
+                "          $ref: './common.yaml#/components/schemas/Money'\n",
+                "        traversal_attempt:\n",
+                "          $ref: '../../../../etc/passwd#/components/schemas/Secret'\n",
+                "        abs_attempt:\n",
+                "          $ref: '/etc/passwd#/components/schemas/Secret'\n",
+            ),
+        );
+        // AsyncAPI 3.0 JSON spec with channels, addresses, operations, components, and ambiguous DTO
+        write(
+            "events/users.json",
+            r##"{
+  "asyncapi": "3.0.0",
+  "info": { "title": "User Events", "version": "1.0.0" },
+  "channels": {
+    "userSignedup": {
+      "address": "user/signedup",
+      "messages": {
+        "userSignedUp": { "$ref": "#/components/messages/UserSignedUp" }
+      }
+    }
+  },
+  "operations": {
+    "sendUserSignedup": {
+      "action": "send",
+      "channel": { "$ref": "#/channels/userSignedup" },
+      "messages": [
+        { "$ref": "#/channels/userSignedup/messages/userSignedUp" }
+      ]
+    }
+  },
+  "components": {
+    "messages": {
+      "UserSignedUp": {
+        "payload": { "$ref": "#/components/schemas/UserSignedUpPayload" }
+      }
+    },
+    "schemas": {
+      "UserSignedUpPayload": {
+        "type": "object",
+        "properties": {
+          "credit": { "$ref": "./common.yaml#/components/schemas/Money" }
+        }
+      },
+      "AmbiguousEventDto": {
+        "type": "object"
+      }
+    }
+  }
+}
+"##,
+        );
+        // Normal YAML/JSON/OpenAPI files MUST NOT be misclassified as AsyncAPI.
+        write(
+            "api/openapi.yaml",
+            "openapi: 3.0.3\npaths:\n  /ping:\n    get:\n      operationId: pingApi\n",
+        );
+        write(
+            "package.json",
+            "{\"name\":\"events-web\",\"dependencies\":{\"asyncapi\":\"3.0.0\"}}\n",
+        );
+        write(
+            "tsconfig.json",
+            "{\n  // asyncapi: 3.0.0\n  \"compilerOptions\": {\"strict\": true}\n}\n",
+        );
+        write(
+            ".github/workflows/ci.yml",
+            "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+        );
+        write(
+            "docker-compose.yml",
+            "version: '3.8'\nservices:\n  broker:\n    image: asyncapi/cli\n",
+        );
+        write(
+            "k8s/deploy.yaml",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: broker\n",
+        );
+        // Rust publisher, topic constant, schema struct, and tests
+        write(
+            "src/lib.rs",
+            concat!(
+                "pub const ORDERS_CREATED: &str = \"orders.created\";\n",
+                "pub struct UserSignedUpPayload { pub id: u64 }\n",
+                "pub fn publish_order_created() -> &'static str {\n",
+                "    ORDERS_CREATED\n",
+                "}\n",
+                "pub fn record_signup(p: UserSignedUpPayload) -> u64 { p.id }\n",
+                "#[test]\n",
+                "fn test_publish_order_created() {\n",
+                "    assert_eq!(publish_order_created(), ORDERS_CREATED);\n",
+                "}\n",
+                "#[test]\n",
+                "fn test_record_signup() {\n",
+                "    assert_eq!(record_signup(UserSignedUpPayload { id: 7 }), 7);\n",
+                "}\n",
+            ),
+        );
+        // TypeScript producer + ambiguous DTOs + test
+        write(
+            "web/dto_a.ts",
+            "export interface AmbiguousEventDto { a: string; }\n",
+        );
+        write(
+            "web/dto_b.ts",
+            "export interface AmbiguousEventDto { b: string; }\n",
+        );
+        write(
+            "web/events.ts",
+            concat!(
+                "export function sendUserSignedup(userId: string) {\n",
+                "  return { userId };\n",
+                "}\n",
+            ),
+        );
+        write(
+            "web/events.test.ts",
+            concat!(
+                "import { sendUserSignedup } from './events';\n",
+                "it('sends signup event', () => {\n",
+                "  return sendUserSignedup('42');\n",
+                "});\n",
+            ),
+        );
+        // Python consumer + test
+        write(
+            "worker/consumer.py",
+            concat!("def on_order_created(event):\n", "    return event\n",),
+        );
+        write(
+            "worker/test_consumer.py",
+            concat!(
+                "from worker.consumer import on_order_created\n\n",
+                "def test_on_order_created():\n",
+                "    assert on_order_created({})\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let cold = Index::open(&ws).unwrap();
+        let warm = Index::open(&ws).unwrap();
+
+        for (label, index) in [("cold", &cold), ("warm", &warm)] {
+            for spec in [
+                "events/common.yaml",
+                "events/cycle.yaml",
+                "events/orders.yaml",
+                "events/users.json",
+            ] {
+                assert_eq!(
+                    index.idl_language(spec),
+                    Some(IdlLanguage::AsyncApi),
+                    "{label}: {spec}"
+                );
+            }
+            assert_eq!(
+                index.idl_language("api/openapi.yaml"),
+                Some(IdlLanguage::OpenApi),
+                "{label}: OpenAPI must stay OpenAPI"
+            );
+            for normal in [
+                "package.json",
+                "tsconfig.json",
+                ".github/workflows/ci.yml",
+                "docker-compose.yml",
+                "k8s/deploy.yaml",
+            ] {
+                assert_eq!(index.idl_language(normal), None, "{label}: {normal}");
+                assert!(
+                    index
+                        .at(&Location {
+                            file: normal.to_owned(),
+                            start: 1,
+                            end: usize::MAX,
+                        })
+                        .is_empty(),
+                    "{label}: {normal} must have no indexed definitions"
+                );
+            }
+
+            let money_id = index.select("Money").unwrap();
+            let ch_orders = index.select("orders.created").unwrap();
+            let op_pub = index.select("publishOrderCreated").unwrap();
+            let op_sub = index.select("onOrderCreated").unwrap();
+            let ch_user = index.select("userSignedup").unwrap();
+            let ch_user_by_addr = index.select("user/signedup").unwrap();
+            assert_eq!(ch_user, ch_user_by_addr, "{label}: address lookup");
+            let op_send_user = index.select("events/users.json::sendUserSignedup").unwrap();
+            let msg_user = index.select("UserSignedUp").unwrap();
+            let schema_user = index
+                .select("events/users.json::UserSignedUpPayload")
+                .unwrap();
+            let orders_file = index.select("events/orders.yaml").unwrap();
+            let common_file = index.select("events/common.yaml").unwrap();
+            let cycle_file = index.select("events/cycle.yaml").unwrap();
+            let cycle_a = index.select("CycleA").unwrap();
+            let cycle_b = index.select("CycleB").unwrap();
+
+            // Certain imports & cross-file / intra-spec `$ref` edges.
+            assert!(
+                index
+                    .outgoing(orders_file)
+                    .any(|e| e.to == common_file && e.kind == Kind::Import && !e.inferred),
+                "{label}: orders.yaml -> common.yaml import"
+            );
+            // Circular AsyncAPI `$ref` cycle preserved cleanly.
+            assert!(
+                index
+                    .outgoing(common_file)
+                    .any(|e| e.to == cycle_file && e.kind == Kind::Import && !e.inferred)
+                    && index
+                        .outgoing(cycle_file)
+                        .any(|e| e.to == common_file && e.kind == Kind::Import && !e.inferred),
+                "{label}: circular AsyncAPI import cycle"
+            );
+            assert!(
+                index
+                    .outgoing(cycle_a)
+                    .any(|e| e.to == cycle_b && !e.inferred)
+                    && index
+                        .outgoing(cycle_b)
+                        .any(|e| e.to == cycle_a && !e.inferred),
+                "{label}: circular AsyncAPI schema $ref cycle"
+            );
+            assert!(
+                index.related_tests(cycle_a, 8).is_empty(),
+                "{label}: cycle terminates"
+            );
+
+            // AsyncAPI 2.x operation -> channel and 3.x operation -> channel & message -> schema -> Money.
+            assert!(
+                index
+                    .outgoing(op_pub)
+                    .any(|e| e.to == ch_orders && !e.inferred),
+                "{label}: publishOrderCreated -> orders.created"
+            );
+            assert!(
+                index
+                    .outgoing(op_send_user)
+                    .any(|e| e.to == ch_user && !e.inferred),
+                "{label}: sendUserSignedup -> userSignedup"
+            );
+            assert!(
+                index
+                    .outgoing(op_send_user)
+                    .any(|e| e.to == msg_user && !e.inferred),
+                "{label}: sendUserSignedup -> UserSignedUp"
+            );
+            assert!(
+                index
+                    .outgoing(msg_user)
+                    .any(|e| e.to == schema_user && !e.inferred),
+                "{label}: UserSignedUp -> UserSignedUpPayload"
+            );
+            assert!(
+                index
+                    .outgoing(schema_user)
+                    .any(|e| e.to == money_id && !e.inferred),
+                "{label}: UserSignedUpPayload -> Money"
+            );
+
+            // Rust cross-language links + related_tests traversal.
+            let rust_const = index.select("ORDERS_CREATED").unwrap();
+            let rust_pub = index.select("publish_order_created").unwrap();
+            let rust_struct = index.select("ev_xlink::UserSignedUpPayload").unwrap();
+            assert!(
+                index
+                    .outgoing(rust_const)
+                    .any(|e| e.to == ch_orders && e.inferred),
+                "{label}: ORDERS_CREATED -> orders.created"
+            );
+            assert!(
+                index
+                    .outgoing(rust_pub)
+                    .any(|e| e.to == op_pub && e.inferred),
+                "{label}: publish_order_created -> publishOrderCreated"
+            );
+            assert!(
+                index
+                    .outgoing(rust_struct)
+                    .any(|e| e.to == schema_user && e.inferred),
+                "{label}: Rust UserSignedUpPayload -> AsyncAPI schema"
+            );
+
+            let money_tests: Vec<&str> = index
+                .related_tests(money_id, 16)
+                .into_iter()
+                .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                .collect();
+            assert!(
+                money_tests
+                    .iter()
+                    .any(|t| t.ends_with("test_publish_order_created")),
+                "{label}: related_tests(Money) missed Rust publish test: {money_tests:?}"
+            );
+            assert!(
+                money_tests
+                    .iter()
+                    .any(|t| t.ends_with("test_record_signup")),
+                "{label}: related_tests(Money) missed Rust signup test: {money_tests:?}"
+            );
+            let ch_tests: Vec<&str> = index
+                .related_tests(ch_orders, 8)
+                .into_iter()
+                .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                .collect();
+            assert!(
+                ch_tests
+                    .iter()
+                    .any(|t| t.ends_with("test_publish_order_created")),
+                "{label}: related_tests(orders.created) missed Rust test: {ch_tests:?}"
+            );
+
+            if Grammar::Python.is_available() {
+                let py_fn = index.select("on_order_created").unwrap();
+                assert!(
+                    index.outgoing(py_fn).any(|e| e.to == op_sub && e.inferred),
+                    "{label}: Python on_order_created -> AsyncAPI onOrderCreated"
+                );
+                assert!(
+                    money_tests
+                        .iter()
+                        .any(|t| t.ends_with("test_on_order_created")),
+                    "{label}: related_tests(Money) missed Python test: {money_tests:?}"
+                );
+            }
+
+            if Grammar::TypeScript.is_available() {
+                let ts_fn = index.select("web/events.ts::sendUserSignedup").unwrap();
+                assert!(
+                    index
+                        .outgoing(ts_fn)
+                        .any(|e| e.to == op_send_user && e.inferred),
+                    "{label}: TS sendUserSignedup -> AsyncAPI sendUserSignedup"
+                );
+                assert!(
+                    money_tests
+                        .iter()
+                        .any(|t| t.contains("events.test.ts") && t.contains("sends signup event")),
+                    "{label}: related_tests(Money) missed TS test: {money_tests:?}"
+                );
+                // Ambiguous TS DTO must have ZERO incoming links to AsyncAPI schema.
+                let ambig_schema = index
+                    .select("events/users.json::AmbiguousEventDto")
+                    .unwrap();
+                assert!(
+                    index.incoming(ambig_schema).next().is_none(),
+                    "{label}: ambiguous AmbiguousEventDto must not link"
+                );
+            }
+        }
+
+        // Corrupt channel_addresses owner bounds check in binary cache decoder.
+        let mut corrupt = Cache {
+            version: VERSION,
+            files: BTreeMap::new(),
+            skipped_binaries: BTreeMap::new(),
+        };
+        corrupt.files.insert(
+            "bad-async.yaml".into(),
+            Parsed {
+                digest: "bad-async".into(),
+                syntax: Syntax::default(),
+                error: None,
+                foreign: None,
+                helm: None,
+                idl: Some(idl_graph::IdlFacts {
+                    language: IdlLanguage::AsyncApi,
+                    lines: 1,
+                    definitions: Vec::new(),
+                    references: Vec::new(),
+                    imports: Vec::new(),
+                    routes: Vec::new(),
+                    channel_addresses: vec![(42, "orders.created".into())],
+                }),
+                fingerprint: Fingerprint::default(),
+                stamp: None,
+            },
+        );
+        let (assembled, _) = Index::assemble(
+            &corrupt,
+            &BTreeMap::new(),
+            &ProjectConfigs::default(),
+            Refresh::default(),
+            &Overlay::default(),
+        );
+        assert!(!assembled.by_name.contains_key("orders.created"));
+        let enc = binary::encode(&corrupt, &BTreeMap::new(), &assembled);
+        let sec = binary::split_sections(&enc).unwrap();
+        let err = binary::decode_raw_cache(sec.raw)
+            .err()
+            .expect("corrupt idl channel address owner must fail decode");
+        assert!(
+            err.to_string()
+                .contains("invalid idl channel address owner"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn graphql_federation_cross_file_extend_and_protobuf_oneof_stream_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"idl_depth\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        // Federated GraphQL subgraphs
+        write(
+            "schema/users.graphql",
+            concat!(
+                "interface Node { id: ID! }\n",
+                "type User implements Node @key(fields: \"id\") {\n",
+                "  id: ID!\n",
+                "  email: String!\n",
+                "}\n",
+                "input OrderFilter { active: Boolean }\n",
+                "type Query {\n",
+                "  user(id: ID!): User\n",
+                "}\n",
+            ),
+        );
+        write(
+            "schema/orders.graphql",
+            concat!(
+                "extend schema @link(url: \"https://specs.apollo.dev/federation/v2.0\", import: [\"@key\", \"@external\"])\n",
+                "type Money { amount: Int! }\n",
+                "type Shipment { code: String! }\n",
+                "type AuditInfo { actor: String! }\n",
+                "enum CurrencyCode { USD EUR }\n",
+                "type Order @key(fields: \"id\") {\n",
+                "  id: ID!\n",
+                "  total: Money!\n",
+                "}\n",
+                "extend type Order {\n",
+                "  shipment: Shipment!\n",
+                "}\n",
+                "extend type User @key(fields: \"id\") {\n",
+                "  id: ID! @external\n",
+                "  orders(filter: OrderFilter): [Order!]!\n",
+                "}\n",
+                "extend interface Node {\n",
+                "  audit: AuditInfo!\n",
+                "}\n",
+                "extend input OrderFilter {\n",
+                "  currency: CurrencyCode\n",
+                "}\n",
+                "extend type Query {\n",
+                "  orderById(id: ID!): Order\n",
+                "}\n",
+                "extend type Mutation {\n",
+                "  cancelOrder(id: ID!): Order\n",
+                "}\n",
+            ),
+        );
+        // Protobuf import public + import weak + oneof + stream RPC
+        write(
+            "proto/leaf.proto",
+            "syntax = \"proto3\";\nmessage CardPayload { string last4 = 1; }\n",
+        );
+        write(
+            "proto/weak_only.proto",
+            "syntax = \"proto3\";\nmessage WeakOnlyType { string tag = 1; }\n",
+        );
+        write(
+            "proto/reexport.proto",
+            concat!(
+                "syntax = \"proto3\";\n",
+                "import public \"leaf.proto\";\n",
+                "import weak \"weak_only.proto\";\n",
+                "message WatchReq { string filter = 1; }\n",
+            ),
+        );
+        write(
+            "proto/stream_api.proto",
+            concat!(
+                "syntax = \"proto3\";\n",
+                "import \"reexport.proto\";\n",
+                "service BillingStream {\n",
+                "  rpc Watch(stream WatchReq) returns (stream PaymentEvent);\n",
+                "}\n",
+                "message PaymentEvent {\n",
+                "  oneof method {\n",
+                "    CardPayload card = 1;\n",
+                "  }\n",
+                "}\n",
+            ),
+        );
+        // Rust resolver exercising Query::user so federated Money -> Order -> User -> Query::user reaches test!
+        write(
+            "src/lib.rs",
+            concat!(
+                "pub fn fetch_user() {\n",
+                "    QueryResolvers::user();\n",
+                "}\n",
+                "#[test]\n",
+                "fn test_fetch_user() {\n",
+                "    fetch_user();\n",
+                "}\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        let has_certain =
+            |from: usize, to: usize| index.outgoing(from).any(|e| e.to == to && !e.inferred);
+
+        // GraphQL Federation assertions
+        let user_id = index.select("User").unwrap();
+        let order_id = index.select("Order").unwrap();
+        let money_id = index.select("Money").unwrap();
+        let shipment_id = index.select("Shipment").unwrap();
+        let node_id = index.select("Node").unwrap();
+        let audit_id = index.select("AuditInfo").unwrap();
+        let filter_id = index.select("OrderFilter").unwrap();
+        let currency_id = index.select("CurrencyCode").unwrap();
+        let q_order = index.select("Query::orderById").unwrap();
+        let m_cancel = index.select("Mutation::cancelOrder").unwrap();
+
+        assert!(has_certain(order_id, money_id));
+        assert!(has_certain(order_id, shipment_id));
+        assert!(has_certain(user_id, order_id));
+        assert!(has_certain(user_id, filter_id));
+        assert!(has_certain(node_id, audit_id));
+        assert!(has_certain(filter_id, currency_id));
+        assert!(has_certain(q_order, order_id));
+        assert!(has_certain(m_cancel, order_id));
+
+        // Federated reverse-BFS reaches Rust test from Money <- Order <- User <- Query::user!
+        let money_tests: Vec<&str> = index
+            .related_tests(money_id, 12)
+            .into_iter()
+            .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+            .collect();
+        assert!(
+            money_tests.iter().any(|t| t.ends_with("test_fetch_user")),
+            "federated Money should reach test_fetch_user: {money_tests:?}"
+        );
+
+        // Protobuf import public + oneof + stream RPC assertions
+        let rpc_watch = index.select("BillingStream::Watch").unwrap();
+        let watch_req = index.select("WatchReq").unwrap();
+        let payment_ev = index.select("PaymentEvent").unwrap();
+        let card_payload = index.select("CardPayload").unwrap();
+        assert!(has_certain(rpc_watch, watch_req));
+        assert!(has_certain(rpc_watch, payment_ev));
+        assert!(has_certain(payment_ev, card_payload));
+    }
+
+    #[test]
+    fn zig_relative_import_resolves_cross_file_calls() {
+        if !Grammar::Zig.is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "src/orders.zig",
+            "pub fn create_zig_order() u32 {\n    return 42;\n}\n",
+        );
+        write(
+            "src/main.zig",
+            concat!(
+                "const orders = @import(\"./orders.zig\");\n",
+                "pub fn run_order() u32 {\n",
+                "    return orders.create_zig_order();\n",
+                "}\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let cold = Index::open(&ws).unwrap();
+        let warm = Index::open(&ws).unwrap();
+
+        for (label, index) in [("cold", &cold), ("warm", &warm)] {
+            let main_file = index.select("src/main.zig").unwrap();
+            let orders_file = index.select("src/orders.zig").unwrap();
+            let run_fn = index.select("run_order").unwrap();
+            let create_fn = index.select("create_zig_order").unwrap();
+
+            assert!(
+                index
+                    .outgoing(main_file)
+                    .any(|e| e.to == orders_file && e.kind == Kind::Import && !e.inferred),
+                "{label}: Zig @import(\"./orders.zig\") must resolve to src/orders.zig"
+            );
+            assert!(
+                index
+                    .outgoing(run_fn)
+                    .any(|e| e.to == create_fn && e.kind == Kind::Call && !e.inferred),
+                "{label}: orders.create_zig_order() must resolve cleanly across files"
+            );
+        }
     }
 }
