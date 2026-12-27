@@ -1036,6 +1036,161 @@ impl TreeBuilder {
     }
 }
 
+/// Detect structured conflict, unmet-peer, deprecation, or vulnerability
+/// annotations on a tree line without false-positiving on normal package names
+/// (such as the Rust crate `critical-section` or a package named `deprecated`).
+fn detect_inline_problem_annotation(raw: &str) -> Option<&'static str> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+
+    // 1. Unmet / invalid / missing / extraneous peer/dependency markers (npm/pnpm/yarn).
+    if s.contains("UNMET PEER")
+        || s.contains("UNMET DEPENDENCY")
+        || s.contains("UNMET OPTIONAL")
+        || s.starts_with("✕ ")
+        || lower.contains("unmet peer")
+        || lower.contains("missing peer")
+        || lower.contains("peer dep missing")
+        || lower.contains("peer invalid")
+    {
+        return Some("unmet");
+    }
+
+    // 2. Vulnerability annotations (`CRITICAL`/`HIGH` in bracketed/parenthesized or
+    //    advisory context, `CVE-`, `GHSA-`, `vulnerable`/`vulnerability`).
+    if has_vuln_annotation(s, &lower) {
+        return Some("vulnerable");
+    }
+
+    // 3. Circular / conflict / diverged annotations.
+    if lower.contains("(circular dependency")
+        || lower.contains("omitted for conflict")
+        || lower.contains("omitted for cycle")
+        || lower.contains("(conflict")
+        || lower.contains("[conflict")
+        || lower.contains("(incompatible")
+        || lower.contains("[incompatible")
+        || lower.contains("(diverged")
+        || lower.contains("[diverged")
+    {
+        return Some("conflict");
+    }
+
+    // 4. Deprecation / abandonment / retraction / yanked / retired annotations
+    //    (in parens/brackets or trailing after a package + version, never at pos 0).
+    if has_deprecated_annotation(&lower) {
+        return Some("deprecated");
+    }
+
+    None
+}
+
+fn has_vuln_annotation(raw: &str, lower: &str) -> bool {
+    if raw.contains("CVE-") || raw.contains("GHSA-") {
+        return true;
+    }
+    if lower.contains("(vulnerab") || lower.contains("[vulnerab") || lower.contains(" vulnerab") {
+        return true;
+    }
+    for sev in ["CRITICAL", "HIGH"] {
+        for (pos, _) in raw.match_indices(sev) {
+            let before = pos
+                .checked_sub(1)
+                .and_then(|i| raw.as_bytes().get(i))
+                .copied();
+            let after = raw.as_bytes().get(pos + sev.len()).copied();
+            let left_ok =
+                before.is_none_or(|b| matches!(b, b' ' | b'\t' | b'(' | b'[' | b':' | b','));
+            let right_ok =
+                after.is_none_or(|b| matches!(b, b' ' | b'\t' | b')' | b']' | b':' | b',' | b'!'));
+            if !left_ok || !right_ok {
+                continue;
+            }
+            let in_delim =
+                matches!(before, Some(b'(' | b'[')) || matches!(after, Some(b')' | b']'));
+            let has_context = lower.contains("vulnerab")
+                || lower.contains("severity")
+                || lower.contains("advisory")
+                || lower.contains("security");
+            if in_delim || has_context {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_deprecated_annotation(lower: &str) -> bool {
+    if lower.contains("(deprecated")
+        || lower.contains("[deprecated")
+        || lower.contains("(abandoned")
+        || lower.contains("[abandoned")
+        || lower.contains(" is abandoned")
+        || lower.contains("(yanked")
+        || lower.contains("[yanked")
+        || lower.contains("(discontinued")
+        || lower.contains("[discontinued")
+        || lower.contains("(retracted")
+        || lower.contains("[retracted")
+        || lower.contains("(retired")
+        || lower.contains("[retired")
+    {
+        return true;
+    }
+    // Trailing ` deprecated` or ` deprecated: ...` after a package/version token.
+    if let Some(pos) = lower.find(" deprecated") {
+        let after = lower.as_bytes().get(pos + " deprecated".len()).copied();
+        if pos > 0 && after.is_none_or(|b| matches!(b, b' ' | b':' | b'(' | b'[' | b',')) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip trailing parenthesized/bracketed or keyword problem annotations
+/// (`(deprecated)`, `[HIGH vulnerability]`, ` deprecated`, `(yanked)`, etc.)
+/// so underlying tree nodes still parse cleanly after being recorded as problems.
+fn strip_trailing_problem_annotations(raw: &str) -> (&str, Option<&'static str>) {
+    let mut s = raw.trim();
+    let mut found: Option<&'static str> = None;
+    loop {
+        let lower = s.to_ascii_lowercase();
+        if lower.ends_with(" deprecated") {
+            found.get_or_insert("deprecated");
+            s = s[..s.len() - " deprecated".len()].trim_end();
+            continue;
+        }
+        if let Some(pos) = lower.find(" deprecated:")
+            && pos > 0
+        {
+            found.get_or_insert("deprecated");
+            s = s[..pos].trim_end();
+            continue;
+        }
+        if s.ends_with(')')
+            && let Some(open) = s.rfind(" (")
+            && let Some(tag) = detect_inline_problem_annotation(&s[open + 1..])
+        {
+            found.get_or_insert(tag);
+            s = s[..open].trim_end();
+            continue;
+        }
+        if s.ends_with(']')
+            && let Some(open) = s.rfind(" [")
+            && let Some(tag) = detect_inline_problem_annotation(&s[open + 1..])
+        {
+            found.get_or_insert(tag);
+            s = s[..open].trim_end();
+            continue;
+        }
+        break;
+    }
+    (s, found)
+}
+
 // ---------------------------------------------------------------------------
 // Parser 1: cargo tree
 // ---------------------------------------------------------------------------
@@ -1067,7 +1222,13 @@ fn parse_cargo_tree(stdout: &str, inverted: bool, duplicates_mode: bool) -> Opti
 
         // Check tree connector lines (`├──`, `└──`, `|--`, `` `-- ``, `\--`).
         if let Some((col, rest)) = split_tree_prefix(line, false) {
-            let Some(parsed) = parse_cargo_node(rest) else {
+            let rest_trimmed = rest.trim();
+            let inline_prob = detect_inline_problem_annotation(rest_trimmed);
+            if inline_prob.is_some() {
+                b.problem(rest_trimmed, line_no);
+            }
+            let (clean_rest, _) = strip_trailing_problem_annotations(rest_trimmed);
+            let Some(parsed) = parse_cargo_node(clean_rest) else {
                 b.unparsed += 1;
                 continue;
             };
@@ -1075,7 +1236,11 @@ fn parse_cargo_tree(stdout: &str, inverted: bool, duplicates_mode: bool) -> Opti
                 b.unparsed += 1;
                 continue;
             }
-            b.push(col as isize, parsed.into_tree_node(line_no));
+            let mut node = parsed.into_tree_node(line_no);
+            if let Some(tag) = inline_prob {
+                node.status_tag = Some(tag.to_owned());
+            }
+            b.push(col as isize, node);
             b.tree_lines += 1;
             b.connector_lines += 1;
             continue;
@@ -1427,17 +1592,25 @@ fn parse_js_tree(stdout: &str, kind: ToolKind) -> Option<ParsedTree> {
 }
 
 fn is_js_standalone_problem(trimmed: &str) -> bool {
+    let starts_with_warn = trimmed
+        .strip_prefix("WARN")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+    let starts_with_error = trimmed
+        .strip_prefix("ERROR")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace));
     trimmed.starts_with("npm ERR!")
         || trimmed.starts_with("npm error")
         || trimmed.starts_with("npm WARN")
         || trimmed.starts_with("ERR_PNPM_")
-        || trimmed.starts_with("WARN ")
-        || trimmed.starts_with("ERROR ")
+        || starts_with_warn
+        || starts_with_error
         || trimmed.starts_with("missing:")
         || trimmed.starts_with("extraneous:")
         || trimmed.starts_with("invalid:")
         || trimmed.starts_with("peer dep missing:")
+        || trimmed.starts_with("peer invalid:")
         || trimmed.starts_with("UNMET ")
+        || trimmed.starts_with("✕ ")
 }
 
 fn is_js_inline_problem(s: &str) -> bool {
@@ -1448,9 +1621,12 @@ fn is_js_inline_problem(s: &str) -> bool {
         || s.contains("missing:")
         || s.contains("extraneous:")
         || s.contains("peer missing")
+        || s.contains("peer invalid")
+        || s.contains("peer dep missing")
         || s.ends_with(" missing")
         || s.ends_with(" extraneous")
         || s.ends_with(" invalid")
+        || detect_inline_problem_annotation(s).is_some()
 }
 
 fn parse_pnpm_section(trimmed: &str) -> Option<Option<&'static str>> {
@@ -1535,6 +1711,13 @@ fn parse_js_node(raw: &str, allow_space_version: bool) -> Option<ParsedJsNode> {
     let mut status_tag: Option<String> = None;
     let mut workspace_path: Option<String> = None;
 
+    // Peel trailing vulnerability/deprecation/conflict annotations (already pinned in `problems`).
+    let (stripped_prob, prob_tag) = strip_trailing_problem_annotations(s);
+    if let Some(tag) = prob_tag {
+        status_tag = Some(tag.to_owned());
+        s = stripped_prob;
+    }
+
     // Strip workspace symlink target `-> ./packages/foo` or `<- ../foo`.
     if let Some(pos) = s.find(" -> ") {
         let target = s[pos + 4..].trim();
@@ -1550,8 +1733,10 @@ fn parse_js_node(raw: &str, allow_space_version: bool) -> Option<ParsedJsNode> {
         s = s[..pos].trim_end();
     }
 
-    // Strip `invalid: ...`, `missing: ...`, `extraneous: ...` trailers.
+    // Strip `invalid: ...`, `missing: ...`, `extraneous: ...`, `peer invalid: ...` trailers.
     for (kw, tag) in [
+        (" peer invalid:", "invalid"),
+        (" peer dep missing:", "missing"),
         (" invalid:", "invalid"),
         (" missing:", "missing"),
         (" extraneous:", "extraneous"),
@@ -1580,6 +1765,9 @@ fn parse_js_node(raw: &str, allow_space_version: bool) -> Option<ParsedJsNode> {
             s = before.trim_end();
         } else if let Some(before) = s.strip_suffix(" peer missing") {
             status_tag = Some("unmet".to_owned());
+            s = before.trim_end();
+        } else if let Some(before) = s.strip_suffix(" peer invalid") {
+            status_tag = Some("invalid".to_owned());
             s = before.trim_end();
         } else if let Some(before) = s.strip_suffix(" (peer)") {
             s = before.trim_end();
@@ -1735,14 +1923,23 @@ fn parse_pipdeptree(stdout: &str, reverse: bool) -> Option<ParsedTree> {
             continue;
         }
 
-        if trimmed.starts_with("Warning!!") || trimmed.starts_with("WARNING:") {
+        if trimmed.starts_with("Warning!!")
+            || trimmed.starts_with("WARNING:")
+            || trimmed.starts_with("Cyclic dependencies")
+        {
             in_warning_block = true;
             b.problem(trimmed, line_no);
             continue;
         }
-        if in_warning_block && (trimmed.starts_with("* ") || trimmed.starts_with("- ")) {
-            b.problem(trimmed, line_no);
-            continue;
+        if in_warning_block {
+            if trimmed.len() >= 10 && trimmed.bytes().all(|ch| ch == b'-') {
+                in_warning_block = false;
+                continue;
+            }
+            if trimmed.starts_with("* ") || trimmed.starts_with("- ") {
+                b.problem(trimmed, line_no);
+                continue;
+            }
         }
         in_warning_block = false;
 
@@ -1752,9 +1949,16 @@ fn parse_pipdeptree(stdout: &str, reverse: bool) -> Option<ParsedTree> {
                 b.unparsed += 1;
                 continue;
             }
-            if let Some((node, missing_problem)) = parse_pip_child(rest.trim(), reverse, line_no) {
+            let rest_trimmed = rest.trim();
+            let inline_prob = detect_inline_problem_annotation(rest_trimmed);
+            let (clean_rest, _) = strip_trailing_problem_annotations(rest_trimmed);
+            if let Some((mut node, missing_problem)) = parse_pip_child(clean_rest, reverse, line_no)
+            {
                 if let Some(msg) = missing_problem {
                     b.problem(msg, line_no);
+                } else if let Some(tag) = inline_prob {
+                    b.problem(rest_trimmed, line_no);
+                    node.status_tag = Some(tag.to_owned());
                 }
                 b.push(col as isize, node);
                 b.tree_lines += 1;
@@ -1892,7 +2096,16 @@ fn parse_uv_tree(stdout: &str, pip: bool, inverted: bool) -> Option<ParsedTree> 
                 b.unparsed += 1;
                 continue;
             }
-            if let Some(node) = parse_uv_node(rest.trim(), line_no) {
+            let rest_trimmed = rest.trim();
+            let inline_prob = detect_inline_problem_annotation(rest_trimmed);
+            if inline_prob.is_some() {
+                b.problem(rest_trimmed, line_no);
+            }
+            let (clean_rest, _) = strip_trailing_problem_annotations(rest_trimmed);
+            if let Some(mut node) = parse_uv_node(clean_rest, line_no) {
+                if let Some(tag) = inline_prob {
+                    node.status_tag = Some(tag.to_owned());
+                }
                 b.push(col as isize, node);
                 b.tree_lines += 1;
                 b.connector_lines += 1;
@@ -2075,9 +2288,15 @@ fn parse_mvn_tree(stdout: &str) -> Option<ParsedTree> {
                 b.unparsed += 1;
                 continue;
             }
-            if let Some((node, conflict_warn)) = parse_mvn_node(rest.trim(), line_no) {
+            let rest_trimmed = rest.trim();
+            let inline_prob = detect_inline_problem_annotation(rest_trimmed);
+            let (clean_rest, _) = strip_trailing_problem_annotations(rest_trimmed);
+            if let Some((mut node, conflict_warn)) = parse_mvn_node(clean_rest, line_no) {
                 if let Some(warn) = conflict_warn {
                     b.problem(warn, line_no);
+                } else if let Some(tag) = inline_prob {
+                    b.problem(rest_trimmed, line_no);
+                    node.status_tag = Some(tag.to_owned());
                 }
                 b.push(col as isize, node);
                 b.tree_lines += 1;
@@ -2140,7 +2359,7 @@ fn parse_mvn_node(raw: &str, line: usize) -> Option<(TreeNode, Option<String>)> 
         if let Some((coord, note)) = inner.split_once(" - ") {
             if note.contains("omitted for duplicate") {
                 deduped = true;
-            } else if note.contains("omitted for conflict") {
+            } else if note.contains("omitted for conflict") || note.contains("omitted for cycle") {
                 conflict_warn = Some(inner.to_owned());
                 deduped = true;
             }
@@ -2151,7 +2370,7 @@ fn parse_mvn_node(raw: &str, line: usize) -> Option<(TreeNode, Option<String>)> 
     } else if let Some((coord, note)) = s.split_once(" - ") {
         if note.contains("omitted for duplicate") {
             deduped = true;
-        } else if note.contains("omitted for conflict") {
+        } else if note.contains("omitted for conflict") || note.contains("omitted for cycle") {
             conflict_warn = Some(s.to_owned());
         }
         s = coord.trim();
@@ -2239,9 +2458,15 @@ fn parse_gradle_tree(stdout: &str) -> Option<ParsedTree> {
                 // Allow a bare Gradle tree snippet without a configuration header.
                 b.push(-1, TreeNode::new("dependencies", "", line_no));
             }
-            if let Some((node, prob)) = parse_gradle_node(rest.trim(), line_no) {
+            let rest_trimmed = rest.trim();
+            let inline_prob = detect_inline_problem_annotation(rest_trimmed);
+            let (clean_rest, _) = strip_trailing_problem_annotations(rest_trimmed);
+            if let Some((mut node, prob)) = parse_gradle_node(clean_rest, line_no) {
                 if let Some(msg) = prob {
                     b.problem(msg, line_no);
+                } else if let Some(tag) = inline_prob {
+                    b.problem(rest_trimmed, line_no);
+                    node.status_tag = Some(tag.to_owned());
                 }
                 b.push(col as isize, node);
                 b.tree_lines += 1;
@@ -2660,6 +2885,14 @@ fn parse_pub_node(
                 problem = Some(raw.trim().to_owned());
                 status_tag = Some("retracted".to_owned());
                 s = s[..open].trim_end();
+            } else if lower.contains("deprecated") {
+                problem = Some(raw.trim().to_owned());
+                status_tag = Some("deprecated".to_owned());
+                s = s[..open].trim_end();
+            } else if detect_inline_problem_annotation(&s[open + 1..]).is_some() {
+                problem = Some(raw.trim().to_owned());
+                status_tag = detect_inline_problem_annotation(&s[open + 1..]).map(str::to_owned);
+                s = s[..open].trim_end();
             } else if lower.contains("available")
                 || lower.starts_with("from ")
                 || inner.contains('/')
@@ -2669,6 +2902,13 @@ fn parse_pub_node(
             } else {
                 break;
             }
+        } else if s.ends_with(']')
+            && let Some(open) = s.rfind(" [")
+            && let Some(tag) = detect_inline_problem_annotation(&s[open + 1..])
+        {
+            problem = Some(raw.trim().to_owned());
+            status_tag = Some(tag.to_owned());
+            s = s[..open].trim_end();
         } else {
             break;
         }
@@ -2769,7 +3009,12 @@ fn parse_go_mod_graph(stdout: &str) -> Option<ParsedGoGraph> {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with("go: ") {
+        if trimmed.starts_with("go: ")
+            || trimmed.starts_with("warning:")
+            || trimmed.starts_with("Warning:")
+            || trimmed.starts_with("error:")
+            || trimmed.starts_with("Error:")
+        {
             problems.push(ProblemLine {
                 text: trimmed.to_owned(),
                 line: line_no,
@@ -2905,7 +3150,23 @@ fn parse_poetry_tree(stdout: &str) -> Option<ParsedTree> {
                 b.unparsed += 1;
                 continue;
             }
-            if let Some(mut node) = parse_poetry_child(rest.trim(), line_no) {
+            let rest_trimmed = rest.trim();
+            let inline_prob = detect_inline_problem_annotation(rest_trimmed);
+            let is_circular = rest_trimmed.ends_with(" (circular dependency aborted here)");
+            let (clean_rest, _) = if is_circular {
+                (rest_trimmed, None)
+            } else {
+                strip_trailing_problem_annotations(rest_trimmed)
+            };
+            if let Some(mut node) = parse_poetry_child(clean_rest, line_no) {
+                if is_circular || inline_prob.is_some() {
+                    b.problem(rest_trimmed, line_no);
+                    if node.status_tag.is_none()
+                        && let Some(tag) = inline_prob
+                    {
+                        node.status_tag = Some(tag.to_owned());
+                    }
+                }
                 mark_repeated_leaf_and_unmark_parent(&mut b, &mut seen_expanded, col, &mut node);
                 b.push(col as isize, node);
                 b.tree_lines += 1;
@@ -3091,7 +3352,23 @@ fn parse_composer_tree(stdout: &str) -> Option<ParsedTree> {
                 b.unparsed += 1;
                 continue;
             }
-            if let Some(mut node) = parse_composer_child(rest.trim(), line_no) {
+            let rest_trimmed = rest.trim();
+            let inline_prob = detect_inline_problem_annotation(rest_trimmed);
+            let is_circular = rest_trimmed.ends_with(" (circular dependency aborted here)");
+            let (clean_rest, _) = if is_circular {
+                (rest_trimmed, None)
+            } else {
+                strip_trailing_problem_annotations(rest_trimmed)
+            };
+            if let Some(mut node) = parse_composer_child(clean_rest, line_no) {
+                if is_circular || inline_prob.is_some() {
+                    b.problem(rest_trimmed, line_no);
+                    if node.status_tag.is_none()
+                        && let Some(tag) = inline_prob
+                    {
+                        node.status_tag = Some(tag.to_owned());
+                    }
+                }
                 mark_repeated_leaf_and_unmark_parent(&mut b, &mut seen_expanded, col, &mut node);
                 b.push(col as isize, node);
                 b.tree_lines += 1;
@@ -3137,6 +3414,8 @@ fn is_composer_standalone_problem(trimmed: &str) -> bool {
         || trimmed.starts_with("Deprecation Notice:")
         || (trimmed.starts_with("Package ") && trimmed.contains(" is abandoned"))
         || trimmed.starts_with("The lock file is not up to date")
+        || trimmed.contains("security vulnerability advisor")
+        || trimmed.contains("Security vulnerability advisor")
 }
 
 fn is_valid_composer_name(s: &str) -> bool {
@@ -3326,9 +3605,15 @@ fn parse_mix_tree(stdout: &str) -> Option<ParsedTree> {
                 b.unparsed += 1;
                 continue;
             }
-            if let Some((mut node, override_prob)) = parse_mix_child(rest.trim(), line_no) {
+            let rest_trimmed = rest.trim();
+            let inline_prob = detect_inline_problem_annotation(rest_trimmed);
+            let (clean_rest, _) = strip_trailing_problem_annotations(rest_trimmed);
+            if let Some((mut node, override_prob)) = parse_mix_child(clean_rest, line_no) {
                 if let Some(msg) = override_prob {
                     b.problem(msg, line_no);
+                } else if let Some(tag) = inline_prob {
+                    b.problem(rest_trimmed, line_no);
+                    node.status_tag = Some(tag.to_owned());
                 }
                 mark_repeated_leaf_and_unmark_parent(&mut b, &mut seen_expanded, col, &mut node);
                 b.push(col as isize, node);
@@ -3516,7 +3801,14 @@ fn parse_swift_deps(stdout: &str) -> Option<ParsedTree> {
 
         // Connector line (`|-- `, `` `-- ``, `\-- `, `├── `, `└── `).
         if let Some((col, rest)) = split_tree_prefix(line, false) {
-            if let Some((mut node, has_angle)) = parse_swift_node(rest.trim(), line_no) {
+            let rest_trimmed = rest.trim();
+            let inline_prob = detect_inline_problem_annotation(rest_trimmed);
+            let (clean_rest, _) = strip_trailing_problem_annotations(rest_trimmed);
+            if let Some((mut node, has_angle)) = parse_swift_node(clean_rest, line_no) {
+                if let Some(tag) = inline_prob {
+                    b.problem(rest_trimmed, line_no);
+                    node.status_tag = Some(tag.to_owned());
+                }
                 saw_angle_node |= has_angle;
                 mark_repeated_leaf_and_unmark_parent(&mut b, &mut seen_expanded, col, &mut node);
                 b.push(col as isize, node);
@@ -3832,14 +4124,21 @@ fn parse_dotnet_packages(stdout: &str) -> Option<ParsedDotnetPackages> {
 
 fn is_dotnet_problem_line(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
+    let is_nuget_diag = trimmed.starts_with("NU")
+        && trimmed.len() >= 7
+        && trimmed.as_bytes()[2..6].iter().all(u8::is_ascii_digit)
+        && matches!(trimmed.as_bytes()[6], b':' | b' ');
     lower.starts_with("error:")
         || lower.starts_with("error ")
         || lower.starts_with("warning:")
         || lower.starts_with("warning ")
+        || is_nuget_diag
         || trimmed.starts_with("Unable to ")
         || trimmed.starts_with("Could not ")
         || trimmed.starts_with("The following errors occurred")
         || trimmed.starts_with("Failed to ")
+        || trimmed.contains("Detected package downgrade")
+        || (lower.contains("has a known ") && lower.contains("vulnerab"))
         || (trimmed.starts_with("Project ") && trimmed.contains("has not been restored"))
 }
 
@@ -4575,7 +4874,7 @@ fn render_forward_tree(tree: &ParsedTree, raw_len: usize, budget: usize) -> Opti
     let unique_pkgs = collect_unique_packages(tree);
     let deduped = count_deduped_nodes(tree);
     let dups = collect_tree_duplicates(tree);
-    let resolutions = if tree.style == DisplayStyle::Gradle {
+    let resolutions = if matches!(tree.style, DisplayStyle::Gradle | DisplayStyle::Pub) {
         collect_version_resolutions(tree)
     } else {
         Vec::new()
@@ -4676,18 +4975,69 @@ fn render_forward_tree(tree: &ParsedTree, raw_len: usize, budget: usize) -> Opti
         return Some(out);
     }
 
-    // Tier 5: also fold resolutions if Gradle had dozens of them, while still keeping
-    // 100% of problems and 100% of duplicates.
+    // Tier 5: if Gradle/Pub had dozens of version resolutions, fit as many
+    // `->` version conflict items as budget permits (with exact tail `[stdout:A-B]`)
+    // instead of ever dropping them silently, while keeping 100% of problems & duplicates.
     if !resolutions_block.is_empty() {
-        let fixed_min = format!("{header}{problems_block}{dups_inline}");
+        let base_fixed = format!("{header}{problems_block}{dups_inline}");
+        let limit = budget.min(raw_len.saturating_sub(1));
+        if limit > base_fixed.len() + 64 {
+            let res_budget = (limit - base_fixed.len()).min(resolutions_block.len());
+            let capped_res = fit_resolutions_inline(&resolutions, res_budget);
+            let fixed_capped = format!("{base_fixed}{capped_res}");
+            if let Some(out) = fit_truncated_entries(
+                &fixed_capped,
+                &direct_lines,
+                "more entries",
+                raw_len,
+                budget,
+            ) {
+                return Some(out);
+            }
+        }
         if let Some(out) =
-            fit_truncated_entries(&fixed_min, &direct_lines, "more entries", raw_len, budget)
+            fit_truncated_entries(&base_fixed, &direct_lines, "more entries", raw_len, budget)
         {
             return Some(out);
         }
     }
 
     None
+}
+
+fn fit_resolutions_inline(
+    resolutions: &[(String, String, String, usize)],
+    max_bytes: usize,
+) -> String {
+    if resolutions.is_empty() || max_bytes < 40 {
+        return String::new();
+    }
+    let prefix = format!("version resolutions ({}): ", resolutions.len());
+    let mut out = prefix.clone();
+    let mut shown = 0usize;
+    for (idx, (name, req, res, line)) in resolutions.iter().enumerate() {
+        let item = format!("{name} ({req} -> {res} [stdout:{line}])");
+        let sep = if shown > 0 { ", " } else { "" };
+        let remaining_after = resolutions.len() - idx - 1;
+        let tail_reserve = if remaining_after > 0 { 44 } else { 1 };
+        if out.len() + sep.len() + item.len() + tail_reserve > max_bytes {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(&item);
+        shown += 1;
+    }
+    if shown == 0 {
+        return String::new();
+    }
+    if shown < resolutions.len() {
+        let rem = &resolutions[shown..];
+        let first = rem.iter().map(|r| r.3).min().unwrap_or(1);
+        let last = rem.iter().map(|r| r.3).max().unwrap_or(first);
+        let _ = write!(out, ", +{} more {}", rem.len(), stdout_tag(first, last));
+    }
+    out.push('\n');
+    out
 }
 
 fn build_forward_header(tree: &ParsedTree, unique_pkgs: usize, deduped: usize) -> String {
@@ -8500,5 +8850,286 @@ Project 'Worker' has the following updates to its packages
             .is_none()
         );
         assert!(format_words(&["dotnet", "list", "package"], "hello world\n", 4000).is_none());
+    }
+
+    #[test]
+    fn deep_subtree_conflicts_unmet_peers_deprecated_and_vulns_are_never_swallowed() {
+        // 1. npm / pnpm: UNMET PEER DEPENDENCY, invalid:, missing:, extraneous:, deprecated,
+        //    [CRITICAL]/[HIGH] vulnerability annotations, and pnpm thin-space WARN + `✕ unmet peer`
+        //    buried deep inside collapsed subtrees MUST all be pinned at top with exact [stdout:N].
+        let mut npm_lines = vec![
+            "web-app@1.0.0 /workspace/web-app".to_owned(),
+            "├─┬ express@4.21.1".to_owned(),
+        ];
+        for i in 0..18 {
+            npm_lines.push(format!("│ ├── dep-{i}@1.0.{i}"));
+        }
+        let unmet_line = npm_lines.len() + 1;
+        npm_lines.push("│ ├── UNMET PEER DEPENDENCY react@^18.0.0".to_owned());
+        let invalid_line = npm_lines.len() + 1;
+        npm_lines.push("│ ├── qs@6.5.2 invalid: \"^6.13.0\" from node_modules/express".to_owned());
+        let missing_line = npm_lines.len() + 1;
+        npm_lines.push("│ ├── body-parser@1.20.2 missing: ^1.20.3".to_owned());
+        let extra_line = npm_lines.len() + 1;
+        npm_lines.push("│ ├── debug@2.6.9 extraneous".to_owned());
+        let dep_line = npm_lines.len() + 1;
+        npm_lines.push("│ ├── request@2.88.2 deprecated".to_owned());
+        let vuln_line = npm_lines.len() + 1;
+        npm_lines.push("│ └── minimist@1.2.5 [CRITICAL vulnerability CVE-2021-44906]".to_owned());
+        npm_lines.push("└── axios@1.7.7".to_owned());
+        let npm_raw = npm_lines.join("\n") + "\n";
+
+        let npm_out = format_words(&["npm", "ls", "--all"], &npm_raw, 4096)
+            .expect("npm ls with deep subtree problems should compact");
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH deptree_npm_conflicts: {} B -> {} B ({:.1}%)",
+                npm_raw.len(),
+                npm_out.len(),
+                100.0 * (1.0 - npm_out.len() as f64 / npm_raw.len() as f64)
+            );
+        }
+        assert!(npm_out.len() < npm_raw.len(), "{npm_out}");
+        assert!(
+            npm_out.contains(&format!(
+                "UNMET PEER DEPENDENCY react@^18.0.0 [stdout:{unmet_line}]"
+            )),
+            "{npm_out}"
+        );
+        assert!(
+            npm_out.contains(&format!(
+                "qs@6.5.2 invalid: \"^6.13.0\" from node_modules/express [stdout:{invalid_line}]"
+            )),
+            "{npm_out}"
+        );
+        assert!(
+            npm_out.contains(&format!(
+                "body-parser@1.20.2 missing: ^1.20.3 [stdout:{missing_line}]"
+            )),
+            "{npm_out}"
+        );
+        assert!(
+            npm_out.contains(&format!("debug@2.6.9 extraneous [stdout:{extra_line}]")),
+            "{npm_out}"
+        );
+        assert!(
+            npm_out.contains(&format!("request@2.88.2 deprecated [stdout:{dep_line}]")),
+            "{npm_out}"
+        );
+        assert!(
+            npm_out.contains(&format!(
+                "minimist@1.2.5 [CRITICAL vulnerability CVE-2021-44906] [stdout:{vuln_line}]"
+            )),
+            "{npm_out}"
+        );
+
+        // pnpm with Unicode thin-space (`\u{2009}`) WARN and `✕ unmet peer`.
+        let mut pnpm_lines = vec![
+            "WARN\u{2009} Issues with peer dependencies found".to_owned(),
+            "app@1.0.0 /workspace/app".to_owned(),
+            "dependencies:".to_owned(),
+            "next 14.2.5".to_owned(),
+        ];
+        for i in 0..16 {
+            pnpm_lines.push(format!("├── sub-{i} 1.0.{i}"));
+        }
+        let pnpm_peer_line = pnpm_lines.len() + 1;
+        pnpm_lines.push("└── ✕ unmet peer react@^18.2.0: found 17.0.2".to_owned());
+        let pnpm_raw = pnpm_lines.join("\n") + "\n";
+        let pnpm_out = format_words(&["pnpm", "list", "--depth", "5"], &pnpm_raw, 4096)
+            .expect("pnpm list with thin-space WARN and unmet peer should compact");
+        assert!(
+            pnpm_out.contains("Issues with peer dependencies found [stdout:1]"),
+            "{pnpm_out}"
+        );
+        assert!(
+            pnpm_out.contains(&format!(
+                "✕ unmet peer react@^18.2.0: found 17.0.2 [stdout:{pnpm_peer_line}]"
+            )),
+            "{pnpm_out}"
+        );
+
+        // 2. Gradle `->` version conflicts + inline deprecated/HIGH vuln pinned even under tight budgets!
+        let mut gradle_lines = vec![
+            "Project ':api'".to_owned(),
+            "compileClasspath - Compile classpath for source set 'main'.".to_owned(),
+            "+--- org.springframework.boot:spring-boot-starter-web:3.2.5".to_owned(),
+        ];
+        for i in 0..20 {
+            gradle_lines.push(format!("|    +--- com.example:lib-{i}:1.0.{i}"));
+        }
+        let gradle_arrow_line = gradle_lines.len() + 1;
+        gradle_lines.push("|    +--- com.google.guava:guava:30.1-jre -> 32.1.3-jre".to_owned());
+        let gradle_vuln_line = gradle_lines.len() + 1;
+        gradle_lines.push(
+            "|    \\--- commons-collections:commons-collections:3.2.1 [HIGH vulnerability]"
+                .to_owned(),
+        );
+        gradle_lines.push("\\--- org.slf4j:slf4j-api:2.0.12".to_owned());
+        let gradle_raw = gradle_lines.join("\n") + "\n";
+
+        let gradle_out = format_words(&["gradle", "dependencies"], &gradle_raw, 4096)
+            .expect("gradle dependencies with deep conflict should compact");
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH deptree_gradle_conflicts: {} B -> {} B ({:.1}%)",
+                gradle_raw.len(),
+                gradle_out.len(),
+                100.0 * (1.0 - gradle_out.len() as f64 / gradle_raw.len() as f64)
+            );
+        }
+        assert!(
+            gradle_out.contains(&format!(
+                "com.google.guava:guava (30.1-jre -> 32.1.3-jre [stdout:{gradle_arrow_line}])"
+            )),
+            "{gradle_out}"
+        );
+        assert!(
+            gradle_out.contains(&format!("commons-collections:commons-collections:3.2.1 [HIGH vulnerability] [stdout:{gradle_vuln_line}]")),
+            "{gradle_out}"
+        );
+        // Tight budget still keeps Gradle `->` version resolution pinned instead of dropping all!
+        let gradle_tight = format_words(&["gradle", "dependencies"], &gradle_raw, 420)
+            .expect("tight gradle dependencies should fit");
+        assert!(gradle_tight.len() <= 420, "{gradle_tight}");
+        assert!(
+            gradle_tight.contains("30.1-jre -> 32.1.3-jre")
+                && gradle_tight.contains("commons-collections"),
+            "{gradle_tight}"
+        );
+
+        // 3. Cargo: `critical-section` crate is NEVER false-positived, while `(yanked)` / `(deprecated)` ARE pinned!
+        let mut cargo_lines = vec![
+            "my-svc v0.1.0 (/workspace/my-svc)".to_owned(),
+            "├── tokio v1.40.0".to_owned(),
+        ];
+        for i in 0..16 {
+            cargo_lines.push(format!("│   ├── helper-{i} v0.1.{i}"));
+        }
+        cargo_lines.push("│   ├── critical-section v1.1.2".to_owned());
+        let cargo_yanked_line = cargo_lines.len() + 1;
+        cargo_lines.push("│   └── old-tls v0.2.0 (yanked)".to_owned());
+        cargo_lines.push("└── anyhow v1.0.89".to_owned());
+        let cargo_raw = cargo_lines.join("\n") + "\n";
+        let cargo_out = format_words(&["cargo", "tree"], &cargo_raw, 4096)
+            .expect("cargo tree with deep yanked crate should compact");
+        assert!(
+            !cargo_out.contains("critical-section"),
+            "critical-section must NOT be flagged as a problem:\n{cargo_out}"
+        );
+        assert!(
+            cargo_out.contains(&format!(
+                "old-tls v0.2.0 (yanked) [stdout:{cargo_yanked_line}]"
+            )),
+            "{cargo_out}"
+        );
+
+        // 4. Poetry & Composer deep circular dependencies + abandoned/deprecated annotations pinned!
+        let mut poetry_lines = vec![
+            "fastapi 0.115.0 FastAPI framework".to_owned(),
+            "├── starlette >=0.38.0,<0.41.0".to_owned(),
+        ];
+        for i in 0..16 {
+            poetry_lines.push(format!("│   ├── sub-dep-{i} >=1.{i}.0"));
+        }
+        let poetry_circ_line = poetry_lines.len() + 1;
+        poetry_lines
+            .push("│   └── fastapi >=0.115.0 (circular dependency aborted here)".to_owned());
+        poetry_lines.push("└── pydantic >=2.9.0".to_owned());
+        let poetry_raw = poetry_lines.join("\n") + "\n";
+        let poetry_out = format_words(&["poetry", "show", "--tree"], &poetry_raw, 4096)
+            .expect("poetry tree with deep circular dep should compact");
+        assert!(
+            poetry_out.contains(&format!(
+                "fastapi >=0.115.0 (circular dependency aborted here) [stdout:{poetry_circ_line}]"
+            )),
+            "{poetry_out}"
+        );
+
+        let mut comp_lines = vec![
+            "laravel/framework v11.20.0 The Laravel Framework".to_owned(),
+            "├── symfony/http-kernel ^7.0".to_owned(),
+        ];
+        for i in 0..16 {
+            comp_lines.push(format!("│   ├── symfony/pkg-{i} ^7.0"));
+        }
+        let comp_abandoned_line = comp_lines.len() + 1;
+        comp_lines.push("│   └── swiftmailer/swiftmailer ^6.0 (abandoned)".to_owned());
+        comp_lines.push("└── nesbot/carbon ^3.0".to_owned());
+        let comp_raw = comp_lines.join("\n") + "\n";
+        let comp_out = format_words(&["composer", "show", "--tree"], &comp_raw, 4096)
+            .expect("composer tree with deep abandoned dep should compact");
+        assert!(
+            comp_out.contains(&format!(
+                "swiftmailer/swiftmailer ^6.0 (abandoned) [stdout:{comp_abandoned_line}]"
+            )),
+            "{comp_out}"
+        );
+
+        // 5. Dart/Flutter deep transitive `->` version resolution + `(deprecated)` pinned!
+        let mut pub_lines = vec![
+            "Dart SDK 3.5.4".to_owned(),
+            "Flutter SDK 3.24.5".to_owned(),
+            "my_app 1.0.0+1".to_owned(),
+            "├── flutter 0.0.0".to_owned(),
+        ];
+        for i in 0..14 {
+            pub_lines.push(format!("│   ├── dep_{i} 1.0.{i}"));
+        }
+        let pub_arrow_line = pub_lines.len() + 1;
+        pub_lines.push("│   ├── http 0.13.6 -> 1.2.2".to_owned());
+        let pub_dep_line = pub_lines.len() + 1;
+        pub_lines.push("│   └── pedantic 1.11.1 (deprecated)".to_owned());
+        pub_lines.push("└── dio 5.7.0".to_owned());
+        let pub_raw = pub_lines.join("\n") + "\n";
+        let pub_out = format_words(&["flutter", "pub", "deps"], &pub_raw, 4096)
+            .expect("flutter pub deps with deep -> upgrade and deprecated pkg should compact");
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH deptree_flutter_pub_conflicts: {} B -> {} B ({:.1}%)",
+                pub_raw.len(),
+                pub_out.len(),
+                100.0 * (1.0 - pub_out.len() as f64 / pub_raw.len() as f64)
+            );
+        }
+        assert!(
+            pub_out.contains(&format!("http (0.13.6 -> 1.2.2 [stdout:{pub_arrow_line}])")),
+            "{pub_out}"
+        );
+        assert!(
+            pub_out.contains(&format!(
+                "pedantic 1.11.1 (deprecated) [stdout:{pub_dep_line}]"
+            )),
+            "{pub_out}"
+        );
+
+        // 6. dotnet NuGet `NU1904` / `NU1605` diagnostic lines pinned at top!
+        let mut dotnet_lines = vec![
+            "NU1904: Warning As Error: Package 'System.Text.Json' 6.0.0 has a known critical severity vulnerability".to_owned(),
+            "NU1605: Detected package downgrade: System.Memory from 4.5.5 to 4.5.4".to_owned(),
+            "Project 'Billing.Api' has the following package references".to_owned(),
+            "   [net8.0]: ".to_owned(),
+            "   Top-level Package                 Requested   Resolved".to_owned(),
+            "   > Serilog                         4.0.1       4.0.1   ".to_owned(),
+            "   Transitive Package                Resolved".to_owned(),
+        ];
+        for i in 0..16 {
+            dotnet_lines.push(format!("   > Microsoft.Extensions.Pkg{i}       8.0.{i}"));
+        }
+        let dotnet_raw = dotnet_lines.join("\n") + "\n";
+        let dotnet_out = format_words(
+            &["dotnet", "list", "package", "--include-transitive"],
+            &dotnet_raw,
+            4096,
+        )
+        .expect("dotnet list package with NU1904/NU1605 should compact");
+        assert!(
+            dotnet_out.contains("NU1904:") && dotnet_out.contains("[stdout:1]"),
+            "{dotnet_out}"
+        );
+        assert!(
+            dotnet_out.contains("NU1605:") && dotnet_out.contains("[stdout:2]"),
+            "{dotnet_out}"
+        );
     }
 }

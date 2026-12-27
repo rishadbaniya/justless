@@ -1,12 +1,15 @@
-//! Structured container, Kubernetes, JSON/NDJSON, `logfmt`, standalone HTTP
-//! access-log (CLF/Combined/Envoy), and timestamped/syslog log template folding.
+//! Structured container, Kubernetes, JSON/NDJSON (Zap, Pino, Bunyan, Serilog
+//! CLEF, OpenTelemetry OTLP), `logfmt`, Rust (`tracing-subscriber`,
+//! `env_logger`), Python (`logging`, `uvicorn`, `gunicorn`, `structlog`),
+//! standalone HTTP access-log (CLF/Combined/Envoy), and timestamped/syslog log
+//! template folding.
 //!
 //! Collapses repetitive routine log chatter across interleaved services and
 //! non-consecutive lines while preserving 100% of distinct errors, warnings,
 //! panics, exceptions, and attached multi-runtime stack traces (Node/V8, Python,
-//! Java/Kotlin/Scala, Go, Rust, Dart/Flutter, .NET/C#, Ruby/Rails, PHP, and
-//! Elixir/OTP). Every entry carries exact `[stream:line]` or `[stream:A-B]`
-//! archive pointers for lossless recall.
+//! Java/Kotlin/Scala, Go, Rust, Dart/Flutter, .NET/C#, Ruby/Rails, PHP,
+//! Elixir/OTP, Swift/Apple, and native C/C++). Every entry carries exact
+//! `[stream:line]` or `[stream:A-B]` archive pointers for lossless recall.
 //!
 //! Only replaces the ordinary preview when the log is long enough and the
 //! folded summary fits within `max_bytes` and saves meaningful space.
@@ -64,7 +67,7 @@ static KLOG_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
 // their indentation intact.
 static LEADING_TS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:\[?(\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?(?:\s+(?:UTC|GMT))?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/\d{4}:\d{2}:\d{2}:\d{2}(?:\s+[+-]\d{4})?|\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)\]?\s)",
+        r"^(?:\[?(\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|\s?[+-]\d{2}:?\d{2})?(?:\s+(?:UTC|GMT))?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/\d{4}:\d{2}:\d{2}:\d{2}(?:\s+[+-]\d{4})?|\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)\]?\s)",
     )
     .unwrap()
 });
@@ -76,7 +79,7 @@ static SYSLOG_UNIT: LazyLock<Regex> = LazyLock::new(|| {
 
 static EXPLICIT_LEVEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?i)(?:\[\d+\]\s+)?(?:\[|\(|level=|lvl=|severity=)?(TRACE|TRC|DEBUG|DBG|INFO|INF|LOG|NOTICE|WARN|WARNING|WRN|ERROR|ERR|ERRO|FATAL|FATA|CRIT|CRITICAL|PANIC|EMERG|ALERT|SEVERE)(?:\]|\))?(?:[:\s]|$)",
+        r"^(?i)(?:\[\d+\]\s+)?(?:\[\s*|\(\s*|level=|lvl=|severity=)?(TRACE|TRC|DEBUG|DBG|INFO|INF|LOG|NOTICE|WARN|WARNING|WRN|ERROR|ERR|ERRO|FATAL|FATA|CRIT|CRITICAL|PANIC|EMERG|ALERT|SEVERE)(?:\s*\]|\s*\))?(?:[:\s]|$)",
     )
     .unwrap()
 });
@@ -351,6 +354,7 @@ struct ErrorEntry {
     service: Option<String>,
     header: String,
     frames: Vec<String>,
+    middle_causes: Vec<String>,
     omitted_frames: usize,
     count: usize,
     first: LineRef,
@@ -361,18 +365,33 @@ struct ErrorEntry {
 struct OpenBlock {
     severity: Severity,
     service: Option<String>,
+    /// True when `service` was inferred from the log payload (e.g., Rust target
+    /// or Python logger) rather than an explicit container/pod prefix, so
+    /// unprefixed trailing stack traces attach cleanly to this block.
+    inferred_service: bool,
     stream: String,
     start_line: usize,
     end_line: usize,
     header: String,
     norm_header: String,
     frames_head: Vec<String>,
+    middle_causes: Vec<String>,
     frames_tail: VecDeque<String>,
     total_frames: usize,
     has_traceback: bool,
     has_python_traceback: bool,
+    saw_python_exception: bool,
     expect_chained_traceback: bool,
     order: usize,
+}
+
+fn is_chained_cause_line(trimmed: &str) -> bool {
+    trimmed.starts_with("Caused by:")
+        || trimmed.starts_with("Suppressed:")
+        || trimmed.starts_with("During handling of the above exception")
+        || trimmed.starts_with("The above exception was the direct cause")
+        || trimmed.starts_with("--->")
+        || trimmed.starts_with("[cause]:")
 }
 
 impl OpenBlock {
@@ -386,6 +405,7 @@ impl OpenBlock {
         if trimmed.starts_with("Traceback") || trimmed.starts_with("File \"") {
             self.has_traceback = true;
             self.has_python_traceback = true;
+            self.saw_python_exception = false;
         } else if trimmed.starts_with("at ") || is_frame_line(line, true) {
             self.has_traceback = true;
         } else if self.has_python_traceback
@@ -395,20 +415,25 @@ impl OpenBlock {
             && EXCEPTION_NAME.is_match(trimmed)
         {
             self.has_python_traceback = false;
+            self.saw_python_exception = true;
         }
         let clipped = truncate_preserving_redaction(line, MAX_FRAME_LINE_BYTES).into_owned();
         if self.frames_head.len() < MAX_FRAMES_HEAD {
             self.frames_head.push(clipped);
         } else {
-            if self.frames_tail.len() == MAX_FRAMES_TAIL {
-                self.frames_tail.pop_front();
+            if self.frames_tail.len() == MAX_FRAMES_TAIL
+                && let Some(evicted) = self.frames_tail.pop_front()
+                && is_chained_cause_line(evicted.trim_start())
+                && self.middle_causes.len() < 6
+            {
+                self.middle_causes.push(evicted);
             }
             self.frames_tail.push_back(clipped);
         }
     }
 
     fn into_parts(self) -> (ErrorKey, ErrorEntry) {
-        let kept = self.frames_head.len() + self.frames_tail.len();
+        let kept = self.frames_head.len() + self.frames_tail.len() + self.middle_causes.len();
         let omitted_frames = self.total_frames.saturating_sub(kept);
         let mut frames = self.frames_head;
         frames.extend(self.frames_tail);
@@ -443,6 +468,7 @@ impl OpenBlock {
             service: self.service,
             header: truncate_preserving_redaction(&self.header, MAX_ERROR_LINE_BYTES).into_owned(),
             frames,
+            middle_causes: self.middle_causes,
             omitted_frames,
             count: 1,
             first: line_ref.clone(),
@@ -604,6 +630,19 @@ impl Collector {
         }
     }
 
+    fn flush_inferred_open(&mut self, stream: &str) {
+        let mut idx = 0;
+        while idx < self.open_blocks.len() {
+            if self.open_blocks[idx].stream == stream && self.open_blocks[idx].inferred_service {
+                let block = self.open_blocks.swap_remove(idx);
+                let (key, entry) = block.into_parts();
+                self.add_error_entry(key, entry);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
     fn push_open_block(&mut self, block: OpenBlock) {
         if !self.open_blocks.is_empty()
             && let Some(pos) = self
@@ -723,14 +762,21 @@ fn format_streams(streams: &[(&str, &str)], max_bytes: usize) -> Option<String> 
         }
         let compose_mode = detect_compose_stream(text);
         let mut tail: VecDeque<(usize, &str)> = VecDeque::with_capacity(MAX_TAIL_LINES);
+        let mut offset = 0usize;
 
         for (idx, raw) in text.split_inclusive('\n').enumerate() {
             let line_no = idx + 1;
+            offset += raw.len();
             let stripped_ansi = strip_ansi_cow(raw);
             let line = stripped_ansi.trim_end_matches(['\n', '\r']);
             if line.trim().is_empty() {
-                // Blank line closes any open stack trace on the default (unprefixed) service.
-                collector.flush_open(stream, None);
+                // Keep a Python chained-exception block open across the blank lines
+                // surrounding `During handling of the above exception...` /
+                // `The above exception was the direct cause...`!
+                if !keep_open_across_blank(&collector, stream, &text[offset..]) {
+                    collector.flush_open(stream, None);
+                    collector.flush_inferred_open(stream);
+                }
                 continue;
             }
             collector.non_empty_lines += 1;
@@ -777,6 +823,33 @@ fn format_streams(streams: &[(&str, &str)], max_bytes: usize) -> Option<String> 
     }
 
     Some(rendered)
+}
+
+fn keep_open_across_blank(collector: &Collector, stream: &str, remaining: &str) -> bool {
+    let Some(open) = collector
+        .open_blocks
+        .iter()
+        .find(|b| b.stream == stream && (b.service.is_none() || b.inferred_service))
+    else {
+        return false;
+    };
+    if !(open.has_python_traceback || open.saw_python_exception || open.expect_chained_traceback) {
+        return false;
+    }
+    let Some(next_line) = remaining
+        .lines()
+        .map(|l| strip_ansi_cow(l))
+        .find(|l| !l.trim().is_empty())
+    else {
+        return false;
+    };
+    let trimmed = next_line.trim();
+    if trimmed.starts_with("During handling of the above exception")
+        || trimmed.starts_with("The above exception was the direct cause")
+    {
+        return true;
+    }
+    open.expect_chained_traceback && trimmed.starts_with("Traceback (most recent call last):")
 }
 
 fn detect_compose_stream(text: &str) -> bool {
@@ -915,6 +988,14 @@ fn observe_line(
         return;
     }
 
+    // Handle Rust `env_logger` bracketed format: `[2026-12-27T10:00:01Z INFO  crate::mod] msg`
+    if body.starts_with('[')
+        && let Some(parsed_rust) = try_parse_env_logger_line(body)
+    {
+        handle_rust_log(collector, stream, line_no, prefix_service, parsed_rust);
+        return;
+    }
+
     // Extract leading timestamp (only if line does not start with indentation).
     let (ts, after_ts) = if body.starts_with([' ', '\t']) {
         (None, body)
@@ -946,19 +1027,30 @@ fn observe_line(
     // Check if this line continues an open error/warning block on the same (stream, service).
     // Checking AFTER timestamp and syslog unit extraction lets stack traces stay attached even
     // under `docker logs -t`, `kubectl logs --prefix --timestamps`, and `journalctl`.
-    if !collector.open_blocks.is_empty()
-        && let Some(pos) = collector
+    if !collector.open_blocks.is_empty() {
+        let open_pos = collector
             .open_blocks
             .iter()
             .position(|b| b.stream == stream && b.service.as_deref() == service)
-    {
-        if is_continuation_line(effective_body, had_ts, &collector.open_blocks[pos]) {
-            collector.open_blocks[pos].push_frame(effective_body, line_no);
-            return;
+            .or_else(|| {
+                if service.is_none() {
+                    collector
+                        .open_blocks
+                        .iter()
+                        .rposition(|b| b.stream == stream && b.inferred_service)
+                } else {
+                    None
+                }
+            });
+        if let Some(pos) = open_pos {
+            if is_continuation_line(effective_body, had_ts, &collector.open_blocks[pos]) {
+                collector.open_blocks[pos].push_frame(effective_body, line_no);
+                return;
+            }
+            let block = collector.open_blocks.swap_remove(pos);
+            let (key, entry) = block.into_parts();
+            collector.add_error_entry(key, entry);
         }
-        let block = collector.open_blocks.swap_remove(pos);
-        let (key, entry) = block.into_parts();
-        collector.add_error_entry(key, entry);
     }
 
     // Structured `logfmt` log lines (Go slog TextHandler, Prometheus, Loki, Grafana,
@@ -975,6 +1067,19 @@ fn observe_line(
             syslog_pid,
             parsed_logfmt,
         );
+        return;
+    }
+
+    // Rust `tracing-subscriber` lines (`2026-...  INFO crate::mod: msg key=val`).
+    if let Some(parsed_rust) = try_parse_tracing_line(effective_body, ts, had_ts) {
+        handle_rust_log(collector, stream, line_no, service, parsed_rust);
+        return;
+    }
+
+    // Python `uvicorn` HTTP access logs (`INFO:     127.0.0.1:54321 - "GET /health HTTP/1.1" 200 OK`),
+    // `structlog` ConsoleRenderer (`[info     ] event key=val`), and `logging` structured lines.
+    if let Some(parsed_py) = try_parse_python_log(effective_body, ts, had_ts) {
+        handle_python_log(collector, stream, line_no, service, parsed_py);
         return;
     }
 
@@ -1002,20 +1107,24 @@ fn observe_line(
         let has_traceback = has_python_traceback
             || trimmed.starts_with("Stack trace:")
             || trimmed.starts_with("stack backtrace:")
+            || trimmed.starts_with("Stack backtrace:")
             || (trimmed.starts_with("goroutine ") && GOROUTINE_HEADER.is_match(trimmed));
         let block = OpenBlock {
             severity,
             service: service.map(str::to_owned),
+            inferred_service: false,
             stream: stream.to_owned(),
             start_line: line_no,
             end_line: line_no,
             header: display_error_body,
             norm_header,
             frames_head: Vec::new(),
+            middle_causes: Vec::new(),
             frames_tail: VecDeque::new(),
             total_frames: 0,
             has_traceback,
             has_python_traceback,
+            saw_python_exception: false,
             expect_chained_traceback: false,
             order,
         };
@@ -1039,6 +1148,23 @@ fn record_plain_line(
     ts: Option<&str>,
     severity: Severity,
 ) {
+    record_plain_line_with_origin(
+        collector, stream, line_no, bucket, service, false, body, ts, severity,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_plain_line_with_origin(
+    collector: &mut Collector,
+    stream: &str,
+    line_no: usize,
+    bucket: usize,
+    service: Option<&str>,
+    inferred_service: bool,
+    body: &str,
+    ts: Option<&str>,
+    severity: Severity,
+) {
     let trimmed = body.trim();
     if severity != Severity::Routine {
         let order = collector.next_order;
@@ -1046,16 +1172,19 @@ fn record_plain_line(
         let block = OpenBlock {
             severity,
             service: service.map(str::to_owned),
+            inferred_service,
             stream: stream.to_owned(),
             start_line: line_no,
             end_line: line_no,
             header: trimmed.to_owned(),
             norm_header: normalize_template(trimmed),
             frames_head: Vec::new(),
+            middle_causes: Vec::new(),
             frames_tail: VecDeque::new(),
             total_frames: 0,
             has_traceback: false,
             has_python_traceback: false,
+            saw_python_exception: false,
             expect_chained_traceback: false,
             order,
         };
@@ -1142,20 +1271,27 @@ fn is_continuation_line(body: &str, had_ts: bool, open: &OpenBlock) -> bool {
         // but start a fresh block when a previous traceback already finished.
         return !open.has_traceback || open.expect_chained_traceback;
     }
-    // Explicit stack-trace / traceback headers, trailers, and 10-runtime frames
+    // Explicit stack-trace / traceback headers, trailers, and 12-runtime frames
     // attach with or without leading timestamps or indentation.
     if trimmed.starts_with("Caused by:")
+        || trimmed.starts_with("Suppressed:")
+        || trimmed.starts_with("[cause]:")
         || trimmed.starts_with("During handling of the above exception")
         || trimmed.starts_with("The above exception was the direct cause")
         || trimmed.starts_with("Stack trace:")
         || trimmed.starts_with("stack backtrace:")
         || trimmed.starts_with("Stack backtrace:")
+        || trimmed.starts_with("Last Exception Backtrace:")
+        || trimmed.starts_with("Current stack trace:")
+        || trimmed == "Backtrace:"
+        || (trimmed.starts_with("Thread ") && trimmed.contains("Crashed"))
         || trimmed == "[stacktrace]"
         || trimmed.starts_with("thrown in ")
         || trimmed.starts_with("--->")
         || (trimmed.starts_with("** (") && !open.has_traceback)
         || trimmed.starts_with("note: run with `RUST_BACKTRACE")
-        || (trimmed.starts_with("... ") && trimmed.ends_with(" more"))
+        || (trimmed.starts_with("... ")
+            && (trimmed.ends_with(" more") || trimmed.ends_with(" common frames omitted")))
         || (trimmed.starts_with("goroutine ") && GOROUTINE_HEADER.is_match(trimmed))
         || trimmed.starts_with("created by ")
         || trimmed == "<asynchronous suspension>"
@@ -1241,15 +1377,31 @@ fn extract_json_ts(map: &Map<String, Value>) -> Option<Cow<'_, str>> {
         "timestamp",
         "time",
         "@timestamp",
+        "@t",
+        "Timestamp",
+        "ObservedTimestamp",
+        "timeUnixNano",
+        "observedTimeUnixNano",
         "datetime",
         "date",
         "t",
     ] {
         if let Some(val) = map.get(key) {
             match val {
-                Value::String(s) if !s.is_empty() => return Some(Cow::Borrowed(s.as_str())),
+                Value::String(s) if !s.is_empty() => {
+                    let trimmed = s.trim();
+                    if matches!(key, "timeUnixNano" | "observedTimeUnixNano")
+                        && trimmed.len() >= 10
+                        && trimmed.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(v) = trimmed.parse::<u64>()
+                        && let Some(formatted) = format_epoch_ts(v)
+                    {
+                        return Some(Cow::Owned(formatted));
+                    }
+                    return Some(Cow::Borrowed(s.as_str()));
+                }
                 Value::Number(n) => {
-                    // Unix epoch in s/ms/us/ns as integer or float (Pino/Bunyan/Zap/K8s klog JSON).
+                    // Unix epoch in s/ms/us/ns as integer or float (Pino/Bunyan/Zap/K8s klog/OTel JSON).
                     let v_opt = n.as_u64().or_else(|| {
                         n.as_f64()
                             .filter(|f| f.is_finite() && *f >= 1_000_000_000.0)
@@ -1274,9 +1426,17 @@ struct JsonLevel {
 
 fn match_named_level(t: &str) -> Option<(Cow<'static, str>, Severity)> {
     const TABLE: &[(&[&str], &str, Severity)] = &[
-        (&["info", "inf", "i"], "INFO", Severity::Routine),
+        (
+            &["info", "inf", "i", "information"],
+            "INFO",
+            Severity::Routine,
+        ),
         (&["debug", "dbg", "d"], "DEBUG", Severity::Routine),
-        (&["trace", "trc", "t"], "TRACE", Severity::Routine),
+        (
+            &["trace", "trc", "t", "verbose"],
+            "TRACE",
+            Severity::Routine,
+        ),
         (&["warn", "warning", "wrn", "w"], "WARN", Severity::Warning),
         (&["error", "err", "erro", "e"], "ERROR", Severity::Error),
         (&["fatal", "fata", "f"], "FATAL", Severity::Error),
@@ -1291,13 +1451,37 @@ fn match_named_level(t: &str) -> Option<(Cow<'static, str>, Severity)> {
         (&["notice"], "NOTICE", Severity::Routine),
         (&["log"], "LOG", Severity::Routine),
     ];
-    if t.len() > 9 {
+    if t.len() > 12 {
         return None;
     }
-    TABLE
-        .iter()
-        .find(|(names, _, _)| any_eq_ascii_ci(t, names))
-        .map(|&(_, label, sev)| (Cow::Borrowed(label), sev))
+    if let Some(&(_, label, sev)) = TABLE.iter().find(|(names, _, _)| any_eq_ascii_ci(t, names)) {
+        return Some((Cow::Borrowed(label), sev));
+    }
+    // OpenTelemetry SeverityText sub-levels (`TRACE2`..`TRACE4`, `DEBUG2`..`DEBUG4`,
+    // `INFO2`..`INFO4`, `WARN2`..`WARN4`, `ERROR2`..`ERROR4`, `FATAL2`..`FATAL4`).
+    if t.len() >= 5
+        && matches!(t.as_bytes().last(), Some(b'1'..=b'4'))
+        && let Some((label, sev)) = TABLE
+            .iter()
+            .find(|(names, _, _)| any_eq_ascii_ci(&t[..t.len() - 1], names))
+            .map(|&(_, label, sev)| (label, sev))
+    {
+        return Some((Cow::Borrowed(label), sev));
+    }
+    None
+}
+
+fn parse_otel_severity_num(v: u64) -> Option<(Cow<'static, str>, Severity)> {
+    // OpenTelemetry Log Data Model SeverityNumber scale (1..=24).
+    match v {
+        1..=4 => Some((Cow::Borrowed("TRACE"), Severity::Routine)),
+        5..=8 => Some((Cow::Borrowed("DEBUG"), Severity::Routine)),
+        9..=12 => Some((Cow::Borrowed("INFO"), Severity::Routine)),
+        13..=16 => Some((Cow::Borrowed("WARN"), Severity::Warning)),
+        17..=20 => Some((Cow::Borrowed("ERROR"), Severity::Error)),
+        21..=24 => Some((Cow::Borrowed("FATAL"), Severity::Error)),
+        _ => None,
+    }
 }
 
 fn parse_level_num(v: u64, syslog_scale: bool) -> Option<(Cow<'static, str>, Severity)> {
@@ -1399,7 +1583,12 @@ fn extract_json_level(map: &Map<String, Value>) -> JsonLevel {
     let mut fallback: Option<JsonLevel> = None;
     for key in [
         "level",
+        "@l",
+        "Level",
         "severity",
+        "SeverityText",
+        "severityText",
+        "severity_text",
         "lvl",
         "log.level",
         "levelname",
@@ -1415,6 +1604,21 @@ fn extract_json_level(map: &Map<String, Value>) -> JsonLevel {
             }
             if fallback.is_none() {
                 fallback = Some(found);
+            }
+        }
+    }
+    // OpenTelemetry numeric SeverityNumber (1..=24).
+    for key in ["SeverityNumber", "severityNumber", "severity_number"] {
+        if let Some(val) = map.get(key) {
+            let num = val
+                .as_u64()
+                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+            if let Some((label, severity)) = num.and_then(parse_otel_severity_num) {
+                return JsonLevel {
+                    label: Some(label),
+                    severity,
+                    recognized: true,
+                };
             }
         }
     }
@@ -1452,6 +1656,87 @@ fn extract_json_string<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option
     None
 }
 
+fn extract_json_service(map: &Map<String, Value>) -> Option<&str> {
+    if let Some(svc) = extract_json_string(
+        map,
+        &[
+            "service",
+            "service.name",
+            "SourceContext",
+            "logger",
+            "component",
+            "module",
+            "target",
+            "app",
+            "name",
+            "subsystem",
+        ],
+    ) {
+        return Some(svc);
+    }
+    // OpenTelemetry `Resource` / `resource` (`{"service.name": "..."}` or OTLP attributes array).
+    for res_key in ["Resource", "resource"] {
+        if let Some(Value::Object(res)) = map.get(res_key) {
+            if let Some(svc) = extract_json_string(res, &["service.name", "service"]) {
+                return Some(svc);
+            }
+            if let Some(Value::Array(attrs)) = res.get("attributes") {
+                for item in attrs {
+                    if let Value::Object(attr) = item
+                        && attr.get("key").and_then(Value::as_str) == Some("service.name")
+                        && let Some(Value::Object(val_obj)) = attr.get("value")
+                        && let Some(Value::String(s)) = val_obj.get("stringValue")
+                        && !s.trim().is_empty()
+                    {
+                        return Some(s.trim());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_json_msg(map: &Map<String, Value>) -> Option<&str> {
+    if let Some(msg) = extract_json_string(
+        map,
+        &[
+            "msg",
+            "message",
+            "@m",
+            "@mt",
+            "RenderedMessage",
+            "MessageTemplate",
+            "event",
+            "text",
+            "log",
+            "body",
+            "Body",
+        ],
+    ) {
+        return Some(msg);
+    }
+    // OTLP AnyValue `{"body": {"stringValue": "..."}}` or `{"Body": {"stringValue": "..."}}`.
+    for key in ["body", "Body"] {
+        if let Some(Value::Object(obj)) = map.get(key)
+            && let Some(Value::String(s)) = obj.get("stringValue")
+            && !s.trim().is_empty()
+        {
+            return Some(s.trim());
+        }
+    }
+    None
+}
+
+fn otel_attributes(map: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    for key in ["Attributes", "attributes"] {
+        if let Some(Value::Object(obj)) = map.get(key) {
+            return Some(obj);
+        }
+    }
+    None
+}
+
 fn is_truthy_error_value(val: &Value) -> bool {
     match val {
         Value::Null => false,
@@ -1474,32 +1759,21 @@ fn handle_json_log(
     parsed: ParsedJson<'_>,
 ) {
     let map = &parsed.map;
-    let json_service = extract_json_string(
-        map,
-        &[
-            "service",
-            "service.name",
-            "logger",
-            "component",
-            "module",
-            "target",
-            "app",
-            "name",
-            "subsystem",
-        ],
-    );
+    let json_service = extract_json_service(map);
     let service = prefix_service.or(json_service);
     let bucket = collector.note_service(service);
 
     let level = extract_json_level(map);
     let mut severity = level.severity;
-    let msg = extract_json_string(map, &["msg", "message", "event", "text", "log", "body"]);
+    let msg = extract_json_msg(map);
 
-    // Check for non-empty error payload fields (`err`, `error`, `exception`, `stack`, etc.).
+    // Check for non-empty error payload fields (`err`, `error`, `exception`, `@x`, `Exception`, `stack`, etc.).
     let has_err_field = [
         "err",
         "error",
         "exception",
+        "Exception",
+        "@x",
         "exc_info",
         "stack",
         "stacktrace",
@@ -1507,19 +1781,39 @@ fn handle_json_log(
         "panic",
     ]
     .iter()
-    .any(|k| map.get(*k).is_some_and(is_truthy_error_value));
+    .any(|k| map.get(*k).is_some_and(is_truthy_error_value))
+        || otel_attributes(map).is_some_and(|attrs| {
+            [
+                "exception.message",
+                "exception.stacktrace",
+                "exception.type",
+                "error.type",
+                "error",
+            ]
+            .iter()
+            .any(|k| attrs.get(*k).is_some_and(is_truthy_error_value))
+        });
     if has_err_field && severity < Severity::Error {
         severity = Severity::Error;
     }
 
-    // Check for HTTP 5xx numeric status field.
-    let has_5xx = ["status", "status_code", "http_status", "http.status_code"]
+    // Check for HTTP 5xx numeric status field (top-level or OTel `Attributes`).
+    let status_is_5xx = |m: &Map<String, Value>| {
+        [
+            "status",
+            "status_code",
+            "http_status",
+            "http.status_code",
+            "http.response.status_code",
+        ]
         .iter()
         .any(|k| {
-            map.get(*k)
+            m.get(*k)
                 .and_then(Value::as_u64)
                 .is_some_and(|code| (500..=599).contains(&code))
-        });
+        })
+    };
+    let has_5xx = status_is_5xx(map) || otel_attributes(map).is_some_and(status_is_5xx);
     if has_5xx && severity < Severity::Error {
         severity = Severity::Error;
     }
@@ -1575,6 +1869,7 @@ fn handle_json_log(
             service: service_owned,
             header: truncate_utf8_cow(&header, MAX_ERROR_LINE_BYTES).into_owned(),
             frames,
+            middle_causes: Vec::new(),
             omitted_frames: omitted,
             count: 1,
             first: line_ref.clone(),
@@ -1629,15 +1924,38 @@ fn format_json_error(
         append_normalized_template(m, &mut sig);
     }
 
-    // Collect embedded stack traces (top-level or nested inside `err`/`error`).
+    // Collect embedded stack traces (top-level, Serilog `@x`/`Exception`,
+    // structlog multi-line `exception`, OTel `Attributes.exception.stacktrace`,
+    // or nested inside `err`/`error`).
     let mut stack_text: Option<&str> = None;
-    for key in ["stack", "stacktrace", "traceback", "exc_info"] {
+    for key in [
+        "stack",
+        "stacktrace",
+        "traceback",
+        "exc_info",
+        "@x",
+        "Exception",
+    ] {
         if let Some(Value::String(s)) = map.get(key)
             && !s.trim().is_empty()
         {
             stack_text = Some(s.as_str());
             break;
         }
+    }
+    if stack_text.is_none()
+        && let Some(Value::String(s)) = map.get("exception")
+        && s.contains('\n')
+        && !s.trim().is_empty()
+    {
+        stack_text = Some(s.as_str());
+    }
+    if stack_text.is_none()
+        && let Some(attrs) = otel_attributes(map)
+        && let Some(Value::String(s)) = attrs.get("exception.stacktrace")
+        && !s.trim().is_empty()
+    {
+        stack_text = Some(s.as_str());
     }
     if stack_text.is_none() {
         for key in ["err", "error"] {
@@ -1679,11 +1997,24 @@ fn format_json_error(
         "timestamp",
         "time",
         "@timestamp",
+        "@t",
+        "Timestamp",
+        "ObservedTimestamp",
+        "timeUnixNano",
+        "observedTimeUnixNano",
         "datetime",
         "date",
         "t",
         "level",
+        "@l",
+        "Level",
         "severity",
+        "SeverityText",
+        "severityText",
+        "severity_text",
+        "SeverityNumber",
+        "severityNumber",
+        "severity_number",
         "lvl",
         "log.level",
         "levelname",
@@ -1691,12 +2022,20 @@ fn format_json_error(
         "PRIORITY",
         "msg",
         "message",
+        "@m",
+        "@mt",
+        "RenderedMessage",
+        "MessageTemplate",
         "event",
         "text",
         "log",
         "body",
+        "Body",
         "service",
         "service.name",
+        "SourceContext",
+        "Resource",
+        "resource",
         "logger",
         "component",
         "module",
@@ -1708,12 +2047,23 @@ fn format_json_error(
         "stacktrace",
         "traceback",
         "exc_info",
+        "@x",
+        "Exception",
         "pid",
         "hostname",
         "v",
     ];
 
     for &key in &priority_keys {
+        if key == "exception"
+            && stack_text.is_some()
+            && map
+                .get("exception")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains('\n'))
+        {
+            continue;
+        }
         if let Some(val) = map.get(key)
             && !val.is_null()
         {
@@ -1722,6 +2072,29 @@ fn format_json_error(
                 details.push(format!("{key}={formatted}"));
                 // Include semantic error fields in dedup signature, excluding volatile request IDs.
                 if !matches!(key, "req_id" | "request_id") {
+                    sig_details.push(format!("{key}={}", normalize_template(&formatted)));
+                }
+            }
+        }
+    }
+    if let Some(attrs) = otel_attributes(map) {
+        for &key in &[
+            "error.type",
+            "exception.type",
+            "exception.message",
+            "http.status_code",
+            "http.response.status_code",
+            "http.method",
+            "http.request.method",
+            "http.route",
+            "url.path",
+        ] {
+            if let Some(val) = attrs.get(key)
+                && !val.is_null()
+            {
+                let formatted = format_json_field_value(val, true);
+                if !formatted.is_empty() {
+                    details.push(format!("{key}={formatted}"));
                     sig_details.push(format!("{key}={}", normalize_template(&formatted)));
                 }
             }
@@ -2579,6 +2952,7 @@ fn handle_logfmt_log(
                 service: service_owned,
                 header: truncate_preserving_redaction(&header, MAX_ERROR_LINE_BYTES).into_owned(),
                 frames,
+                middle_causes: Vec::new(),
                 omitted_frames: omitted,
                 count: 1,
                 first: line_ref.clone(),
@@ -2592,16 +2966,19 @@ fn handle_logfmt_log(
             let block = OpenBlock {
                 severity,
                 service: service.map(str::to_owned),
+                inferred_service: false,
                 stream: stream.to_owned(),
                 start_line: line_no,
                 end_line: line_no,
                 header,
                 norm_header: sig,
                 frames_head: Vec::new(),
+                middle_causes: Vec::new(),
                 frames_tail: VecDeque::new(),
                 total_frames: 0,
                 has_traceback: false,
                 has_python_traceback: false,
+                saw_python_exception: false,
                 expect_chained_traceback: false,
                 order,
             };
@@ -2653,6 +3030,563 @@ fn handle_logfmt_log(
         }
         sample
     });
+}
+
+// ---------------------------------------------------------------------------
+// Rust `tracing-subscriber` & `env_logger` Log Parsing
+
+struct ParsedRustLog<'a> {
+    ts: Option<&'a str>,
+    level: &'static str,
+    severity: Severity,
+    target: &'a str,
+    spans: Option<&'a str>,
+    msg: &'a str,
+}
+
+fn match_rust_level(tok: &str) -> Option<(&'static str, Severity)> {
+    match tok {
+        "TRACE" | "trace" => Some(("TRACE", Severity::Routine)),
+        "DEBUG" | "debug" => Some(("DEBUG", Severity::Routine)),
+        "INFO" | "info" => Some(("INFO", Severity::Routine)),
+        "WARN" | "warn" => Some(("WARN", Severity::Warning)),
+        "ERROR" | "error" => Some(("ERROR", Severity::Error)),
+        _ => None,
+    }
+}
+
+fn is_valid_rust_target(target: &str) -> bool {
+    if target.is_empty() || target.len() > 128 || target.starts_with(':') || target.ends_with(':') {
+        return false;
+    }
+    let Some(first) = target.as_bytes().first().copied() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    let mut prev_colon = false;
+    let mut colons_in_run = 0usize;
+    for b in target.bytes() {
+        if b == b':' {
+            colons_in_run += 1;
+            if colons_in_run > 2 {
+                return false;
+            }
+            prev_colon = true;
+        } else {
+            if prev_colon && colons_in_run != 2 {
+                return false;
+            }
+            prev_colon = false;
+            colons_in_run = 0;
+            if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                return false;
+            }
+        }
+    }
+    !prev_colon
+}
+
+/// Parse Rust `env_logger` bracketed format:
+/// `[2026-12-27T10:00:01Z INFO  my_crate::orders] fetched order order_id=1042`
+fn try_parse_env_logger_line(body: &str) -> Option<ParsedRustLog<'_>> {
+    let rest = body.strip_prefix('[')?;
+    let (header, after_close) = rest.split_once("] ")?;
+    let msg = after_close.trim();
+    if msg.is_empty() || header.len() < 14 {
+        return None;
+    }
+    // Extract timestamp token (`YYYY-MM-DDTHH:MM:SS...` or `YYYY-MM-DD HH:MM:SS...`).
+    let mut parts = header.split_ascii_whitespace();
+    let first = parts.next()?;
+    let (ts, lvl_tok) = if first.len() >= 19
+        && (first.contains('T') || first.contains(':'))
+        && first.as_bytes()[0].is_ascii_digit()
+    {
+        (first, parts.next()?)
+    } else if first.len() == 10 && first.as_bytes()[4] == b'-' && first.as_bytes()[7] == b'-' {
+        // `[2026-12-27 10:00:01 INFO crate::mod]`
+        let second = parts.next()?;
+        if second.len() < 8 || second.as_bytes()[2] != b':' {
+            return None;
+        }
+        let ts_end = header.find(second)? + second.len();
+        (&header[..ts_end], parts.next()?)
+    } else {
+        return None;
+    };
+    let (level, severity) = match_rust_level(lvl_tok)?;
+    let target = parts.next()?;
+    if parts.next().is_some() || !is_valid_rust_target(target) {
+        return None;
+    }
+    Some(ParsedRustLog {
+        ts: Some(ts),
+        level,
+        severity,
+        target,
+        spans: None,
+        msg,
+    })
+}
+
+/// Strip optional `tracing-subscriber` span prefixes (`req{id=42}: inner{k=v}: `)
+/// from the front of `s`, returning `(spans_slice, remainder)`.
+fn split_tracing_spans(s: &str) -> (Option<&str>, &str) {
+    let mut pos = 0usize;
+    let bytes = s.as_bytes();
+    while pos < bytes.len() {
+        let rem = &s[pos..];
+        let mut i = 0usize;
+        while i < rem.len()
+            && (rem.as_bytes()[i].is_ascii_alphanumeric()
+                || matches!(rem.as_bytes()[i], b'_' | b'-' | b':'))
+        {
+            i += 1;
+        }
+        if i == 0 || rem.as_bytes().get(i) != Some(&b'{') {
+            break;
+        }
+        let mut depth = 0usize;
+        let mut j = i;
+        let mut in_quotes = false;
+        while j < rem.len() {
+            let b = rem.as_bytes()[j];
+            if b == b'"' && (j == 0 || rem.as_bytes()[j - 1] != b'\\') {
+                in_quotes = !in_quotes;
+            } else if !in_quotes {
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        j += 1;
+                        break;
+                    }
+                }
+            }
+            j += 1;
+        }
+        if depth != 0 || !rem[j..].starts_with(": ") {
+            break;
+        }
+        pos += j + 2;
+    }
+    if pos > 0 {
+        (Some(s[..pos].trim_end()), &s[pos..])
+    } else {
+        (None, s)
+    }
+}
+
+/// Parse Rust `tracing-subscriber` fmt lines:
+/// `2026-12-27T10:00:01.123456Z  INFO my_crate::orders: fetched order order_id=1042`
+/// `2026-12-27T10:00:01.123456Z  INFO request{id=42}: my_crate::http: handled GET /health 200`
+fn try_parse_tracing_line<'a>(
+    effective_body: &'a str,
+    ts: Option<&'a str>,
+    had_ts: bool,
+) -> Option<ParsedRustLog<'a>> {
+    let had_extra_pad = effective_body.starts_with(' ');
+    let rest = effective_body.trim_start_matches(' ');
+    let (lvl_tok, after_lvl) = rest.split_once(' ')?;
+    let (level, severity) = match_rust_level(lvl_tok)?;
+    let mut cursor = after_lvl.trim_start_matches(' ');
+
+    // Skip optional `ThreadId(02) ` field from `with_thread_ids(true)`.
+    if let Some(after_tid) = cursor.strip_prefix("ThreadId(")
+        && let Some(close) = after_tid.find(") ")
+    {
+        cursor = after_tid[close + 2..].trim_start_matches(' ');
+    }
+
+    let (spans, after_spans) = split_tracing_spans(cursor);
+    let (target_colon, msg) = after_spans.split_once(": ")?;
+    let target = target_colon.trim();
+    let msg = msg.trim();
+    if msg.is_empty() || !is_valid_rust_target(target) {
+        return None;
+    }
+    // Require `::` in target (e.g. `crate::mod`), OR explicit tracing spans, OR
+    // `tracing-subscriber` padded level with a leading timestamp.
+    if !(target.contains("::") || spans.is_some() || (had_ts && had_extra_pad)) {
+        return None;
+    }
+    Some(ParsedRustLog {
+        ts,
+        level,
+        severity,
+        target,
+        spans,
+        msg,
+    })
+}
+
+fn handle_rust_log(
+    collector: &mut Collector,
+    stream: &str,
+    line_no: usize,
+    prefix_service: Option<&str>,
+    parsed: ParsedRustLog<'_>,
+) {
+    let inferred = prefix_service.is_none();
+    let service = prefix_service.or(Some(parsed.target));
+    collector.flush_open(stream, prefix_service);
+    if inferred {
+        collector.flush_inferred_open(stream);
+    }
+    if service != prefix_service {
+        collector.flush_open(stream, service);
+    }
+    let bucket = collector.note_service(service);
+
+    let severity = match parsed.severity {
+        Severity::Error => Severity::Error,
+        Severity::Warning => Severity::Warning.max(classify_plain_severity(parsed.msg, true)),
+        Severity::Routine => classify_plain_severity(parsed.msg, true),
+    };
+
+    let mut full = String::with_capacity(parsed.msg.len() + 32);
+    full.push_str(parsed.level);
+    if prefix_service.is_some() {
+        full.push(' ');
+        full.push_str(parsed.target);
+        full.push(':');
+    }
+    if let Some(spans) = parsed.spans {
+        full.push(' ');
+        full.push_str(spans);
+    }
+    full.push(' ');
+    full.push_str(parsed.msg);
+
+    record_plain_line_with_origin(
+        collector, stream, line_no, bucket, service, inferred, &full, parsed.ts, severity,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Python `uvicorn` / `logging` / `structlog` Structured Log Parsing
+
+enum ParsedPythonLog<'a> {
+    UvicornAccess {
+        ts: Option<&'a str>,
+        level: &'static str,
+        level_severity: Severity,
+        client: &'a str,
+        method: &'a str,
+        target: &'a str,
+        proto: &'a str,
+        status: u16,
+        reason: &'a str,
+        raw: &'a str,
+    },
+    Structured {
+        ts: Option<&'a str>,
+        level: &'static str,
+        severity: Severity,
+        logger: Option<&'a str>,
+        msg: &'a str,
+    },
+}
+
+fn match_python_level(tok: &str) -> Option<(&'static str, Severity)> {
+    match tok.to_ascii_uppercase().as_str() {
+        "DEBUG" => Some(("DEBUG", Severity::Routine)),
+        "INFO" => Some(("INFO", Severity::Routine)),
+        "WARN" | "WARNING" => Some(("WARN", Severity::Warning)),
+        "ERROR" => Some(("ERROR", Severity::Error)),
+        "CRITICAL" | "FATAL" => Some(("CRITICAL", Severity::Error)),
+        _ => None,
+    }
+}
+
+fn is_valid_python_logger(name: &str) -> bool {
+    if name.is_empty() || name.len() > 96 {
+        return false;
+    }
+    let Some(first) = name.as_bytes().first().copied() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn try_parse_uvicorn_access<'a>(
+    trimmed: &'a str,
+    ts: Option<&'a str>,
+) -> Option<ParsedPythonLog<'a>> {
+    // `INFO:     127.0.0.1:54321 - "GET /health HTTP/1.1" 200 OK`
+    let (lvl_tok, after_colon) = trimmed.split_once(':')?;
+    let (level, level_severity) = match_python_level(lvl_tok)?;
+    let rest = after_colon.trim_start_matches([' ', '\t']);
+    if rest.len() == after_colon.len() || rest.is_empty() {
+        return None;
+    }
+    let (client, after_dash) = rest.split_once(" - \"")?;
+    let client = client.trim();
+    if client.is_empty() || client.contains(' ') || !is_access_host(client) {
+        return None;
+    }
+    let close = find_closing_quote(after_dash)?;
+    let req_line = &after_dash[..close];
+    let (method, target) = parse_http_request_line(req_line, true)?;
+    let proto = req_line
+        .split_ascii_whitespace()
+        .nth(2)
+        .unwrap_or("HTTP/1.1");
+    let after_req = after_dash[close + 1..].strip_prefix(' ')?.trim_start();
+    let (status_tok, reason) = match after_req.split_once(' ') {
+        Some((s, r)) => (s, r.trim()),
+        None => (after_req, ""),
+    };
+    let status = parse_http_status_code(status_tok)?;
+    Some(ParsedPythonLog::UvicornAccess {
+        ts,
+        level,
+        level_severity,
+        client,
+        method,
+        target,
+        proto,
+        status,
+        reason,
+        raw: trimmed,
+    })
+}
+
+fn try_parse_structlog_console<'a>(
+    trimmed: &'a str,
+    ts: Option<&'a str>,
+) -> Option<ParsedPythonLog<'a>> {
+    // `structlog` ConsoleRenderer pads level inside brackets: `[info     ] event  k=v`
+    let after_open = trimmed.strip_prefix('[')?;
+    let (inside, after_close) = after_open.split_once("] ")?;
+    // Require trailing whitespace inside brackets so Elixir `[info]` / `[error]` stay untouched.
+    if !inside.ends_with(' ') {
+        return None;
+    }
+    let (level, severity) = match_python_level(inside.trim())?;
+    let msg = after_close.trim();
+    if msg.is_empty() {
+        return None;
+    }
+    // Optional `logger=app.orders` field in structlog ConsoleRenderer output.
+    let logger = msg
+        .split_ascii_whitespace()
+        .find_map(|tok| tok.strip_prefix("logger="))
+        .filter(|l| is_valid_python_logger(l));
+    Some(ParsedPythonLog::Structured {
+        ts,
+        level,
+        severity,
+        logger,
+        msg,
+    })
+}
+
+fn try_parse_python_logging<'a>(
+    trimmed: &'a str,
+    ts: Option<&'a str>,
+    had_ts: bool,
+) -> Option<ParsedPythonLog<'a>> {
+    // Form 1: `2026-12-27 10:00:01,123 - my_app.orders - INFO - processed order 1042`
+    if had_ts
+        && let Some(after_dash) = trimmed.strip_prefix("- ")
+        && let Some((logger, rest1)) = after_dash.split_once(" - ")
+        && let Some((lvl_tok, msg)) = rest1.split_once(" - ")
+    {
+        let logger = logger.trim();
+        let (level, severity) = match_python_level(lvl_tok.trim())?;
+        let msg = msg.trim();
+        if is_valid_python_logger(logger) && !msg.is_empty() {
+            return Some(ParsedPythonLog::Structured {
+                ts,
+                level,
+                severity,
+                logger: Some(logger),
+                msg,
+            });
+        }
+    }
+
+    // Form 2: `logging.basicConfig()` default `LEVEL:logger.name:message`
+    if let Some((lvl_tok, rest1)) = trimmed.split_once(':')
+        && lvl_tok.bytes().all(|b| b.is_ascii_uppercase())
+        && let Some((level, severity)) = match_python_level(lvl_tok)
+        && !rest1.starts_with([' ', '\t'])
+        && let Some((logger, msg)) = rest1.split_once(':')
+    {
+        let msg = msg.trim();
+        if is_valid_python_logger(logger) && !msg.is_empty() {
+            return Some(ParsedPythonLog::Structured {
+                ts,
+                level,
+                severity,
+                logger: Some(logger),
+                msg,
+            });
+        }
+    }
+    None
+}
+
+fn try_parse_python_log<'a>(
+    effective_body: &'a str,
+    ts: Option<&'a str>,
+    had_ts: bool,
+) -> Option<ParsedPythonLog<'a>> {
+    if effective_body.starts_with([' ', '\t']) {
+        return None;
+    }
+    let trimmed = effective_body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    try_parse_uvicorn_access(trimmed, ts)
+        .or_else(|| try_parse_structlog_console(trimmed, ts))
+        .or_else(|| try_parse_python_logging(trimmed, ts, had_ts))
+}
+
+fn handle_python_log(
+    collector: &mut Collector,
+    stream: &str,
+    line_no: usize,
+    prefix_service: Option<&str>,
+    parsed: ParsedPythonLog<'_>,
+) {
+    match parsed {
+        ParsedPythonLog::UvicornAccess {
+            ts,
+            level,
+            level_severity,
+            client,
+            method,
+            target,
+            proto,
+            status,
+            reason,
+            raw,
+        } => {
+            collector.flush_open(stream, prefix_service);
+            if prefix_service.is_none() {
+                collector.flush_inferred_open(stream);
+            }
+            let bucket = collector.note_service(prefix_service);
+            let norm_path = normalize_http_path(target);
+
+            // Pin every 5xx as Error and every 4xx as Warning ahead of folded 200/204/3xx runs!
+            let status_severity = if (500..=599).contains(&status) {
+                Severity::Error
+            } else if (400..=499).contains(&status) {
+                Severity::Warning
+            } else {
+                Severity::Routine
+            };
+            let severity = level_severity.max(status_severity);
+
+            if severity != Severity::Routine {
+                let mut sig = String::with_capacity(norm_path.len() + 32);
+                let _ = write!(
+                    sig,
+                    "{level} <ip> - \"{method} {norm_path} {proto}\" {status}"
+                );
+                let order = collector.next_order;
+                collector.next_order += 1;
+                let block = OpenBlock {
+                    severity,
+                    service: prefix_service.map(str::to_owned),
+                    inferred_service: false,
+                    stream: stream.to_owned(),
+                    start_line: line_no,
+                    end_line: line_no,
+                    header: collapse_spaces(raw),
+                    norm_header: sig,
+                    frames_head: Vec::new(),
+                    middle_causes: Vec::new(),
+                    frames_tail: VecDeque::new(),
+                    total_frames: 0,
+                    has_traceback: false,
+                    has_python_traceback: false,
+                    saw_python_exception: false,
+                    expect_chained_traceback: false,
+                    order,
+                };
+                collector.push_open_block(block);
+                return;
+            }
+
+            collector.scratch.clear();
+            let _ = write!(
+                collector.scratch,
+                "{level} <ip> - \"{method} {norm_path} {proto}\" {status}"
+            );
+            if !reason.is_empty() {
+                collector.scratch.push(' ');
+                collector.scratch.push_str(reason);
+            }
+            collector.record_routine_from_scratch(
+                stream,
+                line_no,
+                bucket,
+                prefix_service,
+                ts,
+                || {
+                    let mut sample = String::with_capacity(raw.len());
+                    let _ = write!(
+                        sample,
+                        "{level} {client} - \"{method} {target} {proto}\" {status}"
+                    );
+                    if !reason.is_empty() {
+                        sample.push(' ');
+                        sample.push_str(reason);
+                    }
+                    sample
+                },
+            );
+        }
+        ParsedPythonLog::Structured {
+            ts,
+            level,
+            severity,
+            logger,
+            msg,
+        } => {
+            let inferred = prefix_service.is_none() && logger.is_some();
+            let service = prefix_service.or(logger);
+            collector.flush_open(stream, prefix_service);
+            if prefix_service.is_none() {
+                collector.flush_inferred_open(stream);
+            }
+            if service != prefix_service {
+                collector.flush_open(stream, service);
+            }
+            let bucket = collector.note_service(service);
+            let eff_severity = match severity {
+                Severity::Error => Severity::Error,
+                Severity::Warning => Severity::Warning.max(classify_plain_severity(msg, true)),
+                Severity::Routine => classify_plain_severity(msg, true),
+            };
+            let mut full = String::with_capacity(level.len() + msg.len() + 2);
+            full.push_str(level);
+            full.push(' ');
+            full.push_str(&collapse_spaces_cow(msg));
+            record_plain_line_with_origin(
+                collector,
+                stream,
+                line_no,
+                bucket,
+                service,
+                inferred,
+                &full,
+                ts,
+                eff_severity,
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3037,6 +3971,7 @@ fn handle_access_log(
             service: service_owned,
             header: truncate_preserving_redaction(parsed.raw, MAX_ERROR_LINE_BYTES).into_owned(),
             frames: Vec::new(),
+            middle_causes: Vec::new(),
             omitted_frames: 0,
             count: 1,
             first: line_ref.clone(),
@@ -3965,7 +4900,7 @@ fn format_error_entry(entry: &ErrorEntry) -> String {
     if entry.frames.is_empty() {
         return block;
     }
-    if entry.omitted_frames == 0 {
+    if entry.omitted_frames == 0 && entry.middle_causes.is_empty() {
         for frame in &entry.frames {
             let _ = writeln!(block, "    {}", frame.trim_end());
         }
@@ -3973,12 +4908,17 @@ fn format_error_entry(entry: &ErrorEntry) -> String {
         for frame in &entry.frames[..MAX_FRAMES_HEAD.min(entry.frames.len())] {
             let _ = writeln!(block, "    {}", frame.trim_end());
         }
-        let _ = writeln!(
-            block,
-            "    … +{} frame(s) omitted {}",
-            entry.omitted_frames,
-            entry.first.bracketed()
-        );
+        if entry.omitted_frames > 0 {
+            let _ = writeln!(
+                block,
+                "    … +{} frame(s) omitted {}",
+                entry.omitted_frames,
+                entry.first.bracketed()
+            );
+        }
+        for cause in &entry.middle_causes {
+            let _ = writeln!(block, "    {}", cause.trim_end());
+        }
         for frame in &entry.frames[MAX_FRAMES_HEAD.min(entry.frames.len())..] {
             let _ = writeln!(block, "    {}", frame.trim_end());
         }
@@ -5368,5 +6308,350 @@ mod tests {
         .join("\n")
             + "\n";
         assert_eq!(format(&code_block, "", 8192), None);
+    }
+
+    #[test]
+    fn rust_tracing_subscriber_and_env_logger_fold_info_and_pin_errors_warns_ahead() {
+        let mut stdout = String::new();
+        let mut line_no = 0usize;
+        let mut push = |s: &str| {
+            stdout.push_str(s);
+            stdout.push('\n');
+            line_no += 1;
+            line_no
+        };
+
+        for i in 1..=80 {
+            let mm = (i / 60) % 60;
+            let ss = i % 60;
+            push(&format!(
+                "2026-12-27T10:{mm:02}:{ss:02}.{i:06}Z  INFO request{{req_id=req-{i:04}}}: orders_svc::http: handled GET /api/orders/{} status=200 latency_ms={:.1}",
+                1000 + i,
+                1.2 + (i % 9) as f64 * 0.3
+            ));
+            push(&format!(
+                "2026-12-27T10:{mm:02}:{ss:02}.{i:06}Z DEBUG orders_svc::cache: cache hit key=ord_{i:04} ttl=300s"
+            ));
+            if i <= 30 {
+                push(&format!(
+                    "[2026-12-27T10:{mm:02}:{ss:02}Z INFO  orders_svc::worker] synced batch id={i} elapsed={}ms",
+                    5 + i
+                ));
+            }
+        }
+        let warn_line = push(
+            "2026-12-27T10:01:21.000100Z  WARN orders_svc::cache: hit ratio degraded ratio=0.41",
+        );
+        let err_5xx_line = push(
+            "2026-12-27T10:01:22.000200Z  INFO orders_svc::http: handled POST /api/orders/999 status=503 latency_ms=502.4",
+        );
+        let env_err_line = push(
+            "[2026-12-27T10:01:23Z ERROR orders_svc::db] connection pool exhausted pool=primary",
+        );
+        let err_trace_start = push(
+            "2026-12-27T10:01:24.000300Z ERROR orders_svc::billing: panic: integer overflow in tax calc",
+        );
+        push("stack backtrace:");
+        push("   0: orders_svc::billing::calc_tax");
+        let err_trace_end = push("             at ./src/billing.rs:42:9");
+
+        let raw_len = stdout.len();
+        let out = format(&stdout, "", 8192).expect("Rust tracing/env_logger log should fold");
+        let reduction = 100.0 * (1.0 - out.len() as f64 / raw_len as f64);
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH logview_rust_tracing_env_logger: {raw_len} B -> {} B ({reduction:.1}%)",
+                out.len()
+            );
+        }
+        assert!(
+            reduction >= 80.0,
+            "expected >= 80% reduction, got {reduction:.1}% ({raw_len} -> {} B)\n{out}",
+            out.len()
+        );
+
+        let err_pos = out.find("Errors & warnings:").expect("errors section");
+        let pat_pos = out.find("Routine patterns:").expect("routine section");
+        assert!(err_pos < pat_pos, "{out}");
+        let err_section = &out[err_pos..pat_pos];
+        let pat_section = &out[pat_pos..];
+
+        // ERROR / 5xx / panic+backtrace pinned ahead of WARN, and ALL pinned ahead of INFO/DEBUG!
+        let pos_5xx = err_section
+            .find(&format!("[stdout:{err_5xx_line}]"))
+            .expect("5xx error pinned");
+        let pos_env_err = err_section
+            .find(&format!("[stdout:{env_err_line}]"))
+            .expect("env_logger error pinned");
+        let pos_trace = err_section
+            .find(&format!("[stdout:{err_trace_start}-{err_trace_end}]"))
+            .expect("tracing error + backtrace pinned");
+        let pos_warn = err_section
+            .find(&format!("[stdout:{warn_line}]"))
+            .expect("tracing warn pinned");
+        assert!(
+            pos_5xx < pos_warn && pos_env_err < pos_warn && pos_trace < pos_warn,
+            "{out}"
+        );
+        assert!(
+            err_section.contains("[orders_svc::db] ERROR connection pool exhausted"),
+            "{out}"
+        );
+        assert!(
+            err_section.contains("orders_svc::billing::calc_tax"),
+            "{out}"
+        );
+
+        // Routine tracing INFO/DEBUG & env_logger INFO folded cleanly!
+        assert!(
+            pat_section.contains("×80 [orders_svc::http] INFO request{req_id=<id>}: handled GET /api/orders/<id> status=200"),
+            "{out}"
+        );
+        assert!(
+            pat_section.contains("×80 [orders_svc::cache] DEBUG cache hit key=ord_<id>"),
+            "{out}"
+        );
+        assert!(
+            pat_section.contains("×30 [orders_svc::worker] INFO synced batch id=<num>"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn python_uvicorn_gunicorn_logging_and_structlog_fold_health_and_pin_4xx_5xx_errors_tracebacks()
+    {
+        let mut stdout = String::new();
+        let mut line_no = 0usize;
+        let mut push = |s: &str| {
+            stdout.push_str(s);
+            stdout.push('\n');
+            line_no += 1;
+            line_no
+        };
+
+        for i in 1..=70 {
+            let mm = (i / 60) % 60;
+            let ss = i % 60;
+            push(&format!(
+                "INFO:     127.0.0.1:{} - \"GET /health HTTP/1.1\" 200 OK",
+                50000 + i
+            ));
+            push(&format!(
+                "INFO:     10.0.0.{}:{} - \"GET /ready HTTP/1.1\" 204 No Content",
+                (i % 20) + 1,
+                40000 + i
+            ));
+            if i <= 30 {
+                push(&format!(
+                    "[2026-12-27 10:{mm:02}:{ss:02} +0000] [{}] [INFO] Worker heartbeat ok",
+                    12000 + (i % 4)
+                ));
+                push(&format!(
+                    "2026-12-27T10:{mm:02}:{ss:02}.123456Z [info     ] order_synced                   order_id={} latency_ms={i}.4",
+                    8000 + i
+                ));
+                push(&format!(
+                    "2026-12-27 10:{mm:02}:{ss:02},123 - app.orders - INFO - processed order {}",
+                    9000 + i
+                ));
+            }
+        }
+        let uv_404_line =
+            push("INFO:     10.0.0.9:51123 - \"GET /api/orders/9999 HTTP/1.1\" 404 Not Found");
+        let uv_422_line = push(
+            "INFO:     10.0.0.9:51124 - \"POST /api/orders HTTP/1.1\" 422 Unprocessable Entity",
+        );
+        let uv_500_line = push(
+            "INFO:     10.0.0.9:51125 - \"POST /api/orders HTTP/1.1\" 500 Internal Server Error",
+        );
+        let gunicorn_crit_line =
+            push("[2026-12-27 10:01:15 +0000] [12001] [CRITICAL] WORKER TIMEOUT (pid:12001)");
+        let structlog_err_line = push(
+            "2026-12-27T10:01:16.000000Z [error    ] payment_failed                 order_id=9999 err='card declined'",
+        );
+        let py_chain_start =
+            push("2026-12-27 10:01:17,000 - app.orders - ERROR - unhandled order failure");
+        push("Traceback (most recent call last):");
+        push("  File \"/app/db.py\", line 14, in exec");
+        push("    cur.execute(sql)");
+        push("ValueError: invalid order state");
+        push("");
+        push("The above exception was the direct cause of the following exception:");
+        push("");
+        push("Traceback (most recent call last):");
+        push("  File \"/app/api.py\", line 42, in create_order");
+        push("    exec(sql)");
+        let py_chain_end = push("RuntimeError: order creation aborted");
+
+        let raw_len = stdout.len();
+        let out =
+            format(&stdout, "", 8192).expect("Python uvicorn/gunicorn/structlog log should fold");
+        let reduction = 100.0 * (1.0 - out.len() as f64 / raw_len as f64);
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH logview_python_uvicorn_gunicorn_structlog: {raw_len} B -> {} B ({reduction:.1}%)",
+                out.len()
+            );
+        }
+        assert!(
+            reduction >= 80.0,
+            "expected >= 80% reduction, got {reduction:.1}% ({raw_len} -> {} B)\n{out}",
+            out.len()
+        );
+
+        let err_pos = out.find("Errors & warnings:").expect("errors section");
+        let pat_pos = out.find("Routine patterns:").expect("patterns section");
+        assert!(err_pos < pat_pos, "{out}");
+        let err_section = &out[err_pos..pat_pos];
+        let pat_section = &out[pat_pos..];
+
+        // 5xx, CRITICAL, structlog ERROR, chained traceback (kept across blank lines!), AND 4xx warnings pinned!
+        let pos_500 = err_section
+            .find(&format!("[stdout:{uv_500_line}]"))
+            .expect("uvicorn 500 pinned");
+        let pos_crit = err_section
+            .find(&format!("[stdout:{gunicorn_crit_line}]"))
+            .expect("gunicorn CRITICAL pinned");
+        let pos_sl = err_section
+            .find(&format!("[stdout:{structlog_err_line}]"))
+            .expect("structlog ERROR pinned");
+        let pos_chain = err_section
+            .find(&format!("[stdout:{py_chain_start}-{py_chain_end}]"))
+            .expect("chained Python traceback stays intact across blank lines");
+        let pos_404 = err_section
+            .find(&format!("[stdout:{uv_404_line}]"))
+            .expect("uvicorn 404 pinned");
+        let pos_422 = err_section
+            .find(&format!("[stdout:{uv_422_line}]"))
+            .expect("uvicorn 422 pinned");
+        // Errors (500, CRITICAL, ERROR, traceback) appear strictly ahead of 4xx Warnings!
+        assert!(
+            pos_500 < pos_404 && pos_crit < pos_404 && pos_sl < pos_404 && pos_chain < pos_422,
+            "{out}"
+        );
+        assert!(
+            err_section.contains("ValueError: invalid order state"),
+            "{out}"
+        );
+        assert!(
+            err_section.contains("The above exception was the direct cause"),
+            "{out}"
+        );
+        assert!(
+            err_section.contains("RuntimeError: order creation aborted"),
+            "{out}"
+        );
+
+        // Repetitive 200/204 health-checks, gunicorn info, structlog info, and python logging info all folded!
+        assert!(
+            pat_section.contains("×70 INFO <ip> - \"GET /health HTTP/1.1\" 200 OK"),
+            "{out}"
+        );
+        assert!(
+            pat_section.contains("×70 INFO <ip> - \"GET /ready HTTP/1.1\" 204 No Content"),
+            "{out}"
+        );
+        assert!(
+            pat_section.contains("×30 [<id>] [INFO] Worker heartbeat ok"),
+            "{out}"
+        );
+        assert!(
+            pat_section.contains("×30 INFO order_synced order_id=<num>"),
+            "{out}"
+        );
+        assert!(
+            pat_section.contains("×30 [app.orders] INFO processed order <num>"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn bunyan_serilog_clef_and_otel_json_parity_fold_routine_and_pin_errors() {
+        let mut stdout = String::new();
+        let mut line_no = 0usize;
+        let mut push = |s: &str| {
+            stdout.push_str(s);
+            stdout.push('\n');
+            line_no += 1;
+            line_no
+        };
+
+        // 1. Bunyan JSON burst + error
+        for i in 1..=35 {
+            push(&format!(
+                r#"{{"name":"orders-api","hostname":"prod-1","pid":42,"level":30,"msg":"handled order {i}","time":"2026-12-27T10:00:{:02}.123Z","v":0}}"#,
+                i % 60
+            ));
+        }
+        let bunyan_err = push(
+            r#"{"name":"orders-api","hostname":"prod-1","pid":42,"level":50,"msg":"redis disconnect","err":{"message":"ECONNRESET","stack":"Error: ECONNRESET\n  at Socket.onError (/app/redis.js:18:7)"},"time":"2026-12-27T10:00:40.000Z","v":0}"#,
+        );
+
+        // 2. Serilog CLEF burst (`@t`, `@l: Information`, `@m`, `SourceContext`) + `@l: Error` with `@x`
+        for i in 1..=35 {
+            push(&format!(
+                r#"{{"@t":"2026-12-27T10:01:{:02}.0000000Z","@mt":"Processed invoice {{Id}}","@m":"Processed invoice {i}","@l":"Information","SourceContext":"Billing.Worker","Id":{i}}}"#,
+                i % 60
+            ));
+        }
+        let serilog_err = push(
+            r#"{"@t":"2026-12-27T10:01:40.0000000Z","@m":"Failed to settle invoice 99","@l":"Error","@x":"System.TimeoutException: Gateway timeout\n   at Billing.Gateway.Settle()","SourceContext":"Billing.Worker"}"#,
+        );
+
+        // 3. OpenTelemetry OTLP JSON burst (`timeUnixNano`, `SeverityNumber: 9`, `Resource`, `Body`) + `SeverityNumber: 17` / `503`
+        for i in 1..=35 {
+            let ns = 1_766_829_600_000_000_000u64 + (i as u64) * 1_000_000_000;
+            push(&format!(
+                r#"{{"timeUnixNano":"{ns}","severityNumber":9,"body":{{"stringValue":"synced span batch {i}"}},"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"otel-ingest"}}}}]}}}}"#
+            ));
+        }
+        let otel_err = push(
+            r#"{"timeUnixNano":"1766829640000000000","severityText":"ERROR2","severityNumber":18,"body":{"stringValue":"exporter dropped batch"},"resource":{"service.name":"otel-ingest"},"attributes":{"http.response.status_code":503,"exception.stacktrace":"TimeoutError: deadline exceeded\n  at export (/app/otel.js:55:9)"}}"#,
+        );
+
+        let raw_len = stdout.len();
+        let out = format(&stdout, "", 8192).expect("Bunyan/Serilog/OTel JSON should fold");
+        let reduction = 100.0 * (1.0 - out.len() as f64 / raw_len as f64);
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH logview_bunyan_serilog_otel: {raw_len} B -> {} B ({reduction:.1}%)",
+                out.len()
+            );
+        }
+        assert!(
+            reduction >= 80.0,
+            "expected >= 80% reduction, got {reduction:.1}% ({raw_len} -> {} B)\n{out}",
+            out.len()
+        );
+
+        assert!(
+            out.contains(&format!("[stdout:{bunyan_err}]"))
+                && out.contains("[orders-api] ERROR redis disconnect"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("[stdout:{serilog_err}]"))
+                && out.contains("[Billing.Worker] ERROR Failed to settle invoice 99")
+                && out.contains("Billing.Gateway.Settle()"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("[stdout:{otel_err}]"))
+                && out.contains("[otel-ingest] ERROR exporter dropped batch")
+                && out.contains("http.response.status_code=503"),
+            "{out}"
+        );
+        assert!(
+            out.contains("×35 [orders-api] INFO handled order <num>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("×35 [Billing.Worker] INFO Processed invoice <num>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("×35 [otel-ingest] INFO synced span batch <num>"),
+            "{out}"
+        );
     }
 }

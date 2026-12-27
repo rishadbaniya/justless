@@ -1,14 +1,17 @@
-//! Workspace-aware stack-trace frame collapsing across Node/V8/Deno/Bun,
-//! Python, Java/Kotlin/Scala, Go, Rust, Dart/Flutter, .NET/C#, Ruby/Rails,
-//! PHP/Laravel/Symfony, and Elixir/OTP.
+//! Workspace-aware stack-trace frame collapsing across 12 runtimes:
+//! Node/V8/Deno/Bun, Python, Java/Kotlin/Scala, Go, Rust, Dart/Flutter,
+//! .NET/C#, Ruby/Rails, PHP/Laravel/Symfony, Elixir/OTP, Swift/Apple crash
+//! backtraces, and native C/C++ (ASan/TSan/UBSan/GDB) backtraces.
 //!
-//! Keeps 100% of error/panic/exception headers, the immediate throw-site frame
-//! (top-most for Node/Java/Go/Rust/Dart/.NET/Ruby/PHP/Elixir, bottom-most for
-//! Python), 100% of workspace frames, and any frame containing a redaction
-//! marker. Contiguous runs of 3 or more non-kept external/runtime frames
-//! collapse into a single summary line naming the top 1–2 external packages and
-//! the exact 1-based archive line range, only when strictly smaller than the
-//! frames it replaces.
+//! Keeps 100% of error/panic/exception headers (including multi-cause chains
+//! such as `Caused by:`, Python `During handling of the above exception` /
+//! `The above exception was the direct cause`, and .NET `---> System.*`), the
+//! immediate throw-site frame (top-most for Node/Java/Go/Rust/Dart/.NET/Ruby/
+//! PHP/Elixir/Swift/Native, bottom-most for Python), 100% of workspace frames,
+//! and any frame containing a redaction marker. Contiguous runs of 3 or more
+//! non-kept external/runtime frames collapse into a single summary line naming
+//! the top 1–2 external packages and the exact 1-based archive line range, only
+//! when strictly smaller than the frames it replaces.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -63,6 +66,8 @@ pub enum Runtime {
     Ruby,
     Php,
     Elixir,
+    Swift,
+    Native,
 }
 
 /// One line emitted by [`StreamCollapser`], with the 1-based archive line range
@@ -100,9 +105,11 @@ pub fn normalize_summary_for_dedup(line: &str) -> Option<String> {
 
 /// Whether `line` (ANSI-stripped, no newline) is a single-line inline stack
 /// frame (Node/V8/Deno/Bun `at ...`, Java/Kotlin/Scala `\tat ...(...)`,
-/// .NET/C# `   at ...(...)`, Dart/Flutter `#N  Sym (package:...)`,
-/// PHP `#N path(line): ...` / `{main}`, Ruby `\tfrom path:line:in '...'`,
-/// Elixir `    (app ver) ...`, or JVM `... N more`).
+/// .NET/C# `   at ...(...)`, Dart/Flutter `#N  Sym (package:...)` or terse
+/// `package:... LINE:COL  Sym`, PHP `#N path(line): ...` / `{main}`,
+/// Ruby `\tfrom path:line:in '...'`, Elixir `    (app ver) ...`,
+/// Swift/Apple `0  MyApp  0x... sym + off`, Native `#0 0x... in sym ...`,
+/// or JVM `... N more`).
 pub fn is_inline_frame(line: &str) -> bool {
     parse_java_frame(line).is_some()
         || parse_node_frame(line).is_some()
@@ -111,6 +118,8 @@ pub fn is_inline_frame(line: &str) -> bool {
         || parse_php_frame(line).is_some()
         || parse_ruby_frame(line).is_some()
         || parse_elixir_frame(line).is_some()
+        || parse_swift_frame(line).is_some()
+        || parse_native_frame(line).is_some()
         || is_java_elided_line(line)
         || is_php_main_boundary(line)
         || is_dotnet_trace_divider(line)
@@ -451,6 +460,17 @@ impl Classifier {
 
     fn classify_dart(&self, raw_loc: &str) -> (bool, String) {
         let loc = strip_line_col(raw_loc.trim());
+        if loc.starts_with("org-dartlang-sdk://") {
+            let pkg = if loc.contains("/flutter/") {
+                "package:flutter"
+            } else {
+                "dart:sdk"
+            };
+            return (false, pkg.to_owned());
+        }
+        if loc.starts_with("org-dartlang-app://") {
+            return (true, String::new());
+        }
         if let Some(rest) = loc.strip_prefix("dart:") {
             let lib = rest.split(['/', ':']).next().unwrap_or(rest);
             let lib = lib.strip_suffix("-patch").unwrap_or(lib);
@@ -623,6 +643,89 @@ impl Classifier {
         }
         if is_elixir_external_app(app) {
             (false, app.to_owned())
+        } else {
+            (true, String::new())
+        }
+    }
+
+    fn classify_swift(
+        &self,
+        image: &str,
+        symbol: &str,
+        source_path: Option<&str>,
+    ) -> (bool, String) {
+        if let Some(raw_path) = source_path {
+            let norm = normalize_path(strip_line_col(raw_path.trim()));
+            if is_swift_dep_path(&norm) {
+                return (
+                    false,
+                    swift_dep_pkg(&norm).unwrap_or_else(|| swift_image_label(image)),
+                );
+            }
+            if is_absolute_path(&norm) {
+                if let Some(rel) = self.strip_workspace_root(&norm) {
+                    if is_swift_dep_path(rel) || has_dep_segment(rel) {
+                        return (
+                            false,
+                            swift_dep_pkg(rel).unwrap_or_else(|| swift_image_label(image)),
+                        );
+                    }
+                    return (true, String::new());
+                }
+                if is_system_or_runtime_path(&norm)
+                    || norm.starts_with("/Applications/Xcode")
+                    || norm.starts_with("/Developer/")
+                    || !self.roots.is_empty()
+                {
+                    return (false, swift_image_label(image));
+                }
+            }
+        }
+        if is_swift_external_image(image) || is_swift_external_symbol(symbol) {
+            (false, swift_image_label(image))
+        } else {
+            (true, String::new())
+        }
+    }
+
+    fn classify_native(
+        &self,
+        symbol: &str,
+        source_path: Option<&str>,
+        lib_path: Option<&str>,
+    ) -> (bool, String) {
+        if let Some(raw_path) = source_path {
+            let norm = normalize_path(strip_line_col(raw_path.trim()));
+            if is_native_external_path(&norm) {
+                return (false, native_pkg_label(symbol, Some(&norm), lib_path));
+            }
+            if is_absolute_path(&norm) {
+                if let Some(rel) = self.strip_workspace_root(&norm) {
+                    if has_dep_segment(rel) || is_native_external_path(rel) {
+                        return (false, native_pkg_label(symbol, Some(rel), lib_path));
+                    }
+                    return (true, String::new());
+                }
+                if is_system_or_runtime_path(&norm) || !self.roots.is_empty() {
+                    return (false, native_pkg_label(symbol, Some(&norm), lib_path));
+                }
+            }
+        }
+        if let Some(lib) = lib_path {
+            let norm_lib = normalize_path(lib.trim());
+            if is_native_external_lib(&norm_lib)
+                || (is_absolute_path(&norm_lib)
+                    && self.strip_workspace_root(&norm_lib).is_none()
+                    && (is_system_or_runtime_path(&norm_lib) || !self.roots.is_empty()))
+            {
+                return (
+                    false,
+                    native_pkg_label(symbol, source_path, Some(&norm_lib)),
+                );
+            }
+        }
+        if is_native_external_symbol(symbol) {
+            (false, native_pkg_label(symbol, source_path, lib_path))
         } else {
             (true, String::new())
         }
@@ -912,8 +1015,9 @@ impl StreamCollapser {
             return;
         }
 
-        // 2-8. Single-line frames: Java/Kotlin/Scala, Node/V8/Deno/Bun, .NET/C#,
-        // Dart/Flutter, PHP/Laravel/Symfony, Ruby/Rails, and Elixir/OTP.
+        // 2-10. Single-line frames: Java/Kotlin/Scala, Node/V8/Deno/Bun, .NET/C#,
+        // Dart/Flutter, PHP/Laravel/Symfony, Ruby/Rails, Elixir/OTP,
+        // Swift/Apple crash backtraces, and native C/C++ (ASan/TSan/UBSan/GDB).
         let single = parse_java_frame(plain)
             .map(|(sym, src)| (Runtime::Java, self.classifier.classify_java(sym, src)))
             .or_else(|| {
@@ -940,6 +1044,22 @@ impl StreamCollapser {
             .or_else(|| {
                 parse_elixir_frame(plain).map(|(app, path)| {
                     (Runtime::Elixir, self.classifier.classify_elixir(app, path))
+                })
+            })
+            .or_else(|| {
+                parse_swift_frame(plain).map(|(img, sym, path)| {
+                    (
+                        Runtime::Swift,
+                        self.classifier.classify_swift(img, sym, path),
+                    )
+                })
+            })
+            .or_else(|| {
+                parse_native_frame(plain).map(|(sym, path, lib)| {
+                    (
+                        Runtime::Native,
+                        self.classifier.classify_native(sym, path, lib),
+                    )
                 })
             });
         if let Some((runtime, (is_workspace, pkg))) = single {
@@ -1262,21 +1382,50 @@ fn is_python_caret_line(plain: &str, frame_indent: usize) -> bool {
     !trimmed.is_empty()
         && indentation(plain) > frame_indent
         && trimmed.bytes().all(|b| matches!(b, b'^' | b'~' | b' '))
-        && trimmed.bytes().any(|b| b == b'^')
+        && trimmed.bytes().any(|b| b == b'^' || b == b'~')
+}
+
+fn strip_java_jar_suffix(plain: &str) -> &str {
+    let trimmed = plain.trim_end();
+    if !trimmed.ends_with(']') {
+        return plain;
+    }
+    let Some(open) = trimmed.rfind('[') else {
+        return plain;
+    };
+    if has_redaction_marker(&trimmed[open..]) {
+        return plain;
+    }
+    let inner = &trimmed[open + 1..trimmed.len() - 1];
+    if inner.is_empty()
+        || inner.contains(['[', ']', '(', ')'])
+        || !(inner.contains(':') || inner.contains(".jar") || inner.contains('/'))
+    {
+        return plain;
+    }
+    let before_bracket = &trimmed[..open];
+    let before = before_bracket.strip_suffix('~').unwrap_or(before_bracket);
+    let before_ws = before.trim_end_matches([' ', '\t']);
+    if before_ws.len() < before.len() && before_ws.ends_with(')') {
+        before_ws
+    } else {
+        plain
+    }
 }
 
 fn parse_java_frame(plain: &str) -> Option<(&str, &str)> {
     if !plain.starts_with([' ', '\t']) {
         return None;
     }
-    let trimmed = plain.trim_start();
+    let candidate = strip_java_jar_suffix(plain);
+    let trimmed = candidate.trim_start();
     if !(trimmed.starts_with("at ") || trimmed.starts_with("at\t"))
         || !trimmed.contains('(')
         || !trimmed.trim_end().ends_with(')')
     {
         return None;
     }
-    let caps = JAVA_FRAME.captures(plain)?;
+    let caps = JAVA_FRAME.captures(candidate)?;
     let symbol = caps.get(1)?.as_str();
     let source = caps.get(2)?.as_str();
     if is_java_source(source) {
@@ -1359,27 +1508,75 @@ fn looks_like_node_location(loc: &str) -> bool {
 }
 
 /// Zero-regex parser for Dart/Flutter stack frames:
-/// `#0      AuthService.login (package:app/auth.dart:42:5)`
-/// `#12     _rootRunUnary (dart:async/zone.dart:1407:47)`
+/// Classic VM format:
+///   `#0      AuthService.login (package:app/auth.dart:42:5)`
+///   `#12     _rootRunUnary (dart:async/zone.dart:1407:47)`
+/// Terse `package:stack_trace` / `dart test` / `flutter test` format:
+///   `package:app/orders.dart 42:5                   OrderRepo.fetch`
+///   `dart:async/zone.dart 1399:13                   _rootRun`
 fn parse_dart_frame(plain: &str) -> Option<&str> {
     let trimmed = plain.trim_start();
-    let rest = trimmed.strip_prefix('#')?;
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        let after_num = &rest[digits..];
+        let after_ws = after_num.trim_start_matches([' ', '\t']);
+        if after_ws.len() == after_num.len() {
+            return None;
+        }
+        let body = after_ws.trim_end();
+        let (symbol, inside_with_close) = body.rsplit_once(" (")?;
+        let loc = inside_with_close.strip_suffix(')')?;
+        if symbol.trim().is_empty() || !looks_like_dart_location(loc) {
+            return None;
+        }
+        return Some(loc);
+    }
+    parse_dart_terse_frame(trimmed)
+}
+
+fn parse_dart_terse_frame(trimmed: &str) -> Option<&str> {
+    let (loc, after_loc) = trimmed.split_once(' ')?;
+    let is_dart_loc = (loc.starts_with("dart:") && loc.len() > 5)
+        || (loc.starts_with("package:") && loc.contains('/') && loc.ends_with(".dart"))
+        || ((loc.starts_with("file://")
+            || loc.starts_with("org-dartlang-sdk://")
+            || loc.starts_with("org-dartlang-app://"))
+            && loc.ends_with(".dart"))
+        || (loc.contains('/') && loc.ends_with(".dart") && !loc.contains(['(', ')', '"', '\'']));
+    if !is_dart_loc {
         return None;
     }
-    let after_num = &rest[digits..];
-    let after_ws = after_num.trim_start_matches([' ', '\t']);
-    if after_ws.len() == after_num.len() {
+    let after_ws = after_loc.trim_start_matches(' ');
+    let (line_col, after_lc) = after_ws.split_once([' ', '\t'])?;
+    let (line_d, col_d) = line_col.split_once(':')?;
+    if line_d.is_empty()
+        || col_d.is_empty()
+        || !line_d.bytes().all(|b| b.is_ascii_digit())
+        || !col_d.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
-    let body = after_ws.trim_end();
-    let (symbol, inside_with_close) = body.rsplit_once(" (")?;
-    let loc = inside_with_close.strip_suffix(')')?;
-    if symbol.trim().is_empty() || !looks_like_dart_location(loc) {
+    let sym = after_lc.trim();
+    if sym.is_empty() || sym.starts_with('[') {
         return None;
     }
-    Some(loc)
+    let gap = after_lc.len() - after_lc.trim_start_matches([' ', '\t']).len();
+    if gap >= 2 || after_lc.starts_with('\t') || (gap >= 1 && looks_like_dart_symbol(sym)) {
+        Some(loc)
+    } else {
+        None
+    }
+}
+
+fn looks_like_dart_symbol(sym: &str) -> bool {
+    let Some(first) = sym.as_bytes().first().copied() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_' || first == b'<')
+        && !sym.contains([':', ';', '"', '\''])
 }
 
 fn looks_like_dart_location(loc: &str) -> bool {
@@ -1864,6 +2061,245 @@ fn is_elixir_mfa_head(head: &str) -> bool {
     !in_quotes
 }
 
+/// Zero-regex parser for Swift / Apple crash backtrace frames:
+/// Form A (Apple CrashReporter / Xcode / `Thread.callStackSymbols`):
+///   `0   MyApp                    0x0000000104a2b3c4 OrderService.create(_:) + 124`
+///   `4   CoreFoundation           0x0000000180123456 __CFRunLoopDoSource0 + 176`
+///   `7   libdispatch.dylib        0x0000000180012345 _dispatch_client_callout + 20`
+///   `1   MyApp                    0x0000000104a2c110 closure #1 in OrdersViewModel.submit() + 88 (OrdersViewModel.swift:42)`
+/// Form B (Swift Linux `swift-backtrace`):
+///   `0 0x000055a123456789 OrderService.create(_:) + 124 in MyApp at /work/Sources/OrderService.swift:42`
+fn parse_swift_frame(plain: &str) -> Option<(&str, &str, Option<&str>)> {
+    let trimmed = plain.trim_start();
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 4 {
+        return None;
+    }
+    let after_num = &trimmed[digits..];
+    let after_ws = after_num.trim_start_matches([' ', '\t']);
+    if after_ws.len() == after_num.len() || after_ws.is_empty() {
+        return None;
+    }
+
+    // Form B: `<idx> 0x<hex> <sym> in <image>[ at <path>:<line>]`
+    if let Some(hex_tail) = after_ws.strip_prefix("0x") {
+        let hex_len = hex_tail.bytes().take_while(u8::is_ascii_hexdigit).count();
+        if !(6..=16).contains(&hex_len) {
+            return None;
+        }
+        let after_hex = &hex_tail[hex_len..];
+        let body = after_hex.trim_start_matches([' ', '\t']).trim_end();
+        if body.len() == after_hex.trim_end().len() || body.is_empty() {
+            return None;
+        }
+        let (sym_part, after_in) = body.rsplit_once(" in ")?;
+        let (image, source_path) = match after_in.split_once(" at ") {
+            Some((img, src)) if looks_like_source_loc(src.trim()) => (img.trim(), Some(src.trim())),
+            _ => (after_in.trim(), None),
+        };
+        if !looks_like_swift_image(image) || !looks_like_swift_symbol(sym_part.trim()) {
+            return None;
+        }
+        return Some((image, sym_part.trim(), source_path));
+    }
+
+    // Form A: `<idx> <image> 0x<hex> <symbol_rest>`
+    let (image, hex_tail) = split_swift_image_and_addr(after_ws)?;
+    if !looks_like_swift_image(image) {
+        return None;
+    }
+    let hex_len = hex_tail.bytes().take_while(u8::is_ascii_hexdigit).count();
+    if !(6..=16).contains(&hex_len) {
+        return None;
+    }
+    let after_hex = &hex_tail[hex_len..];
+    let rest = after_hex.trim_start_matches([' ', '\t']).trim_end();
+    if rest.len() == after_hex.trim_end().len() || rest.is_empty() {
+        return None;
+    }
+
+    let (sym_core, source_path) = split_swift_trailing_source(rest);
+    if !looks_like_swift_symbol(sym_core) {
+        return None;
+    }
+    Some((image, sym_core, source_path))
+}
+
+fn split_swift_image_and_addr(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if matches!(bytes[i], b' ' | b'\t') && bytes[i + 1] == b'0' && bytes[i + 2] == b'x' {
+            let image = s[..i].trim_end_matches([' ', '\t']);
+            if !image.is_empty() {
+                return Some((image, &s[i + 3..]));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn looks_like_swift_image(image: &str) -> bool {
+    if image.is_empty() || image.len() > 80 {
+        return false;
+    }
+    if image == "???" || image == "??" {
+        return true;
+    }
+    let Some(first) = image.as_bytes().first().copied() else {
+        return false;
+    };
+    (first.is_ascii_alphanumeric() || first == b'_')
+        && image
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/'))
+}
+
+fn split_swift_trailing_source(rest: &str) -> (&str, Option<&str>) {
+    // Trailing ` (OrderService.swift:42)` or ` (/work/OrderService.swift:42:5)`
+    if let Some((before, inside_close)) = rest.rsplit_once(" (")
+        && let Some(inside) = inside_close.strip_suffix(')')
+        && looks_like_source_loc(inside)
+    {
+        return (before.trim_end(), Some(inside));
+    }
+    // Trailing ` at /work/Sources/OrderService.swift:42`
+    if let Some((before, src)) = rest.rsplit_once(" at ")
+        && looks_like_source_loc(src.trim())
+    {
+        return (before.trim_end(), Some(src.trim()));
+    }
+    (rest, None)
+}
+
+fn looks_like_source_loc(s: &str) -> bool {
+    let stripped = strip_line_col(s);
+    stripped.len() < s.len()
+        && [
+            ".swift", ".m", ".mm", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".S", ".s",
+        ]
+        .iter()
+        .any(|ext| stripped.ends_with(ext))
+}
+
+fn looks_like_swift_symbol(sym: &str) -> bool {
+    if sym.is_empty() {
+        return false;
+    }
+    // Standard Apple CrashReporter / `Thread.callStackSymbols`: `<symbol> + <decimal_offset>`
+    if let Some((head, off)) = sym.rsplit_once(" + ")
+        && !head.trim().is_empty()
+        && !off.is_empty()
+        && off.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    // Objective-C selector (`-[Cls sel:]` / `+[Cls sel:]`), Swift mangled (`$s...`, `_$s...`),
+    // or demangled Swift signature (`OrderService.create(_:)`).
+    sym.starts_with("-[")
+        || sym.starts_with("+[")
+        || sym.starts_with("$s")
+        || sym.starts_with("_$s")
+        || (sym.contains('(')
+            && sym.ends_with(')')
+            && (sym.contains('.')
+                || sym.starts_with("closure #")
+                || sym.starts_with("specialized ")
+                || sym.starts_with("thunk for ")
+                || sym.starts_with("partial apply for ")))
+}
+
+/// Zero-regex parser for C/C++ native backtraces (ASan / TSan / UBSan / GDB):
+///   `    #0 0x55a123456789 in OrderService::create() /work/src/orders.cpp:42:5`
+///   `    #1 0x7f8a12345678 in std::function<void()>::operator() (/usr/lib/x86_64-linux-gnu/libstdc++.so.6+0x12345)`
+///   `    #2 0x7f8a12345678 (/lib/x86_64-linux-gnu/libc.so.6+0x29d90)`
+///   `#0  0x00007ffff7a05428 in __GI_raise (sig=6) at ../sysdeps/unix/sysv/linux/raise.c:54`
+///   `#1  0x00007ffff7a05428 in abort () from /lib/x86_64-linux-gnu/libc.so.6`
+fn parse_native_frame(plain: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
+    let trimmed = plain.trim_start();
+    let rest = trimmed.strip_prefix('#')?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 4 {
+        return None;
+    }
+    let after_num = &rest[digits..];
+    let after_ws = after_num.trim_start_matches([' ', '\t']);
+    if after_ws.len() == after_num.len() {
+        return None;
+    }
+    let hex_tail = after_ws.strip_prefix("0x")?;
+    let hex_len = hex_tail.bytes().take_while(u8::is_ascii_hexdigit).count();
+    if !(6..=16).contains(&hex_len) {
+        return None;
+    }
+    let after_hex = &hex_tail[hex_len..];
+    let body = after_hex.trim_start_matches([' ', '\t']).trim_end();
+    if body.len() == after_hex.trim_end().len() || body.is_empty() {
+        return None;
+    }
+
+    // Unsymbolicated sanitizer frame: `(/lib/x86_64-linux-gnu/libc.so.6+0x29d90)`
+    if let Some(lib) = parse_native_lib_offset(body) {
+        return Some(("<unknown>", None, Some(lib)));
+    }
+
+    let after_in = body.strip_prefix("in ")?;
+    if after_in.is_empty() {
+        return None;
+    }
+    // GDB `... at path:line`
+    if let Some((sym, src)) = after_in.rsplit_once(" at ") {
+        let src_t = src.trim();
+        let stripped = strip_line_col(src_t);
+        if stripped.len() < src_t.len() && !sym.trim().is_empty() {
+            return Some((sym.trim(), Some(src_t), None));
+        }
+    }
+    // GDB `... from /path/to/lib.so`
+    if let Some((sym, lib)) = after_in.rsplit_once(" from ") {
+        let lib_t = lib.trim();
+        if !sym.trim().is_empty()
+            && (lib_t.contains('/') || lib_t.contains(".so") || lib_t.contains(".dylib"))
+        {
+            return Some((sym.trim(), None, Some(lib_t)));
+        }
+    }
+    // Sanitizer `... (/path/to/lib+0x1234)`
+    if let Some((sym, paren)) = after_in.rsplit_once(" (") {
+        let candidate = &after_in[sym.len() + 1..];
+        if let Some(lib) = parse_native_lib_offset(candidate) {
+            return Some((sym.trim(), None, Some(lib)));
+        }
+        let _ = paren;
+    }
+    // Sanitizer `... /path/to/file.cpp:42[:5]`
+    if let Some((sym, tail)) = after_in.rsplit_once(' ')
+        && looks_like_source_loc(tail)
+        && !sym.trim().is_empty()
+    {
+        return Some((sym.trim(), Some(tail), None));
+    }
+    None
+}
+
+fn parse_native_lib_offset(s: &str) -> Option<&str> {
+    let inner = s.strip_prefix('(')?.strip_suffix(')')?;
+    let (lib, off) = inner.rsplit_once("+0x")?;
+    if !lib.is_empty()
+        && !off.is_empty()
+        && off.bytes().all(|b| b.is_ascii_hexdigit())
+        && (lib.contains('/')
+            || lib.contains(".so")
+            || lib.contains(".dylib")
+            || lib.contains(".dll"))
+    {
+        Some(lib)
+    } else {
+        None
+    }
+}
+
 // --- Path & Symbol Classification Helpers ---
 
 fn normalize_path(path: &str) -> Cow<'_, str> {
@@ -2099,6 +2535,16 @@ fn is_java_external_prefix(sym: &str) -> bool {
         "org.glassfish.",
         "org.wildfly.",
         "org.quartz.",
+        "io.vertx.",
+        "io.quarkus.",
+        "io.micronaut.",
+        "io.opentelemetry.",
+        "org.mongodb.",
+        "com.amazonaws.",
+        "software.amazon.",
+        "org.jooq.",
+        "org.flywaydb.",
+        "liquibase.",
     ];
     PREFIXES.iter().any(|p| sym.starts_with(p))
 }
@@ -2428,6 +2874,22 @@ fn is_dart_external_package(pkg: &str) -> bool {
         "firebase_core",
         "cloud_firestore",
         "firebase_auth",
+        "flutter_hooks",
+        "bloc_test",
+        "mocktail",
+        "mockito",
+        "auto_route",
+        "chopper",
+        "retrofit",
+        "rxdart",
+        "http_parser",
+        "path_provider",
+        "shared_preferences",
+        "sqflite_common",
+        "intl",
+        "logging",
+        "analyzer",
+        "build_runner",
     ];
     PACKAGES.contains(&pkg)
 }
@@ -2664,6 +3126,223 @@ fn is_elixir_external_app(app: &str) -> bool {
         "nimble_pool",
     ];
     APPS.contains(&app)
+}
+
+fn is_swift_dep_path(norm: &str) -> bool {
+    norm.contains("/.build/checkouts/")
+        || norm.starts_with(".build/checkouts/")
+        || norm.contains("/SourcePackages/checkouts/")
+        || norm.contains("/Pods/")
+        || norm.contains("/Carthage/")
+}
+
+fn swift_dep_pkg(norm: &str) -> Option<String> {
+    for marker in [
+        ".build/checkouts/",
+        "SourcePackages/checkouts/",
+        "/Pods/",
+        "/Carthage/Checkouts/",
+    ] {
+        if let Some((_, after)) = norm.rsplit_once(marker)
+            && let Some(pkg) = after.split('/').find(|s| !s.is_empty())
+        {
+            return Some(pkg.to_owned());
+        }
+    }
+    None
+}
+
+fn swift_image_label(image: &str) -> String {
+    let base = image.rsplit('/').next().unwrap_or(image);
+    let base = base.strip_prefix("com.apple.").unwrap_or(base);
+    if let Some(stem) = base.strip_suffix(".dylib") {
+        // Normalize versioned Apple dylibs like `libobjc.A.dylib` -> `libobjc` or keep `libsystem_pthread`.
+        if let Some((head, ver)) = stem.rsplit_once('.')
+            && (ver.len() == 1 || ver.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return head.to_owned();
+        }
+        return stem.to_owned();
+    }
+    if let Some((head, _)) = base.split_once(".so") {
+        return head.to_owned();
+    }
+    base.to_owned()
+}
+
+fn is_swift_external_image(image: &str) -> bool {
+    let base = image.rsplit('/').next().unwrap_or(image);
+    if base.starts_with("com.apple.")
+        || base.starts_with("libsystem_")
+        || base.starts_with("libswift")
+        || base.starts_with("libdispatch")
+        || base.starts_with("libdyld")
+        || base.starts_with("libobjc")
+        || base.starts_with("libxpc")
+        || base.starts_with("libc++")
+        || base.starts_with("libstdc++")
+        || base.starts_with("libc.so")
+        || base.starts_with("libpthread")
+        || base.starts_with("libXCTest")
+        || base.starts_with("libclang_rt")
+        || base.starts_with("libMainThreadChecker")
+        || base.starts_with("libBacktraceRecording")
+    {
+        return true;
+    }
+    let stem = base
+        .strip_suffix(".dylib")
+        .or_else(|| base.split_once(".so").map(|(h, _)| h))
+        .unwrap_or(base);
+    const FRAMEWORKS: &[&str] = &[
+        "dyld",
+        "Foundation",
+        "CoreFoundation",
+        "SwiftUI",
+        "SwiftUICore",
+        "AttributeGraph",
+        "UIKit",
+        "UIKitCore",
+        "AppKit",
+        "Combine",
+        "CFNetwork",
+        "CoreGraphics",
+        "CoreData",
+        "CoreText",
+        "CoreServices",
+        "CoreAnimation",
+        "QuartzCore",
+        "GraphicsServices",
+        "FrontBoardServices",
+        "BoardServices",
+        "RunningBoardServices",
+        "SpringBoardServices",
+        "BackBoardServices",
+        "LaunchServices",
+        "Security",
+        "SystemConfiguration",
+        "Network",
+        "OSLog",
+        "SwiftData",
+        "Observation",
+        "Darwin",
+        "Accelerate",
+        "Metal",
+        "MetalKit",
+        "AVFoundation",
+        "AVFCore",
+        "WebKit",
+        "JavaScriptCore",
+        "XCTest",
+        "XCTestCore",
+        "Testing",
+        "SwiftTesting",
+        "xctest",
+        "HIToolbox",
+        "Carbon",
+        "ApplicationServices",
+        "IOKit",
+    ];
+    FRAMEWORKS.contains(&stem)
+}
+
+fn is_swift_external_symbol(symbol: &str) -> bool {
+    symbol.starts_with("_swift_stdlib_")
+        || symbol.starts_with("swift::")
+        || symbol.starts_with("_dispatch_")
+        || symbol.starts_with("__CFRUNLOOP_")
+        || symbol.starts_with("__CFRunLoop")
+        || symbol.starts_with("_pthread_")
+        || symbol.starts_with("__pthread_")
+}
+
+fn is_native_external_path(norm: &str) -> bool {
+    norm.starts_with("/usr/")
+        || norm.starts_with("/lib/")
+        || norm.starts_with("/lib64/")
+        || norm.starts_with("/System/")
+        || norm.starts_with("/Library/")
+        || norm.contains("/sysdeps/")
+        || norm.starts_with("../sysdeps/")
+        || norm.contains("/csu/")
+        || norm.contains("/nptl/")
+        || norm.contains("/libsanitizer/")
+        || norm.contains("/compiler-rt/")
+        || norm.contains("/include/c++/")
+        || norm.contains("/bits/std_")
+}
+
+fn is_native_external_lib(norm_lib: &str) -> bool {
+    let base = norm_lib.rsplit('/').next().unwrap_or(norm_lib);
+    base.starts_with("libc.so")
+        || base.starts_with("libc-")
+        || base.starts_with("libstdc++")
+        || base.starts_with("libc++")
+        || base.starts_with("libpthread")
+        || base.starts_with("libm.so")
+        || base.starts_with("libgcc")
+        || base.starts_with("libasan")
+        || base.starts_with("libtsan")
+        || base.starts_with("libubsan")
+        || base.starts_with("liblsan")
+        || base.starts_with("libclang_rt")
+        || base.starts_with("ld-linux")
+        || base.starts_with("libsystem_")
+        || base.starts_with("libdyld")
+        || base == "dyld"
+}
+
+fn is_native_external_symbol(symbol: &str) -> bool {
+    symbol.starts_with("__GI_")
+        || symbol.starts_with("__libc_")
+        || symbol.starts_with("__asan_")
+        || symbol.starts_with("__tsan_")
+        || symbol.starts_with("__ubsan_")
+        || symbol.starts_with("__interceptor_")
+        || symbol.starts_with("std::")
+        || matches!(
+            symbol,
+            "_start" | "abort" | "raise" | "start_thread" | "clone" | "clone3"
+        )
+}
+
+fn native_pkg_label(symbol: &str, path: Option<&str>, lib: Option<&str>) -> String {
+    if let Some(lib) = lib {
+        let base = lib.rsplit('/').next().unwrap_or(lib);
+        if let Some((head, _)) = base.split_once(".so") {
+            return head.to_owned();
+        }
+        if let Some(stem) = base.strip_suffix(".dylib") {
+            return stem.to_owned();
+        }
+        if !base.is_empty() {
+            return base.to_owned();
+        }
+    }
+    if symbol.starts_with("std::") {
+        return "libstdc++".to_owned();
+    }
+    if symbol.starts_with("__asan_") || symbol.starts_with("__interceptor_") {
+        return "libasan".to_owned();
+    }
+    if symbol.starts_with("__tsan_") {
+        return "libtsan".to_owned();
+    }
+    if symbol.starts_with("__GI_") || symbol.starts_with("__libc_") {
+        return "libc".to_owned();
+    }
+    if let Some(p) = path {
+        if p.contains("/include/c++/") || p.contains("/bits/") {
+            return "libstdc++".to_owned();
+        }
+        if p.contains("/sysdeps/") || p.contains("/csu/") || p.contains("/nptl/") {
+            return "libc".to_owned();
+        }
+        if p.contains("/libsanitizer/") || p.contains("/compiler-rt/") {
+            return "sanitizer".to_owned();
+        }
+    }
+    "native".to_owned()
 }
 
 fn has_redaction_marker(plain: &str) -> bool {
@@ -3739,5 +4418,439 @@ mod tests {
             numbered_out.contains("in stderr:103-138]"),
             "{numbered_out}"
         );
+    }
+
+    #[test]
+    fn dart_flutter_file_uri_org_dartlang_and_terse_test_traces_collapse_framework_runs() {
+        // 1. Classic Dart/Flutter trace mixing `package:app`, `file://`, `org-dartlang-app:///`,
+        //    `org-dartlang-sdk:///`, `dart:async`, and `package:flutter/...`.
+        let trace = concat!(
+            "StateError: Bad state: Order not found\n",
+            "#0  OrderRepo.fetch (package:app/orders.dart:42:5)\n",
+            "#1  _rootRun (dart:async/zone.dart:1399:13)\n",
+            "#2  _CustomZone.run (dart:async/zone.dart:1300:19)\n",
+            "#3  _FutureListener.handleValue (dart:async/future_impl.dart:162:18)\n",
+            "#4  _invoke (org-dartlang-sdk:///flutter/lib/ui/hooks.dart:312:10)\n",
+            "#5  _AsyncCompleter.complete (org-dartlang-sdk:///sdk/lib/async/future_impl.dart:41:5)\n",
+            "#6  OrderBloc._onLoad (file:///workspace/lib/blocs/order_bloc.dart:77:9)\n",
+            "#7  Element.rebuild (package:flutter/src/widgets/framework.dart:5432:12)\n",
+            "#8  ComponentElement.performRebuild (package:flutter/src/widgets/framework.dart:5501:7)\n",
+            "#9  BuildOwner.buildScope (package:flutter/src/widgets/framework.dart:2901:19)\n",
+            "#10 AutomatedTestWidgetsFlutterBinding.pump (package:flutter_test/src/binding.dart:1020:15)\n",
+            "#11 OrderScreen.build (org-dartlang-app:///lib/screens/order_screen.dart:29:14)\n",
+        );
+        let out = collapse(trace, Some(Path::new("/workspace")), Some("stderr"))
+            .expect("Dart/Flutter trace should collapse SDK and Flutter runs");
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH stacktrace_dart_flutter: {} B -> {} B ({:.1}%)",
+                trace.len(),
+                out.len(),
+                100.0 * (1.0 - out.len() as f64 / trace.len() as f64)
+            );
+        }
+        assert!(
+            out.len() * 2 < trace.len(),
+            "raw={}, out={}\n{out}",
+            trace.len(),
+            out.len()
+        );
+
+        // User frames (`package:app`, `file:///workspace/...`, `org-dartlang-app:///...`) stay verbatim!
+        assert!(
+            out.contains("#0  OrderRepo.fetch (package:app/orders.dart:42:5)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "#6  OrderBloc._onLoad (file:///workspace/lib/blocs/order_bloc.dart:77:9)\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "#11 OrderScreen.build (org-dartlang-app:///lib/screens/order_screen.dart:29:14)\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "[… 5 runtime/dependency frames (dart:async, package:flutter) in stderr:3-7]\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("[… 4 runtime/dependency frames (package:flutter, package:flutter_test) in stderr:9-12]\n"),
+            "{out}"
+        );
+
+        // 2. Terse `dart test` / `flutter test` (`package:stack_trace`) format.
+        let terse = concat!(
+            "Expected: <200>\n",
+            "  Actual: <500>\n",
+            "package:app/orders.dart 42:5                                      OrderRepo.fetch\n",
+            "dart:async/zone.dart 1399:13                                      _rootRun\n",
+            "dart:async/zone.dart 1300:19                                      _CustomZone.run\n",
+            "package:flutter/src/widgets/framework.dart 5432:12                Element.rebuild\n",
+            "package:flutter_test/src/binding.dart 1020:15                     AutomatedTestWidgetsFlutterBinding.pump\n",
+            "test/orders_test.dart 18:7                                        main.<fn>\n",
+        );
+        let terse_out = collapse(terse, Some(Path::new("/workspace")), Some("stdout"))
+            .expect("terse dart test trace should collapse framework run");
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH stacktrace_dart_terse: {} B -> {} B ({:.1}%)",
+                terse.len(),
+                terse_out.len(),
+                100.0 * (1.0 - terse_out.len() as f64 / terse.len() as f64)
+            );
+        }
+        assert!(
+            terse_out.contains("package:app/orders.dart 42:5"),
+            "{terse_out}"
+        );
+        assert!(
+            terse_out.contains("test/orders_test.dart 18:7"),
+            "{terse_out}"
+        );
+        assert!(
+            terse_out.contains(
+                "[… 4 runtime/dependency frames (dart:async, package:flutter) in stdout:4-7]\n"
+            ),
+            "{terse_out}"
+        );
+        assert!(is_inline_frame(
+            "package:app/orders.dart 42:5                                      OrderRepo.fetch"
+        ));
+    }
+
+    #[test]
+    fn swift_apple_crash_and_linux_backtraces_keep_user_app_and_fold_apple_frameworks() {
+        let apple_crash = concat!(
+            "Fatal error: Unexpectedly found nil while unwrapping an Optional value\n",
+            "Thread 0 Crashed:\n",
+            "0   libswiftCore.dylib              0x0000000190011223 _assertionFailure(_:_:file:line:flags:) + 264\n",
+            "1   MyApp                           0x0000000104a2b3c4 OrderService.create(_:) + 124 (OrderService.swift:42)\n",
+            "2   MyApp.debug.dylib               0x0000000104a2c110 closure #1 in OrdersViewModel.submit() + 88\n",
+            "3   SwiftUI                         0x00000001a2345678 ButtonAction.invoke() + 44\n",
+            "4   SwiftUI                         0x00000001a2349abc ViewGraph.updateOutputs() + 312\n",
+            "5   AttributeGraph                  0x00000001b1112233 AG::Graph::UpdateStack::update() + 512\n",
+            "6   CoreFoundation                  0x0000000180123456 __CFRUNLOOP_IS_CALLING_OUT_TO_A_SOURCE0_PERFORM_FUNCTION__ + 28\n",
+            "7   CoreFoundation                  0x0000000180123500 __CFRunLoopDoSource0 + 176\n",
+            "8   com.apple.Foundation            0x0000000181234567 -[NSObject(NSThreadPerformAdditions) performSelector:onThread:withObject:waitUntilDone:modes:] + 728\n",
+            "9   libdispatch.dylib               0x0000000180012345 _dispatch_client_callout + 20\n",
+            "10  libsystem_pthread.dylib         0x0000000180098765 _pthread_start + 136\n",
+            "11  MyApp                           0x0000000104a10004 main + 32\n",
+        );
+        let out = collapse(apple_crash, Some(Path::new("/workspace")), Some("stderr"))
+            .expect("Swift/Apple crash backtrace should collapse Apple framework frames");
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH stacktrace_swift_apple: {} B -> {} B ({:.1}%)",
+                apple_crash.len(),
+                out.len(),
+                100.0 * (1.0 - out.len() as f64 / apple_crash.len() as f64)
+            );
+        }
+        assert!(
+            out.len() * 2 < apple_crash.len(),
+            "raw={}, out={}\n{out}",
+            apple_crash.len(),
+            out.len()
+        );
+
+        // Header, throw-site (`libswiftCore` frame 0), and ALL `MyApp` / `MyApp.debug.dylib` frames stay verbatim!
+        assert!(
+            out.contains(
+                "Fatal error: Unexpectedly found nil while unwrapping an Optional value\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "0   libswiftCore.dylib              0x0000000190011223 _assertionFailure"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("1   MyApp                           0x0000000104a2b3c4 OrderService.create(_:) + 124 (OrderService.swift:42)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("2   MyApp.debug.dylib               0x0000000104a2c110 closure #1 in OrdersViewModel.submit() + 88\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("11  MyApp                           0x0000000104a10004 main + 32\n"),
+            "{out}"
+        );
+
+        // 8 Apple framework / runtime frames (lines 6-13) collapse cleanly with exact line range!
+        assert!(
+            out.contains(
+                "[… 8 runtime/dependency frames (SwiftUI, CoreFoundation) in stderr:6-13]\n"
+            ),
+            "{out}"
+        );
+
+        // Swift Linux swift-backtrace + SPM `.build/checkouts/` dep folding.
+        let linux_swift = concat!(
+            "Backtrace:\n",
+            "0 0x000055a123456789 OrderService.create(_:) + 124 in MyApp at /workspace/Sources/OrderService.swift:42\n",
+            "1 0x000055a123457000 Router.respond(to:) + 64 in MyApp at /workspace/.build/checkouts/vapor/Sources/Vapor/Routing/Router.swift:88\n",
+            "2 0x000055a123457100 Application.respond(to:) + 92 in MyApp at /workspace/.build/checkouts/vapor/Sources/Vapor/Application.swift:120\n",
+            "3 0x00007f8a12345678 _swift_stdlib_reportFatalError + 88 in libswiftCore.so\n",
+            "4 0x00007f8a12345999 _dispatch_worker_thread + 40 in libdispatch.so\n",
+            "5 0x000055a123450004 main + 16 in MyApp at /workspace/Sources/main.swift:10\n",
+        );
+        let linux_out = collapse(linux_swift, Some(Path::new("/workspace")), Some("stderr"))
+            .expect("Swift Linux trace should collapse checkouts and libswiftCore");
+        assert!(
+            linux_out.contains("/workspace/Sources/OrderService.swift:42"),
+            "{linux_out}"
+        );
+        assert!(
+            linux_out.contains("/workspace/Sources/main.swift:10"),
+            "{linux_out}"
+        );
+        assert!(
+            linux_out
+                .contains("[… 4 runtime/dependency frames (vapor, libswiftCore) in stderr:3-6]\n"),
+            "{linux_out}"
+        );
+
+        // Fail-closed negatives & redaction preservation.
+        assert!(is_inline_frame(
+            "0  MyApp  0x0000000104a2b3c4 OrderService.create(_:) + 124"
+        ));
+        assert!(!is_inline_frame("0  item  0x12345678  plain table cell"));
+        assert!(!is_inline_frame("0  0x12345678  plain hex dump"));
+        let swift_redacted = concat!(
+            "Thread 0 Crashed:\n",
+            "0   MyApp              0x0000000104a2b3c4 OrderService.create(_:) + 124\n",
+            "1   SwiftUI            0x00000001a2345678 A.run() + 10\n",
+            "2   SwiftUI            0x00000001a2345679 B.run() + 20 [redacted:secret:abcd]\n",
+            "3   Foundation         0x0000000181234567 C.run() + 30\n",
+            "4   CoreFoundation     0x0000000180123456 D.run() + 40\n",
+        );
+        assert_eq!(collapse(swift_redacted, None, Some("stderr")), None);
+    }
+
+    #[test]
+    fn native_asan_and_gdb_backtraces_collapse_libc_and_stdlib_keeping_workspace() {
+        let asan = concat!(
+            "==12345==ERROR: AddressSanitizer: heap-use-after-free on address 0x602000000010\n",
+            "    #0 0x55a123456789 in OrderService::create() /workspace/src/orders.cpp:42:5\n",
+            "    #1 0x7f8a12345001 in std::function<void()>::operator()() /usr/include/c++/13/bits/std_function.h:591:9\n",
+            "    #2 0x7f8a12345002 in std::__invoke_impl<void> (/usr/lib/x86_64-linux-gnu/libstdc++.so.6+0x12345)\n",
+            "    #3 0x7f8a12345003 in __libc_start_call_main (/lib/x86_64-linux-gnu/libc.so.6+0x29d90)\n",
+            "    #4 0x7f8a12345004 (/lib/x86_64-linux-gnu/libc.so.6+0x29e40)\n",
+            "    #5 0x55a123450001 in main /workspace/src/main.cpp:18:3\n",
+        );
+        let out = collapse(asan, Some(Path::new("/workspace")), Some("stderr"))
+            .expect("ASan backtrace should collapse libstdc++/libc frames");
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH stacktrace_native_asan: {} B -> {} B ({:.1}%)",
+                asan.len(),
+                out.len(),
+                100.0 * (1.0 - out.len() as f64 / asan.len() as f64)
+            );
+        }
+        assert!(out.contains("/workspace/src/orders.cpp:42:5"), "{out}");
+        assert!(out.contains("/workspace/src/main.cpp:18:3"), "{out}");
+        assert!(
+            out.contains("    [… 4 runtime/dependency frames (libstdc++, libc) in stderr:3-6]\n"),
+            "{out}"
+        );
+        assert!(is_inline_frame(
+            "#0  0x00007ffff7a05428 in __GI_raise (sig=6) at ../sysdeps/unix/sysv/linux/raise.c:54"
+        ));
+    }
+
+    #[test]
+    fn chained_exceptions_java_python_and_dotnet_keep_all_messages_and_user_frames() {
+        // 1. Java/Kotlin 3-level `Caused by:` chain with Spring Boot Logback `~[jar:ver]` tags.
+        let java_chain = concat!(
+            "org.springframework.web.util.NestedServletException: Request processing failed\n",
+            "\tat org.springframework.web.servlet.FrameworkServlet.processRequest(FrameworkServlet.java:1014) ~[spring-webmvc-6.1.4.jar:6.1.4]\n",
+            "\tat org.springframework.web.servlet.FrameworkServlet.doPost(FrameworkServlet.java:909) ~[spring-webmvc-6.1.4.jar:6.1.4]\n",
+            "\tat jakarta.servlet.http.HttpServlet.service(HttpServlet.java:590) ~[tomcat-embed-core-10.1.19.jar:10.1.19]\n",
+            "\tat org.apache.catalina.core.ApplicationFilterChain.internalDoFilter(ApplicationFilterChain.java:209) ~[tomcat-embed-core-10.1.19.jar:10.1.19]\n",
+            "\tat com.acme.orders.OrderController.create(OrderController.kt:42) [classes/:na]\n",
+            "Caused by: java.lang.IllegalStateException: Order persistence failed\n",
+            "\tat org.springframework.jdbc.core.JdbcTemplate.update(JdbcTemplate.java:960) ~[spring-jdbc-6.1.4.jar:6.1.4]\n",
+            "\tat org.springframework.jdbc.core.JdbcTemplate.update(JdbcTemplate.java:1015) ~[spring-jdbc-6.1.4.jar:6.1.4]\n",
+            "\tat org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate.update(NamedParameterJdbcTemplate.java:328) ~[spring-jdbc-6.1.4.jar:6.1.4]\n",
+            "\tat org.springframework.transaction.interceptor.TransactionInterceptor.invoke(TransactionInterceptor.java:119) ~[spring-tx-6.1.4.jar:6.1.4]\n",
+            "\tat com.acme.orders.OrderRepo.save(OrderRepo.kt:71) [classes/:na]\n",
+            "\t... 18 more\n",
+            "Caused by: org.postgresql.util.PSQLException: ERROR: duplicate key value violates unique constraint \"orders_pkey\"\n",
+            "\tat org.postgresql.core.v3.QueryExecutorImpl.receiveErrorResponse(QueryExecutorImpl.java:2725) ~[postgresql-42.7.3.jar:42.7.3]\n",
+            "\tat org.postgresql.core.v3.QueryExecutorImpl.processResults(QueryExecutorImpl.java:2412) ~[postgresql-42.7.3.jar:42.7.3]\n",
+            "\tat org.postgresql.core.v3.QueryExecutorImpl.execute(QueryExecutorImpl.java:371) ~[postgresql-42.7.3.jar:42.7.3]\n",
+            "\tat org.postgresql.jdbc.PgStatement.executeInternal(PgStatement.java:502) ~[postgresql-42.7.3.jar:42.7.3]\n",
+            "\t... 25 more\n",
+        );
+        let java_out = collapse(java_chain, None, Some("stderr"))
+            .expect("Java chained exception with Logback JAR suffixes should collapse");
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH stacktrace_java_chain: {} B -> {} B ({:.1}%)",
+                java_chain.len(),
+                java_out.len(),
+                100.0 * (1.0 - java_out.len() as f64 / java_chain.len() as f64)
+            );
+        }
+        assert!(java_out.len() < java_chain.len(), "{java_out}");
+        // Every exception message, both Kotlin user frames, and `... N more` stay verbatim!
+        assert!(
+            java_out.contains("NestedServletException: Request processing failed\n"),
+            "{java_out}"
+        );
+        assert!(
+            java_out
+                .contains("Caused by: java.lang.IllegalStateException: Order persistence failed\n"),
+            "{java_out}"
+        );
+        assert!(
+            java_out.contains("Caused by: org.postgresql.util.PSQLException: ERROR: duplicate key"),
+            "{java_out}"
+        );
+        assert!(
+            java_out.contains("OrderController.create(OrderController.kt:42)"),
+            "{java_out}"
+        );
+        assert!(
+            java_out.contains("OrderRepo.save(OrderRepo.kt:71)"),
+            "{java_out}"
+        );
+        assert!(java_out.contains("\t... 18 more\n"), "{java_out}");
+        assert!(java_out.contains("\t... 25 more\n"), "{java_out}");
+        // Framework runs in all 3 causes collapse with exact line ranges!
+        assert!(java_out.contains("in stderr:3-5]\n"), "{java_out}");
+        assert!(java_out.contains("in stderr:9-11]\n"), "{java_out}");
+        assert!(java_out.contains("in stderr:16-18]\n"), "{java_out}");
+
+        // 2. Python chained exception (`During handling...` + `The above exception was the direct cause...` + 3.11+ tilde/caret).
+        let py_chain = concat!(
+            "Traceback (most recent call last):\n",
+            "  File \"/app/.venv/lib/python3.11/site-packages/sqlalchemy/engine/base.py\", line 1418, in execute\n",
+            "    return meth(self, distilled_parameters)\n",
+            "           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n",
+            "  File \"/app/.venv/lib/python3.11/site-packages/sqlalchemy/engine/base.py\", line 1638, in _execute_clauseelement\n",
+            "    ret = self._execute_context(dialect)\n",
+            "  File \"/app/.venv/lib/python3.11/site-packages/sqlalchemy/engine/base.py\", line 1967, in _exec_single_context\n",
+            "    self.dialect.do_execute(cursor, str_statement)\n",
+            "  File \"/app/src/db.py\", line 29, in insert_order\n",
+            "    cursor.execute(sql)\n",
+            "psycopg.errors.UniqueViolation: duplicate key value\n",
+            "\n",
+            "The above exception was the direct cause of the following exception:\n",
+            "\n",
+            "Traceback (most recent call last):\n",
+            "  File \"/app/.venv/lib/python3.11/site-packages/uvicorn/protocols/http/h11_impl.py\", line 408, in run_asgi\n",
+            "    result = await app(self.scope, self.receive, self.send)\n",
+            "  File \"/app/.venv/lib/python3.11/site-packages/starlette/applications.py\", line 112, in __call__\n",
+            "    await self.middleware_stack(scope, receive, send)\n",
+            "  File \"/app/.venv/lib/python3.11/site-packages/fastapi/routing.py\", line 297, in app\n",
+            "    raw_response = await run_endpoint_function()\n",
+            "  File \"/app/src/orders.py\", line 42, in create_order\n",
+            "    return insert_order(order)\n",
+            "RuntimeError: failed to create order\n",
+        );
+        let py_out = collapse(py_chain, Some(Path::new("/app")), Some("stderr"))
+            .expect("Python chained traceback should collapse external runs");
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH stacktrace_python_chain: {} B -> {} B ({:.1}%)",
+                py_chain.len(),
+                py_out.len(),
+                100.0 * (1.0 - py_out.len() as f64 / py_chain.len() as f64)
+            );
+        }
+        assert!(
+            py_out.contains("psycopg.errors.UniqueViolation: duplicate key value\n"),
+            "{py_out}"
+        );
+        assert!(
+            py_out
+                .contains("The above exception was the direct cause of the following exception:\n"),
+            "{py_out}"
+        );
+        assert!(
+            py_out.contains("RuntimeError: failed to create order\n"),
+            "{py_out}"
+        );
+        assert!(
+            py_out.contains("File \"/app/src/db.py\", line 29, in insert_order"),
+            "{py_out}"
+        );
+        assert!(
+            py_out.contains("File \"/app/src/orders.py\", line 42, in create_order"),
+            "{py_out}"
+        );
+        assert!(
+            py_out.contains("[… 3 runtime/dependency frames (sqlalchemy) in stderr:2-8]\n"),
+            "{py_out}"
+        );
+        assert!(
+            py_out
+                .contains("[… 3 runtime/dependency frames (uvicorn, starlette) in stderr:16-21]\n"),
+            "{py_out}"
+        );
+
+        // 3. .NET multi-inner `---> System.*` + `--- End of inner exception stack trace ---`.
+        let dotnet_chain = concat!(
+            "System.InvalidOperationException: Order processing failed\n",
+            " ---> System.Net.Http.HttpRequestException: Connection refused (payments:443)\n",
+            " ---> System.Net.Sockets.SocketException (111): Connection refused\n",
+            "   at System.Net.Sockets.Socket.AwaitableSocketAsyncEventArgs.ThrowException(SocketError error)\n",
+            "   at System.Net.Sockets.Socket.AwaitableSocketAsyncEventArgs.GetResult(Int16 token)\n",
+            "   at System.Net.Sockets.Socket.<ConnectAsync>g__Wait|285_0(Task connectTask)\n",
+            "   at System.Net.Http.HttpConnectionPool.ConnectToTcpHostAsync(String host, Int32 port)\n",
+            "   --- End of inner exception stack trace ---\n",
+            "   at System.Net.Http.HttpConnectionPool.ConnectAsync(HttpRequestMessage request)\n",
+            "   at System.Net.Http.HttpConnectionPool.CreateHttp11ConnectionAsync(HttpRequestMessage request)\n",
+            "   at System.Net.Http.HttpConnectionPool.AddHttp11ConnectionAsync(QueueItem item)\n",
+            "   at System.Net.Http.HttpConnectionPool.SendWithVersionDetectionAndRetryAsync(HttpRequestMessage request)\n",
+            "   at MyApp.Clients.PaymentClient.ChargeAsync(Order order) in /workspace/src/Clients/PaymentClient.cs:line 54\n",
+            "   --- End of inner exception stack trace ---\n",
+            "   at MyApp.Api.OrdersController.Post() in /workspace/src/Controllers/OrdersController.cs:line 28\n",
+        );
+        let dn_out = collapse(dotnet_chain, Some(Path::new("/workspace")), Some("stderr"))
+            .expect(".NET chained exception should collapse repetitive System.Net runs");
+        if std::env::var_os("JUSTLESS_VIEW_BENCH").is_some() {
+            println!(
+                "BENCH stacktrace_dotnet_chain: {} B -> {} B ({:.1}%)",
+                dotnet_chain.len(),
+                dn_out.len(),
+                100.0 * (1.0 - dn_out.len() as f64 / dotnet_chain.len() as f64)
+            );
+        }
+        assert!(
+            dn_out.contains("System.InvalidOperationException: Order processing failed\n"),
+            "{dn_out}"
+        );
+        assert!(
+            dn_out.contains(
+                " ---> System.Net.Http.HttpRequestException: Connection refused (payments:443)\n"
+            ),
+            "{dn_out}"
+        );
+        assert!(
+            dn_out.contains(" ---> System.Net.Sockets.SocketException (111): Connection refused\n"),
+            "{dn_out}"
+        );
+        assert!(
+            dn_out.contains("/workspace/src/Clients/PaymentClient.cs:line 54\n"),
+            "{dn_out}"
+        );
+        assert!(
+            dn_out.contains("/workspace/src/Controllers/OrdersController.cs:line 28\n"),
+            "{dn_out}"
+        );
+        assert!(dn_out.contains("in stderr:5-7]\n"), "{dn_out}");
+        assert!(dn_out.contains("in stderr:10-12]\n"), "{dn_out}");
     }
 }

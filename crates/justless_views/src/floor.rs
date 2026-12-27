@@ -17,17 +17,38 @@ const BASE64_RUN: usize = 200;
 /// Characters kept at each end of an elided run.
 const KEEP: usize = 12;
 
-/// Whether a line must reach the agent unchanged.
+/// Whether a line (ANSI-stripped, without line break) must reach the agent unchanged.
 fn kept(line: &str) -> bool {
     let trimmed = line.trim_start();
     justless_shell::filters::diagnostic(trimmed)
         || crate::stacktrace::is_summary_line(trimmed)
-        || ["Traceback", "thread '", "left:", "right:"]
-            .iter()
-            .any(|prefix| trimmed.starts_with(prefix))
+        || [
+            "Traceback",
+            "thread '",
+            "left:",
+            "right:",
+            "Caused by:",
+            "Suppressed:",
+            "During handling of the above exception",
+            "The above exception was the direct cause",
+            "--->",
+            "[cause]:",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+        || has_explicit_critical(trimmed)
         // pytest explains a failed assertion on lines that start with `E`.
         || line == "E"
         || line.starts_with("E ")
+}
+
+fn has_explicit_critical(trimmed: &str) -> bool {
+    if let Some(after) = trimmed.strip_prefix("CRITICAL") {
+        return after.is_empty() || after.starts_with([':', ' ', '\t', ']']);
+    }
+    trimmed.contains("[CRITICAL]")
+        || trimmed.contains(" CRITICAL:")
+        || trimmed.contains(" CRITICAL ")
 }
 
 /// Whether `line`, without its line break and colours, is inside a patch hunk, given
@@ -42,7 +63,12 @@ pub fn in_hunk(before: bool, line: &str) -> bool {
 /// One line, without its line break, with progress frames collapsed and long
 /// encoded runs elided.
 pub fn line(text: &str) -> Cow<'_, str> {
-    if kept(text) {
+    let plain = if text.contains('\x1b') {
+        justless_core::text::ANSI.replace_all(text, "")
+    } else {
+        Cow::Borrowed(text)
+    };
+    if kept(plain.trim_end_matches('\r')) {
         return Cow::Borrowed(text);
     }
     let mut out = Cow::Borrowed(text);
@@ -146,52 +172,95 @@ fn kind(run: &str) -> Option<&'static str> {
 pub fn prints_file(words: &[&str]) -> bool {
     let effective = justless_shell::wrappers::effective_words(words);
     let owned_refs: Vec<&str>;
+    let shell_owned: Vec<String>;
     let words: &[&str] = match &effective {
         Some(justless_shell::wrappers::EffectiveWords::Borrowed(slice)) => slice,
         Some(justless_shell::wrappers::EffectiveWords::Owned(vec)) => {
             owned_refs = vec.iter().map(String::as_str).collect();
             &owned_refs
         }
-        None => words,
+        None => {
+            // Fall back to strict quote-aware splitting for `[sh|bash|zsh|dash, -c, "..."]`
+            // when quoted filenames contain shell metacharacters like `(` or `)`.
+            if let Some(parsed) = unwrap_quoted_shell_c(words) {
+                shell_owned = parsed;
+                owned_refs = shell_owned.iter().map(String::as_str).collect();
+                &owned_refs
+            } else {
+                words
+            }
+        }
     };
-    let is_git = |program: &str| {
-        std::path::Path::new(program)
-            .file_name()
-            .and_then(|name| name.to_str())
-            == Some("git")
+
+    // Strip any leading `KEY=VAL` environment assignments if `effective_words` fell back.
+    let mut idx = 0;
+    while idx < words.len() && is_env_assignment(words[idx]) {
+        idx += 1;
+    }
+    let words = &words[idx..];
+    let Some((&program, rest)) = words.split_first() else {
+        return false;
     };
-    match words {
-        [git, "show", rest @ ..] if is_git(git) => {
-            let mut iter = rest.iter().copied();
-            while let Some(arg) = iter.next() {
+    if !is_git_program(strip_matching_quotes(program)) {
+        return false;
+    }
+
+    // Skip any remaining git global flags (`-C dir`, `-c k=v`, `-cfoo=bar`,
+    // `--no-advice`, `--attr-source=...`, etc.) before the git subcommand.
+    let rest = skip_git_global_flags(rest);
+    let Some((&sub_raw, tail)) = rest.split_first() else {
+        return false;
+    };
+    let sub = strip_matching_quotes(sub_raw);
+
+    match sub {
+        "show" => {
+            let mut end_of_options = false;
+            let mut iter = tail.iter().copied();
+            while let Some(raw_arg) = iter.next() {
+                let arg = strip_matching_quotes(raw_arg);
                 if arg == "--" {
                     break;
                 }
-                if matches!(
-                    arg,
-                    "-S" | "-G"
-                        | "-L"
-                        | "-n"
-                        | "-U"
-                        | "--max-count"
-                        | "--since"
-                        | "--after"
-                        | "--until"
-                        | "--before"
-                        | "--author"
-                        | "--committer"
-                        | "--grep"
-                        | "--format"
-                        | "--pretty"
-                        | "--date"
-                        | "--output"
-                        | "--unified"
-                ) {
-                    iter.next();
-                    continue;
-                }
-                if arg.starts_with('-') {
-                    continue;
+                if !end_of_options {
+                    if arg == "--end-of-options" {
+                        end_of_options = true;
+                        continue;
+                    }
+                    if matches!(
+                        arg,
+                        "-S" | "-G"
+                            | "-L"
+                            | "-n"
+                            | "-U"
+                            | "-O"
+                            | "-X"
+                            | "--max-count"
+                            | "--skip"
+                            | "--since"
+                            | "--since-as-filter"
+                            | "--after"
+                            | "--until"
+                            | "--before"
+                            | "--author"
+                            | "--committer"
+                            | "--grep"
+                            | "--format"
+                            | "--pretty"
+                            | "--date"
+                            | "--encoding"
+                            | "--output"
+                            | "--unified"
+                            | "--inter-hunk-context"
+                            | "--word-diff-regex"
+                            | "--strategy-option"
+                    ) {
+                        iter.next();
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        continue;
+                    }
                 }
                 if git_show_object_is_path(arg) {
                     return true;
@@ -199,16 +268,172 @@ pub fn prints_file(words: &[&str]) -> bool {
             }
             false
         }
-        [git, "cat-file", ..] => is_git(git),
+        "cat-file" => true,
         _ => false,
     }
 }
 
+fn is_git_program(program: &str) -> bool {
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    base.eq_ignore_ascii_case("git") || base.eq_ignore_ascii_case("git.exe")
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((key, _)) = word.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key.as_bytes()[0].is_ascii_alphabetic()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 {
+        if bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
+            return &s[1..bytes.len() - 1];
+        }
+        if bytes[0] == b'"'
+            && bytes[bytes.len() - 1] == b'"'
+            && !s[..bytes.len() - 1].ends_with('\\')
+        {
+            return &s[1..bytes.len() - 1];
+        }
+    }
+    s
+}
+
+fn skip_git_global_flags<'a>(mut rest: &'a [&'a str]) -> &'a [&'a str] {
+    while let Some((&raw, tail)) = rest.split_first() {
+        let word = strip_matching_quotes(raw);
+        if matches!(
+            word,
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--exec-path"
+                | "--config-env"
+                | "--super-prefix"
+                | "--attr-source"
+        ) {
+            if tail.is_empty() {
+                return &[];
+            }
+            rest = &tail[1..];
+        } else if word.starts_with('-') {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn unwrap_quoted_shell_c(words: &[&str]) -> Option<Vec<String>> {
+    let (&prog, rest) = words.split_first()?;
+    let base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+    if !matches!(base, "sh" | "bash" | "zsh" | "dash") {
+        return None;
+    }
+    let mut i = 0;
+    let mut found_c = false;
+    while i < rest.len() {
+        let w = rest[i];
+        if w == "-c" || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('c')) {
+            found_c = true;
+            i += 1;
+            break;
+        }
+        if w.starts_with("--") || !w.starts_with('-') {
+            return None;
+        }
+        i += 1;
+    }
+    if !found_c || rest.len() != i + 1 {
+        return None;
+    }
+    split_simple_shell_command(rest[i])
+}
+
+/// Strictly split a single POSIX shell command (no unquoted pipelines, lists,
+/// redirects, or command substitutions), preserving metacharacters inside
+/// single or double quotes (such as `'HEAD:docs/spec (1).md'`).
+fn split_simple_shell_command(cmd: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    let next = chars.next()?;
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        cur.push(next);
+                    } else {
+                        cur.push('\\');
+                        cur.push(next);
+                    }
+                }
+                '$' | '`' => return None,
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            '\\' => {
+                let next = chars.next()?;
+                cur.push(next);
+                has_token = true;
+            }
+            ' ' | '\t' => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            ';' | '|' | '&' | '>' | '<' | '(' | ')' | '\n' | '\r' | '`' | '$' => return None,
+            _ => {
+                cur.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    if has_token {
+        out.push(cur);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Whether a `git show` positional object spec names a blob/tree path (`REV:PATH`,
-/// `:PATH`, `:0:PATH`) rather than a commit search (`:/msg`) or a reflog timestamp
-/// (`HEAD@{2026-01-01 12:00:00}`).
+/// `:PATH`, `:0:PATH`) rather than a commit search (`:/msg`), bare `:`, or a reflog
+/// timestamp (`HEAD@{2026-01-01 12:00:00}`).
 fn git_show_object_is_path(arg: &str) -> bool {
-    if arg.starts_with(":/") {
+    if arg.len() <= 1 || arg.starts_with(":/") {
         return false;
     }
     let mut depth = 0usize;
@@ -239,6 +464,7 @@ pub struct Floor {
     /// The last line shown and how many identical lines followed it.
     last: Option<String>,
     repeats: usize,
+    last_repeat_had_nl: bool,
     /// Timestamp-stripped key of `last` when `last` carried a leading timestamp,
     /// plus any consecutive lines that matched after stripping their timestamp.
     last_ts_key: Option<String>,
@@ -270,6 +496,7 @@ impl Floor {
         let newline = if text.ends_with('\n') { "\n" } else { "" };
         if !keep && self.ts_repeats == 0 && self.last.as_deref() == Some(shown.as_ref()) {
             self.repeats += 1;
+            self.last_repeat_had_nl = !newline.is_empty();
             return;
         }
         let ts_key = if !keep {
@@ -341,11 +568,23 @@ impl Floor {
         if repeats == 0 {
             return;
         }
-        let marker = format!("[last line repeated {repeats} more time(s)]\n");
-        if marker.len() < repeats * (last.len() + 1) {
+        let trailing_nl = self.last_repeat_had_nl;
+        self.last_repeat_had_nl = false;
+        let orig_bytes = repeats * (last.len() + 1) - usize::from(!trailing_nl);
+        let nl = if trailing_nl { "\n" } else { "" };
+        let marker = format!("[last line repeated {repeats} more time(s)]{nl}");
+        if marker.len() < orig_bytes {
             out.push((marker, true));
-        } else {
+        } else if trailing_nl {
             out.extend(std::iter::repeat_n((format!("{last}\n"), false), repeats));
+        } else {
+            if repeats > 1 {
+                out.extend(std::iter::repeat_n(
+                    (format!("{last}\n"), false),
+                    repeats - 1,
+                ));
+            }
+            out.push((last, false));
         }
     }
 }
@@ -404,8 +643,87 @@ mod tests {
             (&["git", "show", ":/fix-bug"][..], false),
             (&["git", "show", "HEAD", "--", "foo:bar.txt"][..], false),
             (&["lazygit", "show", "HEAD:data.json"][..], false),
+            // Hardened global git flags, Windows git.exe, quoted args, `--`, `--end-of-options`, and shell `-c`.
+            (&["git", "-cfoo=bar", "show", "HEAD:data.json"][..], true),
+            (&["git", "--no-advice", "show", "HEAD:src/lib.rs"][..], true),
+            (
+                &["git", "--attr-source=HEAD", "cat-file", "-p", "HEAD:x"][..],
+                true,
+            ),
+            (
+                &[
+                    r"C:\Program Files\Git\cmd\git.exe",
+                    "show",
+                    "HEAD:Cargo.toml",
+                ][..],
+                true,
+            ),
+            (&["git", "show", "'HEAD:src/with spaces.rs'"][..], true),
+            (&["git", "show", "\"HEAD:src/lib.rs\""][..], true),
+            (&["git", "show", "\"--format=%h:%s\"", "HEAD"][..], false),
+            (&["git", "show", "':/fix-bug'"][..], false),
+            (&["git", "show", "'--'", "foo:bar.txt"][..], false),
+            (&["git", "show", "--", "HEAD:data.json"][..], false),
+            (&["git", "show", "HEAD:data.json", "--"][..], true),
+            (
+                &["git", "show", "--end-of-options", "-weird-branch:file.txt"][..],
+                true,
+            ),
+            (
+                &["git", "show", "--end-of-options", "HEAD", "--", "a:b.txt"][..],
+                false,
+            ),
+            (&["git", "show", "-O", "foo:bar", "HEAD"][..], false),
+            (
+                &[
+                    "git",
+                    "show",
+                    "--since-as-filter",
+                    "2026-01-01T12:00:00",
+                    "HEAD",
+                ][..],
+                false,
+            ),
+            (&["git", "show", "HEAD^{/foo:bar}"][..], false),
+            (&["git", "show", "HEAD^{/foo:bar}:src/lib.rs"][..], true),
+            (&["git", "show", ":"][..], false),
+            (
+                &["bash", "-c", "git show 'HEAD:docs/spec (1).md'"][..],
+                true,
+            ),
+            (&["sh", "-c", "git cat-file -p 'HEAD:a (1).txt'"][..], true),
+            (
+                &["bash", "-c", "git show HEAD:a.txt && echo done"][..],
+                false,
+            ),
         ] {
             assert_eq!(prints_file(words), expected, "{words:?}");
         }
+    }
+
+    #[test]
+    fn floor_guards_preserve_ansi_kept_chained_exceptions_and_no_trailing_nl() {
+        // 1. ANSI-colored failure / Traceback / pytest `E ` / chained cause lines are never altered!
+        let long_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90".repeat(8);
+        let colored_tb = format!("\x1b[31mTraceback (most recent call last): {long_hex}\x1b[0m");
+        assert_eq!(line(&colored_tb), colored_tb);
+        let colored_e = format!("\x1b[31mE   assert token == '{long_hex}'\x1b[0m");
+        assert_eq!(line(&colored_e), colored_e);
+        let caused = format!("Caused by: com.acme.CustomProblem: {long_hex}");
+        assert_eq!(line(&caused), caused);
+        let crit = format!("CRITICAL: worker crashed dump={long_hex}");
+        assert_eq!(line(&crit), crit);
+        // Normal routine line with long hex IS still elided!
+        let routine = format!("payload: {long_hex}");
+        assert!(line(&routine).contains("hex characters cut"));
+
+        // 2. Final repeated line without trailing `\n` must not gain a synthetic newline.
+        let mut floor = Floor::default();
+        let mut out = Vec::new();
+        floor.push("ok\n", false, &mut out);
+        floor.push("ok", false, &mut out);
+        floor.flush(&mut out);
+        let joined: String = out.into_iter().map(|(s, _)| s).collect();
+        assert_eq!(joined, "ok\nok");
     }
 }
