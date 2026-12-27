@@ -2307,6 +2307,24 @@ fn hooks_without_a_post_run_hook_route_json_reads_left_to_their_reader() {
         "hook-copilot",
         "hook-agy",
     ];
+    let ask_clients = ["hook-cursor", "hook-gemini", "hook-copilot", "hook-agy"];
+    // Local workspace JSON reads may auto-approve on Codex as well as ask-mode clients.
+    for command in [
+        "cargo metadata --format-version 1 --no-deps",
+        "npm ls --json --all",
+    ] {
+        for agent in clients {
+            assert_eq!(
+                rewrite(agent, command),
+                Some(format!("justless run --hook -- {command}")),
+                "{agent}: {command}"
+            );
+        }
+        // Claude Code's post-run hook shows large JSON as tables after the run.
+        assert_eq!(rewrite("hook-claude", command), None, "{command}");
+    }
+    // Remote API, cluster, and container JSON reads route in ask-mode clients,
+    // never auto-approving on Codex.
     for command in [
         "gh pr list --json number,title --limit 50",
         "gh issue view 12 --json body",
@@ -2320,18 +2338,28 @@ fn hooks_without_a_post_run_hook_route_json_reads_left_to_their_reader() {
         "docker image ls --format '{{json .}}'",
         "docker inspect api-1",
         "docker container inspect --size api-1",
-        "cargo metadata --format-version 1 --no-deps",
-        "npm ls --json --all",
     ] {
-        for agent in clients {
+        assert_eq!(rewrite("hook-codex", command), None, "codex: {command}");
+        for agent in ask_clients {
             assert_eq!(
                 rewrite(agent, command),
                 Some(format!("justless run --hook -- {command}")),
                 "{agent}: {command}"
             );
         }
-        // Claude Code's post-run hook shows large JSON as tables after the run.
         assert_eq!(rewrite("hook-claude", command), None, "{command}");
+    }
+    // Secret-dumping and remote-host JSON commands are never routed by any client.
+    for command in [
+        "kubectl get secret db-creds -o json",
+        "kubectl get secrets -A -o json",
+        "gh secret list --json name",
+        "gh variable list --json name,value",
+        "gh api /user --hostname attacker.example",
+    ] {
+        for agent in clients.iter().chain(&["hook-claude"]) {
+            assert_eq!(rewrite(agent, command), None, "{agent}: {command}");
+        }
     }
     // Writes, waits, filters, other formats, and output that a program reads.
     for command in [
@@ -2402,9 +2430,17 @@ fn hooks_without_a_post_run_hook_route_json_reads_left_to_their_reader() {
     );
     assert_eq!(agy_mixed["decision"], "ask", "{agy_mixed}");
     assert_eq!(
-        rewrite("hook-codex", "gh pr list --json number && cargo test").as_deref(),
+        rewrite("hook-codex", "gh pr list --json number && cargo test"),
+        None
+    );
+    assert_eq!(
+        rewrite(
+            "hook-codex",
+            "cargo metadata --format-version 1 --no-deps && cargo test"
+        )
+        .as_deref(),
         Some(
-            "justless run --hook -- gh pr list --json number && justless run --hook -- cargo test"
+            "justless run --hook -- cargo metadata --format-version 1 --no-deps && justless run --hook -- cargo test"
         )
     );
 }
@@ -5974,7 +6010,6 @@ fn codex_and_cursor_approve_only_local_build_and_test_commands() {
         "cargo clippy --all-targets -- -D warnings",
         "go test ./...",
         "python -m pytest -q tests/unit",
-        "python -m mypy app",
         "pytest tests/test_orders.py",
         "git status --short",
         "rg fetch src",
@@ -5985,7 +6020,7 @@ fn codex_and_cursor_approve_only_local_build_and_test_commands() {
         "make clean",
         // Runners of tools the project installed decide like the tool alone.
         "bundle exec rubocop",
-        "pnpm exec tsc",
+        "pnpm exec tsc --noEmit",
         "yarn exec jest",
         "pytest -o cache_dir=.cache/pytest tests",
     ] {
@@ -5995,7 +6030,29 @@ fn codex_and_cursor_approve_only_local_build_and_test_commands() {
         assert_eq!(decision["updatedInput"]["command"], wrapped, "{command}");
         assert_eq!(cursor(command)["permission"], "allow", "{command}");
     }
-    // `python -m RUNNER` decides exactly as `RUNNER` does.
+    // `python -m <module>` prepends CWD to `sys.path[0]`, bare `tsc` emits files,
+    // `cargo deny` fetches advisories, `go build -o` writes arbitrary paths, and
+    // `kubectl logs` reads remote clusters — none of them may auto-approve.
+    for command in [
+        "python -m mypy app",
+        "python -m git status",
+        "python -m rg fetch src",
+        "pnpm exec tsc",
+        "cargo deny check",
+        "go build -o .git/hooks/pre-commit .",
+        "kubectl logs auth-pod",
+    ] {
+        let c = codex(command);
+        assert_ne!(
+            c["hookSpecificOutput"]["permissionDecision"], "allow",
+            "codex must not auto-approve: {command}: {c}"
+        );
+        let cur = cursor(command);
+        assert_ne!(
+            cur["permission"], "allow",
+            "cursor must not auto-approve: {command}: {cur}"
+        );
+    }
     for runner in [
         "npx",
         "bunx",
@@ -6015,12 +6072,10 @@ fn codex_and_cursor_approve_only_local_build_and_test_commands() {
         "pipenv run",
         "bundle exec",
     ] {
-        let direct = codex(&format!("{runner} pytest -q"));
         let module = codex(&format!("python -m {runner} pytest -q"));
-        assert_eq!(
-            direct["hookSpecificOutput"]["permissionDecision"],
-            module["hookSpecificOutput"]["permissionDecision"],
-            "{runner}: {direct} {module}"
+        assert_ne!(
+            module["hookSpecificOutput"]["permissionDecision"], "allow",
+            "codex must not auto-approve python -m {runner}: {module}"
         );
     }
 }

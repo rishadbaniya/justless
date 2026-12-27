@@ -4611,6 +4611,7 @@ fn plan(
                                     justless_shell::filters::approvable(tool)
                                         || justless_shell::filters::git_local_routed(&inner)
                                         || justless_shell::known::routes(&words)
+                                        || (json && justless_shell::filters::json_output(tool))
                                         || (matches!(
                                             tool.first().map(|program| {
                                                 justless_core::view_util::program_name(program)
@@ -4618,6 +4619,14 @@ fn plan(
                                             Some("cargo-deny")
                                         ) && justless_shell::filters::profile(tool)
                                             == Some(justless_shell::filters::Profile::Lint))
+                                        || (matches!(
+                                            tool.first().map(|program| {
+                                                justless_core::view_util::program_name(program)
+                                            }),
+                                            Some("cargo")
+                                        ) && tool.get(1) == Some(&"deny")
+                                            && justless_shell::filters::profile(tool)
+                                                == Some(justless_shell::filters::Profile::Lint))
                                 },
                             ))
                 }));
