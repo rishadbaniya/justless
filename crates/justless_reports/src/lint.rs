@@ -365,6 +365,18 @@ static SNIPPET: LazyLock<Regex> =
 static TSC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(\S.*?)\((\d+),(\d+)\): (error|warning) (TS\d+): (.+)$").unwrap()
 });
+static TSC_PRETTY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(\S.*?):(\d+):(\d+)\s+-\s+(error|warning)\s+(TS\d+):\s+(.+)$").unwrap()
+});
+static TSC_PRETTY_FRAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\s*\d+\s+\S|\s*~+\s*$)").unwrap());
+static TSC_CLEAN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Found 0 errors?\.?\s*$").unwrap());
+static MYPY_CLEAN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Success: no issues found in \d+ source files?\s*$").unwrap());
+static MYPY_FILE_NOTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([^\s:](?:[^:]|:[^\s\d])*?\.[A-Za-z0-9]+):\s+note:\s+").unwrap()
+});
 static MSBUILD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^\s*(\S.*?)\((\d+),(\d+)\): (error|warning) ([A-Z]{1,6}\d+): (.+?)(?: \[[^\]]+\])?$",
@@ -591,10 +603,12 @@ static ESLINT_ROW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s+(\d+):(\d+)\s+(error|warning)\s+(.+?)(?:\s{2,}(@?[\w./-]+))?\s*$").unwrap()
 });
 static PYRIGHT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s+(\S.*?):(\d+):(\d+) - (error|warning|information): (.*)$").unwrap()
+    Regex::new(r"^\s*(\S.*?):(\d+):(\d+) - (error|warning|information): (.*)$").unwrap()
 });
 static PYRIGHT_RULE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(.*?)\s*\((report[A-Za-z]+)\)\s*$").unwrap());
+    LazyLock::new(|| Regex::new(r"^(.*?)\s*\((report[A-Za-z0-9_]+)\)\s*$").unwrap());
+static PYRIGHT_CLEAN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^0 errors, 0 warnings, 0 (?:informations|notes)\s*$").unwrap());
 static HADOLINT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(\S.*?):(\d+)(?::(\d+))? ((?:DL|SC)\d{4}) (?i:(error|warning|info|style)): (.+)$")
         .unwrap()
@@ -918,7 +932,13 @@ fn build_status(line: &str) -> Option<(StatusKind, bool, bool)> {
     if first.is_ascii_digit() && RUBOCOP_CLEAN.is_match(line) {
         return Some((StatusKind::Lint, true, false));
     }
-    if line.starts_with("Found 0 ") && OXLINT_ZERO.is_match(line) {
+    if line.starts_with("Found 0 ") && (OXLINT_ZERO.is_match(line) || TSC_CLEAN.is_match(line)) {
+        return Some((StatusKind::Lint, true, false));
+    }
+    if line.starts_with("0 errors, ") && PYRIGHT_CLEAN.is_match(line) {
+        return Some((StatusKind::Lint, true, false));
+    }
+    if line.starts_with("Success: ") && MYPY_CLEAN.is_match(line) {
         return Some((StatusKind::Lint, true, false));
     }
     if line.starts_with("Finished in ") && OXLINT_FINISHED.is_match(line) {
@@ -1233,6 +1253,13 @@ pub struct Lint {
     gitleaks_block: Option<GitleaksBlock>,
     /// The last one-line finding, which indented detail lines extend.
     open: Option<usize>,
+    /// Whether `open` is a TypeScript (`tsc`) finding whose nested indented
+    /// explanation lines (`Type '...' is not assignable to type '...'`) should
+    /// stay attached without being split by generic build-status patterns.
+    open_is_tsc: bool,
+    /// Active `tsc --pretty` finding across blank-separated code frames:
+    /// `(finding_index, stream, saw_blank)`.
+    tsc_pretty_open: Option<(usize, Stream, bool)>,
     /// Pending RuboCop source snippet (stage 1) and caret underline (stage 2).
     rubocop_open: Option<(usize, u8)>,
     /// Active RuboCop `--format simple` file header (`== path ==`).
@@ -1255,7 +1282,7 @@ pub struct Lint {
     sqlfluff_file: Option<String>,
     /// Pending Ansible-lint `rule[sub]: message` header awaiting `path:line`.
     ansible_pending: Option<AnsiblePending>,
-    shellcheck_line: Option<(String, String)>,
+    shellcheck_line: Option<(String, String, usize, Stream)>,
     /// Whether a `# pkg/path` Go compiler header was seen on this run.
     go_package: bool,
     outcomes: Vec<(String, Vec<String>)>,
@@ -1320,6 +1347,8 @@ impl Lint {
             gitleaks_seen: false,
             gitleaks_block: None,
             open: None,
+            open_is_tsc: false,
+            tsc_pretty_open: None,
             rubocop_open: None,
             rubocop_file: None,
             rubocop_inspecting: false,
@@ -1987,6 +2016,32 @@ impl Lint {
                 }
             }
         }
+        if let Some((index, prev_stream, saw_blank)) = self.tsc_pretty_open.take()
+            && prev_stream == stream
+        {
+            let trimmed_ts = line.trim();
+            if trimmed_ts.is_empty() {
+                // Allow blank separator between the indented TS explanation and code frame.
+                self.open = None;
+                self.open_is_tsc = false;
+                self.tsc_pretty_open = Some((index, stream, true));
+                return Classify::Matched;
+            }
+            if saw_blank
+                && !TSC_PRETTY.is_match(line)
+                && !TSC.is_match(line)
+                && !TOTAL.is_match(trimmed_ts)
+                && (TSC_PRETTY_FRAME.is_match(line) || line.starts_with(char::is_whitespace))
+            {
+                self.findings[index].last = n;
+                self.tsc_pretty_open = Some((index, stream, true));
+                return Classify::Matched;
+            }
+            if !saw_blank {
+                // Re-arm until a blank line or non-indented diagnostic closes the block.
+                self.tsc_pretty_open = Some((index, stream, false));
+            }
+        }
         let is_continuation = |line: &str| {
             let trimmed = line.trim();
             (line.starts_with(char::is_whitespace) || SNIPPET.is_match(line))
@@ -2016,45 +2071,56 @@ impl Lint {
             self.note_open = Some(index);
             return Classify::Matched;
         }
-        if let Some(index) = self.open.take()
-            && self.findings[index].stream == stream
-            && is_continuation(line)
-            && !(self.phpstan_file.is_some() && PHPSTAN_ROW.is_match(line))
-        {
-            let finding = &mut self.findings[index];
-            finding.last = n;
-            if self.phpstan_file.is_some() {
-                if let Some(c) = PHPSTAN_ID.captures(line) {
-                    finding.rule = Some(c[1].to_owned());
+        if let Some(index) = self.open.take() {
+            let open_is_tsc = self.open_is_tsc;
+            self.open_is_tsc = false;
+            let tsc_cont = open_is_tsc
+                && line.starts_with(char::is_whitespace)
+                && !line.trim().is_empty()
+                && !TSC.is_match(line)
+                && !TSC_PRETTY.is_match(line)
+                && !TOTAL.is_match(line.trim());
+            if self.findings[index].stream == stream
+                && (tsc_cont || is_continuation(line))
+                && !(self.phpstan_file.is_some() && PHPSTAN_ROW.is_match(line))
+            {
+                let finding = &mut self.findings[index];
+                finding.last = n;
+                if self.phpstan_file.is_some() {
+                    if let Some(c) = PHPSTAN_ID.captures(line) {
+                        finding.rule = Some(c[1].to_owned());
+                    } else {
+                        let trimmed = line.trim();
+                        let is_meta = trimmed.starts_with(['💡', '✏', '⏰']);
+                        let has_meta = finding
+                            .excerpt
+                            .iter()
+                            .skip(1)
+                            .any(|l| l.trim_start().starts_with(['💡', '✏', '⏰']));
+                        if !is_meta && !has_meta && finding.rule.is_none() {
+                            let combined = format!("{} {trimmed}", finding.message);
+                            finding.message = short(&combined, 300);
+                        } else if finding.excerpt.len() < EXCERPT_LINES {
+                            finding.excerpt.push(short(trimmed, 240));
+                        }
+                    }
                 } else {
-                    let trimmed = line.trim();
-                    let is_meta = trimmed.starts_with(['💡', '✏', '⏰']);
-                    let has_meta = finding
-                        .excerpt
-                        .iter()
-                        .skip(1)
-                        .any(|l| l.trim_start().starts_with(['💡', '✏', '⏰']));
-                    if !is_meta && !has_meta && finding.rule.is_none() {
-                        let combined = format!("{} {trimmed}", finding.message);
-                        finding.message = short(&combined, 300);
-                    } else if finding.excerpt.len() < EXCERPT_LINES {
-                        finding.excerpt.push(short(trimmed, 240));
+                    if finding.rule.is_none()
+                        && line.contains("(report")
+                        && let Some(c) = PYRIGHT_RULE.captures(line)
+                    {
+                        finding.rule = Some(c[2].to_owned());
+                    }
+                    if finding.excerpt.len() < EXCERPT_LINES {
+                        finding.excerpt.push(short(line, 240));
                     }
                 }
-            } else {
-                if finding.rule.is_none()
-                    && line.contains("(report")
-                    && let Some(c) = PYRIGHT_RULE.captures(line)
-                {
-                    finding.rule = Some(c[2].to_owned());
-                }
-                if finding.excerpt.len() < EXCERPT_LINES {
-                    finding.excerpt.push(short(line, 240));
-                }
+                self.open = Some(index);
+                self.open_is_tsc = open_is_tsc;
+                return Classify::Matched;
             }
-            self.open = Some(index);
-            return Classify::Matched;
         }
+        self.tsc_pretty_open = None;
         self.close();
         let trimmed = line.trim();
         // Gitleaks findings & zerolog summary lines (never echoes raw secrets).
@@ -2873,6 +2939,21 @@ impl Lint {
                     .at(&self.root, &c[1], &c[2], c.get(3))
                     .lines(n, line);
             self.push(finding, true);
+            self.open_is_tsc = true;
+            return Classify::Matched;
+        }
+        if !starts_ws
+            && line.contains(" - ")
+            && line.contains(" TS")
+            && let Some(c) = TSC_PRETTY.captures(line)
+        {
+            let finding =
+                Finding::new(Severity::parse(&c[4]), Some(c[5].to_owned()), &c[6], stream)
+                    .at(&self.root, &c[1], &c[2], c.get(3))
+                    .lines(n, line);
+            self.push(finding, true);
+            self.open_is_tsc = true;
+            self.tsc_pretty_open = Some((self.findings.len() - 1, stream, false));
             return Classify::Matched;
         }
         if line.contains("): ")
@@ -2983,17 +3064,27 @@ impl Lint {
                 return Classify::Matched;
             }
         }
-        if starts_ws
-            && line.contains(" - ")
+        if !starts_ws
+            && let Some((idx, prev_stream)) = self.last_located
+            && prev_stream == stream
+            && (line.starts_with("note: ") || MYPY_FILE_NOTE.is_match(line))
+        {
+            self.findings[idx].last = n;
+            self.note_open = Some(idx);
+            return Classify::Matched;
+        }
+        if line.contains(" - ")
             && let Some(c) = PYRIGHT.captures(line)
         {
             let (message, rule) = match PYRIGHT_RULE.captures(&c[5]) {
                 Some(r) => (r[1].to_owned(), Some(r[2].to_owned())),
                 None => (c[5].to_owned(), None),
             };
-            let finding = Finding::new(Severity::parse(&c[4]), rule, &message, stream)
+            let (sev, prio) = pyright_severity(&c[4]);
+            let mut finding = Finding::new(sev, rule, &message, stream)
                 .at(&self.root, &c[1], &c[2], c.get(3))
                 .lines(n, trimmed);
+            finding.priority = prio;
             self.push(finding, true);
             return Classify::Matched;
         }
@@ -3014,17 +3105,24 @@ impl Lint {
             && let Some(c) = SHELLCHECK_FILE.captures(line)
         {
             self.last_located = None;
-            self.shellcheck_line = Some((c[1].to_owned(), c[2].to_owned()));
+            self.shellcheck_line = Some((c[1].to_owned(), c[2].to_owned(), n, stream));
             return Classify::Matched;
         }
-        if let Some((file, row)) = &self.shellcheck_line
+        if trimmed == "Did you mean:" || trimmed == "For more information:" {
+            self.shellcheck_line = None;
+        }
+        if let Some((file, row, hdr_line, hdr_stream)) = &self.shellcheck_line
             && trimmed.starts_with('^')
             && let Some(c) = SHELLCHECK_ROW.captures(line)
         {
-            let finding =
-                Finding::new(Severity::parse(&c[2]), Some(c[1].to_owned()), &c[3], stream)
-                    .at(&self.root, file, row, None)
-                    .lines(n, trimmed);
+            let (sev, prio) = shellcheck_severity(&c[2]);
+            let mut finding = Finding::new(sev, Some(c[1].to_owned()), &c[3], stream)
+                .at(&self.root, file, row, None)
+                .lines(n, trimmed);
+            finding.priority = prio;
+            if *hdr_stream == stream {
+                finding.first = *hdr_line;
+            }
             self.push(finding, false);
             return Classify::Matched;
         }
@@ -3975,13 +4073,51 @@ fn located(file: &str, message: &str, stream: Stream, tool: Option<Tool>) -> Opt
         }
     }
     // mypy, clang-tidy, cppcheck and compilers print follow-up notes at the same
-    // location. Count a note only when it names a rule, as ShellCheck notes do.
-    if explicit.as_deref() == Some("note") && rule.is_none() {
-        return None;
+    // location. Count a note only when it names a ShellCheck rule (`SC\d+`),
+    // so mypy notes ending in `(optional)` or `[int]` stay attached to their parent.
+    if explicit.as_deref() == Some("note") {
+        if !rule.as_deref().is_some_and(is_shellcheck_code) {
+            return None;
+        }
+        if priority == 0 {
+            priority = 1;
+        }
+    } else if priority == 0 {
+        match explicit.as_deref() {
+            Some("info" | "information") => priority = 1,
+            Some("style") => priority = 2,
+            _ => {}
+        }
     }
     let mut finding = Finding::new(severity, rule, text, stream);
     finding.priority = priority;
     Some(finding)
+}
+
+fn is_shellcheck_code(code: &str) -> bool {
+    code.len() >= 3 && code.starts_with("SC") && code[2..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn pyright_severity(level: &str) -> (Severity, u8) {
+    if level.eq_ignore_ascii_case("error") {
+        (Severity::Error, 0)
+    } else if level.eq_ignore_ascii_case("warning") {
+        (Severity::Warning, 0)
+    } else {
+        (Severity::Warning, 1)
+    }
+}
+
+fn shellcheck_severity(level: &str) -> (Severity, u8) {
+    if level.eq_ignore_ascii_case("error") {
+        (Severity::Error, 0)
+    } else if level.eq_ignore_ascii_case("warning") {
+        (Severity::Warning, 0)
+    } else if level.eq_ignore_ascii_case("info") || level.eq_ignore_ascii_case("note") {
+        (Severity::Warning, 1)
+    } else {
+        (Severity::Warning, 2)
+    }
 }
 
 fn rubocop_severity(code: &str) -> (Severity, u8) {
@@ -8069,5 +8205,305 @@ ESLint found too many warnings (maximum: 0).
             report.contains("ESLint found too many warnings (maximum: 0). [stdout:22]"),
             "{report}"
         );
+    }
+
+    #[test]
+    fn pyright_and_basedpyright_group_by_rule_with_error_warning_info_priority_and_spans() {
+        let out = "\
+/repo/src/models.py
+  /repo/src/models.py:10:5 - information: Import \"os\" is not accessed (reportUnusedImport)
+  /repo/src/models.py:11:5 - information: Import \"sys\" is not accessed (reportUnusedImport)
+  /repo/src/models.py:12:5 - information: Import \"re\" is not accessed (reportUnusedImport)
+  /repo/src/models.py:18:9 - warning: Unnecessary isinstance call; \"str\" is always an instance of \"str\" (reportUnnecessaryIsInstance)
+  /repo/src/models.py:24:12 - error: Cannot access attribute \"tax_rate\" for class \"Invoice\"
+    Attribute \"tax_rate\" is unknown (reportAttributeAccessIssue)
+  /repo/src/models.py:31:12 - error: Cannot access attribute \"currency\" for class \"Invoice\"
+    Attribute \"currency\" is unknown (reportAttributeAccessIssue)
+/repo/src/service.py
+  /repo/src/service.py:42:16 - error: Expression of type \"str | None\" cannot be assigned to return type \"str\"
+    Type \"str | None\" cannot be assigned to type \"str\"
+      \"None\" is not assignable to \"str\" (reportGeneralTypeIssues)
+/repo/src/service.py:55:16 - error: Expression of type \"int\" cannot be assigned to return type \"str\" (reportGeneralTypeIssues)
+4 errors, 1 warning, 3 notes
+";
+        let (report, _) = feed(out, "").finish("basedpyright", 4096, None).unwrap();
+        assert!(
+            report.len() < out.len(),
+            "expected byte cut: {} >= {}\n{report}",
+            report.len(),
+            out.len()
+        );
+        assert!(
+            report.starts_with(
+                "basedpyright: 8 finding(s), 4 error(s), 4 warning(s) · 4 rule(s) · 2 file(s)\n"
+            ),
+            "{report}"
+        );
+        let p_attr = report.find("error reportAttributeAccessIssue ×2").unwrap();
+        let p_gen = report.find("error reportGeneralTypeIssues ×2").unwrap();
+        let p_warn = report
+            .find("warning reportUnnecessaryIsInstance ×1")
+            .unwrap();
+        let p_info = report.find("warning reportUnusedImport ×3").unwrap();
+        // Strict severity priority: error > warning > information (even when info has higher count!).
+        assert!(
+            p_attr < p_warn && p_gen < p_warn && p_warn < p_info,
+            "{report}"
+        );
+        // Multi-line diagnostic spans cover the entire continuation block.
+        assert!(
+            report.contains("src/models.py:24:12, 31:12 [stdout:6-7]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("src/service.py:42:16, 55:16 [stdout:11-13]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("4 errors, 1 warning, 3 notes [stdout:15]"),
+            "{report}"
+        );
+
+        // Clean `basedpyright` / `pyright` runs collapse cleanly.
+        assert!(
+            feed("0 errors, 0 warnings, 0 notes\n", "")
+                .clean("basedpyright")
+                .is_some()
+        );
+        assert!(
+            feed("0 errors, 0 warnings, 0 informations\n", "")
+                .clean("pyright")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn mypy_attaches_followup_notes_to_parent_error_span_without_splitting_or_miscounting() {
+        let out = "\
+src/orders.py:18: error: Argument 1 to \"charge\" has incompatible type \"dict[str, int]\"; expected \"Mapping[str, str]\"  [arg-type]
+src/orders.py:18: note: Following member(s) of \"dict\" have conflicts:
+src/orders.py:18: note:     Expected type is list[str] (optional)
+src/orders.py:18: note:     Use Mapping[str, str] instead [int]
+src/orders.py:18: note: See https://mypy.rtfd.io/en/stable/common_issues.html (variance)
+src/orders.py:34: error: Incompatible return value type (got \"int\", expected \"str\")  [return-value]
+note: Error code \"return-value\" not covered by \"type: ignore\" comment
+src/orders.py:48: error: Argument 1 to \"charge\" has incompatible type \"int\"; expected \"Mapping[str, str]\"  [arg-type]
+src/orders.py:48: note: \"charge\" defined here
+src/billing.py:12: error: Incompatible return value type (got \"None\", expected \"str\")  [return-value]
+Found 4 errors in 2 files (checked 18 source files)
+";
+        let (report, _) = feed(out, "").finish("mypy", 4096, None).unwrap();
+        assert!(
+            report.len() < out.len(),
+            "expected byte cut: {} >= {}\n{report}",
+            report.len(),
+            out.len()
+        );
+        // Exactly 4 errors, 0 warnings — none of the 6 `note:` lines split or create fake warnings!
+        assert!(
+            report.starts_with(
+                "mypy: 4 finding(s), 4 error(s), 0 warning(s) · 2 rule(s) · 2 file(s)\n"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains("error arg-type ×2")
+                && report.contains("src/orders.py:18, 48 [stdout:1-5]"),
+            "first arg-type error span must cover lines 1-5 including all follow-up notes:\n{report}"
+        );
+        assert!(
+            report.contains("error return-value ×2")
+                && report.contains("src/billing.py:12, src/orders.py:34 [stdout:6-7]"),
+            "return-value error span must include unlocated follow-up note on line 7:\n{report}"
+        );
+        assert!(
+            report.contains("Found 4 errors in 2 files (checked 18 source files) [stdout:11]"),
+            "{report}"
+        );
+        assert!(
+            feed("Success: no issues found in 18 source files\n", "")
+                .clean("mypy")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn shellcheck_sorts_error_warning_info_style_across_default_and_gcc_formats() {
+        // 1. Default multi-line ShellCheck output with style > info > warning > error counts reversed.
+        let default_out = "\
+In scripts/deploy.sh line 4:
+echo `date`
+     ^----^ SC2006 (style): Use $(...) notation instead of legacy backticks `...`.
+
+In scripts/deploy.sh line 5:
+echo `hostname`
+     ^--------^ SC2006 (style): Use $(...) notation instead of legacy backticks `...`.
+
+In scripts/deploy.sh line 6:
+echo `whoami`
+     ^------^ SC2006 (style): Use $(...) notation instead of legacy backticks `...`.
+
+In scripts/deploy.sh line 10:
+echo $1 $2
+     ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+        ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+
+In scripts/deploy.sh line 14:
+unused_var=42
+^--------^ SC2034 (warning): unused_var appears unused. Verify use (or export if used externally).
+
+In scripts/deploy.sh line 19:
+for f in $(ls); do echo \"$f\"; done
+         ^---^ SC2045 (error): Iterating over ls output is fragile. Use globs.
+
+For more information:
+  https://www.shellcheck.net/wiki/SC2045 -- Iterating over ls output is fragile.
+";
+        let (def_report, _) = feed(default_out, "")
+            .finish("shellcheck", 4096, None)
+            .unwrap();
+        assert!(
+            def_report.len() < default_out.len(),
+            "expected byte cut on default shellcheck: {} >= {}\n{def_report}",
+            def_report.len(),
+            default_out.len()
+        );
+        assert!(
+            def_report.starts_with(
+                "shellcheck: 7 finding(s), 1 error(s), 6 warning(s) · 4 rule(s) · 1 file(s)\n"
+            ),
+            "{def_report}"
+        );
+        // Strict severity order: error (SC2045) < warning (SC2034) < info (SC2086) < style (SC2006)!
+        let p_err = def_report.find("error SC2045 ×1").unwrap();
+        let p_warn = def_report.find("warning SC2034 ×1").unwrap();
+        let p_info = def_report.find("warning SC2086 ×2").unwrap();
+        let p_style = def_report.find("warning SC2006 ×3").unwrap();
+        assert!(
+            p_err < p_warn && p_warn < p_info && p_info < p_style,
+            "default shellcheck must sort error > warning > info > style:\n{def_report}"
+        );
+        assert!(
+            def_report.contains("scripts/deploy.sh:19 [stdout:22-24]"),
+            "{def_report}"
+        );
+        assert!(
+            def_report.contains("scripts/deploy.sh:14 [stdout:18-20]"),
+            "{def_report}"
+        );
+        assert!(
+            def_report.contains("scripts/deploy.sh:4, 5, 6 [stdout:1-3]"),
+            "{def_report}"
+        );
+
+        // 2. `--format=gcc` output with notes outnumbering warnings and errors.
+        let gcc_out = "\
+scripts/deploy.sh:4:6: note: Use $(...) notation instead of legacy backticks `...`. [SC2006]
+scripts/deploy.sh:5:6: note: Use $(...) notation instead of legacy backticks `...`. [SC2006]
+scripts/deploy.sh:10:6: note: Double quote to prevent globbing and word splitting. [SC2086]
+scripts/deploy.sh:10:9: note: Double quote to prevent globbing and word splitting. [SC2086]
+scripts/deploy.sh:11:6: note: Double quote to prevent globbing and word splitting. [SC2086]
+scripts/deploy.sh:14:1: warning: unused_var appears unused. Verify use (or export if used externally). [SC2034]
+scripts/deploy.sh:19:10: error: Iterating over ls output is fragile. Use globs. [SC2045]
+";
+        let (gcc_report, _) = feed(gcc_out, "").finish("shellcheck", 4096, None).unwrap();
+        assert!(
+            gcc_report.len() < gcc_out.len(),
+            "expected byte cut on gcc shellcheck: {} >= {}\n{gcc_report}",
+            gcc_report.len(),
+            gcc_out.len()
+        );
+        assert!(
+            gcc_report.starts_with(
+                "shellcheck: 7 finding(s), 1 error(s), 6 warning(s) · 4 rule(s) · 1 file(s)\n"
+            ),
+            "{gcc_report}"
+        );
+        let g_err = gcc_report.find("error SC2045 ×1").unwrap();
+        let g_warn = gcc_report.find("warning SC2034 ×1").unwrap();
+        let g_info = gcc_report.find("warning SC2086 ×3").unwrap();
+        assert!(
+            g_err < g_warn && g_warn < g_info,
+            "gcc shellcheck must sort error > warning > note:\n{gcc_report}"
+        );
+    }
+
+    #[test]
+    fn tsc_attaches_nested_type_assignability_explanations_in_default_and_pretty_modes() {
+        // 1. Default `tsc --noEmit` with deeply nested indented `Type '...' is not assignable to type '...'` lines.
+        let default_out = "\
+src/api/client.ts(42,10): error TS2322: Type '{ id: string; role: string; meta: { fn: () => void; }; }' is not assignable to type 'User'.
+  Types of property 'role' are incompatible.
+    Type 'string' is not assignable to type '\"admin\" | \"member\"'.
+      Checking nested union member '\"admin\"' failed.
+src/api/client.ts(58,10): error TS2322: Type '{ id: number; }' is not assignable to type 'User'.
+  Types of property 'id' are incompatible.
+    Type 'number' is not assignable to type 'string'.
+src/api/client.ts(71,10): error TS2322: Type 'null' is not assignable to type 'User'.
+src/api/orders.ts(15,5): error TS2345: Argument of type 'OrderDraft' is not assignable to parameter of type 'Order'.
+  Property 'currency' is missing in type 'OrderDraft' but required in type 'Order'.
+";
+        let (report, _) = feed(default_out, "").finish("tsc", 4096, None).unwrap();
+        assert!(
+            report.len() < default_out.len(),
+            "expected byte cut on tsc: {} >= {}\n{report}",
+            report.len(),
+            default_out.len()
+        );
+        assert!(
+            report.starts_with(
+                "tsc: 4 finding(s), 4 error(s), 0 warning(s) · 2 rule(s) · 2 file(s)\n"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains("error TS2322 ×3")
+                && report.contains("      Types of property 'role' are incompatible.")
+                && report.contains(
+                    "        Type 'string' is not assignable to type '\"admin\" | \"member\"'."
+                )
+                && report.contains("src/api/client.ts:42:10, 58:10, 71:10 [stdout:1-4]"),
+            "nested TS2322 explanation must stay attached to [stdout:1-4]:\n{report}"
+        );
+        assert!(
+            report.contains("error TS2345 ×1")
+                && report.contains("src/api/orders.ts:15:5 [stdout:9-10]"),
+            "{report}"
+        );
+
+        // 2. `tsc --pretty` format with nested explanation lines and code frame.
+        let pretty_out = "\
+src/api/client.ts:42:10 - error TS2322: Type '{ role: string; }' is not assignable to type 'User'.
+  Types of property 'role' are incompatible.
+    Type 'string' is not assignable to type '\"admin\" | \"member\"'.
+
+42   return payload;
+            ~~~~~~~
+
+src/api/client.ts:58:10 - error TS2322: Type 'number' is not assignable to type 'User'.
+
+58   return 123;
+            ~~~
+
+Found 2 errors in the same file, starting at: src/api/client.ts:42
+";
+        let (pretty_report, _) = feed(pretty_out, "").finish("tsc", 4096, None).unwrap();
+        assert!(
+            pretty_report.len() < pretty_out.len(),
+            "expected byte cut on tsc --pretty: {} >= {}\n{pretty_report}",
+            pretty_report.len(),
+            pretty_out.len()
+        );
+        assert!(
+            pretty_report.contains("error TS2322 ×2")
+                && pretty_report.contains("      Types of property 'role' are incompatible.")
+                && pretty_report.contains(
+                    "        Type 'string' is not assignable to type '\"admin\" | \"member\"'."
+                )
+                && pretty_report.contains("src/api/client.ts:42:10, 58:10 [stdout:1-6]")
+                && pretty_report.contains("Found 2 errors in the same file"),
+            "tsc --pretty must attach nested explanation + code frame to [stdout:1-6]:\n{pretty_report}"
+        );
+        assert!(feed("Found 0 errors.\n", "").clean("tsc").is_some());
     }
 }

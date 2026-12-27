@@ -3325,11 +3325,1110 @@ pub fn volumes(text: &str, max_bytes: usize) -> Option<String> {
     fit_smaller(out, text.len(), max_bytes)
 }
 
+// ---------------------------------------------------------------------------
+// Risk-First Infra Diffs: `helm diff upgrade`, `terraform plan`, `pulumi preview`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum InfraActionTier {
+    Destroy = 0,
+    Replace = 1,
+    Update = 2,
+    Create = 3,
+    Other = 4,
+}
+
+static HELM_DIFF_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^([^,\r\n]+),\s*([^,\r\n]+),\s*([^\r\n]+?)\s+(has been removed|has been deleted|has been replaced|has changed|has been added):(?:\s*(.*))?$",
+    )
+    .expect("helm diff header pattern")
+});
+
+static TF_PLAN_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Plan:\s+\d+\s+to add,\s+\d+\s+to change,\s+\d+\s+to destroy\b")
+        .expect("terraform plan totals pattern")
+});
+
+static PULUMI_DIFF_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(--|\+\+|\+-|-\+|[+~-])?\s*([A-Za-z0-9_./:-]+:[A-Za-z0-9_./:-]+):\s+\((create|update|delete|replace|same|delete-replaced|create-replacement|update-replacement|read|import|refresh)\)\s*$",
+    )
+    .expect("pulumi diff header pattern")
+});
+
+fn has_sensitive_marker(line: &str) -> bool {
+    contains_ascii_ci_str(line, "(sensitive value)")
+        || contains_ascii_ci_str(line, "(sensitive)")
+        || line.contains("[secret]")
+        || contains_ascii_ci_str(line, "redacted")
+        || contains_ascii_ci_str(line, "(suppressed)")
+}
+
+fn format_infra_counts(destroy: usize, replace: usize, update: usize, create: usize) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if destroy > 0 {
+        parts.push(format!("{destroy} destroy"));
+    }
+    if replace > 0 {
+        parts.push(format!("{replace} replace"));
+    }
+    if update > 0 {
+        parts.push(format!("{update} update"));
+    }
+    if create > 0 {
+        parts.push(format!("{create} create"));
+    }
+    if parts.is_empty() {
+        "0 changes".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Format `helm diff upgrade` / `helm diff release` output with risk-first
+/// ordering (`removed`/`deleted` (`-`) ahead of `replaced` (`-/+`), `changed`
+/// (`~`), and `added` (`+`)), folding unchanged YAML context behind exact
+/// `[stdout:A-B]` links while preserving `(sensitive value)` markers verbatim.
+pub fn helm_diff(text: &str, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 || text.is_empty() {
+        return None;
+    }
+    let trimmed_start = text.trim_start();
+    if trimmed_start.starts_with('{') || trimmed_start.starts_with('[') {
+        return None;
+    }
+    let clean = strip_ansi_cow(text);
+
+    struct HelmResource {
+        tier: InfraActionTier,
+        symbol: &'static str,
+        namespace: String,
+        name: String,
+        kind: String,
+        inline_note: String,
+        first: usize,
+        last: usize,
+        added: usize,
+        removed: usize,
+        sensitive_lines: Vec<String>,
+        diff_lines: Vec<String>,
+    }
+
+    let mut resources: Vec<HelmResource> = Vec::new();
+    let mut context_count = 0usize;
+    let mut context_first = usize::MAX;
+    let mut context_last = 0usize;
+
+    for (idx, raw) in clean.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.trim_end_matches('\r').trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(cap) = HELM_DIFF_HEADER.captures(line) {
+            let (tier, symbol) = match &cap[4] {
+                "has been removed" | "has been deleted" => (InfraActionTier::Destroy, "-"),
+                "has been replaced" => (InfraActionTier::Replace, "-/+"),
+                "has changed" => (InfraActionTier::Update, "~"),
+                "has been added" => (InfraActionTier::Create, "+"),
+                _ => (InfraActionTier::Other, "~"),
+            };
+            let inline_note = cap.get(5).map_or("", |m| m.as_str().trim()).to_owned();
+            resources.push(HelmResource {
+                tier,
+                symbol,
+                namespace: cap[1].trim().to_owned(),
+                name: cap[2].trim().to_owned(),
+                kind: cap[3].trim().to_owned(),
+                inline_note,
+                first: line_no,
+                last: line_no,
+                added: 0,
+                removed: 0,
+                sensitive_lines: Vec::new(),
+                diff_lines: Vec::new(),
+            });
+            continue;
+        }
+        if let Some(cur) = resources.last_mut() {
+            cur.last = line_no;
+            let is_del = line.starts_with('-') && !line.starts_with("---");
+            let is_add = line.starts_with('+') && !line.starts_with("+++");
+            if is_del || is_add {
+                if is_del {
+                    cur.removed += 1;
+                } else {
+                    cur.added += 1;
+                }
+                let sign = if is_del { '-' } else { '+' };
+                let body = line[1..].trim();
+                let rendered = format!("{sign} {body}");
+                if has_sensitive_marker(line) {
+                    if cur.sensitive_lines.len() < 4 && !cur.sensitive_lines.contains(&rendered) {
+                        cur.sensitive_lines.push(rendered);
+                    }
+                } else if matches!(cur.tier, InfraActionTier::Update | InfraActionTier::Replace)
+                    && cur.diff_lines.len() < 6
+                {
+                    cur.diff_lines.push(rendered);
+                }
+            } else {
+                if has_sensitive_marker(line) && cur.sensitive_lines.len() < 4 {
+                    let rendered = trimmed.to_owned();
+                    if !cur.sensitive_lines.contains(&rendered) {
+                        cur.sensitive_lines.push(rendered);
+                    }
+                }
+                context_count += 1;
+                context_first = context_first.min(line_no);
+                context_last = context_last.max(line_no);
+            }
+        } else if trimmed.starts_with("Comparing release=")
+            || trimmed.starts_with("********************")
+            || trimmed == "No changes"
+        {
+            context_count += 1;
+            context_first = context_first.min(line_no);
+            context_last = context_last.max(line_no);
+        }
+    }
+
+    if resources.is_empty() {
+        return None;
+    }
+
+    // Risk-first sort: Destroy (-) < Replace (-/+) < Update (~) < Create (+),
+    // preserving exact original stdout order within each tier.
+    resources.sort_by_key(|r| (r.tier, r.first));
+
+    let destroy = resources
+        .iter()
+        .filter(|r| r.tier == InfraActionTier::Destroy)
+        .count();
+    let replace = resources
+        .iter()
+        .filter(|r| r.tier == InfraActionTier::Replace)
+        .count();
+    let update = resources
+        .iter()
+        .filter(|r| r.tier == InfraActionTier::Update)
+        .count();
+    let create = resources
+        .iter()
+        .filter(|r| r.tier == InfraActionTier::Create)
+        .count();
+
+    let title = format!(
+        "helm diff: {} resource(s) ({})\n",
+        resources.len(),
+        format_infra_counts(destroy, replace, update, create)
+    );
+    let context_footer = if context_count > 0 {
+        format!(
+            "Unchanged/context: {context_count} line(s) folded {}\n",
+            stdout_tag(context_first, context_last)
+        )
+    } else {
+        String::new()
+    };
+
+    let format_res = |r: &HelmResource, include_hunks: bool| -> String {
+        let mut s = String::with_capacity(128);
+        let _ = write!(s, "{} {}/{} ({})", r.symbol, r.namespace, r.name, r.kind);
+        if r.added > 0 || r.removed > 0 {
+            let _ = write!(s, " (+{}/-{})", r.added, r.removed);
+        }
+        if !r.inline_note.is_empty() {
+            let _ = write!(s, " {}", r.inline_note);
+        }
+        if !include_hunks && !r.sensitive_lines.is_empty() {
+            s.push_str(" (sensitive value)");
+        }
+        let _ = writeln!(s, " {}", stdout_tag(r.first, r.last));
+        if include_hunks {
+            for sl in &r.sensitive_lines {
+                let _ = writeln!(s, "  {sl}");
+            }
+            for dl in &r.diff_lines {
+                let _ = writeln!(s, "  {dl}");
+            }
+        }
+        s
+    };
+
+    // Pass 1: full risk-ordered summary with key changed hunks & verbatim sensitive markers.
+    let mut full =
+        String::with_capacity(title.len() + resources.len() * 140 + context_footer.len());
+    full.push_str(&title);
+    for r in &resources {
+        full.push_str(&format_res(r, true));
+    }
+    full.push_str(&context_footer);
+    if let Some(out) = fit_smaller(full, text.len(), max_bytes) {
+        return Some(out);
+    }
+
+    // Pass 2: compact single-line-per-resource (keeping `(sensitive value)` intact).
+    let mut compact =
+        String::with_capacity(title.len() + resources.len() * 88 + context_footer.len());
+    compact.push_str(&title);
+    for r in &resources {
+        compact.push_str(&format_res(r, false));
+    }
+    compact.push_str(&context_footer);
+    if let Some(out) = fit_smaller(compact, text.len(), max_bytes) {
+        return Some(out);
+    }
+
+    // Pass 3: bounded risk-first overflow pinning destructive actions first.
+    if title.len() < max_bytes {
+        let mut bounded = String::with_capacity(max_bytes.min(text.len()));
+        bounded.push_str(&title);
+        let mut kept = 0usize;
+        for (idx, r) in resources.iter().enumerate() {
+            let line = format_res(r, false);
+            let tail_reserve =
+                if idx + 1 < resources.len() { 64 } else { 0 } + context_footer.len();
+            if bounded.len() + line.len() + tail_reserve <= max_bytes {
+                bounded.push_str(&line);
+                kept += 1;
+            } else {
+                break;
+            }
+        }
+        if kept > 0 {
+            if kept < resources.len() {
+                let rest = &resources[kept..];
+                let first = rest.iter().map(|r| r.first).min().unwrap_or(1);
+                let last = rest.iter().map(|r| r.last).max().unwrap_or(first);
+                let _ = writeln!(
+                    bounded,
+                    "+{} more resource(s) {}",
+                    rest.len(),
+                    stdout_tag(first, last)
+                );
+            }
+            if bounded.len() + context_footer.len() <= max_bytes {
+                bounded.push_str(&context_footer);
+            }
+            return fit_smaller(bounded, text.len(), max_bytes);
+        }
+    }
+    None
+}
+
+fn parse_tf_resource_header(rest: &str) -> Option<(InfraActionTier, &'static str, &str, &str)> {
+    const ACTIONS: &[(&str, InfraActionTier, &str)] = &[
+        (" will be destroyed", InfraActionTier::Destroy, "-"),
+        (" must be replaced", InfraActionTier::Replace, "-/+"),
+        (
+            " is tainted, so it must be replaced",
+            InfraActionTier::Replace,
+            "-/+",
+        ),
+        (
+            " is tainted, so must be replaced",
+            InfraActionTier::Replace,
+            "-/+",
+        ),
+        (" will be updated in-place", InfraActionTier::Update, "~"),
+        (" will be created", InfraActionTier::Create, "+"),
+        (" will be imported", InfraActionTier::Create, "+"),
+        (" will be read during apply", InfraActionTier::Other, "<="),
+        (" has moved to ", InfraActionTier::Other, "->"),
+        (" will be forgotten", InfraActionTier::Other, "x"),
+        (" will no longer be managed", InfraActionTier::Other, "x"),
+    ];
+    for &(phrase, tier, symbol) in ACTIONS {
+        if let Some(pos) = rest.find(phrase) {
+            let address = rest[..pos].trim();
+            let action = rest[pos..].trim();
+            if !address.is_empty()
+                && address.contains('.')
+                && address
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            {
+                return Some((tier, symbol, address, action));
+            }
+        }
+    }
+    None
+}
+
+fn is_tf_refresh_noise(trimmed: &str) -> bool {
+    trimmed.contains(": Refreshing state...")
+        || trimmed.contains(": Reading...")
+        || trimmed.contains(": Read complete after ")
+        || trimmed.contains(": Still reading...")
+        || trimmed.contains(": Preparing import...")
+}
+
+/// Format `terraform plan` / `tofu plan` output with risk-first sorting
+/// (`destroy` (`-`) > `replace` (`-/+` / `+/-`) > `update` (`~`) > `create` (`+`)),
+/// folding refresh/read & unchanged-attribute noise cleanly with exact `[stdout:A-B]`
+/// links while preserving `(sensitive value)` and `# forces replacement` markers intact.
+pub fn terraform_plan_diff(text: &str, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 || text.is_empty() {
+        return None;
+    }
+    let trimmed_start = text.trim_start();
+    if trimmed_start.starts_with('{') || trimmed_start.starts_with('[') {
+        return None;
+    }
+    let clean = strip_ansi_cow(text);
+
+    struct TfResource {
+        tier: InfraActionTier,
+        symbol: &'static str,
+        address: String,
+        first: usize,
+        last: usize,
+        depth: usize,
+        forces_attrs: Vec<String>,
+        sensitive_attrs: Vec<String>,
+        changed_attrs: Vec<String>,
+    }
+
+    let mut resources: Vec<TfResource> = Vec::new();
+    let mut active: Option<TfResource> = None;
+    let mut in_outputs = false;
+    let mut outputs: Vec<(String, usize)> = Vec::new();
+    let mut notices: Vec<(String, usize)> = Vec::new();
+    let mut plan_line: Option<(String, usize)> = None;
+    let mut no_changes_line: Option<(String, usize)> = None;
+    let mut saw_actions_banner = false;
+
+    let mut refresh_count = 0usize;
+    let mut refresh_first = usize::MAX;
+    let mut refresh_last = 0usize;
+    let mut unchanged_count = 0usize;
+    let mut unchanged_first = usize::MAX;
+    let mut unchanged_last = 0usize;
+
+    for (idx, raw) in clean.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.trim_end_matches('\r').trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if is_tf_refresh_noise(trimmed) {
+            refresh_count += 1;
+            refresh_first = refresh_first.min(line_no);
+            refresh_last = refresh_last.max(line_no);
+            continue;
+        }
+
+        if trimmed == "Terraform will perform the following actions:"
+            || trimmed == "OpenTofu will perform the following actions:"
+        {
+            saw_actions_banner = true;
+            in_outputs = false;
+            continue;
+        }
+
+        if trimmed == "Changes to Outputs:" {
+            if let Some(done) = active.take() {
+                resources.push(done);
+            }
+            in_outputs = true;
+            continue;
+        }
+
+        if TF_PLAN_LINE.is_match(trimmed) {
+            if let Some(done) = active.take() {
+                resources.push(done);
+            }
+            in_outputs = false;
+            plan_line = Some((trimmed.to_owned(), line_no));
+            continue;
+        }
+
+        if trimmed.starts_with("No changes.") {
+            if let Some(done) = active.take() {
+                resources.push(done);
+            }
+            in_outputs = false;
+            no_changes_line = Some((trimmed.to_owned(), line_no));
+            continue;
+        }
+
+        if trimmed.starts_with("Note: Objects have changed outside of ")
+            || trimmed.starts_with("Error:")
+            || trimmed.starts_with("Warning:")
+        {
+            notices.push((trimmed.to_owned(), line_no));
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("# ")
+            && let Some((tier, symbol, address, _action)) = parse_tf_resource_header(rest)
+        {
+            if let Some(done) = active.take() {
+                resources.push(done);
+            }
+            in_outputs = false;
+            active = Some(TfResource {
+                tier,
+                symbol,
+                address: address.to_owned(),
+                first: line_no,
+                last: line_no,
+                depth: 0,
+                forces_attrs: Vec::new(),
+                sensitive_attrs: Vec::new(),
+                changed_attrs: Vec::new(),
+            });
+            continue;
+        }
+
+        if in_outputs {
+            if trimmed.starts_with("+ ") || trimmed.starts_with("~ ") || trimmed.starts_with("- ") {
+                outputs.push((trimmed.to_owned(), line_no));
+            }
+            continue;
+        }
+
+        if let Some(res) = active.as_mut() {
+            res.last = line_no;
+            if res.depth == 0 && res.tier == InfraActionTier::Replace && trimmed.starts_with("+/- ")
+            {
+                res.symbol = "+/-";
+            }
+            let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+            let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+            let prev_depth = res.depth;
+            res.depth = res.depth.saturating_add(opens).saturating_sub(closes);
+
+            if trimmed.contains("unchanged attribute") || trimmed.contains("unchanged block") {
+                unchanged_count += 1;
+                unchanged_first = unchanged_first.min(line_no);
+                unchanged_last = unchanged_last.max(line_no);
+            } else if prev_depth > 0 {
+                let is_changed = trimmed.starts_with("~ ")
+                    || trimmed.starts_with("+ ")
+                    || trimmed.starts_with("- ")
+                    || trimmed.starts_with("-/+ ")
+                    || trimmed.starts_with("+/- ");
+                if is_changed {
+                    let attr_body = trimmed.trim_start_matches(['+', '-', '~', '/', ' ']);
+                    let attr_name = attr_body
+                        .split_once('=')
+                        .map_or(attr_body, |(k, _)| k.trim())
+                        .trim_end_matches('{')
+                        .trim();
+                    if trimmed.contains("# forces replacement")
+                        && !attr_name.is_empty()
+                        && res.forces_attrs.len() < 4
+                        && !res.forces_attrs.iter().any(|a| a == attr_name)
+                    {
+                        res.forces_attrs.push(attr_name.to_owned());
+                    }
+                    if has_sensitive_marker(trimmed) {
+                        if res.sensitive_attrs.len() < 4 {
+                            let label = if !attr_name.is_empty() {
+                                format!("{attr_name}=(sensitive value)")
+                            } else {
+                                "(sensitive value)".to_owned()
+                            };
+                            if !res.sensitive_attrs.contains(&label) {
+                                res.sensitive_attrs.push(label);
+                            }
+                        }
+                    } else if matches!(res.tier, InfraActionTier::Update | InfraActionTier::Replace)
+                        && !attr_name.is_empty()
+                        && res.changed_attrs.len() < 4
+                        && !res.changed_attrs.iter().any(|a| a == attr_name)
+                    {
+                        res.changed_attrs.push(attr_name.to_owned());
+                    }
+                } else if !trimmed.starts_with('}') && !trimmed.starts_with('#') {
+                    unchanged_count += 1;
+                    unchanged_first = unchanged_first.min(line_no);
+                    unchanged_last = unchanged_last.max(line_no);
+                }
+            }
+            if prev_depth > 0
+                && res.depth == 0
+                && let Some(done) = active.take()
+            {
+                resources.push(done);
+            }
+        }
+    }
+    if let Some(done) = active.take() {
+        resources.push(done);
+    }
+
+    if resources.is_empty() && no_changes_line.is_none() && plan_line.is_none() {
+        return None;
+    }
+    if !saw_actions_banner && plan_line.is_none() && no_changes_line.is_none() {
+        return None;
+    }
+
+    // Risk-first sort: Destroy (-) < Replace (-/+ or +/-) < Update (~) < Create (+) < Other.
+    resources.sort_by_key(|r| (r.tier, r.first));
+
+    let mut head = String::with_capacity(256 + resources.len() * 112);
+    if let Some((ref plan, line_no)) = plan_line {
+        let _ = writeln!(
+            head,
+            "terraform plan: {plan} {}",
+            stdout_tag(line_no, line_no)
+        );
+    } else if let Some((ref nc, line_no)) = no_changes_line {
+        let _ = writeln!(
+            head,
+            "terraform plan: {nc} {}",
+            stdout_tag(line_no, line_no)
+        );
+    } else {
+        let d = resources
+            .iter()
+            .filter(|r| r.tier == InfraActionTier::Destroy)
+            .count();
+        let rp = resources
+            .iter()
+            .filter(|r| r.tier == InfraActionTier::Replace)
+            .count();
+        let u = resources
+            .iter()
+            .filter(|r| r.tier == InfraActionTier::Update)
+            .count();
+        let c = resources
+            .iter()
+            .filter(|r| r.tier == InfraActionTier::Create)
+            .count();
+        let _ = writeln!(
+            head,
+            "terraform plan: {} resource(s) ({})",
+            resources.len(),
+            format_infra_counts(d, rp, u, c)
+        );
+    }
+
+    for (msg, ln) in &notices {
+        let _ = writeln!(head, "notice: {msg} {}", stdout_tag(*ln, *ln));
+    }
+
+    let format_res = |r: &TfResource, include_attrs: bool| -> String {
+        let mut s = String::with_capacity(112);
+        let _ = write!(s, "{} {}", r.symbol, r.address);
+        let mut tags = Vec::new();
+        if !r.forces_attrs.is_empty() {
+            tags.push(format!("forces replace: {}", r.forces_attrs.join(", ")));
+        }
+        if !r.sensitive_attrs.is_empty() {
+            tags.push(r.sensitive_attrs.join(", "));
+        }
+        if include_attrs && !r.changed_attrs.is_empty() {
+            tags.push(format!("attrs: {}", r.changed_attrs.join(", ")));
+        }
+        if !tags.is_empty() {
+            let _ = write!(s, " [{}]", tags.join("; "));
+        }
+        let _ = writeln!(s, " {}", stdout_tag(r.first, r.last));
+        s
+    };
+
+    let mut footers = String::new();
+    for (out_line, ln) in outputs.iter().take(6) {
+        let _ = writeln!(footers, "output: {out_line} {}", stdout_tag(*ln, *ln));
+    }
+    if outputs.len() > 6 {
+        let rest = &outputs[6..];
+        let first = rest.iter().map(|(_, l)| *l).min().unwrap_or(1);
+        let last = rest.iter().map(|(_, l)| *l).max().unwrap_or(first);
+        let _ = writeln!(
+            footers,
+            "+{} more output(s) {}",
+            rest.len(),
+            stdout_tag(first, last)
+        );
+    }
+    if refresh_count > 0 {
+        let _ = writeln!(
+            footers,
+            "Refreshing/reading: {refresh_count} line(s) {}",
+            stdout_tag(refresh_first, refresh_last)
+        );
+    }
+    if unchanged_count > 0 {
+        let _ = writeln!(
+            footers,
+            "Unchanged attributes/lines: {unchanged_count} folded {}",
+            stdout_tag(unchanged_first, unchanged_last)
+        );
+    }
+
+    // Pass 1: full risk-ordered resources + attribute hints + sensitive markers.
+    let mut full = String::with_capacity(head.len() + resources.len() * 120 + footers.len());
+    full.push_str(&head);
+    for r in &resources {
+        full.push_str(&format_res(r, true));
+    }
+    full.push_str(&footers);
+    if let Some(out) = fit_smaller(full, text.len(), max_bytes) {
+        return Some(out);
+    }
+
+    // Pass 2: drop non-sensitive attribute hints while keeping forces-replace & sensitive markers.
+    let mut compact = String::with_capacity(head.len() + resources.len() * 88 + footers.len());
+    compact.push_str(&head);
+    for r in &resources {
+        compact.push_str(&format_res(r, false));
+    }
+    compact.push_str(&footers);
+    if let Some(out) = fit_smaller(compact, text.len(), max_bytes) {
+        return Some(out);
+    }
+
+    // Pass 3: bounded risk-first overflow pinning destructive actions first.
+    if head.len() < max_bytes {
+        let mut bounded = String::with_capacity(max_bytes.min(text.len()));
+        bounded.push_str(&head);
+        let mut kept = 0usize;
+        for (idx, r) in resources.iter().enumerate() {
+            let line = format_res(r, false);
+            let tail_reserve = if idx + 1 < resources.len() { 64 } else { 0 } + footers.len();
+            if bounded.len() + line.len() + tail_reserve <= max_bytes {
+                bounded.push_str(&line);
+                kept += 1;
+            } else {
+                break;
+            }
+        }
+        if kept > 0 {
+            if kept < resources.len() {
+                let rest = &resources[kept..];
+                let first = rest.iter().map(|r| r.first).min().unwrap_or(1);
+                let last = rest.iter().map(|r| r.last).max().unwrap_or(first);
+                let _ = writeln!(
+                    bounded,
+                    "+{} more resource(s) {}",
+                    rest.len(),
+                    stdout_tag(first, last)
+                );
+            }
+            if bounded.len() + footers.len() <= max_bytes {
+                bounded.push_str(&footers);
+            }
+            return fit_smaller(bounded, text.len(), max_bytes);
+        }
+    }
+    None
+}
+
+fn pulumi_action_tier(symbol: &str, plan: &str) -> (InfraActionTier, &'static str) {
+    if symbol == "-" || symbol == "--" || plan == "delete" || plan == "delete-replaced" {
+        (
+            InfraActionTier::Destroy,
+            if symbol == "--" { "--" } else { "-" },
+        )
+    } else if matches!(symbol, "+-" | "-+" | "++")
+        || plan == "replace"
+        || plan == "create-replacement"
+    {
+        (InfraActionTier::Replace, "-/+")
+    } else if symbol == "~" || plan == "update" || plan == "update-replacement" {
+        (InfraActionTier::Update, "~")
+    } else if symbol == "+" || plan == "create" || plan == "import" {
+        (InfraActionTier::Create, "+")
+    } else {
+        (InfraActionTier::Other, "~")
+    }
+}
+
+/// Format `pulumi preview` (both default tree table and `--diff` mode) with
+/// risk-first sorting (`delete`/`destroy` (`-`) > `replace` (`-/+`) > `update`
+/// (`~`) > `create` (`+`)), folding unchanged/`(same)` rows behind exact
+/// `[stdout:A-B]` links while keeping `(sensitive value)` / `[secret]` markers
+/// and `Diagnostics:` intact.
+pub fn pulumi_preview_diff(text: &str, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 || text.is_empty() {
+        return None;
+    }
+    let trimmed_start = text.trim_start();
+    if trimmed_start.starts_with('{') || trimmed_start.starts_with('[') {
+        return None;
+    }
+    let clean = strip_ansi_cow(text);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Header,
+        Tree,
+        Diff,
+        Diagnostics,
+        Outputs,
+        Resources,
+    }
+
+    struct PulumiChange {
+        tier: InfraActionTier,
+        symbol: &'static str,
+        res_type: String,
+        name: String,
+        info: String,
+        sensitive_lines: Vec<String>,
+        first: usize,
+        last: usize,
+    }
+
+    let mut section = Section::Header;
+    let mut header_line: Option<String> = None;
+    let mut changes: Vec<PulumiChange> = Vec::new();
+    let mut active_diff: Option<PulumiChange> = None;
+    let mut in_same_diff = false;
+    let mut unchanged_count = 0usize;
+    let mut unchanged_first = usize::MAX;
+    let mut unchanged_last = 0usize;
+    let mut diag_lines: Vec<(String, usize)> = Vec::new();
+    let mut output_lines: Vec<(String, usize)> = Vec::new();
+    let mut resources_summary: Vec<String> = Vec::new();
+    let mut res_first = usize::MAX;
+    let mut res_last = 0usize;
+
+    for (idx, raw) in clean.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.trim_end_matches('\r').trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if trimmed.starts_with("Previewing ") && trimmed.ends_with(':') {
+            header_line = Some(trimmed.trim_end_matches(':').to_owned());
+            continue;
+        }
+        if trimmed == "Diagnostics:" {
+            if let Some(done) = active_diff.take() {
+                changes.push(done);
+            }
+            in_same_diff = false;
+            section = Section::Diagnostics;
+            continue;
+        }
+        if trimmed == "Outputs:" {
+            if let Some(done) = active_diff.take() {
+                changes.push(done);
+            }
+            in_same_diff = false;
+            section = Section::Outputs;
+            continue;
+        }
+        if trimmed == "Resources:" {
+            if let Some(done) = active_diff.take() {
+                changes.push(done);
+            }
+            in_same_diff = false;
+            section = Section::Resources;
+            continue;
+        }
+        if trimmed.starts_with("Type ") && trimmed.contains("Name") && trimmed.contains("Plan") {
+            section = Section::Tree;
+            continue;
+        }
+
+        match section {
+            Section::Resources => {
+                res_first = res_first.min(line_no);
+                res_last = res_last.max(line_no);
+                resources_summary.push(trimmed.to_owned());
+            }
+            Section::Outputs => {
+                output_lines.push((trimmed.to_owned(), line_no));
+            }
+            Section::Diagnostics => {
+                if diag_lines.len() < 12 {
+                    diag_lines.push((trimmed.to_owned(), line_no));
+                }
+            }
+            Section::Tree => {
+                let mut rest = line.trim_start();
+                let mut sym = "";
+                for cand in ["--", "++", "+-", "-+", "+", "~", "-"] {
+                    if let Some(after) = rest.strip_prefix(cand)
+                        && (after.is_empty()
+                            || after.starts_with(' ')
+                            || after.starts_with('├')
+                            || after.starts_with('└')
+                            || after.starts_with('│'))
+                    {
+                        sym = cand;
+                        rest = after.trim_start();
+                        break;
+                    }
+                }
+                let cleaned_tree = rest.trim_start_matches(['├', '└', '│', '─', ' ']);
+                let cols: Vec<&str> = cleaned_tree.split_whitespace().collect();
+                if cols.len() < 2 || !cols[0].contains(':') {
+                    continue;
+                }
+                let res_type = cols[0];
+                let name = cols[1];
+                let plan = cols.get(2).copied().unwrap_or("");
+                if sym.is_empty() && (plan.is_empty() || plan == "same") {
+                    unchanged_count += 1;
+                    unchanged_first = unchanged_first.min(line_no);
+                    unchanged_last = unchanged_last.max(line_no);
+                    continue;
+                }
+                let (tier, norm_sym) = pulumi_action_tier(sym, plan);
+                let info = if cols.len() > 3 {
+                    cols[3..].join(" ")
+                } else {
+                    String::new()
+                };
+                changes.push(PulumiChange {
+                    tier,
+                    symbol: norm_sym,
+                    res_type: res_type.to_owned(),
+                    name: name.to_owned(),
+                    info,
+                    sensitive_lines: Vec::new(),
+                    first: line_no,
+                    last: line_no,
+                });
+            }
+            Section::Header | Section::Diff => {
+                if let Some(cap) = PULUMI_DIFF_HEADER.captures(line) {
+                    if let Some(done) = active_diff.take() {
+                        changes.push(done);
+                    }
+                    section = Section::Diff;
+                    let sym = cap.get(1).map_or("", |m| m.as_str());
+                    let res_type = &cap[2];
+                    let action = &cap[3];
+                    if action == "same" {
+                        in_same_diff = true;
+                        unchanged_count += 1;
+                        unchanged_first = unchanged_first.min(line_no);
+                        unchanged_last = unchanged_last.max(line_no);
+                        continue;
+                    }
+                    in_same_diff = false;
+                    let (tier, norm_sym) = pulumi_action_tier(sym, action);
+                    active_diff = Some(PulumiChange {
+                        tier,
+                        symbol: norm_sym,
+                        res_type: res_type.to_owned(),
+                        name: String::new(),
+                        info: String::new(),
+                        sensitive_lines: Vec::new(),
+                        first: line_no,
+                        last: line_no,
+                    });
+                    continue;
+                }
+                if in_same_diff {
+                    unchanged_last = unchanged_last.max(line_no);
+                    continue;
+                }
+                if let Some(cur) = active_diff.as_mut() {
+                    cur.last = line_no;
+                    if cur.name.is_empty()
+                        && let Some(urn) = trimmed
+                            .strip_prefix("[urn=")
+                            .and_then(|s| s.strip_suffix(']'))
+                        && let Some((_, tail)) = urn.rsplit_once("::")
+                    {
+                        cur.name = tail.to_owned();
+                    } else if has_sensitive_marker(trimmed) {
+                        if cur.sensitive_lines.len() < 4 {
+                            cur.sensitive_lines.push(trimmed.to_owned());
+                        }
+                    } else if cur.info.is_empty()
+                        && (trimmed.contains("=>")
+                            || trimmed.starts_with("~ ")
+                            || trimmed.starts_with("- ")
+                            || trimmed.starts_with("+ "))
+                        && !trimmed.starts_with("[urn=")
+                    {
+                        cur.info = trimmed.to_owned();
+                    }
+                }
+            }
+        }
+    }
+    if let Some(done) = active_diff.take() {
+        changes.push(done);
+    }
+
+    if header_line.is_none() && resources_summary.is_empty() {
+        return None;
+    }
+    if changes.is_empty() && unchanged_count == 0 && resources_summary.is_empty() {
+        return None;
+    }
+
+    // Risk-first sort: Delete (-) < Replace (-/+) < Update (~) < Create (+) < Other.
+    changes.sort_by_key(|c| (c.tier, c.first));
+
+    let d = changes
+        .iter()
+        .filter(|c| c.tier == InfraActionTier::Destroy)
+        .count();
+    let rp = changes
+        .iter()
+        .filter(|c| c.tier == InfraActionTier::Replace)
+        .count();
+    let u = changes
+        .iter()
+        .filter(|c| c.tier == InfraActionTier::Update)
+        .count();
+    let cr = changes
+        .iter()
+        .filter(|c| c.tier == InfraActionTier::Create)
+        .count();
+
+    let title_prefix = header_line.as_deref().unwrap_or("pulumi preview");
+    let head = format!(
+        "{title_prefix}: {} change(s) ({})\n",
+        changes.len(),
+        format_infra_counts(d, rp, u, cr)
+    );
+
+    let format_change = |c: &PulumiChange, include_details: bool| -> String {
+        let mut s = String::with_capacity(112);
+        let _ = write!(s, "{} {}", c.symbol, c.res_type);
+        if !c.name.is_empty() {
+            let _ = write!(s, " {}", c.name);
+        }
+        if include_details && !c.info.is_empty() {
+            let _ = write!(s, " {}", c.info);
+        }
+        if !include_details && !c.sensitive_lines.is_empty() {
+            s.push_str(" (sensitive value)");
+        }
+        let _ = writeln!(s, " {}", stdout_tag(c.first, c.last));
+        if include_details {
+            for sl in &c.sensitive_lines {
+                let _ = writeln!(s, "  {sl}");
+            }
+        }
+        s
+    };
+
+    let mut footers = String::new();
+    if !diag_lines.is_empty() {
+        let first = diag_lines.iter().map(|(_, l)| *l).min().unwrap_or(1);
+        let last = diag_lines.iter().map(|(_, l)| *l).max().unwrap_or(first);
+        let _ = writeln!(footers, "Diagnostics {}:", stdout_tag(first, last));
+        for (dl, _) in &diag_lines {
+            let _ = writeln!(footers, "  {dl}");
+        }
+    }
+    for (ol, ln) in output_lines.iter().take(6) {
+        let _ = writeln!(footers, "output: {ol} {}", stdout_tag(*ln, *ln));
+    }
+    if unchanged_count > 0 {
+        let _ = writeln!(
+            footers,
+            "Unchanged: {unchanged_count} resource(s) {}",
+            stdout_tag(unchanged_first, unchanged_last)
+        );
+    }
+    if !resources_summary.is_empty() {
+        let _ = writeln!(
+            footers,
+            "Resources: {} {}",
+            resources_summary.join(", "),
+            stdout_tag(res_first, res_last)
+        );
+    }
+
+    let mut full = String::with_capacity(head.len() + changes.len() * 112 + footers.len());
+    full.push_str(&head);
+    for c in &changes {
+        full.push_str(&format_change(c, true));
+    }
+    full.push_str(&footers);
+    if let Some(out) = fit_smaller(full, text.len(), max_bytes) {
+        return Some(out);
+    }
+
+    let mut compact = String::with_capacity(head.len() + changes.len() * 84 + footers.len());
+    compact.push_str(&head);
+    for c in &changes {
+        compact.push_str(&format_change(c, false));
+    }
+    compact.push_str(&footers);
+    if let Some(out) = fit_smaller(compact, text.len(), max_bytes) {
+        return Some(out);
+    }
+
+    if head.len() < max_bytes {
+        let mut bounded = String::with_capacity(max_bytes.min(text.len()));
+        bounded.push_str(&head);
+        let mut kept = 0usize;
+        for (idx, c) in changes.iter().enumerate() {
+            let line = format_change(c, false);
+            let tail_reserve = if idx + 1 < changes.len() { 64 } else { 0 } + footers.len();
+            if bounded.len() + line.len() + tail_reserve <= max_bytes {
+                bounded.push_str(&line);
+                kept += 1;
+            } else {
+                break;
+            }
+        }
+        if kept > 0 {
+            if kept < changes.len() {
+                let rest = &changes[kept..];
+                let first = rest.iter().map(|c| c.first).min().unwrap_or(1);
+                let last = rest.iter().map(|c| c.last).max().unwrap_or(first);
+                let _ = writeln!(
+                    bounded,
+                    "+{} more resource(s) {}",
+                    rest.len(),
+                    stdout_tag(first, last)
+                );
+            }
+            if bounded.len() + footers.len() <= max_bytes {
+                bounded.push_str(&footers);
+            }
+            return fit_smaller(bounded, text.len(), max_bytes);
+        }
+    }
+    None
+}
+
+/// Auto-dispatching risk-first infra diff formatter for `helm diff upgrade`,
+/// `terraform plan` / `tofu plan`, and `pulumi preview`.
+pub fn infra_diff(text: &str, max_bytes: usize) -> Option<String> {
+    if text.contains(" has been removed:")
+        || text.contains(" has been deleted:")
+        || text.contains(" has been replaced:")
+        || text.contains(" has changed:")
+        || text.contains(" has been added:")
+    {
+        return helm_diff(text, max_bytes);
+    }
+    if text.contains("Previewing ") && (text.contains("Resources:") || text.contains("Plan")) {
+        return pulumi_preview_diff(text, max_bytes);
+    }
+    if text.contains("Terraform will perform")
+        || text.contains("OpenTofu will perform")
+        || text.contains("Plan: ")
+        || text.contains("No changes. Your infrastructure")
+    {
+        return terraform_plan_diff(text, max_bytes);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ExtraInventory, Inventory, events, extra_inventory_kind, format_extra_inventory, helm_list,
-        images, networks, replica_prefix, resources, volumes,
+        ExtraInventory, Inventory, events, extra_inventory_kind, format_extra_inventory, helm_diff,
+        helm_list, images, infra_diff, networks, pulumi_preview_diff, replica_prefix, resources,
+        terraform_plan_diff, volumes,
     };
     use justless_shell::filters::Profile;
 
@@ -4695,5 +5794,269 @@ mod tests {
             helm_tight.contains("more release(s) needing attention [stdout:"),
             "{helm_tight}"
         );
+    }
+
+    #[test]
+    fn helm_diff_upgrade_sorts_destructive_first_folds_context_and_keeps_sensitive_markers() {
+        let mut raw = String::new();
+        // 1. Added resource first in raw output (must sort LAST!).
+        raw.push_str("prod, canary-worker, Deployment (apps) has been added:\n");
+        for i in 1..=18 {
+            raw.push_str(&format!("+   field_{i:02}: value_{i:02}\n"));
+        }
+        // 2. Changed resource with 20 lines of unchanged YAML context + sensitive value.
+        raw.push_str("prod, api-web, Deployment (apps) has changed:\n");
+        for i in 1..=20 {
+            raw.push_str(&format!("    unchanged_meta_{i:02}: keep_{i:02}\n"));
+        }
+        raw.push_str(concat!(
+            "-   replicas: 3\n",
+            "+   replicas: 5\n",
+            "-   image: registry.io/api:v2.0.0\n",
+            "+   image: registry.io/api:v2.1.0\n",
+            "    env_secret: (sensitive value)\n",
+        ));
+        // 3. Replaced resource.
+        raw.push_str(concat!(
+            "prod, cache-sts, StatefulSet (apps) has been replaced:\n",
+            "-   storageClassName: gp2\n",
+            "+   storageClassName: gp3\n",
+        ));
+        // 4. Removed resource LAST in raw output (must sort FIRST!).
+        raw.push_str("prod, legacy-worker, Deployment (apps) has been removed:\n");
+        for i in 1..=12 {
+            raw.push_str(&format!("-   old_spec_{i:02}: gone_{i:02}\n"));
+        }
+        raw.push_str("-   db_password: (sensitive value)\n");
+
+        let out = helm_diff(&raw, 4096).expect("helm_diff compacted");
+        let pct = savings_pct("helm diff upgrade", &raw, &out);
+        assert!(
+            pct >= 55.0,
+            "expected >=55% byte cut, got {pct:.1}%:\n{out}"
+        );
+        assert!(
+            out.starts_with(
+                "helm diff: 4 resource(s) (1 destroy, 1 replace, 1 update, 1 create)\n"
+            ),
+            "{out}"
+        );
+        // Risk-first order: destroy (-) < replace (-/+) < update (~) < create (+)!
+        let p_destroy = out
+            .find("- prod/legacy-worker (Deployment (apps))")
+            .unwrap();
+        let p_replace = out.find("-/+ prod/cache-sts (StatefulSet (apps))").unwrap();
+        let p_update = out.find("~ prod/api-web (Deployment (apps))").unwrap();
+        let p_create = out
+            .find("+ prod/canary-worker (Deployment (apps))")
+            .unwrap();
+        assert!(
+            p_destroy < p_replace && p_replace < p_update && p_update < p_create,
+            "destructive actions must sort before update/create:\n{out}"
+        );
+        // `(sensitive value)` markers stay intact!
+        assert!(out.contains("db_password: (sensitive value)"), "{out}");
+        assert!(out.contains("env_secret: (sensitive value)"), "{out}");
+        // Unchanged YAML context folds cleanly with exact [stdout:A-B].
+        assert!(
+            out.contains("Unchanged/context: 21 line(s) folded [stdout:21-45]"),
+            "{out}"
+        );
+        assert!(out.contains("[stdout:49-62]"), "{out}");
+        // Auto-dispatch matches identically; JSON fails closed.
+        assert_eq!(infra_diff(&raw, 4096).as_deref(), Some(out.as_str()));
+        assert!(helm_diff("{\"diff\":[]}\n", 4096).is_none());
+    }
+
+    #[test]
+    fn terraform_plan_diff_sorts_destructive_first_folds_refresh_and_keeps_sensitive_values() {
+        let mut raw = String::new();
+        for i in 1..=25 {
+            raw.push_str(&format!(
+                "aws_subnet.private[{i}]: Refreshing state... [id=subnet-000{i:02}]\n"
+            ));
+        }
+        raw.push_str(concat!(
+            "\nTerraform will perform the following actions:\n\n",
+            "  # aws_s3_bucket.logs will be created\n",
+            "  + resource \"aws_s3_bucket\" \"logs\" {\n",
+            "      + bucket = \"app-logs\"\n",
+            "      + acl    = \"private\"\n",
+            "    }\n\n",
+            "  # aws_security_group.web will be updated in-place\n",
+            "  ~ resource \"aws_security_group\" \"web\" {\n",
+            "      ~ description  = \"old\" -> \"new\"\n",
+            "      ~ webhook_auth = (sensitive value)\n",
+            "        id           = \"sg-12345\"\n",
+            "        vpc_id       = \"vpc-12345\"\n",
+            "        # (18 unchanged attributes hidden)\n",
+            "    }\n\n",
+            "  # aws_db_instance.primary must be replaced\n",
+            "+/- resource \"aws_db_instance\" \"primary\" {\n",
+            "      ~ engine_version = \"15.4\" -> \"16.1\" # forces replacement\n",
+            "      ~ master_pass    = (sensitive value)\n",
+            "        allocated_gb   = 200\n",
+            "    }\n\n",
+            "  # aws_instance.legacy will be destroyed\n",
+            "  - resource \"aws_instance\" \"legacy\" {\n",
+            "      - ami           = \"ami-123\" -> null\n",
+            "      - root_password = (sensitive value) -> null\n",
+            "    }\n\n",
+            "Plan: 1 to add, 1 to change, 2 to destroy.\n\n",
+            "Changes to Outputs:\n",
+            "  ~ db_endpoint_cred = (sensitive value)\n",
+        ));
+
+        let out = terraform_plan_diff(&raw, 4096).expect("terraform_plan_diff compacted");
+        let pct = savings_pct("terraform plan", &raw, &out);
+        assert!(
+            pct >= 60.0,
+            "expected >=60% byte cut, got {pct:.1}%:\n{out}"
+        );
+        assert!(
+            out.starts_with("terraform plan: Plan: 1 to add, 1 to change, 2 to destroy. [stdout:"),
+            "{out}"
+        );
+        // Risk-first sort: destroy (-) < replace (+/-) < update (~) < create (+).
+        let p_destroy = out.find("- aws_instance.legacy").unwrap();
+        let p_replace = out.find("+/- aws_db_instance.primary").unwrap();
+        let p_update = out.find("~ aws_security_group.web").unwrap();
+        let p_create = out.find("+ aws_s3_bucket.logs").unwrap();
+        assert!(
+            p_destroy < p_replace && p_replace < p_update && p_update < p_create,
+            "terraform destructive actions must sort ahead of update/create:\n{out}"
+        );
+        // `(sensitive value)` and `# forces replacement` stay intact!
+        assert!(out.contains("forces replace: engine_version"), "{out}");
+        assert!(out.contains("master_pass=(sensitive value)"), "{out}");
+        assert!(out.contains("webhook_auth=(sensitive value)"), "{out}");
+        assert!(out.contains("root_password=(sensitive value)"), "{out}");
+        assert!(
+            out.contains("output: ~ db_endpoint_cred = (sensitive value) [stdout:"),
+            "{out}"
+        );
+        // Refresh noise & unchanged attributes fold cleanly with exact [stdout:A-B].
+        assert!(
+            out.contains("Refreshing/reading: 25 line(s) [stdout:1-25]"),
+            "{out}"
+        );
+        assert!(out.contains("Unchanged attributes/lines:"), "{out}");
+        assert_eq!(infra_diff(&raw, 4096).as_deref(), Some(out.as_str()));
+        assert!(terraform_plan_diff("{\"@level\":\"info\"}\n", 4096).is_none());
+    }
+
+    #[test]
+    fn pulumi_preview_diff_sorts_destructive_first_folds_unchanged_and_keeps_sensitive_markers() {
+        // 1. Tree mode with 30 unchanged rows + create, update, replace, delete (reverse risk order).
+        let mut tree = String::from(concat!(
+            "Previewing update (prod):\n\n",
+            "     Type                              Name              Plan       Info\n",
+            "     pulumi:pulumi:Stack               infra-prod\n",
+        ));
+        for i in 1..=30 {
+            tree.push_str(&format!(
+                "     ├─ aws:ec2:Subnet                 subnet-{i:02}\n"
+            ));
+        }
+        tree.push_str(concat!(
+            " +   ├─ aws:s3:Bucket                  logs              create\n",
+            " ~   ├─ aws:ec2:SecurityGroup          web               update     [diff: ~ingress]\n",
+            " +-  ├─ aws:rds:Instance               primary-db        replace    [diff: ~engineVersion]\n",
+            " -   └─ aws:ec2:Instance               legacy-worker     delete\n\n",
+            "Diagnostics:\n",
+            "  aws:rds:Instance (primary-db):\n",
+            "    warning: engineVersion change forces replacement\n\n",
+            "Outputs:\n",
+            "  ~ db_credentials: (sensitive value)\n",
+            "  + logs_bucket: \"app-logs\"\n\n",
+            "Resources:\n",
+            "    + 1 to create\n",
+            "    ~ 1 to update\n",
+            "    - 1 to delete\n",
+            "    +-1 to replace\n",
+            "    4 changes. 31 unchanged\n",
+        ));
+
+        let out = pulumi_preview_diff(&tree, 4096).expect("pulumi tree compacted");
+        let pct = savings_pct("pulumi preview (tree)", &tree, &out);
+        assert!(
+            pct >= 65.0,
+            "expected >=65% byte cut, got {pct:.1}%:\n{out}"
+        );
+        let p_del = out.find("- aws:ec2:Instance legacy-worker").unwrap();
+        let p_rep = out.find("-/+ aws:rds:Instance primary-db").unwrap();
+        let p_upd = out.find("~ aws:ec2:SecurityGroup web").unwrap();
+        let p_cre = out.find("+ aws:s3:Bucket logs").unwrap();
+        assert!(
+            p_del < p_rep && p_rep < p_upd && p_upd < p_cre,
+            "pulumi destructive actions must sort before update/create:\n{out}"
+        );
+        assert!(
+            out.contains("Unchanged: 31 resource(s) [stdout:4-34]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("output: ~ db_credentials: (sensitive value) [stdout:"),
+            "{out}"
+        );
+        assert!(
+            out.contains("warning: engineVersion change forces replacement"),
+            "{out}"
+        );
+        assert_eq!(infra_diff(&tree, 4096).as_deref(), Some(out.as_str()));
+
+        // 2. `--diff` mode with `(same)` blocks + `(sensitive value)` inside resource diffs.
+        let mut diff_mode = String::from("Previewing update (prod):\n\n");
+        for i in 1..=15 {
+            diff_mode.push_str(&format!(
+                "  aws:ec2/subnet:Subnet: (same)\n\
+                 \x20\x20\x20\x20[urn=urn:pulumi:prod::infra::aws:ec2/subnet:Subnet::subnet-{i:02}]\n"
+            ));
+        }
+        diff_mode.push_str(concat!(
+            "  + aws:s3/bucket:Bucket: (create)\n",
+            "      [urn=urn:pulumi:prod::infra::aws:s3/bucket:Bucket::logs]\n",
+            "      bucket: \"app-logs\"\n",
+            "  ~ aws:ec2/securityGroup:SecurityGroup: (update)\n",
+            "      [urn=urn:pulumi:prod::infra::aws:ec2/securityGroup:SecurityGroup::web]\n",
+            "    ~ description: \"old\" => \"new\"\n",
+            "    ~ token      : (sensitive value)\n",
+            "  +-aws:rds/instance:Instance: (replace)\n",
+            "      [urn=urn:pulumi:prod::infra::aws:rds/instance:Instance::primary-db]\n",
+            "    ~ engineVersion: \"15.4\" => \"16.1\"\n",
+            "    ~ password     : (sensitive value)\n",
+            "  - aws:ec2/instance:Instance: (delete)\n",
+            "      [urn=urn:pulumi:prod::infra::aws:ec2/instance:Instance::legacy-worker]\n\n",
+            "Resources:\n",
+            "    4 changes. 15 unchanged\n",
+        ));
+        let diff_out = pulumi_preview_diff(&diff_mode, 4096).expect("pulumi --diff compacted");
+        let p_del = diff_out
+            .find("- aws:ec2/instance:Instance legacy-worker")
+            .unwrap();
+        let p_rep = diff_out
+            .find("-/+ aws:rds/instance:Instance primary-db")
+            .unwrap();
+        let p_upd = diff_out
+            .find("~ aws:ec2/securityGroup:SecurityGroup web")
+            .unwrap();
+        let p_cre = diff_out.find("+ aws:s3/bucket:Bucket logs").unwrap();
+        assert!(
+            p_del < p_rep && p_rep < p_upd && p_upd < p_cre,
+            "{diff_out}"
+        );
+        assert!(
+            diff_out.contains("~ password     : (sensitive value)"),
+            "{diff_out}"
+        );
+        assert!(
+            diff_out.contains("~ token      : (sensitive value)"),
+            "{diff_out}"
+        );
+        assert!(
+            diff_out.contains("Unchanged: 15 resource(s) [stdout:3-32]"),
+            "{diff_out}"
+        );
+        assert!(pulumi_preview_diff("{\"steps\":[]}\n", 4096).is_none());
     }
 }

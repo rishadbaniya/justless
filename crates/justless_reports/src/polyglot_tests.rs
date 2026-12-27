@@ -139,23 +139,27 @@ static SWIFT_XCTEST_CASE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^Test Case '([^']+)' (started|passed|failed)").expect("swift xctest case pattern")
 });
 static SWIFT_XCTEST_DIAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(.+?\.swift:\d+):\s+error:\s+(.+?)\s*:\s*(.+)$")
+    Regex::new(r"^(.+?\.swift:\d+(?::\d+)?):\s+error:\s+(.+?)\s*:\s*(.+)$")
         .expect("swift xctest diagnostic pattern")
 });
 static SWIFT_XCTEST_EXECUTED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^Executed (\d+) tests?,\s+with (\d+) failures?").expect("swift executed pattern")
 });
 static SWIFT_TESTING_ISSUE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^✘\s+(?:Test "([^"]+)"|Passing .+ to "([^"]+)")\s+recorded an issue at\s+([^\s:]+:\d+(?::\d+)?):\s*(.+)$"#)
+    Regex::new(r#"^✘\s+(?:Test (?:"([^"]+)"|(\S+))|Passing .+ to (?:"([^"]+)"|(\S+)))\s+recorded an issue(?: with \d+ arguments? .+)?\s+at\s+([^\s:]+:\d+(?::\d+)?):\s*(.+)$"#)
         .expect("swift testing issue pattern")
 });
 static SWIFT_TESTING_FAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^✘\s+Test "([^"]+)"(?: with \d+ test cases)? failed after "#)
+    Regex::new(r#"^✘\s+Test (?:"([^"]+)"|(\S+))(?: with \d+ test cases)? failed after "#)
         .expect("swift testing fail pattern")
 });
 static SWIFT_TESTING_PASS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^✔\s+Test "([^"]+)"(?: with \d+ test cases)? passed after "#)
+    Regex::new(r#"^✔\s+(?:Test (?:"[^"]+"|\S+)(?: with \d+ test cases)?|Passing .+ to (?:"[^"]+"|\S+)) passed after "#)
         .expect("swift testing pass pattern")
+});
+static SWIFT_TESTING_ARG_FAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^✘\s+Passing .+ to (?:"[^"]+"|\S+) failed after "#)
+        .expect("swift testing arg fail pattern")
 });
 static SWIFT_TESTING_RUN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(✔|✘)\s+Test run with (\d+) tests?(?: in \d+ suites?)?\s+(passed|failed) after .+?with (\d+) issues?\.|^(✔)\s+Test run with (\d+) tests?(?: in \d+ suites?)?\s+passed after ")
@@ -164,8 +168,14 @@ static SWIFT_TESTING_RUN: LazyLock<Regex> = LazyLock::new(|| {
 
 // CTest regexes
 static CTEST_RESULT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*\d+/\d+\s+Test\s+#\s*(\d+):\s+(\S+)\s+\.+\s*(\*\*\*[^\d\r\n]+|Passed)\s*")
+    Regex::new(r"^\s*\d+/\d+\s+Test\s+#\s*(\d+):\s+(\S+)\s+\.+\s*(\*\*\*[^*\r\n]+?|Passed)(?:\s+\d+(?:\.\d+)?\s+sec)?\s*$")
         .expect("ctest result pattern")
+});
+static CTEST_VERBOSE_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d+):\s*(.*)$").expect("ctest verbose line pattern"));
+static CTEST_FILE_LOC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"((?:[A-Za-z]:[\\/]|/|\./)?[^\s()'`\x22=:]+?\.(?:c|cc|cpp|cxx|h|hpp|hh|cu|rs|py|go):\d+(?::\d+)?)")
+        .expect("ctest file location pattern")
 });
 static CTEST_TOTAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\d+%\s+tests passed,\s+(\d+)\s+tests? failed out of\s+(\d+)$")
@@ -179,10 +189,14 @@ static CTEST_FAILED_LIST: LazyLock<Regex> = LazyLock::new(|| {
 static MIX_FAILURE_HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(\d+)\)\s+(.+)$").expect("mix failure header pattern"));
 static MIX_TOTAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|,\s*)(\d+)\s+tests?,\s+(\d+)\s+failures?").expect("mix total pattern")
+    Regex::new(r"(?:^|,\s*)(\d+)\s+(?:tests?|doctests?|properties|property),\s+(\d+)\s+failures?")
+        .expect("mix total pattern")
 });
 static MIX_LOC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([^\s:]+\.exs?:\d+)(?::\s|$)").expect("mix file location pattern")
+});
+static MIX_INLINE_LOC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([^\s:()]+\.exs?:\d+)(?::\s|$)").expect("mix inline file location pattern")
 });
 
 // Deno regexes
@@ -1112,7 +1126,7 @@ fn render_group(out: &mut String, group: &[&RawFailure], level: RenderLevel) {
             let _ = writeln!(out, "1 test(s): {} · {shown_cause} {tag}", f.test);
         }
         if level == RenderLevel::Full {
-            for ex in f.excerpt.iter().take(3) {
+            for ex in f.excerpt.iter().take(MAX_EXCERPT) {
                 if !f.error.contains(ex.as_str()) {
                     let _ = writeln!(out, "  {ex}");
                 }
@@ -1148,7 +1162,7 @@ fn render_group(out: &mut String, group: &[&RawFailure], level: RenderLevel) {
             let _ = writeln!(out, "{} test(s): {stem} {shown_cause} {tag}", group.len());
         }
         if level == RenderLevel::Full {
-            for ex in head.excerpt.iter().take(2) {
+            for ex in head.excerpt.iter().take(3) {
                 if !head.error.contains(ex.as_str()) {
                     let _ = writeln!(out, "  {ex}");
                 }
@@ -1198,7 +1212,7 @@ fn render_group(out: &mut String, group: &[&RawFailure], level: RenderLevel) {
         let _ = writeln!(out, "{} test(s): {shown_cause}", group.len());
     }
     if level == RenderLevel::Full {
-        for ex in head.excerpt.iter().take(2) {
+        for ex in head.excerpt.iter().take(3) {
             if !head.error.contains(ex.as_str()) {
                 let _ = writeln!(out, "  {ex}");
             }
@@ -1333,6 +1347,8 @@ fn is_assertion_excerpt(line: &str) -> bool {
     let t = line.trim();
     t.starts_with("Expected:")
         || t.starts_with("Actual:")
+        || t.starts_with("Which:")
+        || t.starts_with("Differ at offset ")
         || t.starts_with("Received:")
         || t.starts_with("assert ")
         || t.starts_with("left:")
@@ -1469,8 +1485,9 @@ struct PytestScan {
     is_error_block: Vec<bool>,
     /// Fixture error phase (`"ERROR at setup"` / `"ERROR at teardown"`) indexed by failure idx.
     error_phase: HashMap<usize, &'static str>,
-    /// Full node IDs observed in verbose progress (`FAILED` / `ERROR`), used if short summary is absent.
-    verbose_failed: Vec<(bool, String)>,
+    /// Full node IDs observed in verbose progress (`FAILED` / `ERROR`), used when
+    /// short summary is absent (`-rN`) or tracebacks are disabled (`--tb=no`).
+    verbose_failed: Vec<(bool, String, Stream, usize)>,
     open: Option<PytestOpen>,
     saw_marker: bool,
     saw_summary: bool,
@@ -1606,22 +1623,24 @@ impl PytestScan {
             || trimmed.starts_with("collecting ")
             || trimmed.starts_with("collected ")
             || trimmed.starts_with("django:")
-            || (trimmed.starts_with("gw") && trimmed.contains('['))
+            || trimmed.starts_with("created: ")
+            || trimmed.starts_with("scheduling tests via ")
+            || trimmed == "bringing up nodes..."
+            || is_pytest_xdist_header(trimmed)
         {
             self.saw_marker = true;
             return;
         }
-        if is_pytest_verbose_line(trimmed) {
+        if let Some(outcome) = parse_pytest_verbose_line(trimmed) {
             self.saw_marker = true;
-            if trimmed.contains(" PASSED")
-                || trimmed.contains(" XFAIL")
-                || trimmed.contains(" SKIPPED")
-            {
-                self.passed[idx].add(n);
-            } else if let Some((nodeid, is_err)) = parse_pytest_verbose_failure(trimmed)
-                && self.verbose_failed.len() < FAILURE_LIMIT
-            {
-                self.verbose_failed.push((is_err, nodeid.to_owned()));
+            match outcome {
+                PytestVerboseOutcome::Passed => self.passed[idx].add(n),
+                PytestVerboseOutcome::Failed { nodeid, is_error } => {
+                    if self.verbose_failed.len() < FAILURE_LIMIT {
+                        self.verbose_failed
+                            .push((is_error, nodeid.to_owned(), stream, n));
+                    }
+                }
             }
             return;
         }
@@ -1860,15 +1879,15 @@ impl PytestScan {
         for (index, f) in self.failures.iter_mut().enumerate() {
             if f.detailed && !self.named.contains(&index) {
                 let is_err = self.is_error_block.get(index).copied().unwrap_or(false);
-                if let Some((v_idx, (_, nodeid))) =
-                    self.verbose_failed
-                        .iter()
-                        .enumerate()
-                        .find(|(v_idx, (v_err, nodeid))| {
-                            !used_verbose[*v_idx]
-                                && *v_err == is_err
-                                && pytest_nodeid_matches_header(nodeid, &f.test, is_err)
-                        })
+                if let Some((v_idx, (_, nodeid, _, _))) = self
+                    .verbose_failed
+                    .iter()
+                    .enumerate()
+                    .find(|(v_idx, (v_err, nodeid, _, _))| {
+                        !used_verbose[*v_idx]
+                            && *v_err == is_err
+                            && pytest_nodeid_matches_header(nodeid, &f.test, is_err)
+                    })
                 {
                     used_verbose[v_idx] = true;
                     f.test = short(nodeid, 260);
@@ -1887,6 +1906,31 @@ impl PytestScan {
             }
         }
         let expected_bad = self.reported_failed + self.reported_errors;
+        // Under `-v --tb=no -rN` (including `pytest -n auto`), progress lines like
+        // `[gw0] FAILED ...` / `[gw2] ERROR ...` may be the sole failure records.
+        if self.failures.len() < expected_bad {
+            let verbose = std::mem::take(&mut self.verbose_failed);
+            for (v_idx, (is_err, nodeid, stream, line_no)) in verbose.into_iter().enumerate() {
+                if used_verbose[v_idx] {
+                    continue;
+                }
+                let already_present = self.failures.iter().enumerate().any(|(idx, f)| {
+                    self.is_error_block.get(idx).copied() == Some(is_err)
+                        && pytest_nodeid_matches_header(&nodeid, &f.test, is_err)
+                });
+                if already_present {
+                    continue;
+                }
+                let mut f = RawFailure::new(nodeid, stream, line_no);
+                f.detailed = false;
+                f.error = if is_err {
+                    "ERROR".to_owned()
+                } else {
+                    "FAILED".to_owned()
+                };
+                self.push_failure(f, is_err);
+            }
+        }
         let passed = passed_summaries(&self.passed, "pytest: ", "progress/pass line(s)");
         Some(ParsedReport::build(
             self.failures,
@@ -1904,31 +1948,137 @@ impl PytestScan {
     }
 }
 
-fn parse_pytest_verbose_failure(trimmed: &str) -> Option<(&str, bool)> {
-    let rest = if trimmed.starts_with("[gw") {
-        let (_, after) = trimmed.split_once("] ")?;
-        let after = after
-            .strip_prefix('[')
-            .and_then(|s| s.split_once("] "))
-            .map_or(after, |(_, r)| r);
-        let after = after.trim_start();
-        if let Some(node) = after.strip_prefix("FAILED ") {
-            return Some((node.split_whitespace().next()?, false));
-        }
-        if let Some(node) = after.strip_prefix("ERROR ") {
-            return Some((node.split_whitespace().next()?, true));
-        }
-        after
-    } else {
-        trimmed
-    };
-    if let Some((node, _)) = rest.split_once(" FAILED") {
-        let node = node.trim();
-        return (!node.is_empty() && node.contains("::")).then_some((node, false));
+enum PytestVerboseOutcome<'a> {
+    Passed,
+    Failed { nodeid: &'a str, is_error: bool },
+}
+
+fn is_pytest_xdist_worker_tag(tag: &str) -> bool {
+    tag.strip_prefix("gw")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_pytest_xdist_header(trimmed: &str) -> bool {
+    if (trimmed.starts_with("gw") && (trimmed.contains('[') || trimmed.contains(" ok")))
+        || (trimmed.contains(" workers [")
+            && trimmed
+                .split_whitespace()
+                .next()
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return true;
     }
-    if let Some((node, _)) = rest.split_once(" ERROR") {
-        let node = node.trim();
-        return (!node.is_empty() && node.contains("::")).then_some((node, true));
+    // `[gw0] linux -- Python 3.12.3 /usr/bin/python3`
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((tag, after)) = rest.split_once("] ")
+        && is_pytest_xdist_worker_tag(tag)
+        && after.contains(" -- Python ")
+    {
+        return true;
+    }
+    false
+}
+
+fn strip_trailing_pytest_pct(s: &str) -> &str {
+    let s = s.trim_end();
+    if let Some((head, tail)) = s.rsplit_once('[')
+        && let Some(pct) = tail.strip_suffix("%]")
+        && !pct.trim().is_empty()
+        && pct.trim().bytes().all(|b| b.is_ascii_digit())
+    {
+        return head.trim_end();
+    }
+    s
+}
+
+fn parse_pytest_verbose_line(trimmed: &str) -> Option<PytestVerboseOutcome<'_>> {
+    let mut is_xdist = false;
+    let mut rest = trimmed;
+    if let Some(after_open) = rest.strip_prefix('[')
+        && let Some((tag, after)) = after_open.split_once("] ")
+        && is_pytest_xdist_worker_tag(tag)
+    {
+        is_xdist = true;
+        rest = after.trim_start();
+        // Optional `[ 25%] ` progress prefix right after `[gwN] `.
+        if let Some(pct_rest) = rest.strip_prefix('[')
+            && let Some((pct, after_pct)) = pct_rest.split_once("] ")
+            && pct.trim().ends_with('%')
+        {
+            rest = after_pct.trim_start();
+        }
+    }
+
+    // Status-first form used by pytest-xdist:
+    // `[gw0] [ 25%] FAILED tests/test_a.py::test_x[case with spaces]`
+    // `[gw1] PASSED tests/test_a.py::test_ok`
+    // `[gw2] ERROR tests/test_a.py::test_setup`
+    if is_xdist {
+        for (prefix, outcome) in [
+            ("PASSED ", Some(PytestVerboseOutcome::Passed)),
+            ("SKIPPED ", Some(PytestVerboseOutcome::Passed)),
+            ("XFAIL ", Some(PytestVerboseOutcome::Passed)),
+            ("XFAILED ", Some(PytestVerboseOutcome::Passed)),
+            ("XPASS ", Some(PytestVerboseOutcome::Passed)),
+            ("XPASSED ", Some(PytestVerboseOutcome::Passed)),
+            ("RERUN ", Some(PytestVerboseOutcome::Passed)),
+        ] {
+            if let Some(after) = rest.strip_prefix(prefix) {
+                let node = strip_trailing_pytest_pct(after);
+                if !node.is_empty() {
+                    return outcome;
+                }
+            }
+        }
+        for (prefix, is_error) in [("FAILED ", false), ("ERROR ", true)] {
+            if let Some(after) = rest.strip_prefix(prefix) {
+                let node = strip_trailing_pytest_pct(after);
+                if !node.is_empty() {
+                    return Some(PytestVerboseOutcome::Failed {
+                        nodeid: node,
+                        is_error,
+                    });
+                }
+            }
+        }
+    }
+
+    // Node-first form: `tests/test_a.py::test_x FAILED [ 50%]`
+    if !rest.contains("::") {
+        return None;
+    }
+    let without_pct = strip_trailing_pytest_pct(rest);
+    // Strip optional `(reason)` after `SKIPPED (reason)` / `XFAIL (reason)`.
+    fn check_tail<'a>(s: &'a str, tok: &str) -> Option<&'a str> {
+        if let Some(head) = s.strip_suffix(tok) {
+            return Some(head.trim_end());
+        }
+        let pattern = format!("{tok} (");
+        if let Some((head, _)) = s.rsplit_once(&pattern)
+            && s.ends_with(')')
+        {
+            return Some(head.trim_end());
+        }
+        None
+    }
+    for (tok, is_error) in [(" FAILED", false), (" ERROR", true)] {
+        if let Some(node) = check_tail(without_pct, tok)
+            && !node.is_empty()
+        {
+            return Some(PytestVerboseOutcome::Failed {
+                nodeid: node,
+                is_error,
+            });
+        }
+    }
+    for tok in [
+        " PASSED", " SKIPPED", " XFAIL", " XFAILED", " XPASS", " XPASSED", " RERUN",
+    ] {
+        if let Some(node) = check_tail(without_pct, tok)
+            && !node.is_empty()
+        {
+            return Some(PytestVerboseOutcome::Passed);
+        }
     }
     None
 }
@@ -1949,16 +2099,6 @@ fn is_pytest_final_summary(text: &str) -> bool {
         return false;
     }
     text.starts_with("no tests ran in ") || PYTEST_SUMMARY_COUNT.is_match(text)
-}
-
-fn is_pytest_verbose_line(trimmed: &str) -> bool {
-    (trimmed.contains("::") || trimmed.starts_with("[gw"))
-        && (trimmed.contains(" PASSED")
-            || trimmed.contains(" FAILED")
-            || trimmed.contains(" ERROR")
-            || trimmed.contains(" SKIPPED")
-            || trimmed.contains(" XFAIL")
-            || trimmed.contains(" XPASS"))
 }
 
 fn is_pytest_dot_progress(trimmed: &str) -> bool {
@@ -3530,13 +3670,24 @@ impl GradleScan {
 // 7. Swift `swift test` Scanner (XCTest + Swift Testing)
 // ---------------------------------------------------------------------------
 
+struct SwiftTestingIssue {
+    stream: Stream,
+    first: usize,
+    last: usize,
+    loc: String,
+    msg: String,
+    details: Vec<String>,
+}
+
 #[derive(Default)]
 struct SwiftScan {
     failures: Vec<RawFailure>,
     /// Pre-failure XCTest diagnostics buffered per test case name.
     xctest_diags: HashMap<String, Vec<(Stream, usize, String, String)>>,
     /// Swift Testing recorded issues buffered per test display name.
-    testing_issues: HashMap<String, Vec<(Stream, usize, String, String)>>,
+    testing_issues: HashMap<String, Vec<SwiftTestingIssue>>,
+    /// Most recent Swift Testing issue key for attaching immediate `↳ ...` detail lines.
+    last_testing_issue: Option<(String, Stream)>,
     last_suite_name: String,
     xctest_total_line: Option<String>,
     xctest_reported_failures: usize,
@@ -3556,19 +3707,47 @@ impl SwiftScan {
         let trimmed = line.trim();
         let idx = stream as usize;
         if trimmed.is_empty() {
+            self.last_testing_issue = None;
             return;
         }
 
-        // Build chatter.
+        // Build chatter & Swift Testing environment metadata lines.
         if trimmed.starts_with("Building for ")
             || trimmed.starts_with("Build complete!")
             || trimmed.starts_with("Planning build")
             || trimmed.starts_with("Testing started")
+            || trimmed.starts_with("Emitting module ")
+            || trimmed.starts_with("↳ Testing Library Version:")
+            || trimmed.starts_with("↳ Swift Version:")
+            || trimmed.starts_with("↳ Target Platform:")
             || (trimmed.starts_with('[') && trimmed.contains("] Compiling "))
             || (trimmed.starts_with('[') && trimmed.contains("] Linking "))
+            || (trimmed.starts_with('[') && trimmed.contains("] Emitting "))
+            || (trimmed.starts_with('[') && trimmed.contains("] Planning "))
+            || (trimmed.starts_with('[') && trimmed.contains("] Write "))
         {
+            self.last_testing_issue = None;
             return;
         }
+
+        // Swift Testing `↳ ...` issue continuation line (e.g. expression values / caught errors).
+        if let Some(detail) = trimmed.strip_prefix("↳ ")
+            && let Some((key, issue_stream)) = &self.last_testing_issue
+            && *issue_stream == stream
+            && let Some(buf) = self.testing_issues.get_mut(key)
+            && let Some(last_issue) = buf.last_mut()
+        {
+            if stream == Stream::Stderr {
+                self.has_test_stderr = true;
+            }
+            last_issue.last = n;
+            let detail = detail.trim();
+            if !detail.is_empty() && last_issue.details.len() < 2 {
+                last_issue.details.push(short(detail, 200));
+            }
+            return;
+        }
+        self.last_testing_issue = None;
 
         // XCTest Suite header (`Test Suite 'All tests' failed at ...`).
         if let Some(rest) = trimmed.strip_prefix("Test Suite '")
@@ -3674,54 +3853,82 @@ impl SwiftScan {
             let name = cap
                 .get(1)
                 .or_else(|| cap.get(2))
+                .or_else(|| cap.get(3))
+                .or_else(|| cap.get(4))
                 .map(|m| m.as_str().to_owned())
                 .unwrap_or_default();
-            let loc = cap[3].to_owned();
-            let msg = cap[4].trim().to_owned();
+            let loc = cap[5].to_owned();
+            let msg = cap[6].trim().to_owned();
             if self.testing_issues.len() < MAX_ACTIVE_TESTS
                 || self.testing_issues.contains_key(&name)
             {
-                let buf = self.testing_issues.entry(name).or_default();
+                let buf = self.testing_issues.entry(name.clone()).or_default();
                 if buf.len() < MAX_BUFFERED_TEST_LINES {
-                    buf.push((stream, n, loc, msg));
+                    buf.push(SwiftTestingIssue {
+                        stream,
+                        first: n,
+                        last: n,
+                        loc,
+                        msg,
+                        details: Vec::new(),
+                    });
                 }
+                self.last_testing_issue = Some((name, stream));
             }
             return;
         }
 
-        // Swift Testing: `✘ Test "..." failed after ...`
+        // Swift Testing: `✘ Test "..." failed after ...` or `✘ Test foo() failed after ...`
         if trimmed.starts_with('✘')
             && let Some(cap) = SWIFT_TESTING_FAIL.captures(trimmed)
         {
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
-            let name = cap[1].to_owned();
+            let name = cap
+                .get(1)
+                .or_else(|| cap.get(2))
+                .map(|m| m.as_str().to_owned())
+                .unwrap_or_default();
             let issues = self.testing_issues.remove(&name).unwrap_or_default();
             let (fail_stream, start) = issues
                 .first()
-                .map_or((stream, n), |(s, ln, _, _)| (*s, *ln));
+                .map_or((stream, n), |iss| (iss.stream, iss.first));
             let mut f = RawFailure::new(name, fail_stream, start);
             f.end = if fail_stream == stream {
                 n
             } else {
-                issues.last().map_or(start, |(_, ln, _, _)| *ln)
+                issues.last().map_or(start, |iss| iss.last)
             };
-            for (_, _, loc, msg) in issues {
+            for iss in issues {
                 if f.location.is_none() {
-                    f.location = Some(loc);
+                    f.location = Some(iss.loc);
                 }
                 if f.error.is_empty() {
-                    f.error = short(&msg, 220);
+                    f.error = short(&iss.msg, 220);
                 } else if f.excerpt.len() < MAX_EXCERPT {
-                    f.excerpt.push(short(&msg, 200));
+                    f.excerpt.push(short(&iss.msg, 200));
+                }
+                for d in iss.details {
+                    if f.excerpt.len() < MAX_EXCERPT {
+                        f.excerpt.push(d);
+                    }
                 }
             }
             push_failure_bounded(&mut self.failures, &mut self.overflowed, f);
             return;
         }
 
-        // Swift Testing: `✔ Test "..." passed after ...`
+        // Swift Testing parameterized case fail (`✘ Passing ... to "..." failed after ...`);
+        // issues are already buffered under the parent test name.
+        if trimmed.starts_with('✘') && SWIFT_TESTING_ARG_FAIL.is_match(trimmed) {
+            if stream == Stream::Stderr {
+                self.has_test_stderr = true;
+            }
+            return;
+        }
+
+        // Swift Testing: `✔ Test "..." passed after ...` and `✔ Passing ... passed after ...`
         if trimmed.starts_with('✔') && SWIFT_TESTING_PASS.is_match(trimmed) {
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
@@ -3767,25 +3974,43 @@ impl SwiftScan {
         }
         // Reconcile any diagnostics/issues that arrived on stderr after `Test Case` on stdout.
         for f in &mut self.failures {
-            if f.error.is_empty()
-                && let Some(diags) = self
-                    .xctest_diags
-                    .remove(&f.test)
-                    .or_else(|| self.testing_issues.remove(&f.test))
-            {
-                if let Some((s, first, _, _)) = diags.first() {
-                    f.stream = *s;
-                    f.start = *first;
-                    f.end = diags.last().map_or(*first, |(_, last, _, _)| *last);
-                }
-                for (_, _, loc, msg) in diags {
-                    if f.location.is_none() {
-                        f.location = Some(loc);
+            if f.error.is_empty() {
+                if let Some(diags) = self.xctest_diags.remove(&f.test) {
+                    if let Some((s, first, _, _)) = diags.first() {
+                        f.stream = *s;
+                        f.start = *first;
+                        f.end = diags.last().map_or(*first, |(_, last, _, _)| *last);
                     }
-                    if f.error.is_empty() {
-                        f.error = short(&msg, 220);
-                    } else if f.excerpt.len() < MAX_EXCERPT {
-                        f.excerpt.push(short(&msg, 200));
+                    for (_, _, loc, msg) in diags {
+                        if f.location.is_none() {
+                            f.location = Some(loc);
+                        }
+                        if f.error.is_empty() {
+                            f.error = short(&msg, 220);
+                        } else if f.excerpt.len() < MAX_EXCERPT {
+                            f.excerpt.push(short(&msg, 200));
+                        }
+                    }
+                } else if let Some(issues) = self.testing_issues.remove(&f.test) {
+                    if let Some(first_iss) = issues.first() {
+                        f.stream = first_iss.stream;
+                        f.start = first_iss.first;
+                        f.end = issues.last().map_or(first_iss.first, |iss| iss.last);
+                    }
+                    for iss in issues {
+                        if f.location.is_none() {
+                            f.location = Some(iss.loc);
+                        }
+                        if f.error.is_empty() {
+                            f.error = short(&iss.msg, 220);
+                        } else if f.excerpt.len() < MAX_EXCERPT {
+                            f.excerpt.push(short(&iss.msg, 200));
+                        }
+                        for d in iss.details {
+                            if f.excerpt.len() < MAX_EXCERPT {
+                                f.excerpt.push(d);
+                            }
+                        }
                     }
                 }
             }
@@ -3819,12 +4044,24 @@ impl SwiftScan {
 struct CtestOpen {
     index: usize,
     stream: Stream,
+    after_expansion: bool,
+}
+
+struct CtestVerboseBuf {
+    stream: Stream,
+    first: usize,
+    last: usize,
+    location: Option<String>,
+    error: String,
+    excerpt: Vec<String>,
+    after_expansion: bool,
 }
 
 #[derive(Default)]
 struct CtestScan {
     failures: Vec<RawFailure>,
     by_num: HashMap<String, usize>,
+    verbose_buf: HashMap<String, CtestVerboseBuf>,
     last_stream: Option<Stream>,
     open: Option<CtestOpen>,
     in_failed_list: bool,
@@ -3835,6 +4072,61 @@ struct CtestScan {
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
+}
+
+fn is_ctest_diagnostic_line(trimmed: &str) -> bool {
+    trimmed.contains("Assertion")
+        || trimmed.contains("ASSERT")
+        || trimmed.contains("FAILED")
+        || trimmed.contains(": Failure")
+        || trimmed.contains("Error")
+        || trimmed.contains("error:")
+        || trimmed.contains("ERROR:")
+        || trimmed.contains("Expected")
+        || trimmed.starts_with("Actual:")
+        || trimmed.starts_with("Which is:")
+        || trimmed.starts_with("Value of:")
+        || trimmed.starts_with("REQUIRE(")
+        || trimmed.starts_with("CHECK(")
+        || trimmed.starts_with("REQUIRE_FALSE(")
+        || trimmed.contains("AddressSanitizer:")
+        || trimmed.contains("UndefinedBehaviorSanitizer:")
+        || trimmed.contains("terminate called")
+        || trimmed.contains("Segmentation fault")
+        || trimmed.starts_with("Signal ")
+}
+
+fn observe_ctest_detail(
+    location: &mut Option<String>,
+    error: &mut String,
+    excerpt: &mut Vec<String>,
+    after_expansion: &mut bool,
+    trimmed: &str,
+) {
+    if location.is_none()
+        && trimmed.contains(':')
+        && let Some(cap) = CTEST_FILE_LOC.captures(trimmed)
+    {
+        *location = Some(cap[1].to_owned());
+    }
+    if *after_expansion {
+        *after_expansion = false;
+        if !trimmed.is_empty() && excerpt.len() < MAX_EXCERPT {
+            excerpt.push(short(trimmed, 200));
+        }
+        return;
+    }
+    if trimmed == "with expansion:" {
+        *after_expansion = true;
+        return;
+    }
+    if is_ctest_diagnostic_line(trimmed) {
+        if error.is_empty() || error == "Failed" || error.starts_with("Exception") {
+            *error = short(trimmed, 220);
+        } else if excerpt.len() < MAX_EXCERPT {
+            excerpt.push(short(trimmed, 200));
+        }
+    }
 }
 
 impl CtestScan {
@@ -3858,6 +4150,12 @@ impl CtestScan {
             || trimmed == "Errors while running CTest"
             || trimmed.starts_with("Output from these tests are in:")
             || trimmed.starts_with("Use \"--rerun-failed")
+            || trimmed.starts_with("Constructing a list of tests")
+            || trimmed.starts_with("Done constructing a list of tests")
+            || trimmed.starts_with("Updating test list for fixtures")
+            || trimmed.starts_with("Added ")
+            || trimmed.starts_with("Checking test dependency graph")
+            || trimmed.starts_with("test ")
         {
             self.open = None;
             if trimmed == "Errors while running CTest" && stream == Stream::Stderr {
@@ -3901,18 +4199,79 @@ impl CtestScan {
             let name = cap[2].to_owned();
             let status = cap[3].trim();
             if status == "Passed" {
+                if let Some(buf) = self.verbose_buf.remove(&num) {
+                    self.passed[buf.stream as usize].extend(buf.first, buf.last);
+                }
                 self.passed[idx].add(n);
                 return;
             }
             if status.starts_with("***Skipped") {
+                self.verbose_buf.remove(&num);
                 return;
             }
             let status_clean = status.trim_start_matches('*').trim();
             let mut f = RawFailure::new(name, stream, n);
             f.error = short(status_clean, 220);
+            if let Some(buf) = self.verbose_buf.remove(&num) {
+                if buf.stream == stream {
+                    f.start = buf.first.min(n);
+                    f.end = buf.last.max(n);
+                }
+                if buf.location.is_some() {
+                    f.location = buf.location;
+                }
+                if !buf.error.is_empty() {
+                    f.error = buf.error;
+                }
+                f.excerpt = buf.excerpt;
+            }
             if let Some(index) = push_failure_bounded(&mut self.failures, &mut self.overflowed, f) {
                 self.by_num.insert(num, index);
-                self.open = Some(CtestOpen { index, stream });
+                self.open = Some(CtestOpen {
+                    index,
+                    stream,
+                    after_expansion: false,
+                });
+            }
+            return;
+        }
+
+        // `ctest -V` verbose per-test output lines (`19: Test command: ...`, `19: Assertion ...`).
+        if self.open.is_none()
+            && !self.in_failed_list
+            && trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && trimmed.contains(": ")
+            && let Some(cap) = CTEST_VERBOSE_LINE.captures(trimmed)
+        {
+            let num = cap[1].to_owned();
+            let body = cap[2].trim();
+            if self.verbose_buf.len() < MAX_ACTIVE_TESTS || self.verbose_buf.contains_key(&num) {
+                let buf = self
+                    .verbose_buf
+                    .entry(num)
+                    .or_insert_with(|| CtestVerboseBuf {
+                        stream,
+                        first: n,
+                        last: n,
+                        location: None,
+                        error: String::new(),
+                        excerpt: Vec::new(),
+                        after_expansion: false,
+                    });
+                buf.last = n;
+                if !body.starts_with("Test command:")
+                    && !body.starts_with("Working Directory:")
+                    && !body.starts_with("Test timeout computed to be:")
+                    && !body.starts_with("Test #")
+                {
+                    observe_ctest_detail(
+                        &mut buf.location,
+                        &mut buf.error,
+                        &mut buf.excerpt,
+                        &mut buf.after_expansion,
+                        body,
+                    );
+                }
             }
             return;
         }
@@ -3946,19 +4305,13 @@ impl CtestScan {
         if let Some(open) = self.open.as_mut() {
             let f = &mut self.failures[open.index];
             f.end = n;
-            let is_diagnostic = trimmed.contains("Assertion")
-                || trimmed.contains("ASSERT")
-                || trimmed.contains("FAILED")
-                || trimmed.contains("Error")
-                || trimmed.contains("error:")
-                || trimmed.contains("Expected")
-                || trimmed.contains("terminate called")
-                || trimmed.contains("Segmentation fault");
-            if is_diagnostic && (f.error == "Failed" || f.error.starts_with("Exception")) {
-                f.error = short(trimmed, 220);
-            } else if is_diagnostic && f.excerpt.len() < MAX_EXCERPT {
-                f.excerpt.push(short(trimmed, 200));
-            }
+            observe_ctest_detail(
+                &mut f.location,
+                &mut f.error,
+                &mut f.excerpt,
+                &mut open.after_expansion,
+                trimmed,
+            );
             return;
         }
 
@@ -3994,6 +4347,8 @@ struct MixOpen {
     index: usize,
     stream: Stream,
     in_stacktrace: bool,
+    recorded_stacktrace: bool,
+    pending_field: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -4007,6 +4362,28 @@ struct MixScan {
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
+}
+
+fn is_mix_runtime_frame(trimmed: &str) -> bool {
+    trimmed.starts_with("(elixir ")
+        || trimmed.starts_with("(ex_unit ")
+        || trimmed.starts_with("(stdlib ")
+        || trimmed.starts_with("(kernel ")
+        || trimmed.contains("erlang.erl:")
+}
+
+fn mix_field_prefix(trimmed: &str) -> Option<&'static str> {
+    [
+        "code:",
+        "left:",
+        "right:",
+        "lhs:",
+        "rhs:",
+        "arguments:",
+        "diff:",
+    ]
+    .into_iter()
+    .find(|&field| trimmed.starts_with(field))
 }
 
 impl MixScan {
@@ -4023,6 +4400,7 @@ impl MixScan {
         // Header / footer chatter.
         if trimmed.starts_with("Running ExUnit with seed:")
             || trimmed.starts_with("Excluded tags:")
+            || trimmed.starts_with("Excluding tags:")
             || trimmed.starts_with("Including tags:")
             || trimmed.starts_with("Compiling ")
             || trimmed.starts_with("Generated ")
@@ -4038,7 +4416,7 @@ impl MixScan {
 
         // Totals: `42 tests, 2 failures` or `3 doctests, 42 tests, 2 failures, 1 skipped`
         if !line.starts_with(' ')
-            && trimmed.contains(" test")
+            && trimmed.contains("failure")
             && let Some(cap) = MIX_TOTAL.captures(trimmed)
         {
             self.open = None;
@@ -4056,6 +4434,7 @@ impl MixScan {
             && (cap[2].starts_with("test ")
                 || cap[2].starts_with("doctest ")
                 || cap[2].starts_with("property ")
+                || cap[2].contains("failure on setup")
                 || cap[2].ends_with(')'))
         {
             self.open = None;
@@ -4065,6 +4444,8 @@ impl MixScan {
                     index,
                     stream,
                     in_stacktrace: false,
+                    recorded_stacktrace: false,
+                    pending_field: None,
                 });
             }
             return;
@@ -4077,15 +4458,21 @@ impl MixScan {
                 f.end = n;
                 if trimmed == "stacktrace:" {
                     open.in_stacktrace = true;
+                    open.pending_field = None;
                     return;
                 }
                 if open.in_stacktrace {
-                    if f.location.is_none()
-                        && !trimmed.starts_with("(elixir ")
-                        && !trimmed.starts_with("(ex_unit ")
-                        && let Some(cap) = MIX_LOC.captures(trimmed)
-                    {
-                        f.location = Some(cap[1].to_owned());
+                    if !is_mix_runtime_frame(trimmed) {
+                        if f.location.is_none()
+                            && let Some(cap) = MIX_INLINE_LOC.captures(trimmed)
+                        {
+                            f.location = Some(cap[1].to_owned());
+                        }
+                        if !open.recorded_stacktrace && f.excerpt.len() < MAX_EXCERPT {
+                            open.recorded_stacktrace = true;
+                            f.excerpt
+                                .push(short(&format!("stacktrace: {trimmed}"), 200));
+                        }
                     }
                     return;
                 }
@@ -4095,24 +4482,34 @@ impl MixScan {
                 }
                 if f.error.is_empty() {
                     f.error = short(trimmed, 220);
-                } else if (trimmed.starts_with("code:")
-                    || trimmed.starts_with("left:")
-                    || trimmed.starts_with("right:")
-                    || trimmed.starts_with("lhs:")
-                    || trimmed.starts_with("rhs:")
-                    || trimmed.starts_with("arguments:"))
+                } else if let Some(field) = mix_field_prefix(trimmed) {
+                    let rest = trimmed[field.len()..].trim();
+                    if rest.is_empty() {
+                        open.pending_field = Some(field);
+                    } else {
+                        open.pending_field = None;
+                        if f.excerpt.len() < MAX_EXCERPT {
+                            f.excerpt.push(short(trimmed, 200));
+                        }
+                    }
+                } else if let Some(field) = open.pending_field.take()
                     && f.excerpt.len() < MAX_EXCERPT
                 {
-                    f.excerpt.push(short(trimmed, 200));
+                    f.excerpt.push(short(&format!("{field} {trimmed}"), 200));
                 }
                 return;
             }
             self.open = None;
         }
 
-        // Dot progress (`....*..`) or `--trace` passing line (`  * test foo (1.2ms)`).
+        // Dot progress (`....*..`), `--trace` module headers (`MyApp.OrderTest [test/...exs]`),
+        // or `--trace` passing/excluded lines (`  * test foo (1.2ms) [L#1]`).
         if trimmed.bytes().all(|b| matches!(b, b'.' | b'*'))
-            || (line.starts_with("  * ") && trimmed.contains("ms)"))
+            || (line.starts_with("  * ")
+                && (trimmed.contains("ms)")
+                    || trimmed.contains("(excluded)")
+                    || trimmed.contains("(skipped)")))
+            || (!line.starts_with(' ') && trimmed.ends_with(".exs]") && trimmed.contains(" ["))
         {
             self.passed[idx].add(n);
             return;
@@ -4694,18 +5091,22 @@ fn observe_dart_detail(
     if trimmed.starts_with("Expected:") {
         if error.is_empty() || error == "Test failed. See exception logs above." {
             *error = short(trimmed, 220);
-        } else if excerpt.len() < MAX_EXCERPT {
+        } else if !excerpt.iter().any(|l| l.starts_with("Which:")) && excerpt.len() < MAX_EXCERPT {
+            // Skip duplicate inner `Expected:` re-printed inside `Which: is different.`
             excerpt.push(short(trimmed, 200));
         }
         return;
     }
     if trimmed.starts_with("Actual:") {
-        if error.starts_with("Expected:") && !error.contains("Actual:") {
+        if error.starts_with("Expected:")
+            && !error.contains("Actual:")
+            && error.len() + trimmed.len() + 2 <= 220
+        {
             let combined = format!("{error}, {trimmed}");
-            *error = short(&combined, 220);
+            *error = combined;
         } else if error.is_empty() || error == "Test failed. See exception logs above." {
             *error = short(trimmed, 220);
-        } else if excerpt.len() < MAX_EXCERPT {
+        } else if !excerpt.iter().any(|l| l.starts_with("Which:")) && excerpt.len() < MAX_EXCERPT {
             excerpt.push(short(trimmed, 200));
         }
         return;
@@ -4713,7 +5114,20 @@ fn observe_dart_detail(
     if trimmed.starts_with("Which:") {
         if excerpt.len() < MAX_EXCERPT {
             excerpt.push(short(trimmed, 200));
+        } else if !excerpt.iter().any(|l| l.starts_with("Which:"))
+            && let Some(last) = excerpt.last_mut()
+        {
+            *last = short(trimmed, 200);
         }
+        return;
+    }
+    if (trimmed.starts_with("Differ at offset ")
+        || trimmed.starts_with("at location ")
+        || trimmed.starts_with("at ['"))
+        && excerpt.iter().any(|l| l.starts_with("Which:"))
+        && excerpt.len() < MAX_EXCERPT
+    {
+        excerpt.push(short(trimmed, 200));
         return;
     }
     if location.is_none()
@@ -9427,5 +9841,350 @@ FAILED: Build did NOT complete successfully\n";
             "error.InvalidSyntax must keep stack frame capture alive:\n{}",
             err_rep.text
         );
+    }
+
+    #[test]
+    fn pytest_xdist_worker_prefixed_progress_preserves_failures_errors_and_tracebacks() {
+        // 1. `pytest -n auto -v` with `[gw0] FAILED`, `[gw1] PASSED`, `[gw2] ERROR`,
+        //    parametrized test containing spaces & `PASSED` in parameter name, and `-rN` (no short summary).
+        let mut out = String::from(concat!(
+            "============================= test session starts ==============================\n",
+            "platform linux -- Python 3.12.3, pytest-8.3.0, pluggy-1.5.0\n",
+            "plugins: xdist-3.6.1\n",
+            "created: 4/4 workers\n",
+            "4 workers [22 items]\n",
+            "scheduling tests via LoadScheduling\n",
+            "[gw0] linux -- Python 3.12.3 /usr/bin/python3\n",
+            "[gw1] linux -- Python 3.12.3 /usr/bin/python3\n",
+        ));
+        for i in 1..=19 {
+            let w = i % 4;
+            out.push_str(&format!(
+                "[gw{w}] [{:>3}%] PASSED tests/test_orders.py::test_ok_{i:02}\n",
+                i * 100 / 22
+            ));
+        }
+        out.push_str(concat!(
+            "[gw0] [ 90%] FAILED tests/test_orders.py::test_calc[when PASSED before]\n",
+            "[gw1] [ 95%] PASSED tests/test_orders.py::test_ok_20\n",
+            "[gw2] [100%] ERROR tests/test_orders.py::TestCheckout::test_charge\n\n",
+            "==================================== ERRORS ====================================\n",
+            "________________ ERROR at setup of TestCheckout.test_charge ____________________\n",
+            "[gw2] linux -- Python 3.12.3 /usr/bin/python3\n\n",
+            "    @pytest.fixture\n",
+            "    def gateway():\n",
+            ">       raise ConnectionError(\"payment host unreachable\")\n",
+            "E       ConnectionError: payment host unreachable\n\n",
+            "tests/conftest.py:19: ConnectionError\n",
+            "=================================== FAILURES ===================================\n",
+            "____________________ test_calc[when PASSED before] _____________________________\n",
+            "[gw0] linux -- Python 3.12.3 /usr/bin/python3\n\n",
+            "    def test_calc(label):\n",
+            ">       assert compute(label) == 100\n",
+            "E       assert 95 == 100\n\n",
+            "tests/test_orders.py:44: AssertionError\n",
+            "==================== 1 failed, 20 passed, 1 error in 1.12s =====================\n",
+        ));
+
+        let rep = format(Runner::Pytest, &out, "", Some(1), DEFAULT_BUDGET).unwrap();
+        assert_eq!(rep.items.len(), 2, "{:#?}", rep.items);
+        assert_valid_pointers(&rep, &out, "");
+        assert!(
+            rep.text.contains("tests/test_orders.py::TestCheckout::test_charge · ERROR at setup: ConnectionError: payment host unreachable · tests/conftest.py:19"),
+            "xdist ERROR nodeid + traceback must stay pinned:\n{}",
+            rep.text
+        );
+        assert!(
+            rep.text.contains("tests/test_orders.py::test_calc[when PASSED before] · assert 95 == 100 · tests/test_orders.py:44"),
+            "xdist FAILED nodeid with spaces and 'PASSED' token must stay pinned:\n{}",
+            rep.text
+        );
+        assert!(
+            rep.text
+                .contains("pytest: 20 progress/pass line(s) [stdout:"),
+            "{}",
+            rep.text
+        );
+        assert!(
+            !rep.text.contains("other line(s)"),
+            "xdist startup headers must not leak into other lines:\n{}",
+            rep.text
+        );
+        assert!(
+            rep.text.len() * 2 < out.len(),
+            "expected >50% savings on pytest-xdist ({} -> {} B):\n{}",
+            out.len(),
+            rep.text.len(),
+            rep.text
+        );
+
+        // 2. `pytest -n auto -v --tb=no -rN`: worker progress lines alone preserve failing tests.
+        let mut tb_no = String::from(
+            "============================= test session starts ==============================\n\
+             created: 3/3 workers\n\
+             3 workers [12 items]\n",
+        );
+        for i in 1..=10 {
+            tb_no.push_str(&format!(
+                "[gw{}] PASSED tests/test_fast.py::test_ok_{i:02}\n",
+                i % 3
+            ));
+        }
+        tb_no.push_str(concat!(
+            "[gw0] FAILED tests/test_fast.py::test_bad_total\n",
+            "[gw2] ERROR tests/test_fast.py::test_db_fixture\n",
+            "==================== 1 failed, 10 passed, 1 error in 0.45s =====================\n",
+        ));
+        let rep2 = format(Runner::Pytest, &tb_no, "", Some(1), DEFAULT_BUDGET).unwrap();
+        assert_eq!(rep2.items.len(), 2, "{:#?}", rep2.items);
+        assert_valid_pointers(&rep2, &tb_no, "");
+        assert!(
+            rep2.text
+                .contains("tests/test_fast.py::test_bad_total · FAILED [stdout:14]"),
+            "{}",
+            rep2.text
+        );
+        assert!(
+            rep2.text
+                .contains("tests/test_fast.py::test_db_fixture · ERROR [stdout:15]"),
+            "{}",
+            rep2.text
+        );
+        assert!(rep2.text.len() < tb_no.len(), "{}", rep2.text);
+    }
+
+    #[test]
+    fn mix_exunit_pins_code_left_right_and_stacktrace_while_folding_dots_and_trace() {
+        let mut out = String::from(concat!(
+            "Running ExUnit with seed: 424242, max_cases: 16\n",
+            "Excluding tags: [:slow]\n\n",
+        ));
+        for _ in 0..8 {
+            out.push_str("........................................\n");
+        }
+        out.push_str(concat!(
+            "\n",
+            "  1) test computes VAT (MyApp.BillingTest)\n",
+            "     test/my_app/billing_test.exs:42\n",
+            "     Assertion with == failed\n",
+            "     code:  assert Billing.total(100) == 120\n",
+            "     left:  115\n",
+            "     right: 120\n",
+            "     stacktrace:\n",
+            "       (elixir 1.17.2) lib/enum.ex:987: Enum.reduce/3\n",
+            "       (my_app 0.1.0) lib/my_app/billing.ex:33: MyApp.Billing.total/1\n",
+            "       test/my_app/billing_test.exs:45: (test)\n\n",
+            "  2) test formats invoice (MyApp.InvoiceTest)\n",
+            "     test/my_app/invoice_test.exs:18\n",
+            "     Assertion with == failed\n",
+            "     code:  assert Invoice.render(order) == expected\n",
+            "     left:\n",
+            "       %{status: :draft, total: 115}\n",
+            "     right:\n",
+            "       %{status: :paid, total: 120}\n",
+            "     stacktrace:\n",
+            "       test/my_app/invoice_test.exs:22: (test)\n\n",
+            "Finished in 0.8 seconds (0.3s async, 0.5s sync)\n",
+            "322 tests, 2 failures\n\n",
+            "Randomized with seed 424242\n",
+        ));
+
+        let rep = format(Runner::Mix, &out, "", Some(2), DEFAULT_BUDGET).unwrap();
+        assert_eq!(rep.items.len(), 2, "{:#?}", rep.items);
+        assert_valid_pointers(&rep, &out, "");
+        for expected in [
+            "test computes VAT (MyApp.BillingTest)",
+            "code:  assert Billing.total(100) == 120",
+            "left:  115",
+            "right: 120",
+            "stacktrace: (my_app 0.1.0) lib/my_app/billing.ex:33: MyApp.Billing.total/1",
+            "test formats invoice (MyApp.InvoiceTest)",
+            "left: %{status: :draft, total: 115}",
+            "right: %{status: :paid, total: 120}",
+            "stacktrace: test/my_app/invoice_test.exs:22: (test)",
+            "mix test: 8 passed/progress line(s) [stdout:4-11]",
+            "322 tests, 2 failures",
+        ] {
+            assert!(
+                rep.text.contains(expected),
+                "missing `{expected}` in:\n{}",
+                rep.text
+            );
+        }
+        assert!(
+            !rep.text.contains("lib/enum.ex:987"),
+            "elixir stdlib frame should be skipped in favor of app frame:\n{}",
+            rep.text
+        );
+        assert!(
+            !rep.text.contains("other line(s)"),
+            "ExUnit chatter must fold cleanly:\n{}",
+            rep.text
+        );
+        assert!(rep.text.len() < out.len(), "{}", rep.text);
+    }
+
+    #[test]
+    fn swift_testing_parameterized_ctest_gtest_catch2_and_dart_expected_actual_which() {
+        // 1. Swift Testing parameterized + unquoted + `↳` detail + XCTest column diagnostic.
+        let mut swift_out = String::from(concat!(
+            "Building for debugging...\n",
+            "[1/3] Emitting module AppTests\n",
+            "Build complete! (0.42s)\n",
+            "◇ Test run started.\n",
+            "↳ Testing Library Version: 102 (arm64-apple-macos14.0)\n",
+            "◇ Suite \"OrderTests\" started.\n",
+        ));
+        for i in 1..=15 {
+            swift_out.push_str(&format!(
+                "✔ Test \"valid order {i:02}\" passed after 0.001 seconds.\n"
+            ));
+        }
+        swift_out.push_str(concat!(
+            "✔ Passing 1 argument \"USD\" to \"parses currencies\" passed after 0.001 seconds.\n",
+            "✘ Passing 1 argument \"XYZ\" to \"parses currencies\" recorded an issue at OrderTests.swift:58:9: Expectation failed: currency != nil\n",
+            "↳ input = \"XYZ\", result = nil\n",
+            "✘ Passing 1 argument \"XYZ\" to \"parses currencies\" failed after 0.001 seconds with 1 issue.\n",
+            "✘ Test \"parses currencies\" with 2 test cases failed after 0.003 seconds with 1 issue.\n",
+            "✘ Test rejectsNegativeQty() recorded an issue at OrderTests.swift:72:5: Expectation failed: qty >= 0\n",
+            "✘ Test rejectsNegativeQty() failed after 0.001 seconds with 1 issue.\n",
+            "✘ Suite \"OrderTests\" failed after 0.025 seconds with 2 issues.\n",
+            "✘ Test run with 17 tests in 1 suite failed after 0.028 seconds with 2 issues.\n",
+        ));
+        let swift_rep = format(Runner::Swift, &swift_out, "", Some(1), DEFAULT_BUDGET).unwrap();
+        assert_eq!(swift_rep.items.len(), 2, "{:#?}", swift_rep.items);
+        assert_valid_pointers(&swift_rep, &swift_out, "");
+        for expected in [
+            "parses currencies · Expectation failed: currency != nil · OrderTests.swift:58:9",
+            "input = \"XYZ\", result = nil",
+            "rejectsNegativeQty() · Expectation failed: qty >= 0 · OrderTests.swift:72:5",
+            "swift test: 16 passed test(s) [stdout:",
+        ] {
+            assert!(
+                swift_rep.text.contains(expected),
+                "swift missing `{expected}` in:\n{}",
+                swift_rep.text
+            );
+        }
+        assert!(
+            !swift_rep.text.contains("other line(s)"),
+            "Swift Testing metadata/arg lines must not leak:\n{}",
+            swift_rep.text
+        );
+        assert!(swift_rep.text.len() * 2 < swift_out.len());
+
+        // 2. CTest with GoogleTest + Catch2 `--output-on-failure` and `***Exception: Exit code 0xc0000005`.
+        let mut ctest_out = String::from("Test project /repo/build\n");
+        for i in 1..=20 {
+            let tag = format!("#{i}");
+            ctest_out.push_str(&format!(
+                "      Start {i:>2}: test_ok_{i:02}\n\
+                 {i:>2}/23 Test {tag:>3}: test_ok_{i:02} ........................   Passed    0.01 sec\n"
+            ));
+        }
+        ctest_out.push_str(concat!(
+            "      Start 21: gtest_parser\n",
+            "21/23 Test #21: gtest_parser ......................***Failed    0.08 sec\n",
+            "[==========] Running 1 test from 1 test suite.\n",
+            "[ RUN      ] ParserTest.RejectsBadHeader\n",
+            "/repo/tests/parser_test.cpp:42: Failure\n",
+            "Expected equality of these values:\n",
+            "  parse(bad_input)\n",
+            "    Which is: 500\n",
+            "  200\n",
+            "[  FAILED  ] ParserTest.RejectsBadHeader (2 ms)\n",
+            "      Start 22: catch2_codec\n",
+            "22/23 Test #22: catch2_codec ......................***Failed    0.04 sec\n",
+            "tests/codec_test.cpp:88: FAILED:\n",
+            "  REQUIRE( decode(buf) == 42 )\n",
+            "with expansion:\n",
+            "  0 == 42\n",
+            "      Start 23: crash_test\n",
+            "23/23 Test #23: crash_test ........................***Exception: Exit code 0xc0000005  0.02 sec\n\n",
+            "87% tests passed, 3 tests failed out of 23\n\n",
+            "Total Test time (real) =   0.45 sec\n\n",
+            "The following tests FAILED:\n",
+            "\t 21 - gtest_parser (Failed)\n",
+            "\t 22 - catch2_codec (Failed)\n",
+            "\t 23 - crash_test (SEGFAULT)\n",
+        ));
+        let ctest_rep = format(
+            Runner::Ctest,
+            &ctest_out,
+            "Errors while running CTest\n",
+            Some(8),
+            DEFAULT_BUDGET,
+        )
+        .unwrap();
+        assert_eq!(ctest_rep.items.len(), 3, "{:#?}", ctest_rep.items);
+        assert_valid_pointers(&ctest_rep, &ctest_out, "Errors while running CTest\n");
+        for expected in [
+            "gtest_parser · /repo/tests/parser_test.cpp:42: Failure",
+            "Expected equality of these values:",
+            "Which is: 500",
+            "catch2_codec · tests/codec_test.cpp:88: FAILED:",
+            "REQUIRE( decode(buf) == 42 )",
+            "0 == 42",
+            "crash_test · Exception: Exit code 0xc0000005",
+            "ctest: 20 passed test(s) [stdout:",
+        ] {
+            assert!(
+                ctest_rep.text.contains(expected),
+                "ctest missing `{expected}` in:\n{}",
+                ctest_rep.text
+            );
+        }
+        assert!(ctest_rep.text.len() * 2 < ctest_out.len());
+
+        // 3. Dart test long `Expected:`/`Actual:` + `Which:` + `Differ at offset` + distinct `Which:` not merged.
+        let mut dart_out = String::from("00:00 +0: loading test/diff_test.dart\n");
+        for i in 1..=20 {
+            dart_out.push_str(&format!(
+                "00:01 +{i}: test/diff_test.dart: passing check {i:02}\n"
+            ));
+        }
+        let long_expected = format!("Expected: '{}'", "alpha_beta_gamma_".repeat(8));
+        let long_actual = format!("Actual: '{}'", "alpha_beta_delta_".repeat(8));
+        dart_out.push_str(&format!(
+            "00:02 +20 -1: test/diff_test.dart: compares long payload [E]\n\
+             \x20\x20{long_expected}\n\
+             \x20\x20\x20\x20{long_actual}\n\
+             \x20\x20\x20\x20\x20Which: is different.\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Expected: alpha_beta_gamma_\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Actual: alpha_beta_delta_\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20^\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Differ at offset 11\n\
+             \x20\x20package:matcher            expect\n\
+             \x20\x20test/diff_test.dart 64:5   main.<fn>\n\
+             00:02 +20 -2: test/diff_test.dart: checks list item [E]\n\
+             \x20\x20Expected: [1, 2, 3]\n\
+             \x20\x20\x20\x20Actual: [1, 9, 3]\n\
+             \x20\x20\x20\x20\x20Which: at location [1] is <9> instead of <2>\n\
+             \x20\x20package:matcher            expect\n\
+             \x20\x20test/diff_test.dart 78:5   main.<fn>\n\
+             00:03 +20 -2: Some tests failed.\n"
+        ));
+        let dart_rep = format(Runner::DartTest, &dart_out, "", Some(1), DEFAULT_BUDGET).unwrap();
+        assert_eq!(dart_rep.items.len(), 2, "{:#?}", dart_rep.items);
+        assert_valid_pointers(&dart_rep, &dart_out, "");
+        for expected in [
+            "test/diff_test.dart: compares long payload",
+            "Actual: 'alpha_beta_delta_",
+            "Which: is different.",
+            "Differ at offset 11",
+            "test/diff_test.dart:64:5",
+            "test/diff_test.dart: checks list item",
+            "Expected: [1, 2, 3], Actual: [1, 9, 3]",
+            "Which: at location [1] is <9> instead of <2>",
+            "test/diff_test.dart:78:5",
+            "dart test: 21 progress/pass line(s) [stdout:1-21]",
+        ] {
+            assert!(
+                dart_rep.text.contains(expected),
+                "dart missing `{expected}` in:\n{}",
+                dart_rep.text
+            );
+        }
+        assert!(dart_rep.text.len() < dart_out.len(), "{}", dart_rep.text);
     }
 }

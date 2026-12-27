@@ -94,6 +94,13 @@ const MAX_PANIC_LINES: usize = 5;
 const MAX_DIFF_LINES: usize = 8;
 /// Maximum lines buffered per side (`left:` / `right:`) of a multi-line `assert_eq!` panic.
 const MAX_ASSERT_SIDE_LINES: usize = 64;
+/// Per-section line caps for verbatim `proptest` counterexample blocks so verbose
+/// failure messages never crowd out `minimal failing input:` or rejection stats.
+const MAX_PROPTEST_HEADER_LINES: usize = 6;
+const MAX_PROPTEST_INPUT_LINES: usize = 8;
+const MAX_PROPTEST_STAT_LINES: usize = 8;
+/// Maximum UTF-8 bytes preserved per `proptest` counterexample line.
+const MAX_PROPTEST_LINE_BYTES: usize = 512;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Totals {
@@ -631,6 +638,10 @@ impl PanicDiff {
                 return DiffAction::NotDiff;
             }
             DiffMode::AssertLeft => {
+                if is_proptest_marker(trimmed) {
+                    self.mode = DiffMode::None;
+                    return DiffAction::NotDiff;
+                }
                 if trimmed.starts_with("right:") {
                     self.mode = DiffMode::AssertRight;
                     self.saw_blank = false;
@@ -647,6 +658,10 @@ impl PanicDiff {
                 self.mode = DiffMode::None;
             }
             DiffMode::AssertRight => {
+                if is_proptest_marker(trimmed) {
+                    self.mode = DiffMode::None;
+                    return DiffAction::NotDiff;
+                }
                 if !self.saw_blank || raw_line.starts_with([' ', '\t', '}', ']', ')']) {
                     self.saw_blank = false;
                     if self.right_lines.len() < MAX_ASSERT_SIDE_LINES {
@@ -731,6 +746,178 @@ fn format_insta_diff_line(trimmed: &str) -> Option<String> {
     None
 }
 
+fn is_proptest_stat(trimmed: &str) -> bool {
+    trimmed.starts_with("successes:")
+        || trimmed.starts_with("local rejects:")
+        || trimmed.starts_with("global rejects:")
+}
+
+fn is_proptest_marker(trimmed: &str) -> bool {
+    trimmed.starts_with("minimal failing input:") || is_proptest_stat(trimmed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ProptestStage {
+    #[default]
+    Inactive,
+    Header,
+    MinimalInput,
+    Stats,
+}
+
+#[derive(Default)]
+struct ProptestBlock {
+    stage: ProptestStage,
+    saw_blank: bool,
+    header_lines: Vec<String>,
+    input_lines: Vec<String>,
+    stat_lines: Vec<String>,
+}
+
+impl ProptestBlock {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn stop(&mut self) {
+        self.stage = ProptestStage::Inactive;
+        self.saw_blank = false;
+    }
+
+    fn observe_blank(&mut self) {
+        if self.stage != ProptestStage::Inactive {
+            self.saw_blank = true;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.header_lines.is_empty() && self.input_lines.is_empty() && self.stat_lines.is_empty()
+    }
+
+    fn render_lines(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(
+            self.header_lines.len() + self.input_lines.len() + self.stat_lines.len(),
+        );
+        out.extend(self.header_lines.iter().cloned());
+        out.extend(self.input_lines.iter().cloned());
+        out.extend(self.stat_lines.iter().cloned());
+        out
+    }
+
+    /// Capture `proptest` counterexample blocks (`Test failed:`, `Test aborted:`,
+    /// `minimal failing input:`, `successes:`, `local rejects:`, `global rejects:`,
+    /// and their indented detail/reject-reason lines) verbatim in source order.
+    fn observe(
+        &mut self,
+        raw_line: &str,
+        trimmed: &str,
+        panic_loc: &mut Option<String>,
+        has_workspace_loc: &mut bool,
+    ) -> bool {
+        if self.stage == ProptestStage::Inactive {
+            if trimmed.starts_with("Test failed:") || trimmed.starts_with("Test aborted:") {
+                if let Some(loc) = extract_rust_location(trimmed) {
+                    record_rust_loc(panic_loc, has_workspace_loc, loc);
+                }
+                self.stage = ProptestStage::Header;
+                self.saw_blank = false;
+                self.header_lines
+                    .push(short(trimmed, MAX_PROPTEST_LINE_BYTES));
+                return true;
+            }
+            if trimmed.starts_with("minimal failing input:") {
+                if let Some(loc) = extract_rust_location(trimmed) {
+                    record_rust_loc(panic_loc, has_workspace_loc, loc);
+                }
+                self.stage = ProptestStage::MinimalInput;
+                self.saw_blank = false;
+                self.input_lines
+                    .push(short(trimmed, MAX_PROPTEST_LINE_BYTES));
+                return true;
+            }
+            return false;
+        }
+
+        if let Some(loc) = extract_rust_location(trimmed) {
+            record_rust_loc(panic_loc, has_workspace_loc, loc);
+        }
+
+        if trimmed.starts_with("minimal failing input:") {
+            self.stage = ProptestStage::MinimalInput;
+            self.saw_blank = false;
+            if self.input_lines.len() < MAX_PROPTEST_INPUT_LINES {
+                self.input_lines
+                    .push(short(trimmed, MAX_PROPTEST_LINE_BYTES));
+            }
+            return true;
+        }
+
+        if is_proptest_stat(trimmed) {
+            self.stage = ProptestStage::Stats;
+            self.saw_blank = false;
+            if self.stat_lines.len() < MAX_PROPTEST_STAT_LINES {
+                self.stat_lines
+                    .push(short(trimmed, MAX_PROPTEST_LINE_BYTES));
+            }
+            return true;
+        }
+
+        match self.stage {
+            ProptestStage::Inactive => false,
+            ProptestStage::Header => {
+                if self.saw_blank && !raw_line.starts_with([' ', '\t']) {
+                    self.stage = ProptestStage::Inactive;
+                    return false;
+                }
+                self.saw_blank = false;
+                if self.header_lines.len() < MAX_PROPTEST_HEADER_LINES {
+                    let formatted = if raw_line.starts_with('\t') {
+                        format!("  {trimmed}")
+                    } else {
+                        raw_line.trim_end().to_owned()
+                    };
+                    self.header_lines
+                        .push(short(&formatted, MAX_PROPTEST_LINE_BYTES));
+                }
+                true
+            }
+            ProptestStage::MinimalInput => {
+                if self.saw_blank && !raw_line.starts_with([' ', '\t', '}', ']', ')']) {
+                    self.stage = ProptestStage::Inactive;
+                    return false;
+                }
+                if !raw_line.starts_with([' ', '\t', '}', ']', ')']) {
+                    self.stage = ProptestStage::Inactive;
+                    return false;
+                }
+                self.saw_blank = false;
+                if self.input_lines.len() < MAX_PROPTEST_INPUT_LINES {
+                    let formatted = if raw_line.starts_with('\t') {
+                        format!("  {trimmed}")
+                    } else {
+                        raw_line.trim_end().to_owned()
+                    };
+                    self.input_lines
+                        .push(short(&formatted, MAX_PROPTEST_LINE_BYTES));
+                }
+                true
+            }
+            ProptestStage::Stats => {
+                if self.saw_blank || !raw_line.starts_with([' ', '\t']) {
+                    self.stage = ProptestStage::Inactive;
+                    return false;
+                }
+                self.saw_blank = false;
+                if self.stat_lines.len() < MAX_PROPTEST_STAT_LINES {
+                    self.stat_lines
+                        .push(short(&format!("  {trimmed}"), MAX_PROPTEST_LINE_BYTES));
+                }
+                true
+            }
+        }
+    }
+}
+
 struct CargoFailure {
     block: usize,
     name: String,
@@ -739,6 +926,7 @@ struct CargoFailure {
     last: usize,
     detail_lines: Vec<String>,
     diff: PanicDiff,
+    proptest: ProptestBlock,
     panic_loc: Option<String>,
     has_workspace_loc: bool,
     in_backtrace: bool,
@@ -748,7 +936,7 @@ struct CargoFailure {
 
 impl CargoFailure {
     fn has_rich_detail(&self) -> bool {
-        self.rich_detail || self.diff.is_rich_diff()
+        self.rich_detail || self.diff.is_rich_diff() || !self.proptest.is_empty()
     }
 
     fn detail(&self) -> String {
@@ -774,11 +962,19 @@ impl CargoFailure {
             block.push_str("\n  ");
             block.push_str(&line);
         }
+        for line in self.proptest.render_lines() {
+            block.push_str("\n  ");
+            block.push_str(&line);
+        }
     }
 
     fn normalized_key(&self) -> String {
         let mut detail = self.detail();
         for line in self.diff.render_diff_lines() {
+            detail.push('\n');
+            detail.push_str(&line);
+        }
+        for line in self.proptest.render_lines() {
             detail.push('\n');
             detail.push_str(&line);
         }
@@ -798,6 +994,7 @@ struct NextestFailure {
     last: usize,
     excerpt: Vec<String>,
     diff: PanicDiff,
+    proptest: ProptestBlock,
     panic_loc: Option<String>,
     has_workspace_loc: bool,
     in_backtrace: bool,
@@ -835,6 +1032,15 @@ impl NextestFailure {
             block.push_str("\n  ");
             block.push_str(&line);
         }
+        for line in self.proptest.render_lines() {
+            if let Some(loc) = &self.panic_loc
+                && line.contains(loc.as_str())
+            {
+                has_loc = true;
+            }
+            block.push_str("\n  ");
+            block.push_str(&line);
+        }
         if let Some(loc) = &self.panic_loc
             && !has_loc
         {
@@ -852,9 +1058,11 @@ impl NextestFailure {
 
     fn normalized_key(&self) -> String {
         let diff_lines = self.diff.render_diff_lines();
+        let proptest_lines = self.proptest.render_lines();
         if self.excerpt.is_empty()
             && self.panic_loc.is_none()
             && diff_lines.is_empty()
+            && proptest_lines.is_empty()
             && self.diff.left_lines.is_empty()
             && self.diff.right_lines.is_empty()
         {
@@ -876,6 +1084,7 @@ impl NextestFailure {
             .collect();
         parts.extend(self.diff.single_line_sides().map(str::to_owned));
         parts.extend(diff_lines);
+        parts.extend(proptest_lines);
         let mut joined = parts.join("\n");
         if let Some(loc) = &self.panic_loc
             && !joined.contains(loc.as_str())
@@ -982,6 +1191,7 @@ impl Scan {
                         last: n,
                         detail_lines: Vec::new(),
                         diff: PanicDiff::default(),
+                        proptest: ProptestBlock::default(),
                         panic_loc: None,
                         has_workspace_loc: false,
                         in_backtrace: false,
@@ -1011,6 +1221,7 @@ impl Scan {
             failure.saw_panic = true;
             failure.in_backtrace = false;
             failure.detail_lines.clear();
+            failure.proptest.reset();
             if keep_pre_diff {
                 failure.diff.mode = DiffMode::None;
                 failure.diff.pre_panic_first = None;
@@ -1039,6 +1250,7 @@ impl Scan {
         if trimmed.starts_with("stack backtrace:") {
             self.panic_lines = 0;
             failure.diff.mode = DiffMode::None;
+            failure.proptest.stop();
             failure.in_backtrace = true;
             return;
         }
@@ -1058,6 +1270,17 @@ impl Scan {
             if trimmed.starts_with("note: run with ") || trimmed.starts_with("note:") {
                 self.panic_lines = 0;
                 failure.diff.mode = DiffMode::None;
+                failure.proptest.stop();
+                return;
+            }
+            if failure.proptest.observe(
+                line,
+                trimmed,
+                &mut failure.panic_loc,
+                &mut failure.has_workspace_loc,
+            ) {
+                self.panic_lines = 0;
+                failure.last = n;
                 return;
             }
             if let DiffAction::Consumed { extend_last } = failure.diff.observe(
@@ -1159,6 +1382,7 @@ impl Scan {
                 self.panic_lines = 0;
                 if let Some(pos) = self.current_failure {
                     self.cargo_failures[pos].diff.observe_blank();
+                    self.cargo_failures[pos].proptest.observe_blank();
                 }
             }
             return;
@@ -1270,6 +1494,7 @@ impl Scan {
                         last: n,
                         detail_lines: Vec::new(),
                         diff: PanicDiff::default(),
+                        proptest: ProptestBlock::default(),
                         panic_loc: None,
                         has_workspace_loc: false,
                         in_backtrace: false,
@@ -1314,6 +1539,7 @@ impl Scan {
                 && cur_stream == stream
             {
                 self.nextest.failures[pos].diff.observe_blank();
+                self.nextest.failures[pos].proptest.observe_blank();
             }
             return;
         }
@@ -1360,6 +1586,7 @@ impl Scan {
                     last: n,
                     excerpt: Vec::new(),
                     diff: PanicDiff::default(),
+                    proptest: ProptestBlock::default(),
                     panic_loc: None,
                     has_workspace_loc: false,
                     in_backtrace: false,
@@ -1416,6 +1643,7 @@ impl Scan {
                     last: n,
                     excerpt: Vec::new(),
                     diff: PanicDiff::default(),
+                    proptest: ProptestBlock::default(),
                     panic_loc: None,
                     has_workspace_loc: false,
                     in_backtrace: false,
@@ -1463,6 +1691,7 @@ impl Scan {
                 };
                 failure.last = n;
                 failure.excerpt.clear();
+                failure.proptest.reset();
                 if keep_pre_diff {
                     failure.diff.mode = DiffMode::None;
                     failure.diff.pre_panic_first = None;
@@ -1490,12 +1719,25 @@ impl Scan {
                 if trimmed.starts_with("stack backtrace:") {
                     failure.stopped = true;
                     failure.diff.mode = DiffMode::None;
+                    failure.proptest.stop();
                     failure.in_backtrace = true;
                 } else if trimmed.starts_with("note: run with ")
                     || (failure.saw_panic && trimmed.starts_with("note:"))
                 {
                     failure.stopped = true;
                     failure.diff.mode = DiffMode::None;
+                    failure.proptest.stop();
+                } else if failure.saw_panic
+                    && failure.proptest.observe(
+                        line,
+                        trimmed,
+                        &mut failure.panic_loc,
+                        &mut failure.has_workspace_loc,
+                    )
+                {
+                    if failure.stream == stream {
+                        failure.last = failure.last.max(n);
+                    }
                 } else if failure.saw_panic
                     && let DiffAction::Consumed { extend_last } = failure.diff.observe(
                         line,
@@ -1812,6 +2054,10 @@ fn group_cargo_failures(failures: &[CargoFailure]) -> Option<Vec<String>> {
             raw.push('\n');
             raw.push_str(&line);
         }
+        for line in failure.proptest.render_lines() {
+            raw.push('\n');
+            raw.push_str(&line);
+        }
         raw_keys.insert(if raw.is_empty() {
             format!("\0{}", failure.name)
         } else {
@@ -1834,7 +2080,7 @@ fn group_cargo_failures(failures: &[CargoFailure]) -> Option<Vec<String>> {
         let rep = items[0];
         let rep_detail = rep.detail();
         let rep_range = StreamRangeTag(rep.stream.name(), rep.first, rep.last);
-        if rep_detail.is_empty() && !rep.diff.is_rich_diff() {
+        if rep_detail.is_empty() && !rep.diff.is_rich_diff() && rep.proptest.is_empty() {
             for item in items {
                 let range = StreamRangeTag(item.stream.name(), item.first, item.last);
                 rendered.push(format!("{}  {range}", item.name));
@@ -3621,5 +3867,149 @@ waiting for rpc reply on 127.0.0.1:9001
         );
         // Flaky test resolved by `PASS [retry 1/2]` is NOT listed as a failure.
         assert!(!rendered.contains("tests::flaky_retry"), "{rendered}");
+    }
+
+    #[test]
+    fn proptest_counterexamples_stay_verbatim_and_trim_backtrace_boilerplate() {
+        let mut out = String::from("\nrunning 22 tests\n");
+        for i in 1..=20 {
+            out.push_str(&format!("test parser::tests::valid_case_{i:02} ... ok\n"));
+        }
+        out.push_str(concat!(
+            "test parser::tests::roundtrips_config ... FAILED\n",
+            "test parser::tests::handles_ranges ... FAILED\n",
+            "\nfailures:\n\n",
+            "---- parser::tests::roundtrips_config stdout ----\n",
+            "proptest: FileFailurePersistence::SourceParallel set, but failed to find lib.rs or main.rs\n",
+            "proptest: Saving this and future failures in /repo/proptest-regressions/parser.txt\n",
+            "proptest: If this test was run on a CI system, you may wish to add the following line to your copy of the file.\n",
+            "cc 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\n",
+            "thread 'parser::tests::roundtrips_config' panicked at crates/parser/src/lib.rs:142:5:\n",
+            "Test failed: assertion `left == right` failed\n",
+            "  left: \"a\\nb\"\n",
+            " right: \"ab\" at crates/parser/src/lib.rs:145.\n",
+            "minimal failing input: input = Config { name: \"\", retries: 0 }\n",
+            "\tsuccesses: 42\n",
+            "\tlocal rejects: 3\n",
+            "\t\t2 times at input must be non-empty\n",
+            "\t\t1 times at reserved keyword\n",
+            "\tglobal rejects: 0\n\n",
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n",
+            "---- parser::tests::handles_ranges stdout ----\n",
+            "thread 'parser::tests::handles_ranges' panicked at crates/parser/src/range.rs:88:1:\n",
+            "Test failed: range end must be >= start at crates/parser/src/range.rs:91.\n",
+            "minimal failing input: (start, end) = (\n",
+            "    10,\n",
+            "    3,\n",
+            ")\n",
+            "\tsuccesses: 11\n",
+            "\tlocal rejects: 1\n",
+            "\t\t1 times at overflow guard\n",
+            "\tglobal rejects: 0\n",
+            "stack backtrace:\n",
+            "   0: rust_begin_unwind\n",
+            "             at /rustc/abcdef/library/std/src/panicking.rs:665:5\n",
+            "   1: core::panicking::panic_fmt\n",
+            "             at /rustc/abcdef/library/core/src/panicking.rs:75:14\n\n",
+            "failures:\n",
+            "    parser::tests::roundtrips_config\n",
+            "    parser::tests::handles_ranges\n\n",
+            "test result: FAILED. 20 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s\n",
+        ));
+        let err = concat!(
+            "   Compiling parser v0.1.0 (/repo/crates/parser)\n",
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.61s\n",
+            "     Running unittests src/lib.rs (/repo/target/debug/deps/parser-11223344)\n",
+            "error: test failed, to rerun pass `--lib`\n",
+        );
+
+        let mut parser = crate::summary::Parser::new("cargo test", None);
+        for (i, line) in out.split_inclusive('\n').enumerate() {
+            parser.observe(line, i + 1);
+        }
+        for (i, line) in err.split_inclusive('\n').enumerate() {
+            parser.observe_stderr(line, i + 1);
+        }
+        let summary = parser.finish();
+        let rendered = summary.render(None, 101).expect("proptest cargo summary");
+
+        assert!(
+            rendered.starts_with("2 reported failing test(s)\n"),
+            "{rendered}"
+        );
+        for expected in [
+            "1 test(s): parser::tests::roundtrips_config crates/parser/src/lib.rs:142:5: [stdout:34-43]",
+            "Test failed: assertion `left == right` failed",
+            "left: \"a\\nb\"",
+            "right: \"ab\" at crates/parser/src/lib.rs:145.",
+            "minimal failing input: input = Config { name: \"\", retries: 0 }",
+            "successes: 42",
+            "local rejects: 3",
+            "2 times at input must be non-empty",
+            "1 times at reserved keyword",
+            "global rejects: 0",
+            "1 test(s): parser::tests::handles_ranges crates/parser/src/range.rs:88:1: [stdout:48-57]",
+            "Test failed: range end must be >= start at crates/parser/src/range.rs:91.",
+            "minimal failing input: (start, end) = (",
+            "10,",
+            "3,",
+            "successes: 11",
+            "local rejects: 1",
+            "1 times at overflow guard",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing `{expected}` in:\n{rendered}"
+            );
+        }
+        // Boilerplate backtrace hint & stack frames are trimmed cleanly.
+        assert!(!rendered.contains("RUST_BACKTRACE=1"), "{rendered}");
+        assert!(!rendered.contains("rust_begin_unwind"), "{rendered}");
+        assert!(!rendered.contains("FileFailurePersistence"), "{rendered}");
+        assert!(
+            rendered.len() < out.len() + err.len(),
+            "expected strict byte savings: {} >= {}",
+            rendered.len(),
+            out.len() + err.len()
+        );
+
+        // Nextest also pins proptest counterexamples verbatim and trims RUST_BACKTRACE boilerplate.
+        let mut nx = String::from("    Starting 12 tests across 1 binary\n");
+        for i in 1..=11 {
+            nx.push_str(&format!(
+                "        PASS [   0.002s] parser::unit valid_case_{i:02}\n"
+            ));
+        }
+        nx.push_str(concat!(
+            "        FAIL [   0.041s] parser::unit roundtrips_config\n",
+            "--- STDERR:              parser::unit roundtrips_config ---\n",
+            "thread 'roundtrips_config' panicked at crates/parser/src/lib.rs:142:5:\n",
+            "Test failed: assertion `left == right` failed\n",
+            "  left: \"a\\nb\"\n",
+            " right: \"ab\" at crates/parser/src/lib.rs:145.\n",
+            "minimal failing input: input = Config { name: \"\", retries: 0 }\n",
+            "\tsuccesses: 42\n",
+            "\tlocal rejects: 3\n",
+            "\tglobal rejects: 0\n",
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+            "------------\n",
+            "     Summary [   0.080s] 12 tests run: 11 passed, 1 failed, 0 skipped\n",
+        ));
+        let nx_rendered = nextest_totals(&[(&nx, Stream::Stderr)]).unwrap().render();
+        for expected in [
+            "FAIL parser::unit roundtrips_config [stderr:15-22]",
+            "Test failed: assertion `left == right` failed",
+            "minimal failing input: input = Config { name: \"\", retries: 0 }",
+            "successes: 42",
+            "local rejects: 3",
+            "global rejects: 0",
+        ] {
+            assert!(
+                nx_rendered.contains(expected),
+                "nextest missing `{expected}` in:\n{nx_rendered}"
+            );
+        }
+        assert!(!nx_rendered.contains("RUST_BACKTRACE=1"), "{nx_rendered}");
+        assert!(nx_rendered.len() < nx.len(), "{nx_rendered}");
     }
 }
