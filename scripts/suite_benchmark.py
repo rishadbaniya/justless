@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Wave 1-11 benchmark suite exercising 26 real Justless compactors.
+"""Reproducible Wave 1-11 benchmark suite exercising 28 real Justless compactors.
 
 Every byte measured here is genuinely produced by the target `justless` binary
 inside an isolated temporary workspace (never modifying the repository's own
@@ -2824,6 +2824,364 @@ def case_26_pipfile_lock_diff(binary: Path, work: Path, home: Path) -> dict[str,
     )
 
 
+# ---------------------------------------------------------------------------
+# Case 27: filters_progress_eject (git push + cargo fetch progress rules, show, eject, check)
+# ---------------------------------------------------------------------------
+def case_27_filters_progress_eject(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    case_dir = work / "case27"
+    ws_git = case_dir / "ws_git"
+    ws_cargo = case_dir / "ws_cargo"
+    bin_dir = case_dir / "bin"
+    ws_git.mkdir(parents=True)
+    ws_cargo.mkdir(parents=True)
+    (ws_git / ".justless.toml").write_text("", encoding="utf-8")
+    (ws_cargo / ".justless.toml").write_text("", encoding="utf-8")
+
+    # 27a: git push with Enumerating/Counting/Compressing/Writing/Unpacking/Checking out/Filtering progress
+    git_lines = [
+        "Enumerating objects: 420, done.",
+        "Counting objects: 100% (420/420), done.",
+        "Delta compression using up to 12 threads",
+    ]
+    for i in range(1, 91):
+        git_lines.append(f"Compressing objects: {i:3d}% ({i * 4}/400)")
+    for i in range(1, 91):
+        git_lines.append(
+            f"Writing objects: {i:3d}% ({i * 4}/400), {i * 0.4:.2f} MiB | 12.40 MiB/s"
+        )
+    git_lines.extend(
+        [
+            "Unpacking objects: 100% (420/420), 18.20 MiB | 14.10 MiB/s, done.",
+            "Checking out files: 100% (142/142), done.",
+            "Filtering content: 100% (12/12), 48.00 MiB | 24.00 MiB/s, done.",
+            "Total 420 (delta 312), reused 180 (delta 120), pack-reused 0",
+            "remote: Resolving deltas: 100% (312/312), completed with 88 local objects.",
+            "remote: ",
+            "remote: Create a pull request for 'feat/filters' on GitHub by visiting:",
+            "remote:   https://github.com/acme/app/pull/new/feat/filters",
+            "remote: ",
+            "To github.com:acme/app.git",
+            " * [new branch]      feat/filters -> feat/filters",
+        ]
+    )
+    git_err = "\n".join(git_lines) + "\n"
+
+    # 27b: cargo fetch with Updating/Downloading/Downloaded/Locking noise + real warning
+    cargo_lines = [
+        "    Updating crates.io index",
+        "    Locking 140 packages to latest compatible versions",
+        "    Downloading crates ...",
+    ]
+    for i in range(1, 141):
+        cargo_lines.append(
+            f"  Downloaded workspace-crate-{i:03d} v1.{i % 9}.{i % 17} (registry `crates.io`)"
+        )
+    cargo_lines.append("warning: unused manifest key: package.metadata.legacy_flag")
+    cargo_err = "\n".join(cargo_lines) + "\n"
+
+    (case_dir / "git_fx").mkdir(parents=True, exist_ok=True)
+    (case_dir / "cargo_fx").mkdir(parents=True, exist_ok=True)
+    write_fixture_shim(bin_dir, "git", case_dir / "git_fx", "", git_err, exit_code=0)
+    write_fixture_shim(bin_dir, "cargo", case_dir / "cargo_fx", "", cargo_err, exit_code=0)
+    env = clean_env(home, bin_dir)
+
+    t0 = time.monotonic()
+    raw_g, jl_g, rid_g = run_hook_pair(
+        binary, ws_git, env, ["git", "push", "origin", "feat/filters"]
+    )
+    raw_c, jl_c, rid_c = run_hook_pair(binary, ws_cargo, env, ["cargo", "fetch", "--locked"])
+
+    # Verify read-only `filters show`, `filters test --run`, and `filters eject` -> `filters check`.
+    show_proc = run_cmd([str(binary), "filters", "show", "--json", "--", "git", "push"], ws_git, env)
+    if show_proc.returncode != 0:
+        raise AssertionError(f"[filters_progress_eject] show failed: {show_proc.stderr.decode('utf-8', 'replace')}")
+    show_json = json.loads(show_proc.stdout.decode("utf-8"))
+    if show_json.get("match_kind") != "builtin_progress":
+        raise AssertionError(f"[filters_progress_eject] unexpected show match_kind: {show_json}")
+
+    test_proc = run_cmd(
+        [str(binary), "filters", "test", "--run", rid_g, "--stream", "stderr", "--json", "--", "git", "push"],
+        ws_git,
+        env,
+    )
+    if test_proc.returncode != 0:
+        raise AssertionError(f"[filters_progress_eject] test failed: {test_proc.stderr.decode('utf-8', 'replace')}")
+    test_json = json.loads(test_proc.stdout.decode("utf-8"))
+    if test_json.get("matched_kind") != "built-in" or test_json.get("omitted", 0) < 180:
+        raise AssertionError(f"[filters_progress_eject] unexpected filters test result: {test_json}")
+
+    eject_proc = run_cmd([str(binary), "filters", "eject", "--", "git", "push"], ws_git, env)
+    if eject_proc.returncode != 0:
+        raise AssertionError(f"[filters_progress_eject] eject failed: {eject_proc.stderr.decode('utf-8', 'replace')}")
+    ejected_toml = eject_proc.stdout.decode("utf-8")
+    assert_contains(ejected_toml, 'command = ["git", "push"]', "filters_eject")
+    (ws_git / ".justless.toml").write_text(ejected_toml, encoding="utf-8")
+    check_proc = run_cmd([str(binary), "filters", "check", "--json"], ws_git, env)
+    elapsed = (time.monotonic() - t0) * 1000.0
+    if check_proc.returncode != 0:
+        raise AssertionError(f"[filters_progress_eject] check failed: {check_proc.stderr.decode('utf-8', 'replace')}")
+    check_json = json.loads(check_proc.stdout.decode("utf-8"))
+    if not check_json.get("valid") or check_json.get("rule_count") != 1:
+        raise AssertionError(f"[filters_progress_eject] unexpected check JSON: {check_json}")
+
+    err_g = jl_g.stderr.decode("utf-8", errors="replace")
+    err_c = jl_c.stderr.decode("utf-8", errors="replace")
+    assert_contains(err_g, "https://github.com/acme/app/pull/new/feat/filters", "filters_git_push")
+    assert_contains(err_g, "* [new branch]      feat/filters -> feat/filters", "filters_git_push")
+    assert_contains(err_c, "warning: unused manifest key: package.metadata.legacy_flag", "filters_cargo_fetch")
+    if replay_log(binary, ws_git, env, rid_g, "stderr") != git_err:
+        raise AssertionError("[filters_git_push] exact stderr replay mismatch")
+    if replay_log(binary, ws_cargo, env, rid_c, "stderr") != cargo_err:
+        raise AssertionError("[filters_cargo_fetch] exact stderr replay mismatch")
+
+    return make_case(
+        case_id="filters_progress_eject",
+        label="filters (git/cargo progress)",
+        subtitle="progress filter + eject/check",
+        category="filters",
+        raw_bytes=len(raw_g.stderr) + len(raw_c.stderr),
+        justless_bytes=len(jl_g.stdout) + len(jl_g.stderr) + len(jl_c.stdout) + len(jl_c.stderr),
+        raw_lines=count_lines(raw_g.stderr) + count_lines(raw_c.stderr),
+        justless_lines=count_lines(jl_g.stdout) + count_lines(jl_g.stderr) + count_lines(jl_c.stdout) + count_lines(jl_c.stderr),
+        exit_code=0,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "git push progress filtered while preserving PR URL & branch update",
+            "cargo fetch progress filtered while preserving warning verbatim",
+            "filters show/test + read-only eject validated by filters check + exact replay",
+        ],
+        subcases=[
+            {
+                "id": "git_push_progress",
+                "raw_bytes": len(raw_g.stderr),
+                "justless_bytes": len(jl_g.stdout) + len(jl_g.stderr),
+                "run_id": rid_g,
+            },
+            {
+                "id": "cargo_fetch_progress",
+                "raw_bytes": len(raw_c.stderr),
+                "justless_bytes": len(jl_c.stdout) + len(jl_c.stderr),
+                "run_id": rid_c,
+            },
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 28: unused_and_review (`map --unused` + `map --cycles` + `review --base main`)
+# ---------------------------------------------------------------------------
+def case_28_unused_and_review(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    repo = work / "case28_repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests/__snapshots__").mkdir(parents=True)
+    env = clean_env(home)
+    git_run(repo, env, "init", "-q", "-b", "main")
+    (repo / ".justless.toml").write_text("", encoding="utf-8")
+    (repo / ".git/info/exclude").write_text(".justless/\n.justless.toml\n", encoding="utf-8")
+
+    (repo / "Cargo.toml").write_text(
+        '[package]\nname = "billing_app"\nversion = "0.1.0"\nedition = "2024"\n',
+        encoding="utf-8",
+    )
+    (repo / "src/lib.rs").write_text(
+        "pub mod audit;\n"
+        "pub mod pricing;\n"
+        "pub mod tax;\n\n"
+        "pub fn checkout_total(subtotal: u32, fee: u32) -> u32 {\n"
+        "    let taxed = tax::apply_vat(subtotal);\n"
+        "    pricing::apply_fee(taxed, fee)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # Pad realistic production modules so auditing all source files costs realistic bytes.
+    pricing_helpers = "\n".join(
+        f"/// Computes tier {i:02d} adjustment for subtotal.\n"
+        f"pub fn tier_{i:02d}_discount(subtotal: u32) -> u32 {{\n"
+        f"    subtotal.saturating_sub({i})\n"
+        f"}}\n"
+        for i in range(1, 21)
+    )
+    pricing_calls = " + ".join(f"tier_{i:02d}_discount(subtotal)" for i in range(1, 21))
+    (repo / "src/pricing.rs").write_text(
+        "use std::fmt;\n\n"
+        "pub struct Money(pub u32);\n\n"
+        "impl fmt::Display for Money {\n"
+        "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n"
+        '        write!(f, "${}", self.0)\n'
+        "    }\n"
+        "}\n\n"
+        "pub fn apply_fee(subtotal: u32, fee: u32) -> u32 {\n"
+        "    let base = Money(subtotal + fee);\n"
+        "    let _ = format!(\"{base}\");\n"
+        "    subtotal + fee\n"
+        "}\n\n"
+        "pub fn combined_discounts(subtotal: u32) -> u32 {\n"
+        f"    {pricing_calls}\n"
+        "}\n\n"
+        f"{pricing_helpers}\n"
+        "fn orphan_discount(subtotal: u32) -> u32 {\n"
+        "    subtotal / 10\n"
+        "}\n\n"
+        "fn stale_rounding(cents: u32) -> u32 {\n"
+        "    (cents + 5) / 10 * 10\n"
+        "}\n\n"
+        "pub fn deprecated_export_csv(rows: &[u32]) -> String {\n"
+        '    rows.iter().map(u32::to_string).collect::<Vec<_>>().join(",")\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src/tax.rs").write_text(
+        "pub const VAT_RATE: u32 = 20;\n\n"
+        "#[allow(dead_code)]\n"
+        "fn default_currency() -> &'static str {\n"
+        '    "USD"\n'
+        "}\n\n"
+        "#[derive(Debug)]\n"
+        "pub struct TaxConfig {\n"
+        '    #[serde(default = "default_currency")]\n'
+        "    pub currency: &'static str,\n"
+        "}\n\n"
+        "pub fn apply_vat(cents: u32) -> u32 {\n"
+        "    let cfg = TaxConfig { currency: \"USD\" };\n"
+        "    let _ = cfg.currency;\n"
+        "    cents + (cents * VAT_RATE) / 100\n"
+        "}\n\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    use super::*;\n\n"
+        "    #[test]\n"
+        "    fn vat_adds_twenty_percent() {\n"
+        "        assert_eq!(apply_vat(100), 120);\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src/audit.rs").write_text(
+        "use crate::pricing::combined_discounts;\n\n"
+        "pub fn format_audit_line(order_id: u32, subtotal: u32) -> String {\n"
+        "    let d = combined_discounts(subtotal);\n"
+        '    format!("order={order_id} discount={d}")\n'
+        "}\n\n"
+        "pub fn write_audit_summary(order_id: u32, subtotal: u32) -> String {\n"
+        "    format_audit_line(order_id, subtotal)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src/main.rs").write_text(
+        "fn main() {\n"
+        "    let total = billing_app::checkout_total(100, 5);\n"
+        "    let summary = billing_app::audit::write_audit_summary(1, total);\n"
+        "    println!(\"{summary}\");\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "tests/checkout.rs").write_text(
+        "use billing_app::checkout_total;\n\n"
+        "#[test]\n"
+        "fn total_includes_vat_and_fee() {\n"
+        "    assert_eq!(checkout_total(100, 5), 125);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    snap_old = "\n".join(f"snapshot-row-{i:03d} status=ok payload=v1_{i:04d}" for i in range(1, 201)) + "\n"
+    (repo / "tests/__snapshots__/ui.snap").write_text(snap_old, encoding="utf-8")
+    git_run(repo, env, "add", "-A")
+    git_run(repo, env, "commit", "-q", "-m", "initial")
+
+    # Branch changes: edit tested apply_fee + untested format_audit_line + 200-line snapshot churn
+    pricing_src = (repo / "src/pricing.rs").read_text(encoding="utf-8")
+    (repo / "src/pricing.rs").write_text(
+        pricing_src.replace("subtotal + fee\n", "subtotal + fee + 1\n"),
+        encoding="utf-8",
+    )
+    audit_src = (repo / "src/audit.rs").read_text(encoding="utf-8")
+    (repo / "src/audit.rs").write_text(
+        audit_src.replace('format!("order={order_id} discount={d}")', 'format!("order={order_id} disc={d}")'),
+        encoding="utf-8",
+    )
+    snap_new = "\n".join(f"snapshot-row-{i:03d} status=ok payload=v2_{i:04d}" for i in range(1, 201)) + "\n"
+    (repo / "tests/__snapshots__/ui.snap").write_text(snap_new, encoding="utf-8")
+
+    # Raw baselines: reading all workspace .rs source files to audit unused symbols + raw `git diff main`
+    rs_files = sorted(repo.rglob("*.rs"))
+    raw_src_bytes = sum(p.stat().st_size for p in rs_files)
+    raw_src_lines = sum(count_lines(p.read_bytes()) for p in rs_files)
+    raw_diff = run_cmd(["git", "diff", "main"], repo, env)
+    if raw_diff.returncode != 0:
+        raise AssertionError(f"[unused_and_review] git diff failed: {raw_diff.stderr.decode('utf-8', 'replace')}")
+
+    t0 = time.monotonic()
+    unused_proc = run_cmd([str(binary), "map", "--unused"], repo, env)
+    unused_json_proc = run_cmd([str(binary), "map", "--unused", "--json"], repo, env)
+    cycles_proc = run_cmd([str(binary), "map", "--cycles"], repo, env)
+    review_proc = run_cmd([str(binary), "review", "--base", "main"], repo, env)
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    for name, proc in [
+        ("map --unused", unused_proc),
+        ("map --unused --json", unused_json_proc),
+        ("map --cycles", cycles_proc),
+        ("review --base main", review_proc),
+    ]:
+        if proc.returncode != 0:
+            raise AssertionError(f"[unused_and_review] {name} failed: {proc.stderr.decode('utf-8', 'replace')}")
+
+    unused_out = unused_proc.stdout.decode("utf-8")
+    unused_data = json.loads(unused_json_proc.stdout.decode("utf-8"))
+    if unused_data.get("private_count") != 2 or unused_data.get("exported_count") != 1:
+        raise AssertionError(f"[unused_and_review] unexpected unused counts: {unused_data}")
+    assert_contains(unused_out, "orphan_discount", "unused_and_review")
+    assert_contains(unused_out, "stale_rounding", "unused_and_review")
+    assert_contains(unused_out, "deprecated_export_csv", "unused_and_review")
+    for skipped in ("default_currency", "fmt", "vat_adds_twenty_percent", "apply_fee"):
+        if skipped in unused_out:
+            raise AssertionError(f"[unused_and_review] false positive {skipped!r} in:\n{unused_out}")
+
+    cycles_out = cycles_proc.stdout.decode("utf-8")
+    assert_contains(cycles_out, "Import cycles: none", "unused_and_review")
+
+    review_out = review_proc.stdout.decode("utf-8")
+    assert_contains(review_out, "ui.snap · generated folded", "unused_and_review")
+    assert_contains(review_out, "pricing::apply_fee", "unused_and_review")
+    assert_contains(review_out, "audit::format_audit_line", "unused_and_review")
+    assert_contains(review_out, "0 reachable tests", "unused_and_review")
+    assert_contains(review_out, "cargo test --test checkout -- total_includes_vat_and_fee --exact", "unused_and_review")
+
+    total_raw = raw_src_bytes + len(raw_diff.stdout)
+    total_jl = len(unused_proc.stdout) + len(review_proc.stdout)
+    return make_case(
+        case_id="unused_and_review",
+        label="map --unused + review",
+        subtitle="dead code + PR dossier",
+        category="code_graph",
+        raw_bytes=total_raw,
+        justless_bytes=total_jl,
+        raw_lines=raw_src_lines + count_lines(raw_diff.stdout),
+        justless_lines=count_lines(unused_proc.stdout) + count_lines(review_proc.stdout),
+        exit_code=0,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "map --unused flags 2 private + 1 exported with 0 false positives (skips Display, #[serde], #[cfg(test)])",
+            "map --cycles confirms Import cycles: none",
+            "review --base main folds 200-line snapshot diff, surfaces 0-test gap & cargo test command",
+        ],
+        subcases=[
+            {
+                "id": "map_unused",
+                "raw_bytes": raw_src_bytes,
+                "justless_bytes": len(unused_proc.stdout),
+            },
+            {
+                "id": "review_base_main",
+                "raw_bytes": len(raw_diff.stdout),
+                "justless_bytes": len(review_proc.stdout),
+            },
+        ],
+    )
+
+
 def format_bytes(n: int) -> str:
     if n >= 1024:
         return f"{n / 1024:.1f} KB"
@@ -2898,6 +3256,8 @@ def run_suite(binary: Path) -> dict[str, Any]:
             lambda: case_24_ipynb_notebook_outline(binary, work, home),
             lambda: case_25_json_klog_burst(binary, work, home),
             lambda: case_26_pipfile_lock_diff(binary, work, home),
+            lambda: case_27_filters_progress_eject(binary, work, home),
+            lambda: case_28_unused_and_review(binary, work, home),
         ]
 
         def run_repo_cases() -> list[dict[str, Any]]:
@@ -2962,15 +3322,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify all 26 invariants, exit codes, strict compression, and exact replays",
+        help="Verify all 28 invariants, exit codes, strict compression, and exact replays",
     )
     args = parser.parse_args(argv)
 
     report = run_suite(args.binary)
 
     if args.check:
-        if len(report["cases"]) != 26:
-            raise AssertionError(f"expected 26 benchmark cases, got {len(report['cases'])}")
+        if len(report["cases"]) != 28:
+            raise AssertionError(f"expected 28 benchmark cases, got {len(report['cases'])}")
         for c in report["cases"]:
             if not c["checks"]:
                 raise AssertionError(f"[{c['id']}] recorded no invariant checks")

@@ -1,6 +1,6 @@
 # Justless examples
 
-Every example here runs on a fixture or on this repository, so you can reproduce it from a checkout. The earlier examples were captured at commit `5e96988` on Linux x86_64 with a release build (Rust 1.99.0-nightly, ripgrep 13.0.0), and the examples for exit-code-aware filters (including `justless filters list|check|test`), containerized tests, cross-file MCP `expand`, and `move` with `tsconfig.json` aliases and `.vue` `<script>` blocks were captured against the current implementation. Run IDs and thread IDs differ on every run. Revisions are hashes of the file path and content, so yours will match. Byte counts for runs that print a `Compiling` line depend on the length of the directory path, and absolute paths are shortened to `…`.
+Every example here runs on a fixture or on this repository, so you can reproduce it from a checkout. The earlier examples were captured at commit `5e96988` on Linux x86_64 with a release build (Rust 1.99.0-nightly, ripgrep 13.0.0), and the examples for exit-code-aware filters (including `justless filters list|show|eject|check|test`), containerized tests, cross-file MCP `expand`, `move` with `tsconfig.json` aliases and `.vue` `<script>` blocks, and `map --unused` / `map --cycles` were captured against the current implementation. Run IDs and thread IDs differ on every run. Revisions are hashes of the file path and content, so yours will match. Byte counts for runs that print a `Compiling` line depend on the length of the directory path, and absolute paths are shortened to `…`.
 
 Build the checkout binary and put it on your `PATH` first:
 
@@ -703,7 +703,7 @@ Custom filters: 1 configured (0 user, 1 project)
 Sources:
   user:    …/justless/filters.toml (0 rules)
   project: …/.justless.toml (1 rule)
-Built-in progress filters: 50 (239 routed commands in justless_shell::known)
+Built-in progress filters: 58 (239 routed commands in justless_shell::known)
 Precedence: project overrides user on equal command length; longest command prefix wins; custom rules override built-in progress rules.
 
   [user   ] absent  …/justless/filters.toml (0 rules)
@@ -738,7 +738,44 @@ step 4: write dist/app.js
 done in 0.4s
 ```
 
-You can also dry-run directly against an archived run's stream with `justless filters test --run RUN_ID --stream stdout` (or pipe sample output on stdin), and pass `--json` to any of `list`, `check`, or `test`.
+You can also dry-run directly against an archived run's stream with `justless filters test --run RUN_ID --stream stdout` (or pipe sample output on stdin), inspect the active custom/built-in rule and hook routing for any command with `justless filters show`, or eject a paste-ready `[[filters]]` snippet to stdout with `justless filters eject` (read-only, validated by `justless filters check`), and pass `--json` to `list`, `show`, `check`, or `test`:
+
+```sh
+justless filters show -- git push
+justless filters eject -- git push
+```
+
+```text
+Command:         git push
+Match:           built-in progress rule (git push)
+  command:       ["git", "push"]
+  omit:          ^(?-u)(?:remote:\s+)?(?:(?:Enumerating|Counting|Compressing|Writing|Receiving|Unpacking|Updating files|Checking out files|Filtering content)(?:\s+objects)?:\s*[0-9]|Delta compression using up to [0-9]+ threads|Total [0-9]+ \(delta [0-9]+\)|Resolving deltas:\s*[0-9])
+Shadowed:        none
+Routed by hooks: no
+
+# Ejected built-in progress filter for: git push
+# Paste into .justless.toml (project) or ~/.config/justless/filters.toml (user-global)
+# to customize or override this built-in rule. Validate with: justless filters check
+
+[[filters]]
+command = ["git", "push"]
+omit = '^(?-u)(?:remote:\s+)?(?:(?:Enumerating|Counting|Compressing|Writing|Receiving|Unpacking|Updating files|Checking out files|Filtering content)(?:\s+objects)?:\s*[0-9]|Delta compression using up to [0-9]+ threads|Total [0-9]+ \(delta [0-9]+\)|Resolving deltas:\s*[0-9])'
+# keep = "^(WARN|ERROR|Summary)"
+# replace = [{ pattern = "^INFO: ", with = "" }]
+# max_line_bytes = 240
+# on_empty = "ok"
+# dedupe = "exact"        # "exact" | "normalized" | "off"
+# head = 20
+# tail = 20
+#
+# [filters.on_success]
+# dedupe = "normalized"
+# on_empty = "ok"
+#
+# [filters.on_failure]
+# dedupe = "off"
+# tail = 40
+```
 
 ## Route containerized test runs while keeping approval
 
@@ -866,3 +903,26 @@ src/components/Total.vue · rev a68a63cce8eff30567f1696f
 ```
 
 Both `src/checkout.ts` and the `<script setup lang="ts">` block in `src/components/Total.vue` now import `@/pricing/tax`, verified under the edit lock with a syntax check and atomic rollback on any failure.
+
+## Audit unreferenced symbols and import cycles
+
+`justless map --unused` runs a conservative two-stage scan (static graph plus lexical confirmation) that separates `Private / internal` cleanup candidates from `Exported` symbols while skipping trait impls, `#[cfg(test)]`, `#[serde(...)]` callbacks, macros, format-string constants, and entry points. Pair it with `justless map --cycles` to verify the file import graph stays acyclic. On this repository:
+
+```sh
+justless map --unused
+justless map --cycles
+```
+
+```text
+Unused symbols: 2 unreferenced (0 private/internal, 2 exported) across 1 file
+Note: static graph only — verify reflection, dynamic dispatch, macros, or external crate API before deleting.
+Exported · 2 (may be external API)
+  Formula/justless.rb (2)
+    Justless [class] :L5-22
+    Justless::install [method] :L15-17
+Next: justless query SYMBOL or expand FILE L10-20
+
+Import cycles: none
+```
+
+The interactive graph explorer (`justless map --html`) surfaces the same findings behind an `Unused (N)` toolbar toggle and inspector panel with `All` / `Private/internal` / `Exported` filter pills, while `justless map --html --changed` highlights untested changed symbols with a `Coverage gaps (K)` pill and dashed canvas rings.
