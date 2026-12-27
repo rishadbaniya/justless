@@ -25,8 +25,8 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use justless_core::view_util::{
-    collapse_spaces, contains_ascii_ci_str as contains_ascii_icase, has_flag, has_flag_value,
-    program_name as basename, short_slice as clip, skip_global_flags as skip_flags,
+    collapse_spaces, contains_ascii_ci_str as contains_ascii_icase, has_blocked_flag, has_flag,
+    has_flag_value, program_name as basename, short_slice as clip, skip_global_flags as skip_flags,
     split_clean_lines, stdout_tag as range_tag,
 };
 use regex::Regex;
@@ -68,12 +68,20 @@ static EC2_INSTANCE_TYPE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("ec2 instance type pattern")
 });
+static HELM_HISTORY_ROW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(\d+)\s+(.+?)\s+(deployed|superseded|failed|uninstalled|uninstalling|pending-install|pending-upgrade|pending-rollback|unknown)\s+(\S+)(?:\s+(.*))?$",
+    )
+    .expect("helm history row pattern")
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewKind {
     KubeDiff(&'static str),
     KubeRolloutHistory(&'static str),
     HelmManifest(&'static str),
+    HelmHistory,
+    HelmStatus,
     TerraformValidate(&'static str),
     AwsS3Ls,
     AwsEc2Instances,
@@ -93,6 +101,8 @@ impl ViewKind {
             Self::KubeDiff(_) => "kube_diff",
             Self::KubeRolloutHistory(_) => "kubectl rollout history",
             Self::HelmManifest(_) => "helm_manifest",
+            Self::HelmHistory => "helm history",
+            Self::HelmStatus => "helm status",
             Self::TerraformValidate(label) => label,
             Self::AwsS3Ls => "aws_s3_ls",
             Self::AwsEc2Instances => "aws_ec2_instances",
@@ -126,6 +136,8 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
             format_kube_rollout_history(&lines, label, max_bytes)
         }
         ViewKind::HelmManifest(label) => format_helm_manifest(&lines, label, max_bytes),
+        ViewKind::HelmHistory => format_helm_history(&lines, max_bytes),
+        ViewKind::HelmStatus => format_helm_status(&lines, max_bytes),
         ViewKind::TerraformValidate(label) => format_terraform_validate(&lines, label, max_bytes),
         ViewKind::AwsS3Ls => format_aws_s3_ls(&lines, max_bytes),
         ViewKind::AwsEc2Instances => format_aws_ec2_instances(&lines, max_bytes),
@@ -136,18 +148,49 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
     (rendered.len() <= max_bytes && rendered.len() < text.len()).then_some(rendered)
 }
 
-fn flag_value<'a>(args: &'a [&'a str], flags: &[&str]) -> Option<&'a str> {
-    let mut iter = args.iter().copied();
-    while let Some(arg) = iter.next() {
-        if let Some((flag, val)) = arg.split_once('=') {
-            if flags.contains(&flag) {
-                return Some(val);
-            }
-        } else if flags.contains(&arg) {
-            return iter.next();
+/// Verify every occurrence of `flags` (plus optional attached `-o<val>` forms)
+/// before `--` has a present value satisfying `pred`.
+fn all_flag_values_ok(
+    args: &[&str],
+    flags: &[&str],
+    allow_attached_short_o: bool,
+    pred: impl Fn(&str) -> bool,
+) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
         }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if flags.contains(&flag) && !pred(val) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if flags.contains(&arg) {
+            i += 1;
+            let Some(&val) = args.get(i) else {
+                return false;
+            };
+            if !pred(val) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if allow_attached_short_o
+            && let Some(attached) = arg.strip_prefix("-o")
+            && !attached.is_empty()
+            && !arg.starts_with("--")
+            && !pred(attached)
+        {
+            return false;
+        }
+        i += 1;
     }
-    None
+    true
 }
 
 fn classify_words(words: &[&str]) -> Option<ViewKind> {
@@ -265,6 +308,26 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
                     }
                     Some(ViewKind::HelmManifest("helm get manifest"))
                 }
+                ["history" | "hist", tail @ ..] => {
+                    if has_blocked_flag(
+                        tail,
+                        &["-o", "--output", "--json", "--yaml", "-h", "--help"],
+                        true,
+                    ) {
+                        return None;
+                    }
+                    Some(ViewKind::HelmHistory)
+                }
+                ["status", tail @ ..] => {
+                    if has_blocked_flag(
+                        tail,
+                        &["-o", "--output", "--json", "--yaml", "-h", "--help"],
+                        true,
+                    ) {
+                        return None;
+                    }
+                    Some(ViewKind::HelmStatus)
+                }
                 _ => None,
             }
         }
@@ -306,11 +369,10 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
             if has_flag(args, &["--uri", "--raw-links"]) {
                 return None;
             }
-            if let Some(fmt) = flag_value(args, &["--format"]) {
-                let lower = fmt.to_ascii_lowercase();
-                if !lower.starts_with("table") {
-                    return None;
-                }
+            if !all_flag_values_ok(args, &["--format"], false, |fmt| {
+                fmt.len() >= 5 && fmt[..5].eq_ignore_ascii_case("table")
+            }) {
+                return None;
             }
             let rest = skip_flags(
                 args,
@@ -353,12 +415,12 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
             Some(ViewKind::CloudTable(label, CloudTableKind::GcloudList))
         }
         "az" => {
-            if has_flag(args, &["--query", "--debug", "--verbose"]) {
+            if has_flag(args, &["--query", "--debug", "--verbose", "--json"]) {
                 return None;
             }
-            if let Some(out) = flag_value(args, &["-o", "--output"])
-                && !out.eq_ignore_ascii_case("table")
-            {
+            if !all_flag_values_ok(args, &["-o", "--output"], true, |out| {
+                out.eq_ignore_ascii_case("table")
+            }) {
                 return None;
             }
             let rest = skip_flags(
@@ -3631,7 +3693,12 @@ fn find_status_cols(upper_headers: &[String], kind: CloudTableKind) -> Vec<usize
                 | "STATE"
                 | "READY"
                 | "PROVISIONINGSTATE"
+                | "RUNNINGSTATUS"
+                | "RUNNING_STATUS"
                 | "POWERSTATE"
+                | "AVAILABILITYSTATE"
+                | "HEALTHSTATE"
+                | "HEALTH"
                 | "RESOURCESTATUS"
                 | "RESOURCE_STATUS"
                 | "LIFECYCLE_STATE"
@@ -3695,6 +3762,7 @@ fn is_healthy_cloud_status(val: &str) -> bool {
         "HEALTHY",
         "VM RUNNING",
         "ONLINE",
+        "NORMAL",
         "TRUE",
         "✔",
         "✓",
@@ -4758,6 +4826,919 @@ fn format_aws_ec2_instances(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<
                 break;
             }
             out.push_str(&line);
+        }
+    }
+
+    (out.len() <= max_bytes).then_some(out)
+}
+
+// ============================================================================
+// 8. `helm history` & `helm status`
+// ============================================================================
+
+struct HelmHistoryRow<'a> {
+    rev: u64,
+    status: &'a str,
+    chart: &'a str,
+    app_version: &'a str,
+    description: &'a str,
+    line_no: usize,
+}
+
+#[inline]
+fn is_helm_superseded(status: &str) -> bool {
+    status.eq_ignore_ascii_case("superseded")
+}
+
+#[inline]
+fn is_helm_deployed(status: &str) -> bool {
+    status.eq_ignore_ascii_case("deployed")
+}
+
+#[inline]
+fn is_helm_attention(status: &str) -> bool {
+    status.eq_ignore_ascii_case("failed")
+        || status.eq_ignore_ascii_case("uninstalling")
+        || status.eq_ignore_ascii_case("unknown")
+        || (status.len() >= 8 && status[..8].eq_ignore_ascii_case("pending-"))
+}
+
+fn format_helm_history_row(row: &HelmHistoryRow<'_>) -> String {
+    let mut line = String::with_capacity(96);
+    let _ = write!(line, "  #{}  {}", row.rev, row.status);
+    if !row.chart.is_empty() {
+        let _ = write!(line, "  {}", row.chart);
+    }
+    if !row.app_version.is_empty() {
+        let _ = write!(line, " (app {})", row.app_version);
+    }
+    if !row.description.is_empty() {
+        let desc = collapse_spaces(row.description);
+        let clipped = clip(&desc, 160);
+        let _ = write!(line, "  {clipped}");
+        if clipped.len() < desc.len() {
+            line.push_str("...");
+        }
+    }
+    let _ = writeln!(line, " {}", range_tag(row.line_no, row.line_no));
+    line
+}
+
+fn format_helm_superseded_run(run: &[HelmHistoryRow<'_>]) -> String {
+    let first = &run[0];
+    let last = &run[run.len() - 1];
+    let chart_note = match (first.chart.is_empty(), last.chart.is_empty()) {
+        (false, false) if first.chart == last.chart => format!(" ({})", first.chart),
+        (false, false) => format!(" ({}..{})", first.chart, last.chart),
+        (false, true) => format!(" ({})", first.chart),
+        (true, false) => format!(" ({})", last.chart),
+        (true, true) => String::new(),
+    };
+    format!(
+        "  #{}..#{}  superseded ×{}{chart_note} {}\n",
+        first.rev,
+        last.rev,
+        run.len(),
+        range_tag(first.line_no, last.line_no)
+    )
+}
+
+fn parse_helm_history_row_fallback<'a>(
+    trimmed: &'a str,
+    line_no: usize,
+) -> Option<HelmHistoryRow<'a>> {
+    let caps = HELM_HISTORY_ROW.captures(trimmed)?;
+    let rev: u64 = caps.get(1)?.as_str().parse().ok()?;
+    let status = caps.get(3)?.as_str();
+    let chart = caps.get(4)?.as_str();
+    let tail = caps.get(5).map_or("", |m| m.as_str().trim());
+    // Split optional APP VERSION when the first token looks version-like (starts with a digit or `v`+digit).
+    let (app_version, description) = match tail.split_once(char::is_whitespace) {
+        Some((tok, rest))
+            if tok.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                || (tok.starts_with('v')
+                    && tok.as_bytes().get(1).is_some_and(u8::is_ascii_digit)) =>
+        {
+            (tok, rest.trim())
+        }
+        None if tail.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || (tail.starts_with('v')
+                && tail.as_bytes().get(1).is_some_and(u8::is_ascii_digit)) =>
+        {
+            (tail, "")
+        }
+        _ => ("", tail),
+    };
+    Some(HelmHistoryRow {
+        rev,
+        status,
+        chart,
+        app_version,
+        description,
+        line_no,
+    })
+}
+
+fn format_helm_history(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<String> {
+    // Reject JSON/YAML outright (fail closed).
+    if let Some(first) = lines.iter().map(|l| l.trim()).find(|l| !l.is_empty())
+        && (first.starts_with('{') || first.starts_with('[') || first == "---")
+    {
+        return None;
+    }
+
+    let mut warnings: Vec<(usize, &str)> = Vec::new();
+    let mut header_idx: Option<usize> = None;
+    for (idx, cow) in lines.iter().enumerate() {
+        let raw = cow.as_ref();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_warning_or_error(raw) {
+            warnings.push((idx + 1, trimmed));
+            continue;
+        }
+        if trimmed.starts_with("REVISION") && trimmed.contains("STATUS") {
+            header_idx = Some(idx);
+            break;
+        }
+        return None;
+    }
+    let h_idx = header_idx?;
+    let header_raw = lines[h_idx].as_ref();
+
+    let use_tabs = header_raw.contains('\t');
+    let (headers, spans): (Vec<String>, Vec<(usize, Option<usize>)>) = if use_tabs {
+        let hdrs: Vec<String> = header_raw
+            .split('\t')
+            .map(|c| c.trim().to_ascii_uppercase())
+            .collect();
+        (hdrs, Vec::new())
+    } else {
+        let mut hdrs = Vec::new();
+        let mut starts = Vec::new();
+        let ascii = header_raw.is_ascii();
+        for m in TABLE_HEADER_COL.find_iter(header_raw) {
+            let start = if ascii {
+                m.start()
+            } else {
+                header_raw[..m.start()].chars().count()
+            };
+            hdrs.push(m.as_str().to_ascii_uppercase());
+            starts.push(start);
+        }
+        let spans = starts
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, starts.get(i + 1).copied()))
+            .collect();
+        (hdrs, spans)
+    };
+
+    let rev_col = find_col(&headers, &["REVISION"])?;
+    let status_col = find_col(&headers, &["STATUS"])?;
+    let chart_col = find_col(&headers, &["CHART"]);
+    let app_col = find_col(&headers, &["APP VERSION", "APP_VERSION"]);
+    let desc_col = find_col(&headers, &["DESCRIPTION"]);
+
+    let mut rows: Vec<HelmHistoryRow<'_>> = Vec::with_capacity(lines.len().saturating_sub(h_idx));
+    let mut non_empty_after = 0usize;
+
+    for (offset, cow) in lines[h_idx + 1..].iter().enumerate() {
+        let line_no = h_idx + 2 + offset;
+        let raw = cow.as_ref();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_warning_or_error(raw) {
+            warnings.push((line_no, trimmed));
+            continue;
+        }
+        non_empty_after += 1;
+
+        let parsed = if use_tabs && raw.contains('\t') {
+            let cells: Vec<&str> = raw.split('\t').map(str::trim).collect();
+            let rev = cells.get(rev_col).and_then(|s| s.parse::<u64>().ok());
+            let status = cells.get(status_col).copied().unwrap_or("");
+            if let Some(rev) = rev
+                && !status.is_empty()
+                && !status.contains(char::is_whitespace)
+            {
+                Some(HelmHistoryRow {
+                    rev,
+                    status,
+                    chart: chart_col.and_then(|c| cells.get(c).copied()).unwrap_or(""),
+                    app_version: app_col.and_then(|c| cells.get(c).copied()).unwrap_or(""),
+                    description: desc_col.and_then(|c| cells.get(c).copied()).unwrap_or(""),
+                    line_no,
+                })
+            } else {
+                parse_helm_history_row_fallback(trimmed, line_no)
+            }
+        } else {
+            let cells = if !spans.is_empty() {
+                slice_by_char_spans(raw, &spans)
+            } else {
+                Vec::new()
+            };
+            let rev = cells
+                .get(rev_col)
+                .and_then(|s| s.as_ref().parse::<u64>().ok());
+            let status = cells.get(status_col).map_or("", Cow::as_ref);
+            let valid_status = !status.is_empty()
+                && !status.contains(char::is_whitespace)
+                && (is_helm_superseded(status)
+                    || is_helm_deployed(status)
+                    || is_helm_attention(status)
+                    || status.eq_ignore_ascii_case("uninstalled"));
+            if let Some(rev) = rev
+                && valid_status
+            {
+                // Re-slice from original `&str` to keep borrowed lifetimes clean.
+                let slice_borrowed = |col: Option<usize>| -> &str {
+                    let Some(ci) = col else {
+                        return "";
+                    };
+                    let Some(&(start, end)) = spans.get(ci) else {
+                        return "";
+                    };
+                    if raw.is_ascii() {
+                        let b_start = start.min(raw.len());
+                        let b_end = end.map_or(raw.len(), |e| e.min(raw.len()));
+                        if b_start >= b_end {
+                            ""
+                        } else {
+                            raw[b_start..b_end].trim()
+                        }
+                    } else {
+                        let b_start = raw.char_indices().nth(start).map_or(raw.len(), |(b, _)| b);
+                        let b_end = end
+                            .and_then(|e| raw.char_indices().nth(e).map(|(b, _)| b))
+                            .unwrap_or(raw.len());
+                        if b_start >= b_end {
+                            ""
+                        } else {
+                            raw[b_start..b_end].trim()
+                        }
+                    }
+                };
+                Some(HelmHistoryRow {
+                    rev,
+                    status: slice_borrowed(Some(status_col)),
+                    chart: slice_borrowed(chart_col),
+                    app_version: slice_borrowed(app_col),
+                    description: slice_borrowed(desc_col),
+                    line_no,
+                })
+            } else {
+                parse_helm_history_row_fallback(trimmed, line_no)
+            }
+        };
+
+        if let Some(row) = parsed {
+            rows.push(row);
+        }
+    }
+
+    if rows.len() < 3 || rows.len() * 5 < non_empty_after * 4 {
+        return None;
+    }
+
+    let mut deployed_rev: Option<u64> = None;
+    let mut failed_count = 0usize;
+    let mut pending_count = 0usize;
+    let mut superseded_count = 0usize;
+    for r in &rows {
+        if is_helm_deployed(r.status) {
+            deployed_rev = Some(r.rev);
+        } else if r.status.eq_ignore_ascii_case("failed") {
+            failed_count += 1;
+        } else if is_helm_attention(r.status) {
+            pending_count += 1;
+        } else if is_helm_superseded(r.status) {
+            superseded_count += 1;
+        }
+    }
+
+    let mut header = String::with_capacity(128 + warnings.len() * 64);
+    let _ = write!(header, "helm history: {} revisions (", rows.len());
+    let mut wrote_part = false;
+    let push_part = |dst: &mut String, wrote: &mut bool, part: &str| {
+        if *wrote {
+            dst.push_str(", ");
+        }
+        dst.push_str(part);
+        *wrote = true;
+    };
+    if let Some(rev) = deployed_rev {
+        push_part(&mut header, &mut wrote_part, &format!("deployed=#{rev}"));
+    } else if let Some(last) = rows.last() {
+        push_part(
+            &mut header,
+            &mut wrote_part,
+            &format!("latest=#{} {}", last.rev, last.status),
+        );
+    }
+    if failed_count > 0 {
+        push_part(
+            &mut header,
+            &mut wrote_part,
+            &format!("{failed_count} failed"),
+        );
+    }
+    if pending_count > 0 {
+        push_part(
+            &mut header,
+            &mut wrote_part,
+            &format!("{pending_count} pending/attention"),
+        );
+    }
+    if superseded_count > 0 {
+        push_part(
+            &mut header,
+            &mut wrote_part,
+            &format!("{superseded_count} superseded"),
+        );
+    }
+    let _ = writeln!(header, ") {}", range_tag(1, lines.len()));
+    for (n, warn) in &warnings {
+        let _ = writeln!(header, "{warn} {}", range_tag(*n, *n));
+    }
+
+    // Chronological rendering collapsing contiguous runs of >= 2 `superseded` rows.
+    let mut segments: Vec<(u8, usize, usize, String)> = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        if is_helm_superseded(rows[i].status) {
+            let start = i;
+            while i < rows.len() && is_helm_superseded(rows[i].status) {
+                i += 1;
+            }
+            let run = &rows[start..i];
+            if run.len() >= 2 {
+                segments.push((
+                    3,
+                    run[0].line_no,
+                    run[run.len() - 1].line_no,
+                    format_helm_superseded_run(run),
+                ));
+            } else {
+                segments.push((
+                    3,
+                    run[0].line_no,
+                    run[0].line_no,
+                    format_helm_history_row(&run[0]),
+                ));
+            }
+        } else {
+            let r = &rows[i];
+            let prio = if is_helm_attention(r.status) {
+                0
+            } else if is_helm_deployed(r.status) {
+                1
+            } else {
+                2
+            };
+            segments.push((prio, r.line_no, r.line_no, format_helm_history_row(r)));
+            i += 1;
+        }
+    }
+
+    let mut full =
+        String::with_capacity(header.len() + segments.iter().map(|s| s.3.len()).sum::<usize>());
+    full.push_str(&header);
+    for (_, _, _, text) in &segments {
+        full.push_str(text);
+    }
+    if full.len() <= max_bytes {
+        return Some(full);
+    }
+
+    // Tight-budget fallback: pin failed/pending/deployed entries first, then fold overflow.
+    let mut ordered: Vec<usize> = (0..segments.len()).collect();
+    ordered.sort_by_key(|&idx| (segments[idx].0, idx));
+
+    let mut out = String::with_capacity(max_bytes);
+    if header.len() > max_bytes {
+        return None;
+    }
+    out.push_str(&header);
+    let mut kept = vec![false; segments.len()];
+    let mut used = out.len();
+    let reserve = 56usize;
+    for &idx in &ordered {
+        let len = segments[idx].3.len();
+        if used + len + reserve <= max_bytes {
+            kept[idx] = true;
+            used += len;
+        }
+    }
+    let mut omitted_count = 0usize;
+    let mut omitted_first = usize::MAX;
+    let mut omitted_last = 0usize;
+    for (idx, seg) in segments.iter().enumerate() {
+        if kept[idx] {
+            out.push_str(&seg.3);
+        } else {
+            omitted_count += 1;
+            omitted_first = omitted_first.min(seg.1);
+            omitted_last = omitted_last.max(seg.2);
+        }
+    }
+    if omitted_count > 0 {
+        let note = format!(
+            "  ... +{omitted_count} more history entry(ies) {}\n",
+            range_tag(omitted_first, omitted_last)
+        );
+        if out.len() + note.len() <= max_bytes {
+            out.push_str(&note);
+        }
+    }
+    (out.len() <= max_bytes).then_some(out)
+}
+
+fn parse_ratio(tok: &str) -> Option<(usize, usize)> {
+    let (a, b) = tok.split_once('/')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+fn helm_status_resource_unhealthy(headers: &[String], cells: &[Cow<'_, str>]) -> bool {
+    let get = |names: &[&str]| {
+        find_col(headers, names)
+            .and_then(|c| cells.get(c))
+            .map(Cow::as_ref)
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(status) = get(&["STATUS", "PHASE"])
+        && !matches!(
+            status,
+            "Running"
+                | "Completed"
+                | "Succeeded"
+                | "Active"
+                | "Bound"
+                | "Ready"
+                | "Complete"
+                | "Available"
+                | "True"
+        )
+    {
+        return true;
+    }
+    if let Some(ready) = get(&["READY"])
+        && let Some((actual, desired)) = parse_ratio(ready)
+    {
+        let completed = get(&["STATUS"]).is_some_and(|s| matches!(s, "Completed" | "Succeeded"));
+        if !completed && (actual != desired || desired == 0) {
+            return true;
+        }
+    }
+    if let Some(restarts) = get(&["RESTARTS"])
+        && let Some(first_tok) = restarts.split_whitespace().next()
+        && let Ok(n) = first_tok.parse::<usize>()
+        && n > 0
+    {
+        return true;
+    }
+    if let Some(comp) = get(&["COMPLETIONS"])
+        && let Some((done, total)) = parse_ratio(comp)
+        && done != total
+    {
+        return true;
+    }
+    if let (Some(desired), Some(avail)) = (get(&["DESIRED"]), get(&["AVAILABLE"]))
+        && let (Ok(d), Ok(a)) = (desired.parse::<usize>(), avail.parse::<usize>())
+        && a < d
+    {
+        return true;
+    }
+    cells.iter().any(|c| {
+        let s = c.as_ref();
+        contains_ascii_icase(s, "crashloopbackoff")
+            || contains_ascii_icase(s, "imagepullbackoff")
+            || contains_ascii_icase(s, "errimagepull")
+            || contains_ascii_icase(s, "oomkilled")
+            || contains_ascii_icase(s, "evicted")
+            || contains_ascii_icase(s, "notready")
+            || contains_ascii_icase(s, "unhealthy")
+            || contains_ascii_icase(s, "backoff")
+            || s.eq_ignore_ascii_case("error")
+            || s.eq_ignore_ascii_case("failed")
+            || s.eq_ignore_ascii_case("pending")
+    })
+}
+
+fn format_helm_status(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<String> {
+    // Reject JSON/YAML outright (fail closed).
+    if let Some(first) = lines.iter().map(|l| l.trim()).find(|l| !l.is_empty())
+        && (first.starts_with('{') || first.starts_with('[') || first == "---")
+    {
+        return None;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Meta,
+        Hooks,
+        Resources,
+        Notes,
+    }
+
+    let mut section = Section::Meta;
+    let mut name: Option<&str> = None;
+    let mut namespace: Option<&str> = None;
+    let mut status: Option<&str> = None;
+    let mut revision: Option<&str> = None;
+    let mut last_deployed: Option<&str> = None;
+    let mut description: Option<&str> = None;
+    let mut test_suite: Option<&str> = None;
+    let mut warnings: Vec<(usize, &str)> = Vec::new();
+
+    struct ResourceSection<'a> {
+        kind: &'a str,
+        first_line: usize,
+        last_line: usize,
+        rows: Vec<(usize, &'a str)>,
+    }
+
+    let mut hook_lines: Vec<(usize, &str)> = Vec::new();
+    let mut resource_sections: Vec<ResourceSection<'_>> = Vec::new();
+    let mut note_lines: Vec<(usize, &str)> = Vec::new();
+
+    for (idx, cow) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let raw = cow.as_ref();
+        let trimmed = raw.trim();
+
+        if section != Section::Notes && indent_of(raw) == 0 {
+            if trimmed == "HOOKS:" {
+                section = Section::Hooks;
+                continue;
+            }
+            if trimmed == "RESOURCES:" {
+                section = Section::Resources;
+                continue;
+            }
+            if trimmed == "NOTES:" {
+                section = Section::Notes;
+                continue;
+            }
+        }
+
+        match section {
+            Section::Meta => {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if is_warning_or_error(raw) {
+                    warnings.push((line_no, trimmed));
+                    continue;
+                }
+                if let Some(v) = raw.strip_prefix("NAME:") {
+                    name = Some(v.trim());
+                } else if let Some(v) = raw.strip_prefix("NAMESPACE:") {
+                    namespace = Some(v.trim());
+                } else if let Some(v) = raw.strip_prefix("STATUS:") {
+                    status = Some(v.trim());
+                } else if let Some(v) = raw.strip_prefix("REVISION:") {
+                    revision = Some(v.trim());
+                } else if let Some(v) = raw.strip_prefix("LAST DEPLOYED:") {
+                    last_deployed = Some(v.trim());
+                } else if let Some(v) = raw.strip_prefix("DESCRIPTION:") {
+                    description = Some(v.trim());
+                } else if let Some(v) = raw.strip_prefix("TEST SUITE:") {
+                    test_suite = Some(v.trim());
+                } else if name.is_none() {
+                    // Unrecognized leading content before `NAME:`.
+                    return None;
+                }
+            }
+            Section::Hooks => {
+                if !trimmed.is_empty() {
+                    hook_lines.push((line_no, raw));
+                }
+            }
+            Section::Resources => {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(kind) = trimmed.strip_prefix("==>") {
+                    resource_sections.push(ResourceSection {
+                        kind: kind.trim(),
+                        first_line: line_no,
+                        last_line: line_no,
+                        rows: Vec::new(),
+                    });
+                } else if let Some(sec) = resource_sections.last_mut() {
+                    sec.last_line = line_no;
+                    sec.rows.push((line_no, raw));
+                } else if is_warning_or_error(raw) {
+                    warnings.push((line_no, trimmed));
+                }
+            }
+            Section::Notes => {
+                note_lines.push((line_no, raw));
+            }
+        }
+    }
+
+    let rel_name = name?;
+    if status.is_none() && revision.is_none() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(max_bytes.min(1024));
+    let _ = write!(out, "helm status: {rel_name}");
+    let mut meta_parts: Vec<String> = Vec::new();
+    if let Some(ns) = namespace.filter(|s| !s.is_empty()) {
+        meta_parts.push(format!("ns={ns}"));
+    }
+    if let Some(st) = status.filter(|s| !s.is_empty()) {
+        meta_parts.push(format!("status={st}"));
+    }
+    if let Some(rev) = revision.filter(|s| !s.is_empty()) {
+        meta_parts.push(format!("rev={rev}"));
+    }
+    if let Some(dep) = last_deployed.filter(|s| !s.is_empty()) {
+        meta_parts.push(format!("deployed={dep}"));
+    }
+    if !meta_parts.is_empty() {
+        let _ = write!(out, " ({})", meta_parts.join(", "));
+    }
+    let _ = writeln!(out, " {}", range_tag(1, lines.len()));
+
+    if let Some(desc) = description.filter(|s| !s.is_empty()) {
+        let _ = writeln!(out, "Description: {}", clip(desc, 200));
+    }
+    if let Some(ts) = test_suite.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none")) {
+        let _ = writeln!(out, "Test suite: {ts}");
+    }
+    for (n, warn) in &warnings {
+        let _ = writeln!(out, "{warn} {}", range_tag(*n, *n));
+    }
+
+    // Summarize HOOKS section if present.
+    if !hook_lines.is_empty() {
+        let mut succeeded_count = 0usize;
+        let mut succeeded_first = usize::MAX;
+        let mut succeeded_last = 0usize;
+        let mut hook_issues: Vec<(usize, String)> = Vec::new();
+        let mut cur_name: Option<&str> = None;
+        let mut cur_first = 0usize;
+        for &(ln, raw) in &hook_lines {
+            let t = raw.trim();
+            if t == "---" {
+                cur_name = None;
+                cur_first = ln;
+            } else if let Some(v) = t.strip_prefix("NAME:") {
+                cur_name = Some(v.trim());
+                if cur_first == 0 {
+                    cur_first = ln;
+                }
+            } else if let Some(v) = t.strip_prefix("PHASE:") {
+                let phase = v.trim();
+                if phase.eq_ignore_ascii_case("succeeded") {
+                    succeeded_count += 1;
+                    succeeded_first = succeeded_first.min(cur_first.max(1));
+                    succeeded_last = succeeded_last.max(ln);
+                } else {
+                    hook_issues.push((
+                        ln,
+                        format!(
+                            "  hook {} phase={phase} {}",
+                            cur_name.unwrap_or("(unnamed)"),
+                            range_tag(cur_first.max(1), ln)
+                        ),
+                    ));
+                }
+            }
+        }
+        if !hook_issues.is_empty() || succeeded_count > 0 {
+            let _ = writeln!(out, "Hooks:");
+            for (_, line) in &hook_issues {
+                if out.len() + line.len() < max_bytes {
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+            if succeeded_count > 0 {
+                let line = format!(
+                    "  {succeeded_count} succeeded hook(s) {}\n",
+                    range_tag(succeeded_first, succeeded_last)
+                );
+                if out.len() + line.len() <= max_bytes {
+                    out.push_str(&line);
+                }
+            }
+        }
+    }
+
+    // Summarize RESOURCES section: pin unhealthy rows verbatim, fold healthy rows per kind.
+    if !resource_sections.is_empty() {
+        let mut unhealthy_lines: Vec<String> = Vec::new();
+        let mut kind_summaries: Vec<(usize, usize, String)> = Vec::new();
+        let mut total_resources = 0usize;
+
+        for sec in &resource_sections {
+            let Some((_, header_line)) = sec.rows.first() else {
+                continue;
+            };
+            let mut hdrs = Vec::new();
+            let mut starts = Vec::new();
+            let ascii = header_line.is_ascii();
+            for m in TABLE_HEADER_COL.find_iter(header_line) {
+                let start = if ascii {
+                    m.start()
+                } else {
+                    header_line[..m.start()].chars().count()
+                };
+                hdrs.push(m.as_str().to_ascii_uppercase());
+                starts.push(start);
+            }
+            if hdrs.is_empty() {
+                continue;
+            }
+            let spans: Vec<_> = starts
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| (s, starts.get(i + 1).copied()))
+                .collect();
+            let name_col = find_col(&hdrs, &["NAME"]).unwrap_or(0);
+
+            let mut healthy_count = 0usize;
+            let mut unhealthy_count = 0usize;
+            let mut samples: Vec<String> = Vec::new();
+            let mut row_first = usize::MAX;
+            let mut row_last = 0usize;
+
+            for &(ln, raw) in &sec.rows[1..] {
+                let cells = slice_by_char_spans(raw, &spans);
+                if cells.iter().all(|c| c.is_empty()) {
+                    continue;
+                }
+                total_resources += 1;
+                row_first = row_first.min(ln);
+                row_last = row_last.max(ln);
+                if helm_status_resource_unhealthy(&hdrs, &cells) {
+                    unhealthy_count += 1;
+                    let compact = collapse_spaces(raw);
+                    unhealthy_lines.push(format!(
+                        "  [{}] {} {}\n",
+                        sec.kind,
+                        clip(&compact, 180),
+                        range_tag(ln, ln)
+                    ));
+                } else {
+                    healthy_count += 1;
+                    if samples.len() < 2
+                        && let Some(n) = cells.get(name_col).filter(|s| !s.is_empty())
+                    {
+                        samples.push(n.as_ref().to_owned());
+                    }
+                }
+            }
+
+            if healthy_count > 0 || unhealthy_count > 0 {
+                let span_first = if row_first == usize::MAX {
+                    sec.first_line
+                } else {
+                    sec.first_line.min(row_first)
+                };
+                let span_last = sec.last_line.max(row_last);
+                let mut line = String::with_capacity(96);
+                let _ = write!(line, "  {}: {healthy_count} healthy", sec.kind);
+                if unhealthy_count > 0 {
+                    let _ = write!(line, ", {unhealthy_count} unhealthy");
+                }
+                if !samples.is_empty() {
+                    if healthy_count <= samples.len() {
+                        let _ = write!(line, " ({})", samples.join(", "));
+                    } else {
+                        let _ = write!(line, " (e.g. {})", samples.join(", "));
+                    }
+                }
+                let _ = writeln!(line, " {}", range_tag(span_first, span_last));
+                kind_summaries.push((span_first, span_last, line));
+            }
+        }
+
+        if total_resources > 0 {
+            if !unhealthy_lines.is_empty() {
+                let _ = writeln!(out, "Attention ({}):", unhealthy_lines.len());
+                let mut shown = 0usize;
+                for line in &unhealthy_lines {
+                    if out.len() + line.len() + 64 > max_bytes {
+                        break;
+                    }
+                    out.push_str(line);
+                    shown += 1;
+                }
+                if shown < unhealthy_lines.len() {
+                    let note = format!(
+                        "  ... +{} more unhealthy resource(s) {}\n",
+                        unhealthy_lines.len() - shown,
+                        range_tag(1, lines.len())
+                    );
+                    if out.len() + note.len() <= max_bytes {
+                        out.push_str(&note);
+                    }
+                }
+            }
+            let _ = writeln!(
+                out,
+                "Resources: {total_resources} across {} kind(s):",
+                kind_summaries.len()
+            );
+            let mut shown = 0usize;
+            for (_, _, line) in &kind_summaries {
+                if out.len() + line.len() + 64 > max_bytes {
+                    break;
+                }
+                out.push_str(line);
+                shown += 1;
+            }
+            if shown < kind_summaries.len() {
+                let rem = &kind_summaries[shown..];
+                let first = rem.iter().map(|r| r.0).min().unwrap_or(1);
+                let last = rem.iter().map(|r| r.1).max().unwrap_or(first);
+                let note = format!(
+                    "  ... +{} more resource kind(s) {}\n",
+                    rem.len(),
+                    range_tag(first, last)
+                );
+                if out.len() + note.len() <= max_bytes {
+                    out.push_str(&note);
+                }
+            }
+        }
+    }
+
+    // Summarize NOTES section if present.
+    let non_empty_notes: Vec<(usize, &str)> = note_lines
+        .iter()
+        .copied()
+        .filter(|(_, s)| !s.trim().is_empty())
+        .collect();
+    if !non_empty_notes.is_empty() {
+        let first_n = non_empty_notes[0].0;
+        let last_n = non_empty_notes[non_empty_notes.len() - 1].0;
+        let raw_notes_bytes: usize = note_lines.iter().map(|(_, s)| s.len() + 1).sum();
+        if non_empty_notes.len() <= 4 && raw_notes_bytes <= 220 {
+            let mut block = format!("Notes {}:\n", range_tag(first_n, last_n));
+            for &(_, s) in &non_empty_notes {
+                let _ = writeln!(block, "  {}", s.trim());
+            }
+            if out.len() + block.len() <= max_bytes {
+                out.push_str(&block);
+            }
+        } else {
+            let mut pinned_notes: Vec<(usize, &str)> = Vec::new();
+            for &(ln, raw) in &non_empty_notes {
+                let t = raw.trim();
+                let is_important = contains_ascii_icase(t, "warning")
+                    || contains_ascii_icase(t, "error")
+                    || contains_ascii_icase(t, "important")
+                    || contains_ascii_icase(t, "caution")
+                    || contains_ascii_icase(t, "deprecated");
+                if is_important && pinned_notes.len() < 4 {
+                    pinned_notes.push((ln, t));
+                }
+            }
+            // Also preserve up to 2 concise lead/URL lines when not already pinned.
+            let mut lead_added = 0usize;
+            for &(ln, raw) in &non_empty_notes {
+                if lead_added >= 2 {
+                    break;
+                }
+                let t = raw.trim();
+                let looks_border = t.len() >= 4
+                    && t.chars()
+                        .all(|c| matches!(c, '*' | '=' | '-' | '#' | '+' | '─' | '═' | ' '));
+                if looks_border || pinned_notes.iter().any(|(p, _)| *p == ln) {
+                    continue;
+                }
+                if t.contains("http://") || t.contains("https://") || lead_added == 0 {
+                    pinned_notes.push((ln, t));
+                    lead_added += 1;
+                }
+            }
+            pinned_notes.sort_by_key(|(ln, _)| *ln);
+            let folded = non_empty_notes.len().saturating_sub(pinned_notes.len());
+            let hdr = format!(
+                "Notes: {} lines ({folded} folded) {}\n",
+                non_empty_notes.len(),
+                range_tag(first_n, last_n)
+            );
+            if out.len() + hdr.len() <= max_bytes {
+                out.push_str(&hdr);
+                for (ln, text) in &pinned_notes {
+                    let line = format!("  {} {}\n", clip(text, 160), range_tag(*ln, *ln));
+                    if out.len() + line.len() <= max_bytes {
+                        out.push_str(&line);
+                    }
+                }
+            }
         }
     }
 
@@ -6706,5 +7687,419 @@ spec:
         assert!(np_view.contains("gpupool"), "{np_view}");
         assert!(np_view.contains("Failed"), "{np_view}");
         assert!(np_view.contains("Succeeded / Running ×10"), "{np_view}");
+    }
+
+    #[test]
+    fn helm_history_compacts_superseded_runs_and_pins_deployed_failed_pending() {
+        // Tab-delimited Helm v3 output with 30 revisions: 15 superseded, 1 failed,
+        // 12 superseded, 1 pending-upgrade, 1 deployed.
+        let mut raw = String::from(
+            "REVISION\tUPDATED                 \tSTATUS         \tCHART        \tAPP VERSION\tDESCRIPTION\n",
+        );
+        for r in 1..=15 {
+            let desc = if r == 1 {
+                "Install complete"
+            } else {
+                "Upgrade complete"
+            };
+            let _ = writeln!(
+                raw,
+                "{r:<8}\tMon Jan {r:2} 10:00:00 2026\tsuperseded     \tapi-1.0.{:<5}\t1.0.{:<7}\t{desc}",
+                r - 1,
+                r - 1
+            );
+        }
+        raw.push_str(
+            "16      \tTue Jan 16 14:22:00 2026\tfailed         \tapi-1.1.0    \t1.1.0      \tUpgrade \"api\" failed: timed out waiting for the condition\n",
+        );
+        for r in 17..=28 {
+            let _ = writeln!(
+                raw,
+                "{r:<8}\tWed Jan {:2} 11:00:00 2026\tsuperseded     \tapi-1.1.{:<5}\t1.1.{:<7}\tUpgrade complete",
+                (r % 28) + 1,
+                r - 16,
+                r - 16
+            );
+        }
+        raw.push_str(
+            "29      \tThu Jan 29 09:10:00 2026\tpending-upgrade\tapi-1.2.0    \t1.2.0      \tPreparing upgrade\n",
+        );
+        raw.push_str(
+            "30      \tThu Jan 29 09:12:00 2026\tdeployed       \tapi-1.2.1    \t1.2.1      \tUpgrade complete\n",
+        );
+
+        assert_eq!(kind_tag(&["helm", "history", "api"]), Some("helm history"));
+        assert_eq!(
+            kind_tag(&["helm", "-n", "prod", "history", "api", "--max", "50"]),
+            Some("helm history")
+        );
+
+        let view = format(&["helm", "history", "api"], &raw, 4_096).expect("helm history");
+        let pct = 100.0 * (1.0 - view.len() as f64 / raw.len() as f64);
+        eprintln!(
+            "metric: helm history (30 revs): {} -> {} bytes ({pct:.1}% cut)",
+            raw.len(),
+            view.len()
+        );
+        assert!(pct >= 75.0, "expected >=75% cut, got {pct:.1}%:\n{view}");
+        assert!(
+            view.contains("helm history: 30 revisions (deployed=#30, 1 failed, 1 pending/attention, 27 superseded) [stdout:1-31]"),
+            "{view}"
+        );
+        assert!(
+            view.contains("#1..#15  superseded ×15 (api-1.0.0..api-1.0.14) [stdout:2-16]"),
+            "{view}"
+        );
+        assert!(
+            view.contains(
+                "#16  failed  api-1.1.0 (app 1.1.0)  Upgrade \"api\" failed: timed out waiting for the condition [stdout:17]"
+            ),
+            "{view}"
+        );
+        assert!(
+            view.contains("#17..#28  superseded ×12 (api-1.1.1..api-1.1.12) [stdout:18-29]"),
+            "{view}"
+        );
+        assert!(
+            view.contains(
+                "#29  pending-upgrade  api-1.2.0 (app 1.2.0)  Preparing upgrade [stdout:30]"
+            ),
+            "{view}"
+        );
+        assert!(
+            view.contains("#30  deployed  api-1.2.1 (app 1.2.1)  Upgrade complete [stdout:31]"),
+            "{view}"
+        );
+
+        // Space-aligned variant (no tabs) parses identically.
+        let space_raw = raw.replace('\t', "  ");
+        let space_view =
+            format(&["helm", "history", "api"], &space_raw, 4_096).expect("space helm history");
+        assert!(
+            space_view.contains("#1..#15  superseded ×15") && space_view.contains("#16  failed"),
+            "{space_view}"
+        );
+
+        // Tight budget pins failed/pending/deployed ahead of superseded runs.
+        let tight = format(&["helm", "history", "api"], &raw, 420).expect("tight helm history");
+        assert!(tight.len() <= 420 && tight.len() < view.len(), "{tight}");
+        assert!(
+            tight.contains("#16  failed")
+                && tight.contains("#29  pending-upgrade")
+                && tight.contains("#30  deployed")
+                && tight.contains("more history entry(ies) [stdout:2-29]"),
+            "{tight}"
+        );
+
+        // Machine output flags and JSON/YAML payloads fail closed.
+        for rejected in [
+            &["helm", "history", "api", "-o", "json"][..],
+            &["helm", "history", "api", "-o", "yaml"][..],
+            &["helm", "history", "api", "--output", "json"][..],
+            &["helm", "history", "api", "--output=yaml"][..],
+            &["helm", "history", "api", "-oyaml"][..],
+            &["helm", "history", "api", "--debug"][..],
+            &["helm", "history", "api", "--help"][..],
+        ] {
+            assert_eq!(kind_tag(rejected), None, "must reject: {rejected:?}");
+            assert!(format(rejected, &raw, 4_096).is_none());
+        }
+        assert!(format(&["helm", "history", "api"], "[{\"revision\":1}]\n", 4_096).is_none());
+    }
+
+    #[test]
+    fn helm_status_pins_unhealthy_resources_folds_healthy_and_long_notes() {
+        let mut raw = String::from(
+            "\
+NAME: payments
+LAST DEPLOYED: Thu Jan 29 09:12:00 2026
+NAMESPACE: prod
+STATUS: deployed
+REVISION: 30
+TEST SUITE: None
+HOOKS:
+---
+# Source: payments/templates/tests/smoke.yaml
+NAME: payments-smoke-test
+LAST RUN: Thu Jan 29 09:12:10 2026
+PHASE: Succeeded
+---
+# Source: payments/templates/hooks/migrate.yaml
+NAME: payments-db-migrate
+LAST RUN: Thu Jan 29 09:12:15 2026
+PHASE: Failed
+RESOURCES:
+==> v1/ServiceAccount
+NAME            SECRETS   AGE
+payments-sa     1         45d
+payments-job    1         45d
+payments-admin  1         45d
+
+==> v1/ConfigMap
+NAME                 DATA   AGE
+payments-config      14     45d
+payments-flags       9      45d
+payments-routes      6      45d
+payments-locales     12     45d
+
+==> v1/Pod(related)
+NAME                             READY   STATUS             RESTARTS   AGE
+",
+        );
+        for i in 1..=20 {
+            let _ = writeln!(
+                raw,
+                "payments-api-7f9b8c-pod{i:02}        1/1     Running            0          2d"
+            );
+        }
+        raw.push_str(
+            "payments-api-7f9b8c-bad99        0/1     CrashLoopBackOff   9          8m\n\n\
+==> apps/v1/Deployment
+NAME              READY   UP-TO-DATE   AVAILABLE   AGE
+payments-api      19/20   20           19          45d
+payments-web      4/4     4            4           45d
+
+NOTES:
+======================================================================
+Thank you for installing payments 1.2.1!
+Service URL: https://payments.internal.example.com
+WARNING: Legacy webhook endpoint /v1/hook is deprecated and will be removed in 2.0.
+",
+        );
+        for i in 1..=18 {
+            let _ = writeln!(
+                raw,
+                "Step {i:02}: run `kubectl -n prod port-forward svc/payments-api 8080:80` to inspect local diagnostics and review documentation section {i}."
+            );
+        }
+
+        assert_eq!(
+            kind_tag(&["helm", "status", "payments", "--show-resources"]),
+            Some("helm status")
+        );
+        let view = format(
+            &["helm", "status", "payments", "--show-resources"],
+            &raw,
+            4_096,
+        )
+        .expect("helm status compacted");
+        let pct = 100.0 * (1.0 - view.len() as f64 / raw.len() as f64);
+        eprintln!(
+            "metric: helm status --show-resources: {} -> {} bytes ({pct:.1}% cut)",
+            raw.len(),
+            view.len()
+        );
+        assert!(pct >= 60.0, "expected >=60% cut, got {pct:.1}%:\n{view}");
+        assert!(
+            view.contains("helm status: payments (ns=prod, status=deployed, rev=30"),
+            "{view}"
+        );
+        assert!(
+            view.contains("hook payments-db-migrate phase=Failed [stdout:"),
+            "{view}"
+        );
+        assert!(view.contains("1 succeeded hook(s) [stdout:"), "{view}");
+        assert!(
+            view.contains(
+                "[v1/Pod(related)] payments-api-7f9b8c-bad99 0/1 CrashLoopBackOff 9 8m [stdout:"
+            ),
+            "{view}"
+        );
+        assert!(
+            view.contains("[apps/v1/Deployment] payments-api 19/20 20 19 45d [stdout:"),
+            "{view}"
+        );
+        assert!(
+            view.contains("v1/Pod(related): 20 healthy, 1 unhealthy"),
+            "{view}"
+        );
+        assert!(view.contains("v1/ConfigMap: 4 healthy"), "{view}");
+        assert!(
+            view.contains("WARNING: Legacy webhook endpoint /v1/hook is deprecated"),
+            "{view}"
+        );
+        assert!(
+            view.contains("https://payments.internal.example.com"),
+            "{view}"
+        );
+        assert!(
+            view.contains("Notes: 22 lines (19 folded) [stdout:"),
+            "{view}"
+        );
+
+        // Machine output flags & debug fail closed.
+        for rejected in [
+            &["helm", "status", "payments", "-o", "json"][..],
+            &["helm", "status", "payments", "-o", "yaml"][..],
+            &["helm", "status", "payments", "--output=json"][..],
+            &["helm", "status", "payments", "-ojson"][..],
+            &["helm", "status", "payments", "--debug"][..],
+        ] {
+            assert_eq!(kind_tag(rejected), None, "must reject: {rejected:?}");
+        }
+        assert!(
+            format(
+                &["helm", "status", "payments"],
+                "{\"name\":\"payments\"}\n",
+                4_096
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn az_webapp_containerapp_and_gcloud_run_services_pin_unhealthy_and_gate_machine_formats() {
+        // 1. `az webapp list -o table`
+        let mut webapp = String::from(
+            "\
+Name               Location    State      AvailabilityState    ResourceGroup    DefaultHostName
+-----------------  ----------  ---------  -------------------  ---------------  -----------------------------------------
+",
+        );
+        for i in 1..=25 {
+            let _ = writeln!(
+                webapp,
+                "web-frontend-{i:02}    eastus      Running    Normal               rg-prod          web-frontend-{i:02}.azurewebsites.net"
+            );
+        }
+        webapp.push_str(
+            "web-checkout-01    eastus      Stopped    Normal               rg-prod          web-checkout-01.azurewebsites.net\n",
+        );
+        webapp.push_str(
+            "web-billing-01     eastus      Running    Limited              rg-prod          web-billing-01.azurewebsites.net\n",
+        );
+        let wa_view = format(&["az", "webapp", "list", "-o", "table"], &webapp, 4_096)
+            .expect("az webapp list compacted");
+        let wa_pct = 100.0 * (1.0 - wa_view.len() as f64 / webapp.len() as f64);
+        eprintln!(
+            "metric: az webapp list (27 apps): {} -> {} bytes ({wa_pct:.1}% cut)",
+            webapp.len(),
+            wa_view.len()
+        );
+        assert!(wa_pct >= 75.0, "got {wa_pct:.1}%:\n{wa_view}");
+        assert!(wa_view.contains("Attention (2):"), "{wa_view}");
+        assert!(
+            wa_view.contains("web-checkout-01") && wa_view.contains("[stdout:28]"),
+            "{wa_view}"
+        );
+        assert!(
+            wa_view.contains("web-billing-01") && wa_view.contains("[stdout:29]"),
+            "{wa_view}"
+        );
+        assert!(
+            wa_view.contains("Running / Normal (eastus, rg-prod) ×25")
+                && wa_view.contains("[stdout:3-27]"),
+            "{wa_view}"
+        );
+
+        // 2. `az containerapp list -o table` (must inspect BOTH ProvisioningState and RunningStatus!)
+        let mut capp = String::from(
+            "\
+Name               Location    ResourceGroup    ProvisioningState    RunningStatus    Fqdn
+-----------------  ----------  ---------------  -------------------  ---------------  ----------------------------------------------------------
+",
+        );
+        for i in 1..=24 {
+            let _ = writeln!(
+                capp,
+                "ca-worker-{i:02}       eastus      rg-prod          Succeeded            Running          ca-worker-{i:02}.wittysea-1234.eastus.azurecontainerapps.io"
+            );
+        }
+        capp.push_str(
+            "ca-jobs-stopped    eastus      rg-prod          Succeeded            Stopped          ca-jobs-stopped.wittysea-1234.eastus.azurecontainerapps.io\n",
+        );
+        capp.push_str(
+            "ca-api-failed      eastus      rg-prod          Failed               Degraded         ca-api-failed.wittysea-1234.eastus.azurecontainerapps.io\n",
+        );
+        let ca_view = format(&["az", "containerapp", "list", "-o", "table"], &capp, 4_096)
+            .expect("az containerapp list compacted");
+        let ca_pct = 100.0 * (1.0 - ca_view.len() as f64 / capp.len() as f64);
+        eprintln!(
+            "metric: az containerapp list (26 apps): {} -> {} bytes ({ca_pct:.1}% cut)",
+            capp.len(),
+            ca_view.len()
+        );
+        assert!(ca_pct >= 75.0, "got {ca_pct:.1}%:\n{ca_view}");
+        assert!(ca_view.contains("Attention (2):"), "{ca_view}");
+        assert!(
+            ca_view.contains("ca-jobs-stopped")
+                && ca_view.contains("Stopped")
+                && ca_view.contains("[stdout:27]"),
+            "{ca_view}"
+        );
+        assert!(
+            ca_view.contains("ca-api-failed")
+                && ca_view.contains("Degraded")
+                && ca_view.contains("[stdout:28]"),
+            "{ca_view}"
+        );
+        assert!(
+            ca_view.contains("Succeeded / Running (eastus, rg-prod) ×24")
+                && ca_view.contains("[stdout:3-26]"),
+            "{ca_view}"
+        );
+
+        // 3. `gcloud run services list` with `✓` (U+2713) checkmarks and `!` degraded service.
+        let mut grun = String::from(
+            "   SERVICE              REGION       URL                                              LAST DEPLOYED BY        LAST DEPLOYED AT\n",
+        );
+        for i in 1..=20 {
+            let _ = writeln!(
+                grun,
+                "✓  svc-edge-{i:02}          us-central1  https://svc-edge-{i:02}-abc-uc.a.run.app          deploy@acme.iam         2026-01-29T09:00:00Z"
+            );
+        }
+        grun.push_str(
+            "!  svc-checkout-err     us-central1  https://svc-checkout-err-abc-uc.a.run.app      deploy@acme.iam         2026-01-29T09:05:00Z\n",
+        );
+        let gr_view = format(&["gcloud", "run", "services", "list"], &grun, 4_096)
+            .expect("gcloud run services compacted");
+        let gr_pct = 100.0 * (1.0 - gr_view.len() as f64 / grun.len() as f64);
+        eprintln!(
+            "metric: gcloud run services list (21 svcs): {} -> {} bytes ({gr_pct:.1}% cut)",
+            grun.len(),
+            gr_view.len()
+        );
+        assert!(gr_pct >= 80.0, "got {gr_pct:.1}%:\n{gr_view}");
+        assert!(
+            gr_view.contains("svc-checkout-err") && gr_view.contains("[stdout:22]"),
+            "{gr_view}"
+        );
+        assert!(
+            gr_view.contains("READY (us-central1) ×20") && gr_view.contains("[stdout:2-21]"),
+            "{gr_view}"
+        );
+
+        // 4. Machine output formats fail closed (including attached `-ojson`, `-oyaml`, and repeated flags).
+        for rejected in [
+            &["gcloud", "run", "services", "list", "--format", "json"][..],
+            &["gcloud", "run", "services", "list", "--format=yaml"][..],
+            &[
+                "gcloud", "run", "services", "list", "--format", "table", "--format", "json",
+            ][..],
+            &["az", "webapp", "list", "-o", "json"][..],
+            &["az", "webapp", "list", "-o", "yaml"][..],
+            &["az", "webapp", "list", "-ojson"][..],
+            &["az", "webapp", "list", "-oyaml"][..],
+            &["az", "webapp", "list", "-o"][..],
+            &["az", "webapp", "list", "-o", "table", "-o", "json"][..],
+            &["az", "webapp", "list", "--output", "json"][..],
+            &["az", "webapp", "list", "--output=yaml"][..],
+            &["az", "containerapp", "list", "-o", "json"][..],
+            &["az", "containerapp", "list", "-o", "yaml"][..],
+            &["az", "containerapp", "list", "--output", "json"][..],
+            &["az", "containerapp", "list", "--output=yaml"][..],
+        ] {
+            assert_eq!(kind_tag(rejected), None, "must reject: {rejected:?}");
+        }
+        assert!(format(&["az", "webapp", "list"], "[{\"name\":\"web\"}]\n", 4_096).is_none());
+        assert!(
+            format(
+                &["az", "containerapp", "list"],
+                "[{\"name\":\"ca\"}]\n",
+                4_096
+            )
+            .is_none()
+        );
     }
 }

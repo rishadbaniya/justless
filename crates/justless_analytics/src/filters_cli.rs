@@ -1445,6 +1445,7 @@ fn structured_profile_label(words: &[&str], raw_words: &[&str], budget: usize) -
             "kubectl_describe" => "kubectl describe",
             "kube_top" => "kubectl top",
             "container_stats" => "docker stats",
+            "compose_ps" => "docker compose ps",
             "gh_pr_checks" => "gh pr checks",
             "gh_run_view" => "gh run view",
             "forge_view" => "forge view",
@@ -4860,6 +4861,213 @@ replace = []
             assert_eq!(parsed["match_kind"], "none", "{negative:?} => {parsed}");
             assert!(parsed["profile"].is_null(), "{negative:?} => {parsed}");
             assert_eq!(parsed["routed_by_hooks"], false, "{negative:?} => {parsed}");
+
+            let mut text_argv = vec!["show", "--"];
+            text_argv.extend_from_slice(&negative);
+            let text = exec_cli(&ws, Some(&missing_user), &text_argv, b"").unwrap();
+            assert!(
+                text.contains("Match:           none (ordinary preview)"),
+                "{negative:?} => {text}"
+            );
+        }
+
+        // Strictly read-only: zero files created or modified.
+        assert_eq!(snapshot_tree(&base), before);
+        assert!(!project.join(".justless").exists());
+    }
+
+    #[test]
+    fn show_and_eject_report_wave31_security_audits_helm_compose_and_cloud_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let missing_user = base.join("missing.toml");
+        let ws = test_workspace(&project);
+        let before = snapshot_tree(&base);
+
+        // 1. Positive Wave 31 display-oriented security audit, Helm, Compose, and Cloud views.
+        for (cmd, expected_profile, expected_known_routes) in [
+            (vec!["pip-audit"], "security audit", true),
+            (
+                vec!["pip-audit", "-r", "requirements.txt"],
+                "security audit",
+                true,
+            ),
+            (vec!["uv", "run", "pip-audit"], "security audit", true),
+            (vec!["poetry", "run", "pip-audit"], "security audit", true),
+            (vec!["uvx", "pip-audit"], "security audit", true),
+            (vec!["bundle-audit"], "security audit", true),
+            (vec!["bundle-audit", "check"], "security audit", true),
+            (vec!["bundler-audit", "check"], "security audit", true),
+            (vec!["bundle", "audit"], "security audit", true),
+            (vec!["bundle", "audit", "check"], "security audit", true),
+            (
+                vec!["bundle", "exec", "bundle-audit"],
+                "security audit",
+                true,
+            ),
+            (
+                vec!["bundle", "exec", "bundle", "audit"],
+                "security audit",
+                true,
+            ),
+            (vec!["helm", "history", "web"], "helm history", true),
+            (
+                vec!["helm", "-n", "prod", "history", "web"],
+                "helm history",
+                true,
+            ),
+            (vec!["helm", "status", "web"], "helm status", true),
+            (
+                vec!["helm", "-n", "prod", "status", "web", "--show-resources"],
+                "helm status",
+                true,
+            ),
+            (vec!["docker", "compose", "ps"], "docker compose ps", false),
+            (
+                vec!["docker", "compose", "-f", "compose.yml", "ps", "-a"],
+                "docker compose ps",
+                false,
+            ),
+            (vec!["podman", "compose", "ps"], "docker compose ps", false),
+            (vec!["docker-compose", "ps"], "docker compose ps", true),
+            (vec!["podman-compose", "ps"], "docker compose ps", true),
+            (
+                vec!["gcloud", "run", "services", "list"],
+                "gcloud list",
+                true,
+            ),
+            (
+                vec![
+                    "gcloud",
+                    "--project",
+                    "acme-prod",
+                    "run",
+                    "services",
+                    "list",
+                ],
+                "gcloud list",
+                true,
+            ),
+            (vec!["az", "webapp", "list"], "az list", true),
+            (vec!["az", "webapp", "list", "-o", "table"], "az list", true),
+            (
+                vec![
+                    "az",
+                    "--subscription",
+                    "prod",
+                    "webapp",
+                    "list",
+                    "-o",
+                    "table",
+                ],
+                "az list",
+                true,
+            ),
+            (vec!["az", "containerapp", "list"], "az list", true),
+            (
+                vec!["az", "containerapp", "list", "-o", "table"],
+                "az list",
+                true,
+            ),
+        ] {
+            let mut json_argv = vec!["show", "--json", "--"];
+            json_argv.extend_from_slice(&cmd);
+            let raw = exec_cli(&ws, Some(&missing_user), &json_argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                parsed["match_kind"], "builtin_profile",
+                "{cmd:?} => {parsed}"
+            );
+            assert_eq!(parsed["profile"], expected_profile, "{cmd:?} => {parsed}");
+            assert_eq!(parsed["routed_by_hooks"], true, "{cmd:?} => {parsed}");
+            assert_eq!(
+                parsed["known_routes"], expected_known_routes,
+                "{cmd:?} => {parsed}"
+            );
+
+            let mut text_argv = vec!["show", "--"];
+            text_argv.extend_from_slice(&cmd);
+            let text = exec_cli(&ws, Some(&missing_user), &text_argv, b"").unwrap();
+            assert!(
+                text.contains(&format!("built-in structured profile ({expected_profile})")),
+                "{cmd:?} => {text}"
+            );
+        }
+
+        // 2. Eject starter templates note the active structured profile.
+        for (cmd, expected_profile) in [
+            (vec!["pip-audit"], "security audit"),
+            (vec!["bundle-audit"], "security audit"),
+            (vec!["helm", "history", "web"], "helm history"),
+            (vec!["helm", "status", "web"], "helm status"),
+            (vec!["docker", "compose", "ps"], "docker compose ps"),
+            (vec!["az", "webapp", "list", "-o", "table"], "az list"),
+        ] {
+            let mut argv = vec!["eject", "--"];
+            argv.extend_from_slice(&cmd);
+            let ejected = exec_cli(&ws, Some(&missing_user), &argv, b"").unwrap();
+            assert!(
+                ejected.contains(&format!(
+                    "# Note: this command already matches built-in structured profile: {expected_profile}"
+                )),
+                "{cmd:?} => {ejected}"
+            );
+        }
+
+        // 3. Negative machine-format, mutating, quiet, and service-list flags MUST report
+        //    `Match: none (ordinary preview)` and `routed_by_hooks: false`.
+        for negative in [
+            vec!["pip-audit", "-f", "json"],
+            vec!["pip-audit", "--fix"],
+            vec!["pip-audit", "-o", "report.json"],
+            vec!["uv", "run", "pip-audit", "--fix"],
+            vec!["poetry", "run", "pip-audit", "-f", "json"],
+            vec!["bundle-audit", "update"],
+            vec!["bundle-audit", "check", "--update"],
+            vec!["bundle-audit", "check", "-F", "json"],
+            vec!["bundle-audit", "stats"],
+            vec!["bundle", "audit", "update"],
+            vec!["bundle", "audit", "stats"],
+            vec!["bundle", "exec", "bundle-audit", "update"],
+            vec!["helm", "history", "web", "-o", "json"],
+            vec!["helm", "history", "web", "-o", "yaml"],
+            vec!["helm", "history", "web", "--output=json"],
+            vec!["helm", "history", "web", "-oyaml"],
+            vec!["helm", "status", "web", "-o", "json"],
+            vec!["helm", "status", "web", "-o", "yaml"],
+            vec!["helm", "status", "web", "--output=yaml"],
+            vec!["helm", "status", "web", "--debug"],
+            vec!["docker", "compose", "ps", "--format", "json"],
+            vec!["docker", "compose", "ps", "-q"],
+            vec!["docker", "compose", "ps", "--quiet"],
+            vec!["docker", "compose", "ps", "--services"],
+            vec!["podman", "compose", "ps", "--format", "json"],
+            vec!["podman", "compose", "ps", "-q"],
+            vec!["podman", "compose", "ps", "--services"],
+            vec!["docker-compose", "ps", "--format", "json"],
+            vec!["podman-compose", "ps", "-q"],
+            vec!["gcloud", "run", "services", "list", "--format", "json"],
+            vec!["gcloud", "run", "services", "list", "--format=yaml"],
+            vec!["gcloud", "run", "services", "list", "--uri"],
+            vec!["az", "webapp", "list", "-o", "json"],
+            vec!["az", "webapp", "list", "-o", "yaml"],
+            vec!["az", "webapp", "list", "--output", "json"],
+            vec!["az", "webapp", "list", "--output=yaml"],
+            vec!["az", "containerapp", "list", "-o", "json"],
+            vec!["az", "containerapp", "list", "-o", "yaml"],
+            vec!["az", "containerapp", "list", "--output", "json"],
+            vec!["az", "containerapp", "list", "--output=yaml"],
+        ] {
+            let mut json_argv = vec!["show", "--json", "--"];
+            json_argv.extend_from_slice(&negative);
+            let raw = exec_cli(&ws, Some(&missing_user), &json_argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["match_kind"], "none", "{negative:?} => {parsed}");
+            assert!(parsed["profile"].is_null(), "{negative:?} => {parsed}");
+            assert_eq!(parsed["routed_by_hooks"], false, "{negative:?} => {parsed}");
+            assert_eq!(parsed["known_routes"], false, "{negative:?} => {parsed}");
 
             let mut text_argv = vec!["show", "--"];
             text_argv.extend_from_slice(&negative);

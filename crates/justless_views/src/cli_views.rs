@@ -24,7 +24,7 @@ use justless_core::view_util::{
     KUBECTL_VALUE_FLAGS, any_contains_ascii_ci, any_eq_ascii_ci,
     collapse_spaces as collapse_single_spaces, contains_ascii_ci_str, has_flag, has_flag_value,
     program_name as basename, short_slice as clip, skip_global_flags as skip_flags,
-    split_clean_lines, stdout_tag,
+    split_clean_lines, starts_with_ascii_ci, stdout_tag,
 };
 
 /// Refuse inputs with pathologically long single lines (matches `capture::SCAN_LINE_LIMIT`).
@@ -35,6 +35,7 @@ enum ViewKind {
     KubectlDescribe,
     KubeTop(&'static str),
     ContainerStats(&'static str),
+    ComposePs(&'static str),
     GhPrChecks,
     GhRunView,
     ForgeView(&'static str),
@@ -52,6 +53,7 @@ impl ViewKind {
             Self::KubectlDescribe => "kubectl_describe",
             Self::KubeTop(_) => "kube_top",
             Self::ContainerStats(_) => "container_stats",
+            Self::ComposePs(_) => "compose_ps",
             Self::GhPrChecks => "gh_pr_checks",
             Self::GhRunView => "gh_run_view",
             Self::ForgeView(_) => "forge_view",
@@ -86,6 +88,7 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
         ViewKind::ContainerStats(label) => {
             format_container_stats(&lines, text.len(), label, max_bytes)
         }
+        ViewKind::ComposePs(label) => format_compose_ps(&lines, label, max_bytes),
         ViewKind::GhPrChecks => format_gh_pr_checks(&lines, text.len(), max_bytes),
         ViewKind::GhRunView => format_gh_run_view(&lines, max_bytes),
         ViewKind::ForgeView(label) => format_forge_view(&lines, text.len(), label, max_bytes),
@@ -154,6 +157,19 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
             }
         }
         prog @ ("docker" | "podman") => {
+            if let ["compose", rest @ ..] = args {
+                let ["ps", tail @ ..] = justless_shell::filters::compose_subcommand(rest)? else {
+                    return None;
+                };
+                return classify_compose_ps(
+                    tail,
+                    if prog == "podman" {
+                        "podman compose ps"
+                    } else {
+                        "docker compose ps"
+                    },
+                );
+            }
             let args = skip_flags(
                 args,
                 &["-H", "--host", "--context", "-c", "--config"],
@@ -185,6 +201,19 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
             } else {
                 "docker stats"
             }))
+        }
+        prog @ ("docker-compose" | "podman-compose") => {
+            let ["ps", tail @ ..] = justless_shell::filters::compose_subcommand(args)? else {
+                return None;
+            };
+            classify_compose_ps(
+                tail,
+                if prog == "podman-compose" {
+                    "podman compose ps"
+                } else {
+                    "docker compose ps"
+                },
+            )
         }
         "gh" => {
             let args = skip_flags(args, &["-R", "--repo", "--hostname"], &[]);
@@ -359,7 +388,14 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
         },
         "pip" | "pip3" => classify_pip(args),
         "pip-audit" => {
-            if has_flag(args, &["--fix", "-f", "--format", "-o", "--output"]) {
+            if has_flag(
+                args,
+                &["--fix", "-f", "--format", "-o", "--output", "--json"],
+            ) || args.iter().take_while(|&&a| a != "--").any(|a| {
+                !a.starts_with("--")
+                    && ((a.starts_with("-f") && a.len() > 2)
+                        || (a.starts_with("-o") && a.len() > 2))
+            }) {
                 return None;
             }
             Some(ViewKind::SecurityAudit("pip-audit"))
@@ -425,18 +461,60 @@ fn classify_bundle_audit(args: &[&str]) -> Option<ViewKind> {
             "-u",
             "--update",
             "-F",
+            "-f",
             "--format",
             "-o",
             "--output",
+            "--json",
             "-h",
             "--help",
             "-V",
             "--version",
         ],
-    ) {
+    ) || tail.iter().take_while(|&&a| a != "--").any(|arg| {
+        arg.strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .is_some_and(|cluster| {
+                cluster
+                    .chars()
+                    .any(|c| matches!(c, 'u' | 'F' | 'f' | 'o' | 'h' | 'V'))
+            })
+    }) {
         return None;
     }
     Some(ViewKind::SecurityAudit("bundle-audit"))
+}
+
+fn classify_compose_ps(tail: &[&str], label: &'static str) -> Option<ViewKind> {
+    let mut i = 0;
+    while i < tail.len() {
+        let arg = tail[i];
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if matches!(flag, "--status" | "--filter") {
+            if inline.is_none() {
+                i += 1;
+                if tail.get(i).is_none_or(|v| v.starts_with('-')) {
+                    return None;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-a" | "--all" | "--no-trunc" | "--orphans") {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return None;
+        }
+        i += 1;
+    }
+    Some(ViewKind::ComposePs(label))
 }
 
 #[inline]
@@ -5580,6 +5658,378 @@ fn format_container_stats(
     (out.len() <= max_bytes).then_some(out)
 }
 
+// ===========================================================================
+// 10. docker compose ps / podman compose ps
+// ===========================================================================
+
+enum ComposeHealth {
+    Healthy(&'static str),
+    Attention(u8),
+}
+
+fn classify_compose_status(status: &str) -> Option<ComposeHealth> {
+    let trimmed = status.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let is_up = trimmed.eq_ignore_ascii_case("up") || starts_with_ascii_ci(trimmed, "up ");
+    let is_running =
+        trimmed.eq_ignore_ascii_case("running") || starts_with_ascii_ci(trimmed, "running ");
+    if is_up || is_running {
+        if let Some((_, paren)) = trimmed.split_once('(') {
+            let health = paren.trim_end_matches(')').trim();
+            if health.eq_ignore_ascii_case("healthy") {
+                return Some(ComposeHealth::Healthy(if is_running {
+                    "running (healthy)"
+                } else {
+                    "Up (healthy)"
+                }));
+            }
+            return Some(ComposeHealth::Attention(0));
+        }
+        return Some(ComposeHealth::Healthy(if is_running {
+            "running"
+        } else {
+            "Up"
+        }));
+    }
+    if any_contains_ascii_ci(
+        trimmed,
+        &[
+            "unhealthy",
+            "restarting",
+            "dead",
+            "oomkilled",
+            "crashloopbackoff",
+            "error",
+            "failed",
+        ],
+    ) {
+        return Some(ComposeHealth::Attention(0));
+    }
+    if starts_with_ascii_ci(trimmed, "exited") || starts_with_ascii_ci(trimmed, "exit ") {
+        let zero_exit = starts_with_ascii_ci(trimmed, "exited (0)")
+            || trimmed.eq_ignore_ascii_case("exit 0")
+            || starts_with_ascii_ci(trimmed, "exit 0 ");
+        return Some(ComposeHealth::Attention(u8::from(zero_exit)));
+    }
+    if starts_with_ascii_ci(trimmed, "created")
+        || starts_with_ascii_ci(trimmed, "paused")
+        || starts_with_ascii_ci(trimmed, "removing")
+        || starts_with_ascii_ci(trimmed, "removal")
+    {
+        return Some(ComposeHealth::Attention(1));
+    }
+    None
+}
+
+fn compose_replica_group(name: &str, service: Option<&str>) -> String {
+    if let Some(svc) = service.filter(|s| !s.is_empty()) {
+        return svc.to_owned();
+    }
+    if let Some((base, suffix)) = name.rsplit_once('-')
+        && !base.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("{base}-*");
+    }
+    if let Some((base, suffix)) = name.rsplit_once('_')
+        && !base.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("{base}_*");
+    }
+    name.to_owned()
+}
+
+fn format_compose_ps(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Option<String> {
+    // Reject JSON/YAML outright (fail closed).
+    if let Some(first) = lines.iter().map(|l| l.trim()).find(|l| !l.is_empty())
+        && (first.starts_with('{') || first.starts_with('[') || first == "---")
+    {
+        return None;
+    }
+
+    let mut header_idx = None;
+    let mut header: Vec<(String, usize)> = Vec::new();
+    let mut use_tabs = false;
+    for (idx, cow) in lines.iter().enumerate() {
+        let raw = cow.as_ref().trim_end();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        use_tabs = raw.contains('\t');
+        header = if use_tabs {
+            raw.split('\t')
+                .enumerate()
+                .map(|(i, h)| (h.trim().to_ascii_uppercase(), i))
+                .collect()
+        } else {
+            parse_stats_header(raw)
+                .into_iter()
+                .map(|(h, pos)| (h.to_ascii_uppercase(), pos))
+                .collect()
+        };
+        header_idx = Some(idx);
+        break;
+    }
+    let header_idx = header_idx?;
+    let col = |names: &[&str]| {
+        header
+            .iter()
+            .position(|(h, _)| names.iter().any(|n| h == n))
+    };
+    let name_idx = col(&["NAME", "NAMES"])?;
+    let status_idx = col(&["STATUS", "STATE"])?;
+    let service_idx = col(&["SERVICE"]);
+
+    struct ComposeAttention<'a> {
+        tier: u8,
+        line: usize,
+        name: &'a str,
+        service: Option<&'a str>,
+        status: &'a str,
+    }
+    struct ComposeHealthy<'a> {
+        line: usize,
+        name: &'a str,
+        service: Option<&'a str>,
+        status_label: &'static str,
+    }
+
+    let mut attention: Vec<ComposeAttention<'_>> = Vec::new();
+    let mut healthy: Vec<ComposeHealthy<'_>> = Vec::new();
+
+    for (idx, cow) in lines.iter().enumerate().skip(header_idx + 1) {
+        let line_no = idx + 1;
+        let raw = cow.as_ref().trim_end();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t')) {
+            continue;
+        }
+        let field = |ci: usize| -> Option<&str> {
+            if use_tabs && raw.contains('\t') {
+                return raw.split('\t').nth(ci).map(str::trim);
+            }
+            let start = header.get(ci)?.1;
+            let end = header.get(ci + 1).map(|(_, col)| *col);
+            if raw.is_ascii() {
+                let s = start.min(raw.len());
+                let e = end.map_or(raw.len(), |c| c.min(raw.len()));
+                raw.get(s..e).map(str::trim)
+            } else {
+                let s = raw.char_indices().nth(start).map(|(b, _)| b)?;
+                let e = match end {
+                    Some(c) => raw.char_indices().nth(c).map_or(raw.len(), |(b, _)| b),
+                    None => raw.len(),
+                };
+                raw.get(s..e).map(str::trim)
+            }
+        };
+
+        let name = field(name_idx)?;
+        let status = field(status_idx)?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+        let service = service_idx.and_then(field).filter(|s| !s.is_empty());
+        match classify_compose_status(status)? {
+            ComposeHealth::Healthy(status_label) => healthy.push(ComposeHealthy {
+                line: line_no,
+                name,
+                service,
+                status_label,
+            }),
+            ComposeHealth::Attention(tier) => attention.push(ComposeAttention {
+                tier,
+                line: line_no,
+                name,
+                service,
+                status,
+            }),
+        }
+    }
+
+    let total = attention.len() + healthy.len();
+    if total < 2 {
+        return None;
+    }
+
+    attention.sort_by_key(|a| (a.tier, a.line));
+
+    let mut out = String::with_capacity(max_bytes.min(160 + attention.len() * 88 + 256));
+    let _ = writeln!(
+        out,
+        "{label}: {total} containers ({} need attention, {} healthy) {}",
+        attention.len(),
+        healthy.len(),
+        stdout_tag(1, lines.len())
+    );
+    if out.len() >= max_bytes {
+        return None;
+    }
+
+    let healthy_reserve = if healthy.is_empty() { 48 } else { 180 };
+    if !attention.is_empty() {
+        let _ = writeln!(out, "Attention ({}):", attention.len());
+        let mut shown = 0usize;
+        let mut line_buf = String::with_capacity(128);
+        for item in &attention {
+            line_buf.clear();
+            let _ = write!(line_buf, "  {}", item.name);
+            if let Some(svc) = item.service
+                && svc != item.name
+            {
+                let _ = write!(line_buf, " ({svc})");
+            }
+            let _ = writeln!(
+                line_buf,
+                "  {} {}",
+                collapse_single_spaces(item.status),
+                stdout_tag(item.line, item.line)
+            );
+            if out.len() + line_buf.len() + healthy_reserve > max_bytes {
+                break;
+            }
+            out.push_str(&line_buf);
+            shown += 1;
+        }
+        if shown < attention.len() {
+            let rem = &attention[shown..];
+            let first = rem.iter().map(|r| r.line).min().unwrap_or(1);
+            let last = rem.iter().map(|r| r.line).max().unwrap_or(first);
+            let note = format!(
+                "  ... +{} more attention container(s) {}\n",
+                rem.len(),
+                stdout_tag(first, last)
+            );
+            if out.len() + note.len() <= max_bytes {
+                out.push_str(&note);
+            }
+        }
+    }
+
+    if !healthy.is_empty() {
+        struct HealthyGroup<'a> {
+            count: usize,
+            first: usize,
+            last: usize,
+            samples: Vec<&'a str>,
+        }
+        let mut groups: BTreeMap<(String, &'static str), HealthyGroup<'_>> = BTreeMap::new();
+        for h in &healthy {
+            let key = (compose_replica_group(h.name, h.service), h.status_label);
+            groups
+                .entry(key)
+                .and_modify(|g| {
+                    g.count += 1;
+                    g.first = g.first.min(h.line);
+                    g.last = g.last.max(h.line);
+                    if g.samples.len() < 2 {
+                        g.samples.push(h.name);
+                    }
+                })
+                .or_insert_with(|| HealthyGroup {
+                    count: 1,
+                    first: h.line,
+                    last: h.line,
+                    samples: vec![h.name],
+                });
+        }
+
+        let mut multi: Vec<((String, &'static str), HealthyGroup<'_>)> = Vec::new();
+        let mut singles_by_status: BTreeMap<&'static str, HealthyGroup<'_>> = BTreeMap::new();
+        for (key, group) in groups {
+            if group.count >= 2 {
+                multi.push((key, group));
+            } else {
+                let sample = group.samples[0];
+                singles_by_status
+                    .entry(key.1)
+                    .and_modify(|sg| {
+                        sg.count += 1;
+                        sg.first = sg.first.min(group.first);
+                        sg.last = sg.last.max(group.last);
+                        if sg.samples.len() < 3 {
+                            sg.samples.push(sample);
+                        }
+                    })
+                    .or_insert_with(|| HealthyGroup {
+                        count: 1,
+                        first: group.first,
+                        last: group.last,
+                        samples: vec![sample],
+                    });
+            }
+        }
+        multi.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
+
+        let _ = writeln!(out, "Healthy ({}):", healthy.len());
+        let mut shown = 0usize;
+        for ((group_name, status), g) in &multi {
+            let line = format!(
+                "  {group_name} ×{} · {status} (e.g. {}) {}\n",
+                g.count,
+                g.samples.join(", "),
+                stdout_tag(g.first, g.last)
+            );
+            if out.len() + line.len() + 64 > max_bytes {
+                break;
+            }
+            out.push_str(&line);
+            shown += 1;
+        }
+        if shown < multi.len() {
+            let rem = &multi[shown..];
+            let rem_count: usize = rem.iter().map(|(_, g)| g.count).sum();
+            let first = rem.iter().map(|(_, g)| g.first).min().unwrap_or(1);
+            let last = rem.iter().map(|(_, g)| g.last).max().unwrap_or(first);
+            let note = format!(
+                "  ... +{} more healthy group(s) ({rem_count} containers) {}\n",
+                rem.len(),
+                stdout_tag(first, last)
+            );
+            if out.len() + note.len() <= max_bytes {
+                out.push_str(&note);
+            }
+        }
+        for (status, sg) in &singles_by_status {
+            let line = if sg.count == 1 {
+                format!(
+                    "  {} · {status} {}\n",
+                    sg.samples[0],
+                    stdout_tag(sg.first, sg.last)
+                )
+            } else {
+                let ellipsis = if sg.count > sg.samples.len() {
+                    ", …"
+                } else {
+                    ""
+                };
+                format!(
+                    "  {} ×{} ({}{ellipsis}) {}\n",
+                    status,
+                    sg.count,
+                    sg.samples.join(", "),
+                    stdout_tag(sg.first, sg.last)
+                )
+            };
+            if out.len() + line.len() <= max_bytes {
+                out.push_str(&line);
+            }
+        }
+    }
+
+    (out.len() <= max_bytes).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7217,5 +7667,194 @@ node-small-oom      3800m        95%    7900Mi          97%
             .expect("running pipeline follows");
         assert!(failed_pos < running_pos, "{ci_view}");
         assert!(ci_view.contains("[stdout:16]"), "{ci_view}");
+    }
+
+    #[test]
+    fn compose_ps_folds_healthy_up_and_running_and_pins_unhealthy_containers() {
+        for (cmd, expected) in [
+            ("docker compose ps", Some("compose_ps")),
+            ("docker compose ps -a", Some("compose_ps")),
+            (
+                "docker compose -f compose.yml ps --status running",
+                Some("compose_ps"),
+            ),
+            ("podman compose ps", Some("compose_ps")),
+            ("podman compose -f compose.yml ps -a", Some("compose_ps")),
+            ("docker-compose ps", Some("compose_ps")),
+            ("podman-compose ps -a", Some("compose_ps")),
+            // Machine/quiet/service-list/escaping-path flags MUST bypass.
+            ("docker compose ps --format json", None),
+            ("docker compose ps --format=json", None),
+            ("docker compose ps -q", None),
+            ("docker compose ps --quiet", None),
+            ("docker compose ps --services", None),
+            ("docker compose ps -aq", None),
+            ("docker compose -f /tmp/compose.yml ps", None),
+            ("podman compose ps --format json", None),
+            ("podman compose ps -q", None),
+            ("podman compose ps --services", None),
+            ("docker-compose ps --format json", None),
+            ("podman-compose ps --services", None),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(kind_tag(&words), expected, "{cmd}");
+        }
+
+        // 1. Docker Compose v2 with mixed `Up (healthy)`, `running`, `running (healthy)`,
+        //    plus `Exited (1)`, `Restarting`, `Up (unhealthy)`, and `Dead`.
+        let mut raw = String::from(
+            "NAME                 IMAGE                  COMMAND                   SERVICE     CREATED       STATUS                       PORTS\n",
+        );
+        for i in 1..=10 {
+            let _ = writeln!(
+                raw,
+                "shop-worker-{i:<2}       ghcr.io/acme/wrk:1.4   \"worker --queues=all\"     worker      3 hours ago   Up 3 hours (healthy)         8080/tcp"
+            );
+        }
+        for i in 1..=6 {
+            let _ = writeln!(
+                raw,
+                "shop-edge-{i:<2}         ghcr.io/acme/edge:1.4  \"nginx -g 'daemon off;'\"  edge        3 hours ago   running                      0.0.0.0:808{i}->80/tcp"
+            );
+        }
+        for svc in ["postgres", "redis", "kafka", "prometheus"] {
+            let _ = writeln!(
+                raw,
+                "shop-{svc:<10}      ghcr.io/acme/{svc:<9} \"entrypoint.sh\"           {svc:<10}  5 hours ago   Up 5 hours (healthy)         5432/tcp"
+            );
+        }
+        raw.push_str(
+            "shop-migrate-1       ghcr.io/acme/api:1.4   \"./migrate up\"            migrate     6 min ago     Exited (1) 5 minutes ago\n",
+        );
+        raw.push_str(
+            "shop-sync-1          ghcr.io/acme/sync:1.4  \"./sync-daemon\"           sync        1 hour ago    Restarting (1) 3 seconds ago\n",
+        );
+        raw.push_str(
+            "shop-billing-1       ghcr.io/acme/bill:1.4  \"./billing-srv\"           billing     2 hours ago   Up 2 hours (unhealthy)       9000/tcp\n",
+        );
+        raw.push_str(
+            "shop-legacy-1        ghcr.io/acme/old:0.9   \"./old-worker\"            legacy      1 day ago     Dead\n",
+        );
+
+        let view = format(&["docker", "compose", "ps", "-a"], &raw, 2_048)
+            .expect("docker compose ps compacted");
+        let pct = 100.0 * (1.0 - view.len() as f64 / raw.len() as f64);
+        eprintln!(
+            "metric: docker compose ps (24 containers): {} -> {} bytes ({pct:.1}% cut)",
+            raw.len(),
+            view.len()
+        );
+        assert!(pct >= 70.0, "expected >=70% cut, got {pct:.1}%:\n{view}");
+        assert!(
+            view.contains(
+                "docker compose ps: 24 containers (4 need attention, 20 healthy) [stdout:1-25]"
+            ),
+            "{view}"
+        );
+        assert!(
+            view.contains("shop-migrate-1 (migrate)  Exited (1) 5 minutes ago [stdout:22]"),
+            "{view}"
+        );
+        assert!(
+            view.contains("shop-sync-1 (sync)  Restarting (1) 3 seconds ago [stdout:23]"),
+            "{view}"
+        );
+        assert!(
+            view.contains("shop-billing-1 (billing)  Up 2 hours (unhealthy) [stdout:24]"),
+            "{view}"
+        );
+        assert!(
+            view.contains("shop-legacy-1 (legacy)  Dead [stdout:25]"),
+            "{view}"
+        );
+        assert!(
+            view.contains(
+                "worker ×10 · Up (healthy) (e.g. shop-worker-1, shop-worker-2) [stdout:2-11]"
+            ),
+            "{view}"
+        );
+        assert!(
+            view.contains("edge ×6 · running (e.g. shop-edge-1, shop-edge-2) [stdout:12-17]"),
+            "{view}"
+        );
+        assert!(
+            view.contains(
+                "Up (healthy) ×4 (shop-kafka, shop-postgres, shop-prometheus, …) [stdout:18-21]"
+            ),
+            "{view}"
+        );
+
+        // 2. Podman Compose (`CONTAINER ID ... STATUS ... NAMES` format).
+        let mut podman_raw = String::from(
+            "CONTAINER ID  IMAGE                  COMMAND           CREATED       STATUS                     PORTS      NAMES\n",
+        );
+        for i in 1..=12 {
+            let _ = writeln!(
+                podman_raw,
+                "a1b2c3d4e5{i:02}  ghcr.io/acme/api:1.4   \"./api-server\"    2 hours ago   Up 2 hours (healthy)       8080/tcp   app_api_{i}"
+            );
+        }
+        podman_raw.push_str(
+            "f9e8d7c6b5a4  ghcr.io/acme/cron:1.4  \"./cron-runner\"   1 hour ago    Exited (137) 4 minutes ago            app_cron_1\n",
+        );
+        let pview = format(&["podman", "compose", "ps", "-a"], &podman_raw, 1_024)
+            .expect("podman compose ps compacted");
+        let ppct = 100.0 * (1.0 - pview.len() as f64 / podman_raw.len() as f64);
+        eprintln!(
+            "metric: podman compose ps (13 containers): {} -> {} bytes ({ppct:.1}% cut)",
+            podman_raw.len(),
+            pview.len()
+        );
+        assert!(ppct >= 70.0, "expected >=70% cut, got {ppct:.1}%:\n{pview}");
+        assert!(
+            pview.contains("podman compose ps: 13 containers (1 need attention, 12 healthy)"),
+            "{pview}"
+        );
+        assert!(
+            pview.contains("app_cron_1  Exited (137) 4 minutes ago [stdout:14]"),
+            "{pview}"
+        );
+        assert!(
+            pview
+                .contains("app_api_* ×12 · Up (healthy) (e.g. app_api_1, app_api_2) [stdout:2-13]"),
+            "{pview}"
+        );
+
+        // 3. JSON stdout fails closed.
+        assert!(
+            format(
+                &["docker", "compose", "ps"],
+                "[{\"Name\":\"shop-api-1\"}]\n",
+                1_024
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn wrapped_pip_audit_and_bundle_audit_match_and_gate_attached_machine_flags() {
+        for (cmd, expected) in [
+            ("uv run pip-audit", Some("security_audit")),
+            (
+                "uv run --frozen pip-audit -r requirements.txt",
+                Some("security_audit"),
+            ),
+            ("poetry run pip-audit", Some("security_audit")),
+            ("bundle exec bundle-audit", Some("security_audit")),
+            ("bundle exec bundle-audit check", Some("security_audit")),
+            ("bundle exec bundle audit", Some("security_audit")),
+            ("pip-audit -fjson", None),
+            ("pip-audit -oreport.json", None),
+            ("pip-audit --json", None),
+            ("uv run pip-audit --fix", None),
+            ("poetry run pip-audit -f json", None),
+            ("bundle-audit check -Fjson", None),
+            ("bundle-audit check -lu", None),
+            ("bundle-audit check -oreport.json", None),
+            ("bundle exec bundle-audit update", None),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(kind_tag(&words), expected, "{cmd}");
+        }
     }
 }

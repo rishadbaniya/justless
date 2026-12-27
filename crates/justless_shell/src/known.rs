@@ -92,6 +92,77 @@ const GITLEAKS_EXCEPT: &[&str] = &[
     "--report-path",
 ];
 
+/// Options that keep `pip-audit` as written (mutating `--fix`, machine
+/// formats `-f`/`--format`, file outputs `-o`/`--output`, and help/version).
+const PIP_AUDIT_EXCEPT: &[&str] = &[
+    "--fix",
+    "-f",
+    "--format",
+    "-o",
+    "--output",
+    "--json",
+    "-h",
+    "--help",
+    "-V",
+    "--version",
+];
+
+/// Subcommands and options that keep `bundle-audit` / `bundle audit` as
+/// written (advisory DB mutations, stats/version/help, machine formats, and
+/// file outputs).
+const BUNDLE_AUDIT_EXCEPT: &[&str] = &[
+    "update",
+    "stats",
+    "version",
+    "help",
+    "-u",
+    "--update",
+    "-F",
+    "-f",
+    "--format",
+    "-o",
+    "--output",
+    "--json",
+    "-h",
+    "--help",
+    "-V",
+    "--version",
+];
+
+/// Options that keep `helm history` / `helm status` as written (machine
+/// output formats `-o`/`--output`, debug dumps, and help).
+const HELM_DISPLAY_EXCEPT: &[&str] = &[
+    "-o", "--output", "--json", "--yaml", "--debug", "-h", "--help",
+];
+
+/// Options that keep standalone `docker-compose ps` / `podman-compose ps` as
+/// written (custom/machine formats, quiet IDs, service-name lists, and
+/// help/version).
+const COMPOSE_PS_EXCEPT: &[&str] = &[
+    "--format",
+    "-q",
+    "--quiet",
+    "--services",
+    "--json",
+    "-h",
+    "--help",
+    "-V",
+    "--version",
+];
+
+/// Options that keep `az webapp list` / `az containerapp list` as written
+/// (JMESPath queries, debug/verbose logs, `--output`, and help; `-o` values
+/// other than `table` are also filtered by [`is_az_list_display_args`]).
+const AZ_LIST_EXCEPT: &[&str] = &[
+    "--query",
+    "--debug",
+    "--verbose",
+    "--output",
+    "--json",
+    "-h",
+    "--help",
+];
+
 /// The words each routed command starts with, after any package runner, and the
 /// options that keep it as written.
 pub const ROUTED: &[(&[&str], &[&str])] = &[
@@ -201,16 +272,17 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["uv", "pip", "list"], &[]),
     (&["uv", "pip", "tree"], &[]),
     (&["uv", "pip", "freeze"], &[]),
-    (
-        &["pip-audit"],
-        &["--fix", "-f", "--format", "-o", "--output"],
-    ),
+    (&["pip-audit"], PIP_AUDIT_EXCEPT),
     (&["poetry", "install"], &[]),
     (&["poetry", "lock"], &[]),
     (&["poetry", "update"], &[]),
     // Ruby
     (&["bundle", "install"], &[]),
     (&["bundle", "update"], &[]),
+    (&["bundle", "audit"], BUNDLE_AUDIT_EXCEPT),
+    (&["bundler", "audit"], BUNDLE_AUDIT_EXCEPT),
+    (&["bundle-audit"], BUNDLE_AUDIT_EXCEPT),
+    (&["bundler-audit"], BUNDLE_AUDIT_EXCEPT),
     (
         &["rake", "test"],
         &[
@@ -389,6 +461,7 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
         &["--push", "--output", "-o"],
     ),
     (&["docker", "compose", "build"], &["--push"]),
+    (&["docker-compose", "ps"], COMPOSE_PS_EXCEPT),
     (&["podman", "images"], &[]),
     (&["podman", "image", "ls"], &[]),
     (
@@ -408,6 +481,7 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
         &["--format", "-q", "--quiet", "-h", "--help", "--noheading"],
     ),
     (&["podman", "build"], &["--push"]),
+    (&["podman-compose", "ps"], COMPOSE_PS_EXCEPT),
     (&["kubectl", "describe"], &[]),
     (&["kubectl", "diff"], &[]),
     (&["kubectl", "top"], &["-w", "--watch", "--no-headers"]),
@@ -461,8 +535,8 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
         &["-o", "--output", "--revision", "-h", "--help"],
     ),
     (&["helm", "list"], &[]),
-    (&["helm", "status"], &[]),
-    (&["helm", "history"], &[]),
+    (&["helm", "status"], HELM_DISPLAY_EXCEPT),
+    (&["helm", "history"], HELM_DISPLAY_EXCEPT),
     (&["terraform", "plan"], &[]),
     (&["terraform", "state", "list"], &[]),
     (&["terraform", "validate"], &["-json", "--json"]),
@@ -487,12 +561,14 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     ),
     (
         &["gcloud", "run", "services", "list"],
-        &["--format", "--uri"],
+        &["--format", "--uri", "--raw-links", "-h", "--help"],
     ),
     (
         &["gcloud", "container", "clusters", "list"],
-        &["--format", "--uri"],
+        &["--format", "--uri", "--raw-links", "-h", "--help"],
     ),
+    (&["az", "webapp", "list"], AZ_LIST_EXCEPT),
+    (&["az", "containerapp", "list"], AZ_LIST_EXCEPT),
     // The machine
     (&["df"], &[]),
     (&["du"], &[]),
@@ -745,6 +821,22 @@ fn longest_entry<'a, T>(
             &["compose"],
             crate::filters::compose_subcommand(&args[1..])?,
         ),
+        "docker-compose" | "podman-compose" => (&[], crate::filters::compose_subcommand(args)?),
+        "helm" => {
+            let mut rest = args;
+            while let Some((&arg, tail)) = rest.split_first() {
+                if ["--namespace", "-n", "--kube-context"].contains(&arg)
+                    && tail.first().is_some_and(|v| !v.starts_with('-'))
+                {
+                    rest = &tail[1..];
+                } else if arg.starts_with("--namespace=") || arg.starts_with("--kube-context=") {
+                    rest = tail;
+                } else {
+                    break;
+                }
+            }
+            (&[], rest)
+        }
         "kubectl" | "oc" => {
             let mut rest = args;
             while let Some((&arg, tail)) = rest.split_first() {
@@ -799,6 +891,19 @@ fn longest_entry<'a, T>(
                     ]
                     .contains(&flag)
                 {
+                    rest = tail;
+                } else {
+                    break;
+                }
+            }
+            (&[], rest)
+        }
+        "az" => {
+            let mut rest = args;
+            while let Some((&arg, tail)) = rest.split_first() {
+                if arg == "--subscription" && tail.first().is_some_and(|v| !v.starts_with('-')) {
+                    rest = &tail[1..];
+                } else if arg.starts_with("--subscription=") {
                     rest = tail;
                 } else {
                     break;
@@ -2384,6 +2489,135 @@ pub fn is_gitleaks_display_args(args: &[&str]) -> bool {
     true
 }
 
+/// Whether `args` (after `pip-audit`) run a read-only display audit without
+/// `--fix`, `-f`/`--format`, `-o`/`--output`, `--json`, or help/version flags
+/// (including attached `-fjson` / `-oreport.json` short options).
+pub fn is_pip_audit_display_args(args: &[&str]) -> bool {
+    for &arg in args.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if PIP_AUDIT_EXCEPT.contains(&flag)
+            || (!arg.starts_with("--")
+                && ((arg.starts_with("-f") && arg.len() > 2)
+                    || (arg.starts_with("-o") && arg.len() > 2)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `args` (after `bundle-audit`/`bundler-audit` or `bundle audit`)
+/// run a read-only display audit without `update`/`stats`/`version`/`help`,
+/// `-u`/`--update`, `-F`/`-f`/`--format`, `-o`/`--output`, `--json`, or
+/// help/version flags.
+pub fn is_bundle_audit_display_args(args: &[&str]) -> bool {
+    let tail = match args {
+        ["check", rest @ ..] => rest,
+        [sub, ..] if matches!(*sub, "update" | "stats" | "version" | "help") => return false,
+        rest => rest,
+    };
+    for &arg in tail.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if BUNDLE_AUDIT_EXCEPT.contains(&flag) {
+            return false;
+        }
+        if let Some(cluster) = arg
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            && cluster
+                .chars()
+                .any(|c| matches!(c, 'u' | 'F' | 'f' | 'o' | 'h' | 'V'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `args` (after `helm`) run display-oriented `helm history` or
+/// `helm status`, strictly gating out `-o`/`--output` (including attached
+/// `-ojson`/`-oyaml`), `--json`, `--yaml`, `--debug`, and help flags.
+pub fn is_helm_display_args(args: &[&str]) -> bool {
+    for &arg in args.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if HELM_DISPLAY_EXCEPT.contains(&flag)
+            || (arg.starts_with("-o") && arg.len() > 2 && !arg.starts_with("--"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `args` (after `docker-compose` / `podman-compose`) invoke `ps` in
+/// display mode without `--format`, `-q`/`--quiet`, `--services`, `--json`,
+/// or help/version flags.
+fn is_compose_ps_display_args(args: &[&str]) -> bool {
+    let Some(["ps", tail @ ..]) = crate::filters::compose_subcommand(args) else {
+        return false;
+    };
+    for &arg in tail.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if COMPOSE_PS_EXCEPT.contains(&flag) {
+            return false;
+        }
+        if let Some(cluster) = arg
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            && cluster.chars().any(|c| matches!(c, 'q' | 'h' | 'V'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `args` (after `az`) invoke a display-oriented `az ... list`
+/// command, rejecting `--output`, `--query`, `--debug`, `--verbose`, `--json`,
+/// help, and any `-o` value other than `table` (including `-o json`, `-o yaml`,
+/// `-ojson`, and missing `-o` values).
+pub fn is_az_list_display_args(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if AZ_LIST_EXCEPT.contains(&flag) {
+            return false;
+        }
+        if flag == "-o" {
+            let val = match inline {
+                Some(v) => Some(v),
+                None => {
+                    i += 1;
+                    args.get(i).copied()
+                }
+            };
+            if !val.is_some_and(|v| v.eq_ignore_ascii_case("table")) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(attached) = arg.strip_prefix("-o")
+            && !attached.is_empty()
+            && !arg.starts_with("--")
+        {
+            if !attached.eq_ignore_ascii_case("table") {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Whether the hooks route this command for its preview alone.
 pub fn listed(words: &[&str]) -> bool {
     longest(ROUTED, words).is_some() || container_stats_oneshot(words) || deptree_conditional(words)
@@ -2418,6 +2652,12 @@ pub fn routes(words: &[&str]) -> bool {
             ["checkov"] => is_checkov_display_args(&tool[1..]),
             ["detekt"] => is_detekt_display_args(&tool[1..]),
             ["gitleaks", "detect" | "protect"] => is_gitleaks_display_args(&tool[1..]),
+            ["pip-audit"] => is_pip_audit_display_args(&tool[1..]),
+            ["bundle-audit" | "bundler-audit"] => is_bundle_audit_display_args(&tool[1..]),
+            ["bundle" | "bundler", "audit"] => is_bundle_audit_display_args(&tool[2..]),
+            ["helm", "history" | "status"] => is_helm_display_args(&tool[1..]),
+            ["docker-compose" | "podman-compose", "ps"] => is_compose_ps_display_args(&tool[1..]),
+            ["az", "webapp" | "containerapp", "list"] => is_az_list_display_args(&tool[1..]),
             ["kubectl" | "oc", "rollout", "history"] => !tool[1..]
                 .iter()
                 .take_while(|&&a| a != "--")
@@ -3759,6 +3999,183 @@ mod tests {
             "terraform validate --json",
             "tofu validate -json",
             "tofu validate --json",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert!(!routes(&words), "must stay unrouted: {rejected}");
+        }
+    }
+
+    #[test]
+    fn wave31_security_audits_helm_compose_and_cloud_lists_route_safely_and_gate_machine_flags() {
+        for allowed in [
+            // Security audits (direct + package-runner wrapped).
+            "pip-audit",
+            "pip-audit -r requirements.txt",
+            "pip-audit --desc --aliases",
+            "uv run pip-audit",
+            "uv run --frozen pip-audit -r requirements.txt",
+            "poetry run pip-audit",
+            "uvx pip-audit",
+            "bundle-audit",
+            "bundle-audit check",
+            "bundle-audit check --local",
+            "bundler-audit check",
+            "bundle audit",
+            "bundle audit check",
+            "bundler audit",
+            "bundle exec bundle-audit",
+            "bundle exec bundle-audit check",
+            "bundle exec bundle audit",
+            // Helm history & status (display mode, with/without namespace/context).
+            "helm history web",
+            "helm -n prod history web --max 50",
+            "helm --kube-context staging status web",
+            "helm status web --show-resources",
+            // Standalone compose ps.
+            "docker-compose ps",
+            "docker-compose -f compose.yml ps -a",
+            "podman-compose ps",
+            "podman-compose -p shop ps -a",
+            // Cloud display lists.
+            "gcloud run services list",
+            "gcloud --project acme-prod run services list --region us-central1",
+            "az webapp list",
+            "az webapp list -o table",
+            "az webapp list -g rg-prod -otable",
+            "az --subscription sub-prod webapp list -o table",
+            "az containerapp list",
+            "az containerapp list -o table",
+            "az --subscription sub-prod containerapp list -g rg-prod -o table",
+        ] {
+            let words: Vec<&str> = allowed.split(' ').collect();
+            assert!(routes(&words), "expected routed: {allowed}");
+            assert!(!approvable(&words), "must never auto-approve: {allowed}");
+            assert!(
+                !legacy_hook(&words) && profile(&words).is_none(),
+                "must stay in known::ROUTED, not legacy_hook/profile: {allowed}"
+            );
+        }
+
+        // `docker compose ps` & `podman compose ps` route via `Profile::ComposeContainers`
+        // and reject machine/quiet/service-list options.
+        for compose_ok in [
+            "docker compose ps",
+            "docker compose ps -a",
+            "docker compose -f compose.yml ps --status running",
+            "podman compose ps",
+            "podman compose -f compose.yml ps -a",
+        ] {
+            let words: Vec<&str> = compose_ok.split(' ').collect();
+            assert_eq!(
+                profile(&words),
+                Some(crate::filters::Profile::ComposeContainers),
+                "{compose_ok}"
+            );
+            assert!(
+                !routes(&words),
+                "profile-handled command stays out of known::ROUTED: {compose_ok}"
+            );
+        }
+        for compose_rejected in [
+            "docker compose ps --format json",
+            "docker compose ps --format=json",
+            "docker compose ps -q",
+            "docker compose ps --quiet",
+            "docker compose ps --services",
+            "docker compose -f /tmp/compose.yml ps",
+            "podman compose ps --format json",
+            "podman compose ps -q",
+            "podman compose ps --quiet",
+            "podman compose ps --services",
+            "podman compose -f ../outside.yml ps",
+        ] {
+            let words: Vec<&str> = compose_rejected.split(' ').collect();
+            assert_eq!(
+                profile(&words),
+                None,
+                "must stay unrouted: {compose_rejected}"
+            );
+            assert!(!routes(&words), "must stay unrouted: {compose_rejected}");
+        }
+
+        for rejected in [
+            // pip-audit mutating & machine-format bypasses.
+            "pip-audit --fix",
+            "pip-audit -f json",
+            "pip-audit -fjson",
+            "pip-audit --format=cyclonedx-json",
+            "pip-audit -o report.json",
+            "pip-audit -oreport.json",
+            "pip-audit --json",
+            "pip-audit --help",
+            "uv run pip-audit --fix",
+            "poetry run pip-audit -f json",
+            // bundle-audit mutating, stats, & machine-format bypasses.
+            "bundle-audit update",
+            "bundle-audit stats",
+            "bundle-audit version",
+            "bundle-audit help",
+            "bundle-audit check --update",
+            "bundle-audit check -u",
+            "bundle-audit check -lu",
+            "bundle-audit check -F json",
+            "bundle-audit check -Fjson",
+            "bundle-audit check --format=json",
+            "bundle-audit check -o report.json",
+            "bundle-audit check -oreport.json",
+            "bundle audit update",
+            "bundle audit stats",
+            "bundle exec bundle-audit update",
+            "bundle exec bundle-audit check --update",
+            "bundle exec bundle audit -F json",
+            // Helm history / status machine-format & debug bypasses.
+            "helm history web -o json",
+            "helm history web -o yaml",
+            "helm history web --output json",
+            "helm history web --output=yaml",
+            "helm history web -oyaml",
+            "helm history web -ojson",
+            "helm history web --debug",
+            "helm history web --help",
+            "helm -n prod history web -o json",
+            "helm status web -o json",
+            "helm status web -o yaml",
+            "helm status web --output=json",
+            "helm status web -ojson",
+            "helm status web --debug",
+            "helm status web -h",
+            // Standalone compose ps machine/quiet/service-list/escaping-path bypasses.
+            "docker-compose ps --format json",
+            "docker-compose ps -q",
+            "docker-compose ps --quiet",
+            "docker-compose ps -aq",
+            "docker-compose ps --services",
+            "docker-compose -f /tmp/compose.yml ps",
+            "podman-compose ps --format json",
+            "podman-compose ps -q",
+            "podman-compose ps --services",
+            // Cloud list machine-format & query bypasses.
+            "gcloud run services list --format json",
+            "gcloud run services list --format=yaml",
+            "gcloud run services list --uri",
+            "gcloud run services list --raw-links",
+            "gcloud run services list --help",
+            "az webapp list -o json",
+            "az webapp list -o yaml",
+            "az webapp list -o tsv",
+            "az webapp list -ojson",
+            "az webapp list -oyaml",
+            "az webapp list -o",
+            "az webapp list --output json",
+            "az webapp list --output=yaml",
+            "az webapp list --query [].name",
+            "az webapp list -o table -o json",
+            "az containerapp list -o json",
+            "az containerapp list -o yaml",
+            "az containerapp list --output json",
+            "az containerapp list --output=yaml",
+            "az containerapp list --query [].name",
+            "az containerapp list --debug",
         ] {
             let words: Vec<&str> = rejected.split(' ').collect();
             assert!(!routes(&words), "must stay unrouted: {rejected}");
