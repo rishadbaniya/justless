@@ -745,7 +745,11 @@ type Check = fn(&Map<String, Value>) -> Result<(), String>;
 
 /// Arguments a tool never takes together, as (tool, argument, argument). A call
 /// that sets both is malformed, an invalid-params error rather than a tool error.
-const EXCLUSIVE: &[(&str, &str, &str)] = &[("map", "cycles", "explain")];
+const EXCLUSIVE: &[(&str, &str, &str)] = &[
+    ("map", "cycles", "explain"),
+    ("map", "unused", "explain"),
+    ("map", "unused", "cycles"),
+];
 
 /// The pair of [`EXCLUSIVE`] arguments a call sets, if it sets one. `false` and
 /// `null` leave an argument unset.
@@ -959,6 +963,7 @@ const TOOLS: &[Tool] = &[
         params: &[
             option("explain", "explain", Kind::Text, ""),
             option("cycles", "cycles", Kind::Flag, ""),
+            option("unused", "unused", Kind::Flag, ""),
             BUDGET,
         ],
         check: None,
@@ -2417,9 +2422,10 @@ mod tests {
         let properties = definition["inputSchema"]["properties"].as_object().unwrap();
         assert_eq!(
             properties.keys().collect::<Vec<_>>(),
-            ["explain", "cycles", "budget"]
+            ["explain", "cycles", "unused", "budget"]
         );
         assert_eq!(properties["cycles"]["type"], "boolean");
+        assert_eq!(properties["unused"]["type"], "boolean");
         let defs: Vec<Value> = TOOLS.iter().map(Tool::definition).collect();
         let bytes = serde_json::to_string(&defs).unwrap().len();
         assert!(bytes < 6_200, "tools/list grew to {bytes} bytes");
@@ -2464,6 +2470,63 @@ mod tests {
             .handle(request.to_string().as_bytes())
             .expect("JSON-RPC error reply");
         assert_eq!(reply["error"]["code"], INVALID_PARAMS, "{reply}");
+    }
+
+    #[test]
+    fn map_unused_is_a_flag_that_excludes_explain_and_cycles() {
+        let definition = tool("map").definition();
+        let properties = definition["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(properties["unused"]["type"], "boolean");
+
+        let argv = |arguments: Value| tool("map").argv(&map(arguments));
+        assert_eq!(
+            argv(json!({"unused": true, "budget": 900})).unwrap(),
+            ["map", "--unused", "--budget=900"]
+        );
+        assert_eq!(argv(json!({"unused": false})).unwrap(), ["map"]);
+
+        let with_explain = map(json!({"unused": true, "explain": "f"}));
+        assert_eq!(
+            exclusive("map", &with_explain).as_deref(),
+            Some("map: `unused` cannot be combined with `explain`")
+        );
+        let with_cycles = map(json!({"unused": true, "cycles": true}));
+        assert_eq!(
+            exclusive("map", &with_cycles).as_deref(),
+            Some("map: `unused` cannot be combined with `cycles`")
+        );
+        for unset in [json!(false), Value::Null] {
+            let unused_unset_explain = map(json!({"unused": unset, "explain": "f"}));
+            assert_eq!(exclusive("map", &unused_unset_explain), None);
+            let unused_unset_cycles = map(json!({"unused": unset, "cycles": true}));
+            assert_eq!(exclusive("map", &unused_unset_cycles), None);
+            let explain_unset = map(json!({"unused": true, "explain": unset}));
+            assert_eq!(exclusive("map", &explain_unset), None);
+            let cycles_unset = map(json!({"unused": true, "cycles": unset}));
+            assert_eq!(exclusive("map", &cycles_unset), None);
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = Workspace::discover_from(temp.path()).unwrap();
+        let mut server = Server {
+            root: ws.root.clone(),
+            workspace: ws,
+            exe: PathBuf::from("justless"),
+            session: new_session(),
+            initialized: true,
+            version: Some(LEGACY_VERSIONS[0]),
+        };
+        for (id, arguments) in [
+            (1, json!({"unused": true, "explain": "f"})),
+            (2, json!({"unused": true, "cycles": true})),
+        ] {
+            let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "map", "arguments": arguments}});
+            let reply = server
+                .handle(request.to_string().as_bytes())
+                .expect("JSON-RPC error reply");
+            assert_eq!(reply["error"]["code"], INVALID_PARAMS, "{reply}");
+        }
     }
 
     #[test]

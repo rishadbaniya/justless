@@ -17,8 +17,8 @@ use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command};
 use serde_json::{Map, Value, json};
 
-use crate::context::{Report, Since, relationship};
-use crate::index::{Definition, Edge, Index, RustModuleInfo};
+use crate::context::{CachedSource, Report, Since, SourceCache, relationship};
+use crate::index::{Definition, Edge, Fingerprint, Index, RustModuleInfo};
 use crate::review::clip_name;
 use justless_core::workspace::{Location, Workspace, display_path, shell_path};
 use justless_syntax::polyglot::Grammar;
@@ -101,8 +101,14 @@ pub fn command() -> Command<'static> {
         .arg(
             Arg::new("cycles")
                 .long("cycles")
-                .conflicts_with_all(&["html", "explain", "changed"])
+                .conflicts_with_all(&["html", "explain", "changed", "unused"])
                 .help("List circular imports between files, shortest first"),
+        )
+        .arg(
+            Arg::new("unused")
+                .long("unused")
+                .conflicts_with_all(&["html", "explain", "cycles", "changed"])
+                .help("List symbols with no indexed callers or references (private first, then exported)"),
         )
         .arg(
             Arg::new("changed")
@@ -224,6 +230,9 @@ pub fn run_with_index(
     let json = matches.is_present("json");
     if matches.is_present("cycles") {
         return cycles(workspace, index, budget, json);
+    }
+    if matches.is_present("unused") {
+        return unused(workspace, index, budget, json);
     }
     if let Some(symbol) = matches.value_of("explain") {
         return explain(workspace, index, symbol, budget, json);
@@ -5160,6 +5169,2651 @@ fn cycles(workspace: &Workspace, index: &Index, budget: usize, json: bool) -> Re
 }
 
 // ---------------------------------------------------------------------------
+// Conservative unreferenced symbols report: `justless map --unused`
+
+const UNUSED_CAVEAT: &str = "static graph only — verify reflection, dynamic dispatch, macros, or external crate API before deleting.";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum UnusedVisibility {
+    Private,
+    Internal,
+    Exported,
+}
+
+impl UnusedVisibility {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Internal => "internal",
+            Self::Exported => "exported",
+        }
+    }
+
+    const fn is_exported(self) -> bool {
+        matches!(self, Self::Exported)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct UnusedItem {
+    name: String,
+    qualified: String,
+    kind: String,
+    file: String,
+    line: usize,
+    end_line: usize,
+    visibility: UnusedVisibility,
+}
+
+impl UnusedItem {
+    fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "qualified": self.qualified,
+            "kind": self.kind,
+            "file": self.file,
+            "line": self.line,
+            "end_line": self.end_line,
+            "visibility": self.visibility.as_str(),
+        })
+    }
+}
+
+struct UnusedReport {
+    private: Vec<UnusedItem>,
+    exported: Vec<UnusedItem>,
+    total_files: usize,
+}
+
+impl UnusedReport {
+    fn total(&self) -> usize {
+        self.private.len() + self.exported.len()
+    }
+}
+
+/// Only top-level and type-member code definitions qualify as unused-symbol
+/// candidates; files, imports, modules, tests, fields, locals, docs, config
+/// keys, and SQL schema objects are excluded by construction.
+fn is_unused_candidate_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function"
+            | "method"
+            | "struct"
+            | "enum"
+            | "union"
+            | "trait"
+            | "trait alias"
+            | "interface"
+            | "class"
+            | "type"
+            | "constant"
+            | "static"
+            | "macro"
+            | "record"
+            | "protocol"
+            | "actor"
+            | "mixin"
+    )
+}
+
+fn is_type_like_unused_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "struct"
+            | "enum"
+            | "union"
+            | "trait"
+            | "trait alias"
+            | "interface"
+            | "class"
+            | "type"
+            | "record"
+            | "protocol"
+            | "actor"
+            | "mixin"
+    )
+}
+
+fn is_excluded_unused_file(file: &str, lang: Option<&str>) -> bool {
+    let Some(lang) = lang else {
+        return true;
+    };
+    if matches!(lang, "SQL" | "HCL") {
+        return true;
+    }
+    let path = Path::new(file);
+    if path.parent().is_some_and(|parent| {
+        parent.components().any(|part| {
+            matches!(
+                part.as_os_str().to_str(),
+                Some(
+                    "migrations"
+                        | "migration"
+                        | "testdata"
+                        | "mocks"
+                        | "mock"
+                        | "__mocks__"
+                        | "stubs"
+                        | "fakes"
+                        | "docs"
+                        | "doc"
+                        | "site"
+                        | "fuzz"
+                )
+            )
+        })
+    }) {
+        return true;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if matches!(
+        file_name,
+        "build.rs" | "setup.py" | "conftest.py" | "manage.py" | "gulpfile.js" | "Gruntfile.js"
+    ) {
+        return true;
+    }
+    if file_name.contains(".config.")
+        && matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("js" | "ts" | "mjs" | "cjs" | "mts" | "cts")
+        )
+    {
+        return true;
+    }
+    false
+}
+
+fn is_route_module_file(file: &str) -> bool {
+    Path::new(file).components().any(|part| {
+        matches!(
+            part.as_os_str().to_str(),
+            Some("routes" | "pages" | "api" | "app")
+        )
+    })
+}
+
+fn short_symbol_name(def: &Definition) -> &str {
+    let n = name(def);
+    n.rsplit("::").next().unwrap_or(n)
+}
+
+fn is_entry_point_name(file: &str, lang: &str, kind: &str, short: &str) -> bool {
+    if short == "_" {
+        return true;
+    }
+    if matches!(kind, "function" | "method") {
+        if matches!(short, "main" | "Main" | "WinMain" | "wWinMain" | "DllMain") {
+            return true;
+        }
+        if lang == "Go" && short == "init" {
+            return true;
+        }
+        if matches!(
+            lang,
+            "JavaScript" | "TypeScript" | "TSX" | "Svelte" | "Astro" | "Vue"
+        ) && is_route_module_file(file)
+            && matches!(
+                short,
+                "GET"
+                    | "POST"
+                    | "PUT"
+                    | "PATCH"
+                    | "DELETE"
+                    | "HEAD"
+                    | "OPTIONS"
+                    | "loader"
+                    | "action"
+                    | "middleware"
+                    | "default"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_polyglot_lifecycle_or_protocol(lang: &str, kind: &str, short: &str) -> bool {
+    if lang == "Rust" {
+        return false;
+    }
+    if lang == "Python" && short.len() > 4 && short.starts_with("__") && short.ends_with("__") {
+        return true;
+    }
+    if !matches!(kind, "method" | "function") {
+        return false;
+    }
+    match lang {
+        "JavaScript" | "TypeScript" | "TSX" | "Vue" | "Svelte" | "Astro" => matches!(
+            short,
+            "constructor"
+                | "render"
+                | "componentDidMount"
+                | "componentDidUpdate"
+                | "componentWillUnmount"
+                | "shouldComponentUpdate"
+                | "getDerivedStateFromProps"
+                | "getSnapshotBeforeUpdate"
+                | "componentDidCatch"
+                | "getDerivedStateFromError"
+                | "ngOnInit"
+                | "ngOnDestroy"
+                | "ngOnChanges"
+                | "ngDoCheck"
+                | "ngAfterContentInit"
+                | "ngAfterContentChecked"
+                | "ngAfterViewInit"
+                | "ngAfterViewChecked"
+                | "connectedCallback"
+                | "disconnectedCallback"
+                | "adoptedCallback"
+                | "attributeChangedCallback"
+                | "toJSON"
+                | "valueOf"
+                | "toString"
+        ),
+        "Go" => matches!(
+            short,
+            "init"
+                | "String"
+                | "Error"
+                | "Unwrap"
+                | "Is"
+                | "As"
+                | "ServeHTTP"
+                | "MarshalJSON"
+                | "UnmarshalJSON"
+                | "MarshalText"
+                | "UnmarshalText"
+                | "MarshalBinary"
+                | "UnmarshalBinary"
+                | "MarshalYAML"
+                | "UnmarshalYAML"
+                | "Read"
+                | "Write"
+                | "Close"
+                | "Flush"
+                | "Seek"
+                | "Len"
+                | "Less"
+                | "Swap"
+                | "Scan"
+                | "Value"
+                | "Format"
+                | "GoString"
+                | "LogValue"
+        ),
+        "Java" | "Kotlin" | "Groovy" => matches!(
+            short,
+            "toString"
+                | "equals"
+                | "hashCode"
+                | "compareTo"
+                | "clone"
+                | "finalize"
+                | "close"
+                | "iterator"
+                | "run"
+                | "call"
+                | "apply"
+                | "accept"
+                | "invoke"
+                | "onCreate"
+                | "onStart"
+                | "onResume"
+                | "onPause"
+                | "onStop"
+                | "onDestroy"
+                | "onBind"
+        ),
+        "C#" => matches!(
+            short,
+            "ToString"
+                | "Equals"
+                | "GetHashCode"
+                | "CompareTo"
+                | "Dispose"
+                | "DisposeAsync"
+                | "GetEnumerator"
+                | "MoveNext"
+                | "Reset"
+                | "Configure"
+                | "ConfigureServices"
+        ),
+        "Dart" => matches!(
+            short,
+            "build"
+                | "createState"
+                | "initState"
+                | "dispose"
+                | "didUpdateWidget"
+                | "didChangeDependencies"
+                | "deactivate"
+                | "reassemble"
+                | "shouldRepaint"
+                | "shouldRebuild"
+                | "paint"
+                | "toString"
+                | "hashCode"
+        ),
+        "Swift" => matches!(
+            short,
+            "init"
+                | "deinit"
+                | "hash"
+                | "encode"
+                | "body"
+                | "viewDidLoad"
+                | "viewWillAppear"
+                | "viewDidAppear"
+                | "viewWillDisappear"
+                | "viewDidDisappear"
+        ),
+        "Ruby" => matches!(
+            short,
+            "initialize"
+                | "to_s"
+                | "to_i"
+                | "to_f"
+                | "to_a"
+                | "to_h"
+                | "to_json"
+                | "inspect"
+                | "hash"
+                | "eql?"
+                | "method_missing"
+                | "respond_to_missing?"
+                | "each"
+                | "call"
+        ),
+        "PHP" => matches!(
+            short,
+            "__construct"
+                | "__destruct"
+                | "__call"
+                | "__callStatic"
+                | "__get"
+                | "__set"
+                | "__isset"
+                | "__unset"
+                | "__sleep"
+                | "__wakeup"
+                | "__serialize"
+                | "__unserialize"
+                | "__toString"
+                | "__invoke"
+                | "__clone"
+                | "__debugInfo"
+        ),
+        _ => matches!(
+            short,
+            "constructor" | "init" | "toString" | "equals" | "hashCode"
+        ),
+    }
+}
+
+/// Fallback list of common Rust trait methods used only when a Rust source file
+/// cannot be read from disk to perform structural `impl <Trait> for <Type>` analysis.
+fn is_common_rust_trait_method(short: &str) -> bool {
+    short.starts_with("visit_")
+        || matches!(
+            short,
+            "fmt"
+                | "default"
+                | "drop"
+                | "from"
+                | "try_from"
+                | "into"
+                | "try_into"
+                | "clone"
+                | "clone_from"
+                | "eq"
+                | "ne"
+                | "cmp"
+                | "partial_cmp"
+                | "hash"
+                | "deref"
+                | "deref_mut"
+                | "as_ref"
+                | "as_mut"
+                | "next"
+                | "size_hint"
+                | "into_iter"
+                | "from_iter"
+                | "extend"
+                | "poll"
+                | "serialize"
+                | "deserialize"
+                | "index"
+                | "index_mut"
+                | "add"
+                | "sub"
+                | "mul"
+                | "div"
+                | "rem"
+                | "bitand"
+                | "bitor"
+                | "bitxor"
+                | "shl"
+                | "shr"
+                | "not"
+                | "neg"
+                | "from_str"
+                | "borrow"
+                | "borrow_mut"
+                | "to_owned"
+                | "source"
+                | "provide"
+                | "read"
+                | "write"
+                | "flush"
+                | "seek"
+                | "wake"
+                | "wake_by_ref"
+        )
+}
+
+fn line_in_ranges(line: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, end)| line >= start && line <= end)
+}
+
+/// Evaluates whether a Rust attribute body like `cfg(test)` or `cfg(all(unix, test))`
+/// gates an item exclusively on `cfg(test)` (ignoring `not(test)` and string literals).
+fn attr_is_cfg_test(attr_body: &str) -> bool {
+    let trimmed = attr_body.trim();
+    let Some(rest) = trimmed.strip_prefix("cfg") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    cfg_expr_has_test(inner)
+}
+
+fn cfg_expr_has_test(expr: &str) -> bool {
+    let s = expr.trim();
+    if s == "test" {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix("not")
+        && rest.trim_start().starts_with('(')
+    {
+        return false;
+    }
+    let inner = if let Some(rest) = s.strip_prefix("all") {
+        rest.trim_start()
+            .strip_prefix('(')
+            .and_then(|t| t.strip_suffix(')'))
+    } else if let Some(rest) = s.strip_prefix("any") {
+        rest.trim_start()
+            .strip_prefix('(')
+            .and_then(|t| t.strip_suffix(')'))
+    } else {
+        None
+    };
+    let Some(inner) = inner else {
+        return false;
+    };
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    if cfg_expr_has_test(&inner[start..i]) {
+                        return true;
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    cfg_expr_has_test(&inner[start..])
+}
+
+fn extract_serde_quoted_names(attr_body: &str, out: &mut HashSet<String>) {
+    let trimmed = attr_body.trim();
+    if !trimmed.starts_with("serde(") && !trimmed.starts_with("serde::") {
+        return;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let k_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let key = &trimmed[k_start..i];
+            if matches!(
+                key,
+                "default"
+                    | "serialize_with"
+                    | "deserialize_with"
+                    | "with"
+                    | "skip_serializing_if"
+                    | "from"
+                    | "try_from"
+                    | "into"
+            ) {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        j += 1;
+                        let v_start = j;
+                        while j < bytes.len() && bytes[j] != b'"' {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                j += 2;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        if j < bytes.len() {
+                            let val = &trimmed[v_start..j];
+                            if let Some(last) = val.rsplit("::").next()
+                                && !last.is_empty()
+                            {
+                                out.insert(last.to_owned());
+                            }
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+struct RustFileFacts {
+    trait_impl_ranges: Vec<(usize, usize)>,
+    cfg_test_ranges: Vec<(usize, usize)>,
+    serde_quoted_names: HashSet<String>,
+    macro_call_lines: HashMap<String, Vec<usize>>,
+    /// Code identifier occurrences outside comments/strings/declarations:
+    /// `(line, preceded_by_coloncolon, followed_by_single_colon)`.
+    ident_uses: HashMap<String, Vec<(usize, bool, bool)>>,
+    /// `.ident` member/method accesses in code: `line`.
+    dot_uses: HashMap<String, Vec<usize>>,
+    /// `{ident}` or `{ident:...}` format-string interpolations: `line`.
+    format_uses: HashMap<String, Vec<usize>>,
+}
+
+/// Extracts `{ident}` / `{ident:...}` format-string argument names from a Rust
+/// string literal body (ignoring escaped `{{` and positional `{0}`).
+fn extract_rust_format_idents(
+    text: &str,
+    start: usize,
+    end: usize,
+    start_line: usize,
+    out: &mut HashMap<String, Vec<usize>>,
+) {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    let mut line = start_line;
+    while i < end {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+        } else if b == b'{' {
+            if i + 1 < end && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            let id_start = i + 1;
+            if id_start < end && (bytes[id_start].is_ascii_alphabetic() || bytes[id_start] == b'_')
+            {
+                let mut j = id_start + 1;
+                while j < end && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j < end && (bytes[j] == b'}' || bytes[j] == b':') {
+                    out.entry(text[id_start..j].to_owned())
+                        .or_default()
+                        .push(line);
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Single-pass lexer over a Rust source file that extracts:
+/// - exact line spans of `impl ... Trait ... for ... { ... }` blocks,
+/// - exact line spans of `#[cfg(test)]` (and `#![cfg(test)]`) blocks,
+/// - identifiers referenced via `#[serde(... = "...")]` string attributes,
+/// - lines where `<ident>!` macro invocations appear (excluding `macro_rules!`),
+/// - code identifier, `.method`, `::path`, and `{CONST}` format uses.
+fn scan_rust_file(text: &str) -> RustFileFacts {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PrevTok {
+        Other,
+        Dot,
+        ColonColon,
+        DeclKw,
+    }
+    struct BraceFrame {
+        start_line: usize,
+        is_trait_impl: bool,
+        is_cfg_test: bool,
+    }
+    struct ImplHeader {
+        start_line: usize,
+        saw_where: bool,
+        is_trait: bool,
+        angle: usize,
+        paren: usize,
+        bracket: usize,
+        cfg_test: bool,
+        /// `(ident, line, preceded_by_coloncolon, after_for, in_nested_or_where)`
+        idents: Vec<(String, usize, bool, bool, bool)>,
+    }
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut facts = RustFileFacts {
+        trait_impl_ranges: Vec::new(),
+        cfg_test_ranges: Vec::new(),
+        serde_quoted_names: HashSet::new(),
+        macro_call_lines: HashMap::new(),
+        ident_uses: HashMap::new(),
+        dot_uses: HashMap::new(),
+        format_uses: HashMap::new(),
+    };
+    let mut line = 1usize;
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_stack = Vec::<BraceFrame>::new();
+    let mut at_item_start = true;
+    let mut pending_cfg_test: Option<usize> = None;
+    let mut item_cfg_test: Option<usize> = None;
+    let mut impl_header: Option<ImplHeader> = None;
+    let mut skip_next_macro_name = false;
+    let mut prev = PrevTok::Other;
+
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let is_ident_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment `//...`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+        if let Some((after_open, hashes)) = match_rust_raw_string_start(bytes, i) {
+            let is_text_str = bytes[i] == b'r';
+            let str_start = after_open;
+            let str_start_line = line;
+            i = after_open;
+            let mut str_end = len;
+            while i < len {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'"' {
+                    let close_quote = i;
+                    i += 1;
+                    let mut matched = 0usize;
+                    while matched < hashes && i + matched < len && bytes[i + matched] == b'#' {
+                        matched += 1;
+                    }
+                    if matched == hashes {
+                        str_end = close_quote;
+                        i += hashes;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if is_text_str {
+                extract_rust_format_idents(
+                    text,
+                    str_start,
+                    str_end,
+                    str_start_line,
+                    &mut facts.format_uses,
+                );
+            }
+            prev = PrevTok::Other;
+            continue;
+        }
+        // Normal / byte / C string literal: `"..."`, `b"..."`, `c"..."`
+        if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+            let is_text_str = b == b'"';
+            let str_start_line = line;
+            i += if b == b'"' { 1 } else { 2 };
+            let str_start = i;
+            let mut str_end = len;
+            while i < len {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'\\' && i + 1 < len {
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                    }
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    str_end = i;
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if is_text_str {
+                extract_rust_format_idents(
+                    text,
+                    str_start,
+                    str_end,
+                    str_start_line,
+                    &mut facts.format_uses,
+                );
+            }
+            prev = PrevTok::Other;
+            continue;
+        }
+        // Char / byte char literal vs lifetime `'a`
+        if b == b'\'' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'\'') {
+            let quote_pos = if b == b'\'' { i } else { i + 1 };
+            if let Some(after_char) = match_rust_char_literal_end(text, quote_pos) {
+                for &ch in &bytes[quote_pos..after_char] {
+                    if ch == b'\n' {
+                        line += 1;
+                    }
+                }
+                i = after_char;
+                prev = PrevTok::Other;
+                continue;
+            }
+            i = quote_pos + 1;
+            while i < len && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            prev = PrevTok::Other;
+            continue;
+        }
+        // Attributes: `#[...]` and `#![...]`
+        if b == b'#'
+            && (bytes.get(i + 1) == Some(&b'[')
+                || (bytes.get(i + 1) == Some(&b'!') && bytes.get(i + 2) == Some(&b'[')))
+        {
+            let inner_attr = bytes.get(i + 1) == Some(&b'!');
+            let attr_start_line = line;
+            let open_pos = if inner_attr { i + 2 } else { i + 1 };
+            i = open_pos + 1;
+            let body_start = i;
+            let mut attr_depth = 1usize;
+            while i < len && attr_depth > 0 {
+                let c = bytes[i];
+                if c == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if c == b'"' {
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                            i += 1;
+                        } else if bytes[i] == b'\\' && i + 1 < len {
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else if c == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                    i += 2;
+                    while i < len && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                } else if c == b'[' {
+                    attr_depth += 1;
+                    i += 1;
+                } else if c == b']' {
+                    attr_depth -= 1;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            let body_end = i.saturating_sub(1).max(body_start);
+            let attr_body = &text[body_start..body_end];
+            extract_serde_quoted_names(attr_body, &mut facts.serde_quoted_names);
+            if attr_is_cfg_test(attr_body) {
+                if inner_attr && brace_stack.is_empty() {
+                    facts.cfg_test_ranges.push((1, usize::MAX));
+                } else if !inner_attr && pending_cfg_test.is_none() {
+                    pending_cfg_test = Some(attr_start_line);
+                }
+            }
+            prev = PrevTok::Other;
+            continue;
+        }
+
+        // Two-char arrows `->` and `=>` so `>` never decrements `impl` angle depth.
+        if (b == b'-' || b == b'=') && bytes.get(i + 1) == Some(&b'>') {
+            prev = PrevTok::Other;
+            i += 2;
+            continue;
+        }
+        // Path separator `::`
+        if b == b':' && bytes.get(i + 1) == Some(&b':') {
+            prev = PrevTok::ColonColon;
+            i += 2;
+            continue;
+        }
+
+        // Active `impl` header tracking.
+        if let Some(ref mut hdr) = impl_header {
+            match b {
+                b'<' => {
+                    hdr.angle += 1;
+                    prev = PrevTok::Other;
+                    i += 1;
+                    continue;
+                }
+                b'>' => {
+                    hdr.angle = hdr.angle.saturating_sub(1);
+                    prev = PrevTok::Other;
+                    i += 1;
+                    continue;
+                }
+                b'(' => {
+                    hdr.paren += 1;
+                    paren_depth += 1;
+                    prev = PrevTok::Other;
+                    i += 1;
+                    continue;
+                }
+                b')' => {
+                    hdr.paren = hdr.paren.saturating_sub(1);
+                    paren_depth = paren_depth.saturating_sub(1);
+                    prev = PrevTok::Other;
+                    i += 1;
+                    continue;
+                }
+                b'[' => {
+                    hdr.bracket += 1;
+                    bracket_depth += 1;
+                    prev = PrevTok::Other;
+                    i += 1;
+                    continue;
+                }
+                b']' => {
+                    hdr.bracket = hdr.bracket.saturating_sub(1);
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    prev = PrevTok::Other;
+                    i += 1;
+                    continue;
+                }
+                b'{' if hdr.angle == 0 && hdr.paren == 0 && hdr.bracket == 0 => {
+                    let finished = impl_header.take().unwrap();
+                    // Flush non-self-type identifiers from the `impl` header
+                    // (trait names, generic bounds, type arguments, `where` clauses).
+                    for (id_name, id_line, cc, after_for, nested_or_where) in finished.idents {
+                        let is_self_ty = if finished.is_trait {
+                            after_for && !nested_or_where
+                        } else {
+                            !nested_or_where
+                        };
+                        if !is_self_ty {
+                            facts
+                                .ident_uses
+                                .entry(id_name)
+                                .or_default()
+                                .push((id_line, cc, false));
+                        }
+                    }
+                    let frame = BraceFrame {
+                        start_line: finished.start_line,
+                        is_trait_impl: finished.is_trait,
+                        is_cfg_test: finished.cfg_test,
+                    };
+                    brace_stack.push(frame);
+                    pending_cfg_test = None;
+                    item_cfg_test = None;
+                    at_item_start = true;
+                    prev = PrevTok::Other;
+                    i += 1;
+                    continue;
+                }
+                b';' if hdr.angle == 0 && hdr.paren == 0 && hdr.bracket == 0 => {
+                    impl_header = None;
+                    pending_cfg_test = None;
+                    item_cfg_test = None;
+                    at_item_start = true;
+                    prev = PrevTok::Other;
+                    i += 1;
+                    continue;
+                }
+                _ if is_ident_start(b) => {
+                    let start = i;
+                    let ident_line = line;
+                    i += 1;
+                    while i < len && is_ident_cont(bytes[i]) {
+                        i += 1;
+                    }
+                    let ident = &text[start..i];
+                    let nested = hdr.angle > 0 || hdr.paren > 0 || hdr.bracket > 0;
+                    if !nested {
+                        if ident == "where" {
+                            hdr.saw_where = true;
+                            prev = PrevTok::Other;
+                            continue;
+                        } else if ident == "for" && !hdr.saw_where {
+                            let mut j = i;
+                            while j < len && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            if bytes.get(j) != Some(&b'<') {
+                                hdr.is_trait = true;
+                                prev = PrevTok::Other;
+                                continue;
+                            }
+                        }
+                    }
+                    if !matches!(ident, "dyn" | "const" | "mut" | "unsafe" | "for") {
+                        hdr.idents.push((
+                            ident.to_owned(),
+                            ident_line,
+                            prev == PrevTok::ColonColon,
+                            hdr.is_trait,
+                            nested || hdr.saw_where,
+                        ));
+                    }
+                    prev = PrevTok::Other;
+                    continue;
+                }
+                _ => {
+                    prev = PrevTok::Other;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Standard delimiters & tokens outside `impl` headers.
+        match b {
+            b'.' => {
+                if bytes.get(i + 1) == Some(&b'.') {
+                    prev = PrevTok::Other;
+                    i += 2;
+                } else {
+                    prev = PrevTok::Dot;
+                    i += 1;
+                }
+            }
+            b'(' => {
+                paren_depth += 1;
+                prev = PrevTok::Other;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                prev = PrevTok::Other;
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                prev = PrevTok::Other;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                prev = PrevTok::Other;
+                i += 1;
+            }
+            b'{' => {
+                let cfg_line = item_cfg_test.take().or_else(|| {
+                    (paren_depth == 0 && bracket_depth == 0)
+                        .then(|| pending_cfg_test.take())
+                        .flatten()
+                });
+                brace_stack.push(BraceFrame {
+                    start_line: cfg_line.unwrap_or(line),
+                    is_trait_impl: false,
+                    is_cfg_test: cfg_line.is_some(),
+                });
+                pending_cfg_test = None;
+                at_item_start = true;
+                prev = PrevTok::Other;
+                i += 1;
+            }
+            b'}' => {
+                if let Some(frame) = brace_stack.pop() {
+                    if frame.is_trait_impl {
+                        facts.trait_impl_ranges.push((frame.start_line, line));
+                    }
+                    if frame.is_cfg_test {
+                        facts.cfg_test_ranges.push((frame.start_line, line));
+                    }
+                }
+                pending_cfg_test = None;
+                item_cfg_test = None;
+                at_item_start = true;
+                prev = PrevTok::Other;
+                i += 1;
+            }
+            b';' => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    pending_cfg_test = None;
+                    item_cfg_test = None;
+                    at_item_start = true;
+                }
+                prev = PrevTok::Other;
+                i += 1;
+            }
+            _ if is_ident_start(b) => {
+                let start = i;
+                let ident_line = line;
+                i += 1;
+                while i < len && is_ident_cont(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &text[start..i];
+                let ident = if ident == "r" && bytes.get(i) == Some(&b'#') {
+                    let after_hash = i + 1;
+                    if after_hash < len && is_ident_start(bytes[after_hash]) {
+                        i = after_hash + 1;
+                        while i < len && is_ident_cont(bytes[i]) {
+                            i += 1;
+                        }
+                        &text[after_hash..i]
+                    } else {
+                        ident
+                    }
+                } else {
+                    ident
+                };
+
+                if skip_next_macro_name {
+                    skip_next_macro_name = false;
+                    at_item_start = false;
+                    prev = PrevTok::Other;
+                    continue;
+                }
+
+                // Check for macro invocation `<ident>!` (not `!=`).
+                let mut look = i;
+                while look < len && (bytes[look] == b' ' || bytes[look] == b'\t') {
+                    look += 1;
+                }
+                if bytes.get(look) == Some(&b'!') && bytes.get(look + 1) != Some(&b'=') {
+                    if ident == "macro_rules" {
+                        skip_next_macro_name = true;
+                        at_item_start = false;
+                        prev = PrevTok::Other;
+                        i = look + 1;
+                        continue;
+                    }
+                    facts
+                        .macro_call_lines
+                        .entry(ident.to_owned())
+                        .or_default()
+                        .push(ident_line);
+                }
+
+                let followed_by_single_colon =
+                    bytes.get(look) == Some(&b':') && bytes.get(look + 1) != Some(&b':');
+                let is_decl_kw = matches!(
+                    ident,
+                    "fn" | "mod" | "struct" | "enum" | "union" | "trait" | "type" | "static"
+                ) || (ident == "const" && prev != PrevTok::Dot);
+
+                match prev {
+                    PrevTok::Dot => {
+                        facts
+                            .dot_uses
+                            .entry(ident.to_owned())
+                            .or_default()
+                            .push(ident_line);
+                    }
+                    PrevTok::DeclKw => {}
+                    PrevTok::Other | PrevTok::ColonColon => {
+                        if !is_decl_kw
+                            && !matches!(
+                                ident,
+                                "pub"
+                                    | "unsafe"
+                                    | "async"
+                                    | "extern"
+                                    | "impl"
+                                    | "let"
+                                    | "mut"
+                                    | "ref"
+                                    | "if"
+                                    | "else"
+                                    | "match"
+                                    | "for"
+                                    | "in"
+                                    | "while"
+                                    | "loop"
+                                    | "return"
+                                    | "break"
+                                    | "continue"
+                                    | "use"
+                                    | "as"
+                                    | "where"
+                                    | "move"
+                                    | "dyn"
+                                    | "true"
+                                    | "false"
+                                    | "self"
+                                    | "Self"
+                                    | "super"
+                                    | "crate"
+                            )
+                        {
+                            facts.ident_uses.entry(ident.to_owned()).or_default().push((
+                                ident_line,
+                                prev == PrevTok::ColonColon,
+                                followed_by_single_colon,
+                            ));
+                        }
+                    }
+                }
+
+                if at_item_start && paren_depth == 0 && bracket_depth == 0 {
+                    match ident {
+                        "pub" => {
+                            if let Some(l) = pending_cfg_test.take() {
+                                item_cfg_test.get_or_insert(l);
+                            }
+                            let mut j = i;
+                            while j < len && bytes[j].is_ascii_whitespace() {
+                                if bytes[j] == b'\n' {
+                                    line += 1;
+                                }
+                                j += 1;
+                            }
+                            if bytes.get(j) == Some(&b'(') {
+                                i = j + 1;
+                                let mut d = 1usize;
+                                while i < len && d > 0 {
+                                    if bytes[i] == b'\n' {
+                                        line += 1;
+                                    } else if bytes[i] == b'(' {
+                                        d += 1;
+                                    } else if bytes[i] == b')' {
+                                        d -= 1;
+                                    }
+                                    i += 1;
+                                }
+                            }
+                            prev = PrevTok::Other;
+                        }
+                        "unsafe" | "async" | "extern" | "default" => {
+                            if let Some(l) = pending_cfg_test.take() {
+                                item_cfg_test.get_or_insert(l);
+                            }
+                            prev = PrevTok::Other;
+                        }
+                        "const" => {
+                            if let Some(l) = pending_cfg_test.take() {
+                                item_cfg_test.get_or_insert(l);
+                            }
+                            prev = PrevTok::DeclKw;
+                        }
+                        "impl" => {
+                            let cfg_l = item_cfg_test.take().or_else(|| pending_cfg_test.take());
+                            impl_header = Some(ImplHeader {
+                                start_line: cfg_l.unwrap_or(ident_line),
+                                saw_where: false,
+                                is_trait: false,
+                                angle: 0,
+                                paren: 0,
+                                bracket: 0,
+                                cfg_test: cfg_l.is_some(),
+                                idents: Vec::new(),
+                            });
+                            at_item_start = false;
+                            prev = PrevTok::Other;
+                        }
+                        "fn" | "mod" | "struct" | "enum" | "union" | "trait" | "type"
+                        | "static" => {
+                            if let Some(l) = pending_cfg_test.take() {
+                                item_cfg_test.get_or_insert(l);
+                            }
+                            at_item_start = false;
+                            prev = PrevTok::DeclKw;
+                        }
+                        _ => {
+                            pending_cfg_test = None;
+                            item_cfg_test = None;
+                            at_item_start = false;
+                            prev = PrevTok::Other;
+                        }
+                    }
+                } else if is_decl_kw {
+                    prev = PrevTok::DeclKw;
+                } else {
+                    prev = PrevTok::Other;
+                }
+            }
+            _ => {
+                prev = PrevTok::Other;
+                i += 1;
+            }
+        }
+    }
+
+    facts
+}
+
+fn match_rust_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    let len = bytes.len();
+    let r_pos = if bytes[i] == b'r' {
+        i
+    } else if matches!(bytes[i], b'b' | b'c') && bytes.get(i + 1) == Some(&b'r') {
+        i + 1
+    } else {
+        return None;
+    };
+    let mut j = r_pos + 1;
+    let mut hashes = 0usize;
+    while j < len && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'"') {
+        Some((j + 1, hashes))
+    } else {
+        None
+    }
+}
+
+fn match_rust_char_literal_end(text: &str, quote_pos: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let next = quote_pos + 1;
+    if next >= len {
+        return None;
+    }
+    if bytes[next] == b'\\' {
+        let mut j = next + 1;
+        if j >= len {
+            return None;
+        }
+        match bytes[j] {
+            b'x' => j = (j + 3).min(len),
+            b'u' if bytes.get(j + 1) == Some(&b'{') => {
+                j += 2;
+                while j < len && bytes[j] != b'}' {
+                    j += 1;
+                }
+                if j < len {
+                    j += 1;
+                }
+            }
+            _ => j += 1,
+        }
+        return (bytes.get(j) == Some(&b'\'')).then_some(j + 1);
+    }
+    let ch = text[next..].chars().next()?;
+    if ch == '\n' || ch == '\r' || ch == '\'' {
+        return None;
+    }
+    let after = next + ch.len_utf8();
+    (bytes.get(after) == Some(&b'\'')).then_some(after + 1)
+}
+
+struct RustHeaderInfo {
+    excluded: bool,
+    visibility: UnusedVisibility,
+}
+
+/// Inspects a Rust definition's attribute + declaration header lines
+/// (`def.location.start..=def.declaration`) to detect test/FFI/proc-macro
+/// attributes, `extern "C"` ABI exports, and exact visibility (`private`,
+/// `internal` for `pub(crate)`/`pub(super)`/`pub(in ...)`, or `exported`).
+fn inspect_rust_item_header(source: &CachedSource, def: &Definition) -> RustHeaderInfo {
+    let start = def.location.start.max(1);
+    let end = def.declaration.max(start).min(source.line_count().max(1));
+    let mut header = String::new();
+    for line_no in start..=end {
+        if let Some(text) = source.line(line_no) {
+            header.push_str(text);
+            header.push('\n');
+        }
+    }
+
+    let mut excluded = false;
+    let mut has_macro_export = false;
+    let bytes = header.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let decl_offset;
+
+    loop {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut d = 1usize;
+            while i < len && d > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    d += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    d -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'#' && bytes[i + 1] == b'[' {
+            i += 2;
+            let body_start = i;
+            let mut d = 1usize;
+            while i < len && d > 0 {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == b'\\' && i + 1 < len {
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else if bytes[i] == b'[' {
+                    d += 1;
+                    i += 1;
+                } else if bytes[i] == b']' {
+                    d -= 1;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            let body_end = i.saturating_sub(1).max(body_start);
+            let attr = header[body_start..body_end].trim();
+            if attr == "macro_export" {
+                has_macro_export = true;
+            }
+            if rust_attr_excludes_unused(attr) {
+                excluded = true;
+            }
+            continue;
+        }
+        decl_offset = i;
+        break;
+    }
+
+    let decl = header[decl_offset..].trim_start();
+    if has_non_rust_extern_abi(decl) {
+        excluded = true;
+    }
+
+    let visibility = if def.kind == "macro" {
+        if has_macro_export {
+            UnusedVisibility::Exported
+        } else {
+            UnusedVisibility::Private
+        }
+    } else if let Some(rest) = decl.strip_prefix("pub") {
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with('(') {
+            UnusedVisibility::Internal
+        } else if rest.chars().next().is_some_and(char::is_whitespace) {
+            UnusedVisibility::Exported
+        } else {
+            UnusedVisibility::Private
+        }
+    } else {
+        UnusedVisibility::Private
+    };
+
+    RustHeaderInfo {
+        excluded,
+        visibility,
+    }
+}
+
+fn rust_attr_excludes_unused(attr: &str) -> bool {
+    if attr_is_cfg_test(attr) {
+        return true;
+    }
+    let normalized = attr
+        .strip_prefix("unsafe")
+        .map(str::trim_start)
+        .and_then(|s| s.strip_prefix('('))
+        .and_then(|s| s.strip_suffix(')'))
+        .map(str::trim)
+        .unwrap_or(attr);
+    let head = normalized
+        .split(|c: char| c == '(' || c == '=' || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    let last = head.rsplit("::").next().unwrap_or(head);
+    matches!(
+        last,
+        "test"
+            | "bench"
+            | "rstest"
+            | "proptest"
+            | "quickcheck"
+            | "no_mangle"
+            | "export_name"
+            | "link_section"
+            | "used"
+            | "proc_macro"
+            | "proc_macro_derive"
+            | "proc_macro_attribute"
+            | "wasm_bindgen"
+            | "pyfunction"
+            | "pymethods"
+            | "pyclass"
+            | "pymodule"
+            | "napi"
+            | "ctor"
+            | "dtor"
+    ) || head == "tauri::command"
+        || head.ends_with("::command")
+}
+
+fn has_non_rust_extern_abi(decl: &str) -> bool {
+    let mut rest = decl;
+    while let Some(pos) = rest.find("extern") {
+        let before_ok = pos == 0
+            || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                && rest.as_bytes()[pos - 1] != b'_';
+        let after = &rest[pos + "extern".len()..];
+        let after_ok = after
+            .as_bytes()
+            .first()
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        if before_ok && after_ok {
+            let abi = after.trim_start();
+            if let Some(quoted) = abi.strip_prefix('"')
+                && let Some(end) = quoted.find('"')
+            {
+                let name = &quoted[..end];
+                if name != "Rust" {
+                    return true;
+                }
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Inspects a non-Rust declaration line (and up to 3 preceding decorator/annotation
+/// lines) to detect framework hooks / overrides and classify visibility.
+fn inspect_polyglot_header(
+    source: &CachedSource,
+    def: &Definition,
+    lang: &str,
+    short: &str,
+) -> (bool, UnusedVisibility) {
+    let start = def.location.start.max(1);
+    let decl_line = source
+        .line(start)
+        .or_else(|| source.line(def.declaration))
+        .unwrap_or("")
+        .trim_start();
+    let mut excluded = false;
+    let look_from = start.saturating_sub(3).max(1);
+    for line_no in look_from..=start {
+        let Some(raw) = source.line(line_no) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if line_no < start
+            && !trimmed.starts_with('@')
+            && !trimmed.starts_with('[')
+            && !trimmed.is_empty()
+        {
+            continue;
+        }
+        if trimmed.starts_with("@Override")
+            || trimmed.starts_with("@override")
+            || trimmed.starts_with("@abstractmethod")
+            || trimmed.starts_with("@abc.abstractmethod")
+            || trimmed.starts_with("@overload")
+            || trimmed.starts_with("@typing.overload")
+            || trimmed.starts_with("@pytest.fixture")
+            || trimmed.starts_with("@fixture")
+            || trimmed.starts_with("@Test")
+            || trimmed.starts_with("@Bean")
+            || trimmed.starts_with("@EventListener")
+            || trimmed.starts_with("@Scheduled")
+            || trimmed.starts_with("@PostConstruct")
+            || trimmed.starts_with("@PreDestroy")
+            || trimmed.starts_with("[Fact")
+            || trimmed.starts_with("[Theory")
+            || trimmed.starts_with("[Test")
+        {
+            excluded = true;
+            break;
+        }
+    }
+    if decl_line.starts_with("override ")
+        || decl_line.contains(" override ")
+        || decl_line.starts_with("public override ")
+        || decl_line.starts_with("protected override ")
+        || decl_line.starts_with("internal override ")
+    {
+        excluded = true;
+    }
+
+    let visibility = classify_polyglot_visibility(lang, def, decl_line, short);
+    (excluded, visibility)
+}
+
+fn classify_polyglot_visibility(
+    lang: &str,
+    def: &Definition,
+    decl_line: &str,
+    short: &str,
+) -> UnusedVisibility {
+    match lang {
+        "JavaScript" | "TypeScript" | "TSX" | "Vue" | "Svelte" | "Astro" => {
+            if decl_line.starts_with("export ") || decl_line.starts_with("export\t") {
+                UnusedVisibility::Exported
+            } else if decl_line.starts_with("private ")
+                || decl_line.starts_with("protected ")
+                || short.starts_with('#')
+                || short.starts_with('_')
+            {
+                UnusedVisibility::Private
+            } else if def.kind == "method" && decl_line.starts_with("public ") {
+                UnusedVisibility::Exported
+            } else {
+                UnusedVisibility::Private
+            }
+        }
+        "Python" => {
+            if short.starts_with('_') {
+                UnusedVisibility::Private
+            } else {
+                UnusedVisibility::Exported
+            }
+        }
+        "Go" => {
+            if short.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                UnusedVisibility::Exported
+            } else {
+                UnusedVisibility::Private
+            }
+        }
+        "Java" | "C#" => {
+            if decl_line.starts_with("public ") || decl_line.contains(" public ") {
+                UnusedVisibility::Exported
+            } else if decl_line.starts_with("internal ") || decl_line.contains(" internal ") {
+                UnusedVisibility::Internal
+            } else {
+                UnusedVisibility::Private
+            }
+        }
+        "Kotlin" => {
+            if decl_line.starts_with("private ") || decl_line.starts_with("protected ") {
+                UnusedVisibility::Private
+            } else if decl_line.starts_with("internal ") {
+                UnusedVisibility::Internal
+            } else {
+                UnusedVisibility::Exported
+            }
+        }
+        "Swift" => {
+            if decl_line.starts_with("public ") || decl_line.starts_with("open ") {
+                UnusedVisibility::Exported
+            } else if decl_line.starts_with("private ") || decl_line.starts_with("fileprivate ") {
+                UnusedVisibility::Private
+            } else {
+                UnusedVisibility::Internal
+            }
+        }
+        "Dart" => {
+            if short.starts_with('_') {
+                UnusedVisibility::Private
+            } else {
+                UnusedVisibility::Exported
+            }
+        }
+        "C" | "C++" => {
+            if decl_line.starts_with("static ") || decl_line.contains(" static ") {
+                UnusedVisibility::Private
+            } else {
+                UnusedVisibility::Exported
+            }
+        }
+        "Zig" => {
+            if decl_line.starts_with("pub ") {
+                UnusedVisibility::Exported
+            } else {
+                UnusedVisibility::Private
+            }
+        }
+        "Elixir" => {
+            if decl_line.starts_with("defp ") || decl_line.starts_with("defmacrop ") {
+                UnusedVisibility::Private
+            } else {
+                UnusedVisibility::Exported
+            }
+        }
+        "Lua" => {
+            if decl_line.starts_with("local ") {
+                UnusedVisibility::Private
+            } else {
+                UnusedVisibility::Exported
+            }
+        }
+        "PHP" => {
+            if decl_line.starts_with("private ") || decl_line.starts_with("protected ") {
+                UnusedVisibility::Private
+            } else {
+                UnusedVisibility::Exported
+            }
+        }
+        _ => {
+            if short.starts_with('_') || decl_line.starts_with("private ") {
+                UnusedVisibility::Private
+            } else {
+                UnusedVisibility::Exported
+            }
+        }
+    }
+}
+
+fn is_same_or_member(qualified: &str, owner: &str) -> bool {
+    qualified == owner
+        || qualified
+            .strip_prefix(owner)
+            .is_some_and(|rest| rest.starts_with("::"))
+}
+
+fn rust_facts_reference(
+    facts: &RustFileFacts,
+    short: &str,
+    kind: &str,
+    own_span: Option<(usize, usize)>,
+) -> bool {
+    let outside = |l: usize| own_span.is_none_or(|(s, e)| l < s || l > e);
+    if kind == "macro" {
+        return facts
+            .macro_call_lines
+            .get(short)
+            .is_some_and(|ls| ls.iter().any(|&l| outside(l)));
+    }
+    if facts.serde_quoted_names.contains(short) {
+        return true;
+    }
+    if kind == "method" {
+        if facts
+            .dot_uses
+            .get(short)
+            .is_some_and(|ls| ls.iter().any(|&l| outside(l)))
+        {
+            return true;
+        }
+        return facts
+            .ident_uses
+            .get(short)
+            .is_some_and(|ls| ls.iter().any(|&(l, cc, _)| cc && outside(l)));
+    }
+    let allow_colon_label = is_type_like_unused_kind(kind) || matches!(kind, "constant" | "static");
+    if facts.ident_uses.get(short).is_some_and(|ls| {
+        ls.iter()
+            .any(|&(l, _, followed_colon)| outside(l) && (allow_colon_label || !followed_colon))
+    }) {
+        return true;
+    }
+    if matches!(kind, "constant" | "static")
+        && facts
+            .format_uses
+            .get(short)
+            .is_some_and(|ls| ls.iter().any(|&l| outside(l)))
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns the crate root directory prefix (`""` or `"crates/foo/"`) containing
+/// `file`, determined by finding the deepest indexed `Cargo.toml` ancestor.
+fn rust_crate_prefix<'a>(file: &str, cargo_dirs: &[&'a str]) -> &'a str {
+    cargo_dirs
+        .iter()
+        .copied()
+        .filter(|dir| dir.is_empty() || file.starts_with(dir))
+        .max_by_key(|dir| dir.len())
+        .unwrap_or("")
+}
+
+/// Whether `other_rs` can legally access a private item defined in `def_file`
+/// via `super::` / `crate::` (i.e. `other_rs` is a child submodule file of `def_file`).
+fn is_rust_child_submodule(def_file: &str, other_rs: &str) -> bool {
+    let Some(stem) = def_file.strip_suffix(".rs") else {
+        return false;
+    };
+    let (dir, name) = stem.rsplit_once('/').unwrap_or(("", stem));
+    if matches!(name, "lib" | "main" | "mod") {
+        if dir.is_empty() {
+            true
+        } else {
+            other_rs
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+        }
+    } else {
+        other_rs
+            .strip_prefix(stem)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+/// Scans a non-Rust source file (skipping comments and string literals) to check
+/// whether `short` is lexically referenced as a code identifier outside `own_span`.
+fn polyglot_source_references(
+    text: &str,
+    lang: &str,
+    short: &str,
+    kind: &str,
+    own_span: Option<(usize, usize)>,
+) -> bool {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let short_bytes = short.as_bytes();
+    if short_bytes.is_empty() {
+        return false;
+    }
+    let hash_comments = matches!(
+        lang,
+        "Python" | "Ruby" | "Bash" | "Elixir" | "PowerShell" | "Julia" | "PHP"
+    );
+    let dash_comments = lang == "Lua";
+    let slash_comments = !matches!(
+        lang,
+        "Python" | "Ruby" | "Bash" | "Elixir" | "Lua" | "Julia"
+    );
+    let is_method = kind == "method";
+    let allow_colon_label = is_type_like_unused_kind(kind);
+
+    let mut line = 1usize;
+    let mut i = 0usize;
+    let mut prev_member_op = false;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if hash_comments && b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if dash_comments && b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if slash_comments && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if slash_comments && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < len {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if matches!(b, b'"' | b'\'' | b'`') {
+            let quote = b;
+            // Python triple-quoted strings `"""..."""` / `'''...'''`
+            if lang == "Python"
+                && (quote == b'"' || quote == b'\'')
+                && bytes.get(i + 1) == Some(&quote)
+                && bytes.get(i + 2) == Some(&quote)
+            {
+                i += 3;
+                while i < len {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                        i += 1;
+                    } else if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == quote
+                        && bytes.get(i + 1) == Some(&quote)
+                        && bytes.get(i + 2) == Some(&quote)
+                    {
+                        i += 3;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                        i += 1;
+                    } else if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            prev_member_op = false;
+            continue;
+        }
+        if b == b'.' && bytes.get(i + 1) != Some(&b'.') {
+            prev_member_op = true;
+            i += 1;
+            continue;
+        }
+        if (b == b':' && bytes.get(i + 1) == Some(&b':'))
+            || (b == b'-' && bytes.get(i + 1) == Some(&b'>'))
+        {
+            prev_member_op = true;
+            i += 2;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            let ident_line = line;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'$'
+                    || (lang == "Ruby" && matches!(bytes[i], b'?' | b'!')))
+            {
+                i += 1;
+            }
+            let outside = own_span.is_none_or(|(s, e)| ident_line < s || ident_line > e);
+            if outside && &bytes[start..i] == short_bytes {
+                let mut look = i;
+                while look < len && (bytes[look] == b' ' || bytes[look] == b'\t') {
+                    look += 1;
+                }
+                let followed_by_single_colon =
+                    bytes.get(look) == Some(&b':') && bytes.get(look + 1) != Some(&b':');
+                if is_method {
+                    if prev_member_op {
+                        return true;
+                    }
+                } else if allow_colon_label || !followed_by_single_colon {
+                    return true;
+                }
+            }
+            prev_member_op = false;
+            continue;
+        }
+        prev_member_op = false;
+        i += 1;
+    }
+    false
+}
+
+/// Collects conservatively classified unreferenced symbols from `index`,
+/// separating `Private / internal` from `Exported` items and sorting each tier
+/// deterministically by file group `(Reverse(file_count), file_path)` then
+/// `(line, end_line, name)`.
+fn build_unused(workspace: &Workspace, index: &Index) -> UnusedReport {
+    let files = FileIndex::new(index);
+    let degrees = Degrees::new(index, &files);
+    let route_handlers: HashSet<usize> = index.routes().map(|(_, id)| id).collect();
+
+    // 1. Track `(qualified, kind)` pairs that already have >= 1 dependent
+    //    (prevents duplicate `#[cfg(unix)]`/`#[cfg(not(unix))]` definitions
+    //    from flagging the inactive sibling).
+    let mut referenced_qualified = HashSet::<(&str, &str)>::new();
+    // 2. Track type-like owners whose members have external callers (or routes),
+    //    and function-qualified names (so JS/TS object-literal shorthand methods
+    //    nested inside a function call, e.g. `editor.add({ async execute() {} })`,
+    //    are not misreported as dead class methods).
+    let mut type_qualified = HashSet::<&str>::new();
+    let mut function_qualified = HashSet::<&str>::new();
+    // 3. Per-file interface/trait/protocol spans and module definitions that
+    //    contain at least one `#[test]` definition.
+    let mut interface_spans = vec![Vec::<(usize, usize, usize)>::new(); files.files.len()];
+    let mut module_spans = vec![Vec::<(usize, usize)>::new(); files.files.len()];
+    let mut test_lines_by_file = vec![Vec::<usize>::new(); files.files.len()];
+
+    for (id, def) in index.definitions.iter().enumerate() {
+        let fid = files.def_file[id];
+        if degrees.dependents[id] > 0 {
+            referenced_qualified.insert((def.qualified.as_str(), def.kind.as_str()));
+        }
+        if is_type_like_unused_kind(&def.kind) {
+            type_qualified.insert(def.qualified.as_str());
+        } else if def.kind == "function" {
+            function_qualified.insert(def.qualified.as_str());
+        }
+        if matches!(def.kind.as_str(), "trait" | "interface" | "protocol") {
+            interface_spans[fid].push((id, def.location.start, def.location.end));
+        } else if def.kind == "module" {
+            module_spans[fid].push((def.location.start, def.location.end));
+        }
+        if def.test {
+            test_lines_by_file[fid].push(def.location.start);
+        }
+    }
+
+    // Inline modules that directly contain any test definition are test modules
+    // even when written without `#[cfg(test)]`.
+    let mut test_module_ranges = vec![Vec::<(usize, usize)>::new(); files.files.len()];
+    for fid in 0..files.files.len() {
+        if test_lines_by_file[fid].is_empty() || module_spans[fid].is_empty() {
+            continue;
+        }
+        for &(start, end) in &module_spans[fid] {
+            if test_lines_by_file[fid]
+                .iter()
+                .any(|&tline| tline >= start && tline <= end)
+            {
+                test_module_ranges[fid].push((start, end));
+            }
+        }
+    }
+
+    // Mark any type-like owner as used when one of its owned members is called
+    // from outside the type (or is a route handler / `main`).
+    let mut used_owners = HashSet::<&str>::new();
+    for (id, def) in index.definitions.iter().enumerate() {
+        let mut prefix = def.qualified.as_str();
+        let mut matched_owners = Vec::<&str>::new();
+        while let Some((parent, _)) = prefix.rsplit_once("::") {
+            if type_qualified.contains(parent) {
+                matched_owners.push(parent);
+            }
+            prefix = parent;
+        }
+        if matched_owners.is_empty() {
+            continue;
+        }
+        let is_entry_member = route_handlers.contains(&id)
+            || (matches!(def.kind.as_str(), "function" | "method")
+                && matches!(short_symbol_name(def), "main" | "Main"));
+        for owner in matched_owners {
+            if used_owners.contains(owner) {
+                continue;
+            }
+            if is_entry_member {
+                used_owners.insert(owner);
+                continue;
+            }
+            let has_external_caller = index.incoming(id).any(|edge| match edge.from {
+                None => true,
+                Some(from) => !is_same_or_member(&index.definitions[from].qualified, owner),
+            });
+            if has_external_caller {
+                used_owners.insert(owner);
+            }
+        }
+    }
+
+    // 4. Collect preliminary zero-dependent candidates grouped by file so each
+    //    candidate file is read and scanned at most once.
+    let mut by_file = BTreeMap::<usize, Vec<usize>>::new();
+    for (id, def) in index.definitions.iter().enumerate() {
+        if degrees.dependents[id] != 0
+            || def.test
+            || !is_unused_candidate_kind(&def.kind)
+            || route_handlers.contains(&id)
+        {
+            continue;
+        }
+        if referenced_qualified.contains(&(def.qualified.as_str(), def.kind.as_str())) {
+            continue;
+        }
+        let fid = files.def_file[id];
+        let meta = &files.files[fid];
+        if meta.is_test || meta.is_support || is_excluded_unused_file(meta.path, meta.indexed_lang)
+        {
+            continue;
+        }
+        let lang = meta.indexed_lang.unwrap_or("text");
+        let short = short_symbol_name(def);
+        if is_entry_point_name(meta.path, lang, &def.kind, short)
+            || is_polyglot_lifecycle_or_protocol(lang, &def.kind, short)
+        {
+            continue;
+        }
+        if is_type_like_unused_kind(&def.kind) && used_owners.contains(def.qualified.as_str()) {
+            continue;
+        }
+        if def.kind == "method"
+            && matches!(
+                lang,
+                "JavaScript" | "TypeScript" | "TSX" | "Vue" | "Svelte" | "Astro"
+            )
+            && def
+                .qualified
+                .rsplit_once("::")
+                .is_some_and(|(parent, _)| function_qualified.contains(parent))
+        {
+            continue;
+        }
+        if def.kind == "method"
+            && interface_spans[fid].iter().any(|&(iface_id, start, end)| {
+                iface_id != id && def.location.start >= start && def.location.end <= end
+            })
+        {
+            continue;
+        }
+        if line_in_ranges(def.location.start, &test_module_ranges[fid]) {
+            continue;
+        }
+        by_file.entry(fid).or_default().push(id);
+    }
+
+    // Known Cargo crate directories (for scoping `pub(crate)`/`pub(super)` checks).
+    let cargo_dirs: Vec<&str> = index
+        .files
+        .keys()
+        .filter_map(|path| {
+            if path == "Cargo.toml" {
+                Some("")
+            } else {
+                path.strip_suffix("Cargo.toml")
+                    .filter(|prefix| prefix.ends_with('/'))
+            }
+        })
+        .collect();
+
+    // 5. Refine candidates against source files via `SourceCache` + lexical
+    //    confirmation (handles unresolved method receivers, macro/format/json!
+    //    invocations, turbofish generics, and object-literal references).
+    let mut cache = SourceCache::default();
+    let mut rust_facts_cache = HashMap::<String, RustFileFacts>::new();
+    let mut private = Vec::<UnusedItem>::new();
+    let mut exported = Vec::<UnusedItem>::new();
+    let mut rust_cross_file = Vec::<(usize, UnusedVisibility)>::new();
+    let mut polyglot_cross_file = Vec::<(usize, &'static str, UnusedVisibility)>::new();
+
+    for (fid, ids) in by_file {
+        let meta = &files.files[fid];
+        let lang = meta.indexed_lang.unwrap_or("text");
+        if lang == "Rust" {
+            if let Some(src) = cache.get_or_try_read(workspace, meta.path) {
+                let rust_facts = scan_rust_file(&src.text);
+                for id in ids {
+                    let def = &index.definitions[id];
+                    let short = short_symbol_name(def);
+                    if line_in_ranges(def.location.start, &rust_facts.cfg_test_ranges) {
+                        continue;
+                    }
+                    if def.kind == "method"
+                        && line_in_ranges(def.location.start, &rust_facts.trait_impl_ranges)
+                    {
+                        continue;
+                    }
+                    let info = inspect_rust_item_header(src, def);
+                    if info.excluded {
+                        continue;
+                    }
+                    if rust_facts_reference(
+                        &rust_facts,
+                        short,
+                        &def.kind,
+                        Some((def.location.start, def.location.end)),
+                    ) {
+                        continue;
+                    }
+                    rust_cross_file.push((id, info.visibility));
+                }
+                rust_facts_cache.insert(meta.path.to_owned(), rust_facts);
+            } else {
+                for id in ids {
+                    let def = &index.definitions[id];
+                    let short = short_symbol_name(def);
+                    if def.kind == "method" && is_common_rust_trait_method(short) {
+                        continue;
+                    }
+                    private.push(UnusedItem {
+                        name: name(def).to_owned(),
+                        qualified: def.qualified.clone(),
+                        kind: def.kind.clone(),
+                        file: def.location.file.clone(),
+                        line: def.location.start,
+                        end_line: def.location.end,
+                        visibility: UnusedVisibility::Private,
+                    });
+                }
+            }
+        } else if let Some(src) = cache.get_or_try_read(workspace, meta.path) {
+            for id in ids {
+                let def = &index.definitions[id];
+                let short = short_symbol_name(def);
+                let (excluded, visibility) = inspect_polyglot_header(src, def, lang, short);
+                if excluded {
+                    continue;
+                }
+                if polyglot_source_references(
+                    &src.text,
+                    lang,
+                    short,
+                    &def.kind,
+                    Some((def.location.start, def.location.end)),
+                ) {
+                    continue;
+                }
+                if visibility != UnusedVisibility::Private || lang == "Python" {
+                    polyglot_cross_file.push((id, lang, visibility));
+                } else {
+                    private.push(UnusedItem {
+                        name: name(def).to_owned(),
+                        qualified: def.qualified.clone(),
+                        kind: def.kind.clone(),
+                        file: def.location.file.clone(),
+                        line: def.location.start,
+                        end_line: def.location.end,
+                        visibility,
+                    });
+                }
+            }
+        } else {
+            for id in ids {
+                let def = &index.definitions[id];
+                let short = short_symbol_name(def);
+                let visibility = classify_polyglot_visibility(lang, def, "", short);
+                let item = UnusedItem {
+                    name: name(def).to_owned(),
+                    qualified: def.qualified.clone(),
+                    kind: def.kind.clone(),
+                    file: def.location.file.clone(),
+                    line: def.location.start,
+                    end_line: def.location.end,
+                    visibility,
+                };
+                if visibility.is_exported() {
+                    exported.push(item);
+                } else {
+                    private.push(item);
+                }
+            }
+        }
+    }
+
+    // 6. Cross-file lexical confirmation (bounded via trigram fingerprints and
+    //    scoped strictly by visibility: child submodules for private Rust,
+    //    owning crate for `pub(crate)`/`pub(super)`, workspace for `pub`).
+    for (id, visibility) in rust_cross_file {
+        let def = &index.definitions[id];
+        let short = short_symbol_name(def);
+        let needle = if def.kind == "macro" {
+            Cow::Owned(format!("{short}!"))
+        } else {
+            Cow::Borrowed(short)
+        };
+        let query_fp = Fingerprint::new(&needle);
+        let crate_dir = rust_crate_prefix(&def.location.file, &cargo_dirs);
+        let mut referenced_elsewhere = false;
+
+        for (other_file, &fp) in &index.fingerprints {
+            if other_file == &def.location.file
+                || !other_file.ends_with(".rs")
+                || !fp.includes(query_fp)
+            {
+                continue;
+            }
+            let in_scope = match visibility {
+                UnusedVisibility::Private => {
+                    is_rust_child_submodule(&def.location.file, other_file)
+                }
+                UnusedVisibility::Internal => {
+                    crate_dir.is_empty() || other_file.starts_with(crate_dir)
+                }
+                UnusedVisibility::Exported => true,
+            };
+            if !in_scope {
+                continue;
+            }
+            if !rust_facts_cache.contains_key(other_file)
+                && let Some(src) = cache.get_or_try_read(workspace, other_file)
+            {
+                rust_facts_cache.insert(other_file.clone(), scan_rust_file(&src.text));
+            }
+            if let Some(other_facts) = rust_facts_cache.get(other_file)
+                && rust_facts_reference(other_facts, short, &def.kind, None)
+            {
+                referenced_elsewhere = true;
+                break;
+            }
+        }
+
+        if referenced_elsewhere {
+            continue;
+        }
+        let item = UnusedItem {
+            name: name(def).to_owned(),
+            qualified: def.qualified.clone(),
+            kind: def.kind.clone(),
+            file: def.location.file.clone(),
+            line: def.location.start,
+            end_line: def.location.end,
+            visibility,
+        };
+        if visibility.is_exported() {
+            exported.push(item);
+        } else {
+            private.push(item);
+        }
+    }
+
+    for (id, lang, visibility) in polyglot_cross_file {
+        let def = &index.definitions[id];
+        let short = short_symbol_name(def);
+        let query_fp = Fingerprint::new(short);
+        let def_grammar_family = index.grammar(&def.location.file).map(Grammar::family);
+        let mut referenced_elsewhere = false;
+
+        for (other_file, &fp) in &index.fingerprints {
+            if other_file == &def.location.file || !fp.includes(query_fp) {
+                continue;
+            }
+            let other_family = index.grammar(other_file).map(Grammar::family);
+            if def_grammar_family.is_some() && other_family != def_grammar_family {
+                continue;
+            }
+            if let Some(src) = cache.get_or_try_read(workspace, other_file)
+                && polyglot_source_references(&src.text, lang, short, &def.kind, None)
+            {
+                referenced_elsewhere = true;
+                break;
+            }
+        }
+
+        if referenced_elsewhere {
+            continue;
+        }
+        let item = UnusedItem {
+            name: name(def).to_owned(),
+            qualified: def.qualified.clone(),
+            kind: def.kind.clone(),
+            file: def.location.file.clone(),
+            line: def.location.start,
+            end_line: def.location.end,
+            visibility,
+        };
+        if visibility.is_exported() {
+            exported.push(item);
+        } else {
+            private.push(item);
+        }
+    }
+
+    sort_unused_tier(&mut private);
+    sort_unused_tier(&mut exported);
+
+    let total_files = private
+        .iter()
+        .chain(exported.iter())
+        .map(|item| item.file.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+
+    UnusedReport {
+        private,
+        exported,
+        total_files,
+    }
+}
+
+fn sort_unused_tier(items: &mut [UnusedItem]) {
+    let mut counts = HashMap::<String, usize>::new();
+    for item in items.iter() {
+        *counts.entry(item.file.clone()).or_default() += 1;
+    }
+    items.sort_by(|a, b| {
+        let ca = counts[&a.file];
+        let cb = counts[&b.file];
+        (
+            Reverse(ca),
+            a.file.as_str(),
+            a.line,
+            a.end_line,
+            a.name.as_str(),
+        )
+            .cmp(&(
+                Reverse(cb),
+                b.file.as_str(),
+                b.line,
+                b.end_line,
+                b.name.as_str(),
+            ))
+    });
+}
+
+fn render_unused_lines(
+    report: &UnusedReport,
+    shown_private: usize,
+    shown_exported: usize,
+    invocation: &str,
+    sink: &mut dyn FnMut(&str),
+) {
+    if report.total() == 0 {
+        sink("Unused symbols: none");
+        return;
+    }
+    let p = report.private.len();
+    let e = report.exported.len();
+    sink(&format!(
+        "Unused symbols: {} unreferenced ({p} private/internal, {e} exported) across {}",
+        report.total(),
+        plural(report.total_files, "file"),
+    ));
+    sink(&format!("Note: {UNUSED_CAVEAT}"));
+
+    let emit_tier =
+        |title: &str, items: &[UnusedItem], shown: usize, sink: &mut dyn FnMut(&str)| {
+            let mut file_totals = HashMap::<&str, usize>::new();
+            for item in items {
+                *file_totals.entry(item.file.as_str()).or_default() += 1;
+            }
+            sink(title);
+            let mut current_file = "";
+            for item in &items[..shown] {
+                if item.file != current_file {
+                    current_file = item.file.as_str();
+                    sink(&format!(
+                        "  {} ({})",
+                        display_path(current_file),
+                        file_totals[current_file]
+                    ));
+                }
+                let span = if item.line == item.end_line {
+                    format!(":L{}", item.line)
+                } else {
+                    format!(":L{}-{}", item.line, item.end_line)
+                };
+                sink(&format!(
+                    "    {} [{}] {span}",
+                    clip_name(&item.name, NAME_BYTES),
+                    item.kind,
+                ));
+            }
+            if shown < items.len() {
+                sink(&more(items.len() - shown));
+            }
+        };
+
+    let mut hidden = Vec::<String>::new();
+    if p > 0 {
+        if shown_private > 0 {
+            emit_tier(
+                &format!("Private / internal · {p}"),
+                &report.private,
+                shown_private,
+                sink,
+            );
+        } else {
+            hidden.push(format!("Private / internal ({p})"));
+        }
+    }
+    if e > 0 {
+        if shown_exported > 0 {
+            emit_tier(
+                &format!("Exported · {e} (may be external API)"),
+                &report.exported,
+                shown_exported,
+                sink,
+            );
+        } else {
+            hidden.push(format!("Exported ({e})"));
+        }
+    }
+    if !hidden.is_empty() {
+        sink(&format!(
+            "Not shown: {} (raise --budget)",
+            hidden.join(", ")
+        ));
+    }
+    sink(&format!(
+        "Next: {invocation} query SYMBOL or expand FILE L10-20"
+    ));
+}
+
+fn measure_unused(
+    report: &UnusedReport,
+    shown_private: usize,
+    shown_exported: usize,
+    invocation: &str,
+) -> usize {
+    let mut size = 0usize;
+    render_unused_lines(
+        report,
+        shown_private,
+        shown_exported,
+        invocation,
+        &mut |line| {
+            size += line.len() + 1;
+        },
+    );
+    size
+}
+
+/// Fits `Private / internal` completely first, then `Exported`, within `budget`
+/// (reserving `RESERVE` bytes so `Report::new(budget)` never clips mid-output).
+fn fit_unused(report: &UnusedReport, invocation: &str, budget: usize) -> (usize, usize) {
+    if report.total() == 0 {
+        return (0, 0);
+    }
+    let effective = budget.saturating_sub(RESERVE);
+    let fit_one = |max: usize, measure: &dyn Fn(usize) -> usize| -> usize {
+        if max == 0 {
+            return 0;
+        }
+        if measure(max) <= effective {
+            return max;
+        }
+        let mut lo = 0usize;
+        let mut hi = max - 1;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if measure(mid) <= effective {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+
+    let shown_private = fit_one(report.private.len(), &|p| {
+        measure_unused(report, p, 0, invocation)
+    });
+    let shown_exported = if shown_private == report.private.len() {
+        fit_one(report.exported.len(), &|e| {
+            measure_unused(report, shown_private, e, invocation)
+        })
+    } else {
+        0
+    };
+    (shown_private, shown_exported)
+}
+
+fn format_unused_text(
+    report: &UnusedReport,
+    invocation: &str,
+    budget: usize,
+) -> (String, usize, usize) {
+    let (shown_private, shown_exported) = fit_unused(report, invocation, budget);
+    let mut out = Report::new(budget);
+    render_unused_lines(
+        report,
+        shown_private,
+        shown_exported,
+        invocation,
+        &mut |line| out.line(line),
+    );
+    (out.into_string(), shown_private, shown_exported)
+}
+
+fn format_unused_json(
+    report: &UnusedReport,
+    invocation: &str,
+    budget: usize,
+) -> (Value, usize, usize) {
+    let (shown_private, shown_exported) = fit_unused(report, invocation, budget);
+    let omitted_private = report.private.len() - shown_private;
+    let omitted_exported = report.exported.len() - shown_exported;
+    let mut omitted = Map::new();
+    if omitted_private > 0 {
+        omitted.insert("private".into(), json!(omitted_private));
+    }
+    if omitted_exported > 0 {
+        omitted.insert("exported".into(), json!(omitted_exported));
+    }
+    let capped = !omitted.is_empty();
+    let payload = json!({
+        "total": report.total(),
+        "private_count": report.private.len(),
+        "exported_count": report.exported.len(),
+        "files": report.total_files,
+        "private": report.private[..shown_private].iter().map(UnusedItem::to_json).collect::<Vec<_>>(),
+        "exported": report.exported[..shown_exported].iter().map(UnusedItem::to_json).collect::<Vec<_>>(),
+        "caveat": UNUSED_CAVEAT,
+        "omitted": omitted,
+        "capped": capped,
+    });
+    (payload, shown_private, shown_exported)
+}
+
+/// `map --unused`, within `budget`.
+fn unused(workspace: &Workspace, index: &Index, budget: usize, json: bool) -> Result<()> {
+    let report = build_unused(workspace, index);
+    let invocation = workspace.invocation().files;
+    let (shown_bytes, shown_private, shown_exported) = if json {
+        let (payload, sp, se) = format_unused_json(&report, &invocation, budget);
+        let mut out = serde_json::to_string(&payload)?;
+        out.push('\n');
+        std::io::stdout().lock().write_all(out.as_bytes())?;
+        (out.len() as u64, sp, se)
+    } else {
+        let (text, sp, se) = format_unused_text(&report, &invocation, budget);
+        let bytes = text.len() as u64;
+        std::io::stdout().lock().write_all(text.as_bytes())?;
+        (bytes, sp, se)
+    };
+    let files: BTreeSet<&str> = report.private[..shown_private]
+        .iter()
+        .chain(&report.exported[..shown_exported])
+        .map(|item| item.file.as_str())
+        .collect();
+    justless_state::history::record_graph_files(workspace, "map", shown_bytes, files);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Offline interactive HTML graph explorer (`justless map --html`)
 
 /// What `map --html --changed` draws: the symbols the Git changes touch, and
@@ -8738,5 +11392,375 @@ def list_orders():
             !inline_rendered.contains("Module · file:"),
             "{inline_rendered}"
         );
+    }
+
+    #[test]
+    fn map_unused_flags_enforce_mutual_exclusions() {
+        let parses = |args: &[&str]| command().try_get_matches_from(args).is_ok();
+        assert!(parses(&["map", "--unused"]));
+        assert!(parses(&["map", "--unused", "--json", "--budget", "900"]));
+        assert!(!parses(&["map", "--unused", "--html"]));
+        assert!(!parses(&["map", "--unused", "--explain", "f"]));
+        assert!(!parses(&["map", "--unused", "--cycles"]));
+        assert!(!parses(&["map", "--unused", "--html", "--changed"]));
+    }
+
+    #[test]
+    fn map_unused_rust_classifies_visibility_and_eliminates_false_positives() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"unused_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write("build.rs", "fn build_helper() {}\nfn main() {}\n");
+        write(
+            "src/main.rs",
+            concat!(
+                "use std::fmt;\n",
+                "\n",
+                "// dead_commented_fn should still be reported even if mentioned in comments\n",
+                "fn dead_private() -> usize { 1 }\n",
+                "fn dead_commented_fn() -> usize { 2 }\n",
+                "fn dead_recursive(n: usize) -> usize { if n == 0 { 0 } else { dead_recursive(n - 1) } }\n",
+                "pub(crate) fn dead_crate_internal() -> usize { 3 }\n",
+                "pub(super) fn dead_super_internal() -> usize { 4 }\n",
+                "pub fn dead_exported_api() -> usize { 5 }\n",
+                "\n",
+                "const USED_FMT_CONST: &str = \"hello\";\n",
+                "const DEAD_CONST: usize = 99;\n",
+                "\n",
+                "macro_rules! used_macro { () => { 1 } }\n",
+                "macro_rules! dead_macro { () => { 2 } }\n",
+                "\n",
+                "struct DeadPlainStruct { val: usize }\n",
+                "\n",
+                "struct DeadStruct { val: usize }\n",
+                "impl DeadStruct {\n",
+                "    fn dead_method(&self) -> usize { self.val }\n",
+                "}\n",
+                "\n",
+                "struct LiveViaMethod;\n",
+                "impl LiveViaMethod {\n",
+                "    fn invoke_me() -> usize { 42 }\n",
+                "}\n",
+                "\n",
+                "struct Displayable(usize);\n",
+                "impl fmt::Display for Displayable {\n",
+                "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n",
+                "        write!(f, \"{}\", self.0)\n",
+                "    }\n",
+                "}\n",
+                "\n",
+                "trait CustomHook {\n",
+                "    fn on_event(&self) -> usize;\n",
+                "}\n",
+                "impl CustomHook for Displayable {\n",
+                "    fn on_event(&self) -> usize { self.0 }\n",
+                "}\n",
+                "\n",
+                "struct HrtbOwner<F>(F);\n",
+                "impl<F: for<'a> Fn(&'a str)> HrtbOwner<F> {\n",
+                "    fn dead_inherent_on_hrtb(&self) {}\n",
+                "}\n",
+                "\n",
+                "#[no_mangle]\n",
+                "pub extern \"C\" fn ffi_callback() -> i32 { 0 }\n",
+                "\n",
+                "#[serde(default = \"serde_default_port\")]\n",
+                "struct SerdeCfg { port: u16 }\n",
+                "fn serde_default_port() -> u16 { 8080 }\n",
+                "\n",
+                "#[cfg(not(test))]\n",
+                "fn prod_only_dead() -> usize { 7 }\n",
+                "\n",
+                "#[cfg(test)]\n",
+                "fn standalone_cfg_test_helper() -> usize { 10 }\n",
+                "\n",
+                "#[cfg(test)]\n",
+                "mod custom_test_helpers {\n",
+                "    pub fn never_flag_me() -> usize { 11 }\n",
+                "}\n",
+                "\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    fn local_test_fixture() -> usize { 12 }\n",
+                "    #[test]\n",
+                "    fn runs_cleanly() {\n",
+                "        assert_eq!(local_test_fixture(), 12);\n",
+                "    }\n",
+                "}\n",
+                "\n",
+                "fn live_helper() -> usize { used_macro!() }\n",
+                "\n",
+                "fn main() {\n",
+                "    let _ = format!(\"{USED_FMT_CONST}\");\n",
+                "    let _ = LiveViaMethod::invoke_me() + live_helper();\n",
+                "    let d = Displayable(1);\n",
+                "    let _ = format!(\"{d}\");\n",
+                "    let _: Option<SerdeCfg> = None;\n",
+                "    let _: Option<HrtbOwner<fn(&str)>> = None;\n",
+                "}\n",
+            ),
+        );
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let report = build_unused(&ws, &index);
+
+        let priv_map: BTreeMap<&str, (&str, &str)> = report
+            .private
+            .iter()
+            .map(|i| (i.name.as_str(), (i.kind.as_str(), i.visibility.as_str())))
+            .collect();
+        let exp_map: BTreeMap<&str, (&str, &str)> = report
+            .exported
+            .iter()
+            .map(|i| (i.name.as_str(), (i.kind.as_str(), i.visibility.as_str())))
+            .collect();
+
+        // Expected private / crate-internal unused symbols.
+        assert_eq!(priv_map.get("dead_private"), Some(&("function", "private")));
+        assert_eq!(
+            priv_map.get("dead_commented_fn"),
+            Some(&("function", "private"))
+        );
+        assert_eq!(
+            priv_map.get("dead_recursive"),
+            Some(&("function", "private"))
+        );
+        assert_eq!(
+            priv_map.get("dead_crate_internal"),
+            Some(&("function", "internal"))
+        );
+        assert_eq!(
+            priv_map.get("dead_super_internal"),
+            Some(&("function", "internal"))
+        );
+        assert_eq!(priv_map.get("DEAD_CONST"), Some(&("constant", "private")));
+        assert_eq!(priv_map.get("dead_macro"), Some(&("macro", "private")));
+        assert_eq!(
+            priv_map.get("DeadPlainStruct"),
+            Some(&("struct", "private"))
+        );
+        assert_eq!(
+            priv_map.get("DeadStruct::dead_method"),
+            Some(&("method", "private"))
+        );
+        assert_eq!(
+            priv_map.get("HrtbOwner::dead_inherent_on_hrtb"),
+            Some(&("method", "private"))
+        );
+        assert_eq!(
+            priv_map.get("prod_only_dead"),
+            Some(&("function", "private"))
+        );
+
+        // Expected exported unused symbols.
+        assert_eq!(
+            exp_map.get("dead_exported_api"),
+            Some(&("function", "exported"))
+        );
+
+        // None of the excluded symbols may appear in either tier.
+        let all_names: BTreeSet<&str> = priv_map.keys().chain(exp_map.keys()).copied().collect();
+        for excluded in [
+            "main",
+            "build_helper",
+            "live_helper",
+            "USED_FMT_CONST",
+            "used_macro",
+            "LiveViaMethod",
+            "LiveViaMethod::invoke_me",
+            "Displayable",
+            "Displayable::fmt",
+            "CustomHook",
+            "CustomHook::on_event",
+            "Displayable::on_event",
+            "ffi_callback",
+            "SerdeCfg",
+            "serde_default_port",
+            "standalone_cfg_test_helper",
+            "custom_test_helpers::never_flag_me",
+            "tests::local_test_fixture",
+            "tests::runs_cleanly",
+        ] {
+            assert!(
+                !all_names.contains(excluded),
+                "{excluded} should be excluded from unused report: {all_names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_unused_polyglot_text_json_and_budget_prioritize_private_over_exported() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        let long_dead_name = "dead_private_function_with_an_extremely_long_identifier_exceeding_eighty_bytes_for_truncation_check";
+        assert!(long_dead_name.len() > NAME_BYTES);
+        write(
+            "src/service.py",
+            &format!(
+                concat!(
+                    "from fastapi import APIRouter\n",
+                    "router = APIRouter()\n",
+                    "class Box:\n",
+                    "    def __repr__(self):\n",
+                    "        return 'Box'\n",
+                    "class UsedViaMethod:\n",
+                    "    def active_step(self):\n",
+                    "        return 7\n",
+                    "@router.get('/api/items')\n",
+                    "def list_items(worker):\n",
+                    "    return _live_helper() + worker.active_step()\n",
+                    "def _live_helper():\n",
+                    "    return 1\n",
+                    "def _{long_dead_name}():\n",
+                    "    return 2\n",
+                    "def unused_public_py():\n",
+                    "    return 3\n",
+                ),
+                long_dead_name = long_dead_name,
+            ),
+        );
+        write(
+            "src/ui.ts",
+            concat!(
+                "function deadLocalTs() { return 1; }\n",
+                "export function deadExportedTs() { return 2; }\n",
+                "export class Widget {\n",
+                "  constructor() {}\n",
+                "  render() { return 'ok'; }\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/server.go",
+            concat!(
+                "package main\n",
+                "func init() {}\n",
+                "func main() {}\n",
+                "type Handler struct{}\n",
+                "func (Handler) ServeHTTP() {}\n",
+                "func deadLowerGo() {}\n",
+                "func DeadUpperGo() {}\n",
+            ),
+        );
+        write(
+            "db/schema.sql",
+            "CREATE TABLE unused_table (id INTEGER PRIMARY KEY);\n",
+        );
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let report = build_unused(&ws, &index);
+
+        let priv_names: BTreeSet<&str> = report.private.iter().map(|i| i.name.as_str()).collect();
+        let exp_names: BTreeSet<&str> = report.exported.iter().map(|i| i.name.as_str()).collect();
+        let full_py_priv = format!("_{long_dead_name}");
+        assert!(priv_names.contains(full_py_priv.as_str()), "{priv_names:?}");
+        assert!(priv_names.contains("deadLocalTs"), "{priv_names:?}");
+        assert!(priv_names.contains("deadLowerGo"), "{priv_names:?}");
+        assert!(exp_names.contains("unused_public_py"), "{exp_names:?}");
+        assert!(exp_names.contains("deadExportedTs"), "{exp_names:?}");
+        assert!(exp_names.contains("DeadUpperGo"), "{exp_names:?}");
+
+        for excluded in [
+            "list_items",
+            "_live_helper",
+            "UsedViaMethod",
+            "UsedViaMethod::active_step",
+            "Box::__repr__",
+            "Widget::constructor",
+            "Widget::render",
+            "init",
+            "main",
+            "Handler::ServeHTTP",
+            "unused_table",
+        ] {
+            assert!(
+                !priv_names.contains(excluded) && !exp_names.contains(excluded),
+                "{excluded} leaked into unused report"
+            );
+        }
+
+        // Full text output format and clipped display name.
+        let (full_text, sp, se) = format_unused_text(&report, "justless", 4096);
+        assert_eq!(sp, report.private.len());
+        assert_eq!(se, report.exported.len());
+        assert!(full_text.starts_with("Unused symbols: "), "{full_text}");
+        assert!(full_text.contains("Note: static graph only"), "{full_text}");
+        assert!(full_text.contains("Private / internal · "), "{full_text}");
+        assert!(
+            full_text.contains("Exported · ") && full_text.contains("(may be external API)"),
+            "{full_text}"
+        );
+        assert!(full_text.contains("… [function] :L"), "{full_text}");
+        assert!(
+            full_text.contains("Next: justless query SYMBOL or expand FILE L10-20"),
+            "{full_text}"
+        );
+
+        // JSON preserves exact untruncated symbol names and required fields.
+        let (json_out, _, _) = format_unused_json(&report, "justless", 4096);
+        assert_eq!(json_out["total"], report.total());
+        assert_eq!(json_out["private_count"], report.private.len());
+        assert_eq!(json_out["exported_count"], report.exported.len());
+        assert_eq!(json_out["files"], report.total_files);
+        assert_eq!(json_out["caveat"], UNUSED_CAVEAT);
+        assert_eq!(json_out["capped"], false);
+        let py_item = json_out["private"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == full_py_priv)
+            .expect("full untruncated private name in JSON");
+        assert_eq!(py_item["file"], "src/service.py");
+        assert_eq!(py_item["kind"], "function");
+        assert_eq!(py_item["visibility"], "private");
+        assert!(py_item["line"].as_u64().unwrap() >= 1);
+        assert!(py_item["end_line"].as_u64().unwrap() >= py_item["line"].as_u64().unwrap());
+
+        // Tight budget stays <= budget and prioritizes Private / internal first.
+        let (tight_text, tight_p, tight_e) = format_unused_text(&report, "justless", 480);
+        assert!(
+            tight_text.len() <= 480,
+            "tight text exceeded budget: {} bytes:\n{tight_text}",
+            tight_text.len()
+        );
+        assert!(tight_p >= 1, "expected private items first:\n{tight_text}");
+        assert!(
+            tight_e < report.exported.len(),
+            "tight budget should clip exported tier:\n{tight_text}"
+        );
+        assert!(
+            tight_text.contains("… +") || tight_text.contains("Not shown: Exported"),
+            "expected omission count under tight budget:\n{tight_text}"
+        );
+
+        // Clean repo with zero unused symbols prints `Unused symbols: none`.
+        let (_clean_dir, clean_idx) = write_repo(&[(
+            "src/app.py",
+            "def _helper():\n    return 1\n\ndef main():\n    return _helper()\n",
+        )]);
+        let clean_ws = Workspace::discover(Some(_clean_dir.path())).unwrap();
+        let clean_report = build_unused(&clean_ws, &clean_idx);
+        assert_eq!(clean_report.total(), 0);
+        let (clean_text, _, _) = format_unused_text(&clean_report, "justless", 2400);
+        assert_eq!(clean_text, "Unused symbols: none\n");
+        let (clean_json, _, _) = format_unused_json(&clean_report, "justless", 2400);
+        assert_eq!(clean_json["total"], 0);
+        assert_eq!(clean_json["private"], json!([]));
+        assert_eq!(clean_json["exported"], json!([]));
     }
 }

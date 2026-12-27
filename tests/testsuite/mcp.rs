@@ -1206,8 +1206,9 @@ fn map_cycles_over_mcp_and_cycles_with_explain_is_invalid() {
     assert!(bytes < 6_200, "tools/list is {bytes} bytes");
     let map = &find_tool(tools, "map")["inputSchema"]["properties"];
     let names: Vec<&String> = map.as_object().unwrap().keys().collect();
-    assert_eq!(names, ["explain", "cycles", "budget"]);
+    assert_eq!(names, ["explain", "cycles", "unused", "budget"]);
     assert_eq!(map["cycles"]["type"], "boolean");
+    assert_eq!(map["unused"]["type"], "boolean");
 
     let cycles = succeeded(by_id(&responses, "cycles"));
     starts(&cycles, "Import cycles: 1 cycle across 1 SCC (2 files)\n");
@@ -1220,4 +1221,56 @@ fn map_cycles_over_mcp_and_cycles_with_explain_is_invalid() {
         "`cycles` cannot be combined with `explain`",
     );
     starts(&succeeded(by_id(&responses, "explain")), "Explain · ");
+}
+
+#[test]
+fn map_unused_over_mcp_and_exclusions_are_invalid() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    let path = root.join("app/util.py");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        "def _dead_private():\n    return 1\n\ndef dead_public():\n    return 2\n",
+    )
+    .unwrap();
+    let lines = [
+        legacy_initialize(),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+        call("unused", "map", json!({"unused": true, "budget": 900})),
+        call(
+            "with_explain",
+            "map",
+            json!({"unused": true, "explain": "_dead_private"}),
+        ),
+        call(
+            "with_cycles",
+            "map",
+            json!({"unused": true, "cycles": true}),
+        ),
+    ];
+    let responses = exchange(root, &lines);
+
+    let unused = succeeded(by_id(&responses, "unused"));
+    starts(
+        &unused,
+        "Unused symbols: 2 unreferenced (1 private/internal, 1 exported) across 1 file\n",
+    );
+    has(&unused, "Private / internal · 1\n");
+    has(&unused, "    _dead_private [function] :L1-2\n");
+    has(&unused, "Exported · 1 (may be external API)\n");
+    has(&unused, "    dead_public [function] :L4-5\n");
+
+    let with_explain = by_id(&responses, "with_explain");
+    assert_eq!(with_explain["error"]["code"], -32602, "{with_explain}");
+    has(
+        with_explain["error"]["message"].as_str().unwrap(),
+        "`unused` cannot be combined with `explain`",
+    );
+    let with_cycles = by_id(&responses, "with_cycles");
+    assert_eq!(with_cycles["error"]["code"], -32602, "{with_cycles}");
+    has(
+        with_cycles["error"]["message"].as_str().unwrap(),
+        "`unused` cannot be combined with `cycles`",
+    );
 }
