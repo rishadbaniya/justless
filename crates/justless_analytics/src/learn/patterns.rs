@@ -3984,39 +3984,87 @@ fn contains_word(text: &str, word: &str) -> bool {
     })
 }
 
+/// Maximum byte length considered for typo matching so huge argv tokens
+/// cannot trigger expensive edit-distance work.
+const MAX_TYPO_BYTES: usize = 256;
+
 /// A correction of one or two characters between names of at least four.
 fn typo(wrong: &str, right: &str) -> bool {
     wrong != right
         && wrong.len() >= 4
         && right.len() >= 4
+        && wrong.len() <= MAX_TYPO_BYTES
+        && right.len() <= MAX_TYPO_BYTES
         && wrong.chars().count().abs_diff(right.chars().count()) <= 2
-        && distance(wrong, right) <= 2
+        && distance_bounded(wrong, right, 2) <= 2
+}
+
+/// Banded optimal string alignment (Damerau–Levenshtein) distance using O(N)
+/// rolling rows and O(k·N) time, returning `max_dist + 1` whenever the true
+/// distance exceeds `max_dist`.
+fn distance_bounded(a: &str, b: &str, max_dist: usize) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let m = a.len();
+    let n = b.len();
+    let inf = max_dist.saturating_add(1);
+    if m.abs_diff(n) > max_dist {
+        return inf;
+    }
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev2 = vec![inf; n + 1];
+    let mut prev1 = vec![inf; n + 1];
+    let mut curr = vec![inf; n + 1];
+    for (j, cell) in prev1.iter_mut().enumerate().take(n.min(max_dist) + 1) {
+        *cell = j;
+    }
+    let mut prev_row_min = 0usize;
+    for i in 1..=m {
+        let j_start = i.saturating_sub(max_dist).max(1);
+        let j_end = i.saturating_add(max_dist).min(n);
+        curr[0] = i.min(inf);
+        if j_start > 1 {
+            curr[j_start - 1] = inf;
+        }
+        if j_end < n {
+            curr[j_end + 1] = inf;
+        }
+        let mut row_min = curr[0];
+        for j in j_start..=j_end {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = prev1[j]
+                .saturating_add(1)
+                .min(curr[j - 1].saturating_add(1))
+                .min(prev1[j - 1].saturating_add(cost));
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(prev2[j - 2].saturating_add(1));
+            }
+            let val = best.min(inf);
+            curr[j] = val;
+            if val < row_min {
+                row_min = val;
+            }
+        }
+        if row_min > max_dist && prev_row_min >= max_dist {
+            return inf;
+        }
+        prev_row_min = row_min;
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+    prev1[n]
 }
 
 /// Damerau–Levenshtein distance (optimal string alignment).
+#[cfg(test)]
 fn distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for (i, row) in rows.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in rows[0].iter_mut().enumerate() {
-        *cell = j;
-    }
-    for i in 1..=a.len() {
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut best = (rows[i - 1][j] + 1)
-                .min(rows[i][j - 1] + 1)
-                .min(rows[i - 1][j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                best = best.min(rows[i - 2][j - 2] + 1);
-            }
-            rows[i][j] = best;
-        }
-    }
-    rows[a.len()][b.len()]
+    let max_len = a.chars().count().max(b.chars().count());
+    distance_bounded(a, b, max_len)
 }
 
 // SCOPES, CHECKS AND TEXT
@@ -7658,6 +7706,77 @@ mod tests {
             };
             assert_eq!(*sessions, 2, "expected 2 sessions for {expected_text:?}");
             assert_eq!(chk, &expected_check, "check mismatch for {expected_text:?}");
+        }
+    }
+
+    #[test]
+    fn typo_rejects_huge_tokens_instantly_and_banded_distance_matches_osa() {
+        // 1. 30,000-byte tokens must return `false` immediately without O(N*M) allocation.
+        let huge_a = "a".repeat(30_000);
+        let huge_b = format!("{}b", "a".repeat(29_999));
+        let start = std::time::Instant::now();
+        assert!(!typo(&huge_a, &huge_b));
+        assert!(!typo(&huge_a, "test"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(50),
+            "huge typo() check took too long: {:?}",
+            start.elapsed()
+        );
+
+        // 2. Banded `distance_bounded(..., 2)` matches full OSA Damerau-Levenshtein
+        //    on transpositions, edits, Unicode, and >2 distances.
+        fn naive_osa(a: &str, b: &str) -> usize {
+            let a: Vec<char> = a.chars().collect();
+            let b: Vec<char> = b.chars().collect();
+            let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+            for (i, row) in rows.iter_mut().enumerate() {
+                row[0] = i;
+            }
+            for (j, cell) in rows[0].iter_mut().enumerate() {
+                *cell = j;
+            }
+            for i in 1..=a.len() {
+                for j in 1..=b.len() {
+                    let cost = usize::from(a[i - 1] != b[j - 1]);
+                    let mut best = (rows[i - 1][j] + 1)
+                        .min(rows[i][j - 1] + 1)
+                        .min(rows[i - 1][j - 1] + cost);
+                    if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                        best = best.min(rows[i - 2][j - 2] + 1);
+                    }
+                    rows[i][j] = best;
+                }
+            }
+            rows[a.len()][b.len()]
+        }
+
+        let cases = [
+            ("amend", "amend"),
+            ("ammend", "amend"),
+            ("tset", "test"),
+            ("buidl", "build"),
+            ("chekc", "check"),
+            ("xba", "yab"),
+            ("abcedf", "abcdef"),
+            ("ba", "ab"),
+            ("ca", "abc"),
+            ("test", "test:unit"),
+            ("café", "caef"),
+            ("rustc", "cargo"),
+            ("abcdefg", "badcfeg"),
+            ("abcdefg", "badcfeh"),
+            ("alpha", "alpha12"),
+            ("alpha", "alpha123"),
+        ];
+        for (a, b) in cases {
+            let exact = naive_osa(a, b);
+            assert_eq!(distance(a, b), exact, "distance({a:?}, {b:?})");
+            let bounded = distance_bounded(a, b, 2);
+            if exact <= 2 {
+                assert_eq!(bounded, exact, "bounded({a:?}, {b:?})");
+            } else {
+                assert!(bounded > 2, "bounded({a:?}, {b:?}) = {bounded} vs {exact}");
+            }
         }
     }
 }

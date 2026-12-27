@@ -70,7 +70,7 @@ fn state_path(workspace: &Workspace) -> PathBuf {
 }
 
 pub fn load(workspace: &Workspace) -> Result<State> {
-    match justless_core::text::read_regular_to_string(&state_path(workspace)) {
+    match justless_core::text::read_regular_to_string_nofollow(&state_path(workspace)) {
         Ok(text) => serde_json::from_str(&text).context("decode .justless/learned.json"),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(State {
             version: 1,
@@ -264,9 +264,12 @@ fn shadow(root: &Path) -> Option<PathBuf> {
 }
 
 fn read(root: &Path, file: &str) -> Result<String> {
-    match justless_core::text::read_regular(&root.join(file)) {
-        Ok(bytes) => String::from_utf8(bytes).with_context(|| format!("{file} is not UTF-8")),
+    match justless_core::text::read_regular_to_string_nofollow(&root.join(file)) {
+        Ok(text) => Ok(text),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
+        Err(error) if error.kind() == ErrorKind::InvalidData => {
+            Err(error).with_context(|| format!("{file} is not UTF-8"))
+        }
         Err(error) => Err(error).with_context(|| format!("read {file}")),
     }
 }
@@ -861,5 +864,25 @@ mod tests {
             }
             Err(_) => panic!("learn::block blocked on a FIFO"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_and_load_refuse_symlinks_without_following() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret_md = outside.path().join("outside.md");
+        let secret_json = outside.path().join("outside.json");
+        fs::write(&secret_md, "# outside\n").unwrap();
+        fs::write(&secret_json, r#"{"version":1,"rules":{},"dismissed":[]}"#).unwrap();
+
+        fs::create_dir_all(root.join(".justless")).unwrap();
+        std::os::unix::fs::symlink(&secret_md, root.join(AGENTS)).unwrap();
+        std::os::unix::fs::symlink(&secret_json, root.join(".justless/learned.json")).unwrap();
+
+        assert!(read(&root, AGENTS).is_err());
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        assert!(load(&ws).is_err());
     }
 }

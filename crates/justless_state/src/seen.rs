@@ -19,8 +19,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use justless_core::text::{Report, source_digest};
+use justless_core::text::{Report, secret_path, short_slice, source_digest};
 use justless_core::workspace::{Workspace, display_path, lock_state, shell_text, write_json};
+
+/// Whether `text` from `file` may be persisted into `.justless/seen/*.json`.
+/// Never caches text from secret paths or text containing detected secrets.
+fn can_persist_text(file: &str, text: &str, max_bytes: usize) -> bool {
+    text.len() <= max_bytes
+        && !secret_path(Path::new(file))
+        && !justless_core::redact::finds_secret(text)
+}
 
 /// Session files under `.justless/`, one per session.
 const DIRECTORY: &str = "seen";
@@ -288,7 +296,7 @@ impl Memory {
             symbol.start,
         );
         let since = old.map(|view| {
-            let at = &view.revision[..view.revision.len().min(12)];
+            let at = short_slice(&view.revision, 12);
             if view.start == symbol.start {
                 at.to_owned()
             } else {
@@ -449,7 +457,10 @@ impl Memory {
             return;
         }
         let text_len: usize = lines.iter().map(|line| line.len()).sum();
-        let view = (text_len <= VIEW_BYTES).then(|| {
+        let view = (text_len <= VIEW_BYTES
+            && !secret_path(Path::new(symbol.file))
+            && !justless_core::redact::finds_secret(text))
+        .then(|| {
             let mut text = String::with_capacity(text_len);
             for line in lines {
                 text.push_str(line);
@@ -588,6 +599,7 @@ impl Memory {
             return;
         }
         let ms = crate::history::now_ms();
+        let persistable = can_persist_text(file, text, FILE_TEXT_BYTES);
         // Fast path: mutate an already-staged FileView in place without cloning `text`.
         if let Some((_, Some(view))) = self
             .file_changes
@@ -598,7 +610,9 @@ impl Memory {
             if view.revision == revision {
                 view.seen_ranges.push((first, last));
                 view.seen_ranges = merge_line_ranges(std::mem::take(&mut view.seen_ranges));
-                if view.text.is_empty() && text.len() <= FILE_TEXT_BYTES {
+                if !persistable {
+                    view.text.clear();
+                } else if view.text.is_empty() {
                     view.text = text.to_owned();
                 }
                 view.ms = ms;
@@ -607,7 +621,7 @@ impl Memory {
             let kept_outline = view.outlined_revision.take().filter(|rev| rev == revision);
             view.revision.clear();
             view.revision.push_str(revision);
-            view.text = if text.len() <= FILE_TEXT_BYTES {
+            view.text = if persistable {
                 text.to_owned()
             } else {
                 String::new()
@@ -623,7 +637,9 @@ impl Memory {
                 let mut view = view.clone();
                 view.seen_ranges.push((first, last));
                 view.seen_ranges = merge_line_ranges(view.seen_ranges);
-                if view.text.is_empty() && text.len() <= FILE_TEXT_BYTES {
+                if !persistable {
+                    view.text.clear();
+                } else if view.text.is_empty() {
                     view.text = text.to_owned();
                 }
                 view.ms = ms;
@@ -632,7 +648,7 @@ impl Memory {
             Some(view) => FileView {
                 file: file.to_owned(),
                 revision: revision.to_owned(),
-                text: if text.len() <= FILE_TEXT_BYTES {
+                text: if persistable {
                     text.to_owned()
                 } else {
                     String::new()
@@ -648,7 +664,7 @@ impl Memory {
             None => FileView {
                 file: file.to_owned(),
                 revision: revision.to_owned(),
-                text: if text.len() <= FILE_TEXT_BYTES {
+                text: if persistable {
                     text.to_owned()
                 } else {
                     String::new()
@@ -698,7 +714,7 @@ impl Memory {
                 .is_some_and(|view| view.covers(first, last));
             if covers {
                 if !effective_fresh {
-                    let rev_short = &revision[..revision.len().min(12)];
+                    let rev_short = short_slice(revision, 12);
                     let notice = format!(
                         "{location} · unchanged since you read it at {rev_short} · {full_hint}\n"
                     );
@@ -731,7 +747,7 @@ impl Memory {
                     let seen = (wa..=wb).filter(|&i| status[i] == Line::Seen).count();
                     if seen > 0 {
                         let new_lines: Vec<&str> = text.split_inclusive('\n').collect();
-                        let rev_short = &revision[..revision.len().min(12)];
+                        let rev_short = short_slice(revision, 12);
                         let summary = format!(
                             "{location} · {seen} of {count} lines unchanged since you read them at {rev_short} · {full_hint}"
                         );
@@ -792,7 +808,7 @@ impl Memory {
             let count = wb - wa + 1;
             let seen = (wa..=wb).filter(|&i| status[i] == Line::Seen).count();
             let changed = !window_removed.is_empty() || seen < count;
-            let rev_short = &old_view.revision[..old_view.revision.len().min(12)];
+            let rev_short = short_slice(&old_view.revision, 12);
 
             let candidate = if effective_fresh {
                 None
@@ -849,7 +865,7 @@ impl Memory {
         };
 
         if all_removed_covered || showed_anything_new {
-            let stored_text = if text.len() <= FILE_TEXT_BYTES {
+            let stored_text = if can_persist_text(file, text, FILE_TEXT_BYTES) {
                 text.to_owned()
             } else {
                 String::new()
@@ -902,7 +918,7 @@ impl Memory {
         if already_outlined {
             if !effective_fresh {
                 let path = display_path(file);
-                let rev_short = &revision[..revision.len().min(12)];
+                let rev_short = short_slice(revision, 12);
                 let notice = format!("{path} · outline unchanged at {rev_short} · {full_hint}\n");
                 if notice.len() < whole.len() {
                     self.count_saved(whole.len(), notice.len());
@@ -1673,5 +1689,151 @@ mod tests {
             .is_none()
         );
         mem.save(&ws);
+    }
+
+    #[test]
+    fn multibyte_utf8_revision_never_panics_and_secrets_never_persist_to_seen_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let text1 = make_lines(30);
+        // Byte 12 lands inside a 4-byte emoji ('🦀' is bytes 10..14).
+        let utf8_rev1 = "rev-01234-🦀🦀🦀🦀";
+        let utf8_rev2 = "rev-56789-🦀🦀🦀🦀";
+        let hint = "full: justless expand src/utf8.rs L1-30 --fresh";
+        let outline_text = "revision rev\n".to_owned() + &"#1 L1-30 fn demo\n".repeat(6);
+
+        // 1. Multibyte UTF-8 revision across `show_range` (same-rev unchanged, same-rev partial,
+        //    diff-rev), `saw_outline`, and `show` never slices mid-character.
+        let (ws, mut mem) = test_memory(&dir, "s-utf8", false);
+        mem.record_range("src/utf8.rs", utf8_rev1, &text1, 1, 20);
+        let partial = mem
+            .show_range("src/utf8.rs", utf8_rev1, &text1, 1, 30, &text1, false, hint)
+            .expect("partial utf8 rev delta");
+        assert!(partial.contains("rev-01234-"), "{partial}");
+        let unchanged = mem
+            .show_range("src/utf8.rs", utf8_rev1, &text1, 1, 30, &text1, false, hint)
+            .expect("unchanged utf8 rev notice");
+        assert!(unchanged.contains("rev-01234-"), "{unchanged}");
+        let text2 = text1.replace("compute_value(10)", "compute_value(100)");
+        let diff = mem
+            .show_range("src/utf8.rs", utf8_rev2, &text2, 1, 30, &text2, false, hint)
+            .expect("diff utf8 rev delta");
+        assert!(diff.contains("rev-01234-"), "{diff}");
+        assert!(
+            mem.saw_outline("src/utf8.rs", utf8_rev2, &outline_text, false, hint)
+                .is_none()
+        );
+        let outline_hit = mem
+            .saw_outline("src/utf8.rs", utf8_rev2, &outline_text, false, hint)
+            .expect("outline utf8 rev notice");
+        assert!(outline_hit.contains("rev-56789-"), "{outline_hit}");
+        // Also exercise `show()` with a previously stored multibyte revision.
+        mem.store.views.push(View {
+            file: "src/utf8.rs".into(),
+            symbol: "demo".into(),
+            start: 1,
+            revision: utf8_rev1.into(),
+            text: text1.clone(),
+            seen: vec![(0, 29)],
+            ms: 1,
+        });
+        let mut report = Report::new(4096);
+        let sym = Symbol {
+            file: "src/utf8.rs",
+            name: "demo",
+            start: 1,
+            end: 30,
+        };
+        mem.show(&ws, &text1, &sym, &[], (1, 30), true, &mut report);
+        let rendered = report.into_string();
+        assert!(rendered.contains("rev-01234-"), "{rendered}");
+        mem.save(&ws);
+
+        // 2. Secret paths (`.env`) and secret contents (GitHub token) NEVER persist file or
+        //    symbol `text` into `.justless/seen/*.json` across `record_range`, `show_range`, `show`.
+        let token = format!("{}{}", "gh", "p_") + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+        let env_body = "DATABASE_URL=postgres://user:pass@localhost/app\nPORT=8080\n".repeat(10);
+        let secret_src =
+            format!("pub fn auth() {{\n    let key = \"{token}\";\n}}\n") + &make_lines(20);
+        let clean_src =
+            "pub fn auth() {\n    let key = \"placeholder\";\n}\n".to_owned() + &make_lines(20);
+
+        let env_rev = justless_core::text::revision_for(".env", env_body.as_bytes());
+        let clean_rev = justless_core::text::revision_for("src/auth.rs", clean_src.as_bytes());
+        let secret_rev = justless_core::text::revision_for("src/auth.rs", secret_src.as_bytes());
+
+        let (ws, mut mem) = test_memory(&dir, "s-secret", false);
+        mem.record_range(".env", &env_rev, &env_body, 1, 20);
+        // First read of `src/auth.rs` is clean (caches text), then an edit adds a secret
+        // — `show_range` must drop cached text so the secret is never persisted on disk.
+        assert!(
+            mem.show_range(
+                "src/auth.rs",
+                &clean_rev,
+                &clean_src,
+                1,
+                23,
+                &clean_src,
+                false,
+                hint,
+            )
+            .is_none()
+        );
+        let _ = mem.show_range(
+            "src/auth.rs",
+            &secret_rev,
+            &secret_src,
+            1,
+            23,
+            &secret_src,
+            false,
+            hint,
+        );
+        let mut sym_report = Report::new(4096);
+        let auth_sym = Symbol {
+            file: "src/auth.rs",
+            name: "auth",
+            start: 1,
+            end: 3,
+        };
+        mem.show(
+            &ws,
+            &secret_src,
+            &auth_sym,
+            &[],
+            (1, 3),
+            true,
+            &mut sym_report,
+        );
+        let store_path = mem.path.clone();
+        mem.save(&ws);
+
+        let raw_store = fs::read_to_string(&store_path).expect("seen store written");
+        assert!(
+            !raw_store.contains("DATABASE_URL"),
+            "secret path `.env` text must never persist: {raw_store}"
+        );
+        assert!(
+            !raw_store.contains(&token),
+            "secret token must never persist in seen store: {raw_store}"
+        );
+        let parsed: Store = serde_json::from_str(&raw_store).unwrap();
+        assert!(
+            parsed
+                .files
+                .iter()
+                .find(|f| f.file == ".env")
+                .is_some_and(|f| f.text.is_empty())
+        );
+        assert!(
+            parsed
+                .files
+                .iter()
+                .find(|f| f.file == "src/auth.rs")
+                .is_some_and(|f| f.text.is_empty())
+        );
+        assert!(
+            parsed.views.iter().all(|v| v.file != "src/auth.rs"),
+            "secret symbol view must not persist"
+        );
     }
 }

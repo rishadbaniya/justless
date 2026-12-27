@@ -19,6 +19,7 @@ use justless_state::capture::source_digest;
 const HEAD: usize = 16 * 1024;
 const TAIL: usize = 4 * 1024;
 const TEST_SCAN: u64 = 8 * 1024 * 1024;
+const TEST_LINE_CAP: usize = 64 * 1024;
 const RUN_CAP: u64 = 5_000;
 const MAX_WORDS: usize = 32;
 const MAX_WORD: usize = 128;
@@ -272,35 +273,21 @@ pub fn transcripts(
             .unwrap_or(&file)
             .to_string_lossy()
             .into_owned();
-        let Ok(handle) = justless_core::text::open_regular(&file) else {
-            continue;
-        };
         let mut pending: HashMap<String, Pending> = HashMap::new();
-        let mut reader = BufReader::new(handle);
-        let mut line = String::new();
-        let mut line_no = 0usize;
-        loop {
-            line.clear();
-            let Ok(read) = reader.read_line(&mut line) else {
-                break;
-            };
-            if read == 0 {
-                break;
-            }
-            line_no += 1;
-            let trimmed = line.trim_end_matches(['\n', '\r']);
+        crate::discover::for_each_jsonl_line(&file, None, |index, trimmed| {
+            let line_no = index + 1;
             // Parse only a line that can start a shell call or finish a pending one;
             // other tools' calls and results are most of a transcript.
             let starts = trimmed.contains("\"tool_use\"") && trimmed.contains("\"Bash\"");
             let finishes = !pending.is_empty() && trimmed.contains("\"tool_result\"");
             if trimmed.starts_with(BLOB) || !starts && !finishes {
-                continue;
+                return true;
             }
             let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
+                return true;
             };
             let Some(parts) = entry["message"]["content"].as_array() else {
-                continue;
+                return true;
             };
             match entry["type"].as_str() {
                 Some("assistant") => {
@@ -308,14 +295,14 @@ pub fn transcripts(
                         entry["cwd"].as_str(),
                         entry["timestamp"].as_str().and_then(parse_timestamp),
                     ) else {
-                        continue;
+                        return true;
                     };
                     if time_ms < since_ms
                         || cwd
                             .strip_prefix(root.as_str())
                             .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('/'))
                     {
-                        continue;
+                        return true;
                     }
                     let session = session_key(entry["sessionId"].as_str().unwrap_or_default());
                     for part in parts {
@@ -368,7 +355,8 @@ pub fn transcripts(
                 }
                 _ => {}
             }
-        }
+            true
+        });
     }
     result
 }
@@ -840,27 +828,63 @@ fn read_bounded(path: &Path) -> Option<String> {
     })
 }
 
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut any = false;
+    let mut oversized = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            return Ok(any.then_some(!oversized));
+        }
+        any = true;
+        let (consume, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !oversized {
+            if buf.len().saturating_add(consume) <= cap {
+                buf.extend_from_slice(&available[..consume]);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+        }
+        reader.consume(consume);
+        if done {
+            return Ok(Some(!oversized));
+        }
+    }
+}
+
 fn count_tests(path: &Path) -> Tests {
     let mut tests = Tests::default();
-    let Ok(file) = justless_core::text::open_regular(path) else {
+    let Ok(file) = justless_core::text::open_regular_nofollow(path) else {
         return tests;
     };
     let mut reader = BufReader::new(file.take(TEST_SCAN));
     let mut buf = Vec::new();
     loop {
-        buf.clear();
-        let Ok(read) = reader.read_until(b'\n', &mut buf) else {
-            break;
-        };
-        if read == 0 {
-            break;
-        }
-        let text = String::from_utf8_lossy(&buf);
-        let trimmed = text.trim_end();
-        if trimmed.contains('\x1b') {
-            tests.observe(ANSI.replace_all(trimmed, "").as_ref());
-        } else {
-            tests.observe(trimmed);
+        match read_bounded_line(&mut reader, &mut buf, TEST_LINE_CAP) {
+            Ok(None) | Err(_) => break,
+            Ok(Some(false)) => continue,
+            Ok(Some(true)) => {
+                let text = String::from_utf8_lossy(&buf);
+                let trimmed = text.trim_end();
+                if trimmed.contains('\x1b') {
+                    tests.observe(ANSI.replace_all(trimmed, "").as_ref());
+                } else {
+                    tests.observe(trimmed);
+                }
+            }
         }
     }
     tests
@@ -1545,5 +1569,33 @@ mod tests {
         );
         assert_eq!(parse_timestamp("2026-11-18 01:02:03Z"), None);
         assert_eq!(parse_timestamp("2026-11-18T01:02:03+01:00"), None);
+    }
+
+    #[test]
+    fn count_tests_bounds_long_lines_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdout");
+        let mut raw = vec![b'x'; TEST_LINE_CAP + 4096];
+        raw.push(b'\n');
+        raw.extend_from_slice(b"running 4 tests\n");
+        raw.extend_from_slice(b"\xff\xfe non-utf8 diagnostic line\n");
+        raw.extend_from_slice(
+            b"test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out\n",
+        );
+        std::fs::write(&log, &raw).unwrap();
+
+        let counts = count_tests(&log);
+        assert!(counts.ran);
+        assert!(counts.filtered);
+        assert_eq!(counts.reports, 1);
+
+        #[cfg(unix)]
+        {
+            let sym = dir.path().join("stdout.sym");
+            std::os::unix::fs::symlink(&log, &sym).unwrap();
+            let sym_counts = count_tests(&sym);
+            assert!(!sym_counts.ran);
+            assert_eq!(sym_counts.reports, 0);
+        }
     }
 }

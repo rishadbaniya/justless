@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read as _, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -278,7 +278,11 @@ impl Recalls {
         let archive = || {
             ["stdout", "stderr"]
                 .iter()
-                .filter_map(|stream| fs::metadata(directory.join(stream)).ok())
+                .filter_map(|stream| {
+                    fs::symlink_metadata(directory.join(stream))
+                        .ok()
+                        .filter(|meta| meta.is_file())
+                })
                 .map(|meta| meta.len())
                 .sum::<u64>()
         };
@@ -830,9 +834,12 @@ pub struct Read {
     outline: bool,
 }
 
+/// Maximum bytes read from a local JSON state file (`recalls.json`, `activity.json`).
+const RECORD_SCAN: u64 = 1 << 20;
+
 pub fn get<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    match open_regular(path) {
-        Ok(file) => Ok(serde_json::from_reader(BufReader::new(file))?),
+    match justless_core::text::read_regular_capped_nofollow(path, RECORD_SCAN) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(e.into()),
     }
@@ -930,32 +937,94 @@ impl ArchiveRecalls {
     }
 }
 
+/// Maximum bytes scanned from the tail of `archive-recalls.jsonl`.
+const ARCHIVE_RECALLS_SCAN: u64 = 256 << 10;
+/// Maximum bytes buffered for a single JSONL line in `archive-recalls.jsonl`.
+const ARCHIVE_RECALLS_LINE_CAP: usize = 4 * 1024;
+
+/// Reads a single newline-delimited byte record into `buf` without allocating
+/// past `cap`. Returns `Ok(None)` at EOF, `Ok(Some(true))` when the line fit
+/// within `cap`, and `Ok(Some(false))` when an oversized line was skipped.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> io::Result<Option<bool>> {
+    buf.clear();
+    let mut any = false;
+    let mut oversized = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            return Ok(any.then_some(!oversized));
+        }
+        any = true;
+        let (consume, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !oversized {
+            if buf.len().saturating_add(consume) <= cap {
+                buf.extend_from_slice(&available[..consume]);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+        }
+        reader.consume(consume);
+        if done {
+            return Ok(Some(!oversized));
+        }
+    }
+}
+
 /// How many archived tool results `justless recall` printed since `since_ms`,
-/// and their bytes. Streams line by line so long logs stay O(1) in memory and
-/// truncated lines are skipped cleanly.
+/// and their bytes. Tail-bounded, nofollow, and capped per line so huge files,
+/// giant lines, invalid UTF-8 bytes, FIFOs, or symlinks never hang, OOM, or
+/// truncate later recalls.
 pub fn archive_recalls(state: &Path, since_ms: u64) -> ArchiveRecalls {
-    let Ok(file) = open_regular(&state.join(ARCHIVE_RECALLS)) else {
+    let Ok(mut file) = justless_core::text::open_regular_nofollow(&state.join(ARCHIVE_RECALLS))
+    else {
         return ArchiveRecalls::default();
     };
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
+    let len = file.metadata().map_or(0, |meta| meta.len());
+    let mut skipped_partial = false;
+    if len > ARCHIVE_RECALLS_SCAN {
+        if file
+            .seek(SeekFrom::Start(len - ARCHIVE_RECALLS_SCAN))
+            .is_err()
+        {
+            return ArchiveRecalls::default();
+        }
+        skipped_partial = true;
+    }
+    let mut reader = BufReader::new(file.take(ARCHIVE_RECALLS_SCAN));
+    let mut buf = Vec::new();
+    if skipped_partial && !matches!(read_bounded_line(&mut reader, &mut buf, 0), Ok(Some(_))) {
+        return ArchiveRecalls::default();
+    }
     let mut total = ArchiveRecalls::default();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let trimmed = line.trim();
+        match read_bounded_line(&mut reader, &mut buf, ARCHIVE_RECALLS_LINE_CAP) {
+            Ok(None) | Err(_) => break,
+            Ok(Some(false)) => continue,
+            Ok(Some(true)) => {
+                let text = String::from_utf8_lossy(&buf);
+                let trimmed = text.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
                 if let Ok(recall) = serde_json::from_str::<ArchiveRecall>(trimmed)
                     && recall.ms >= since_ms
                 {
-                    total.count += 1;
-                    total.bytes += recall.bytes;
+                    total.count = total.count.saturating_add(1);
+                    total.bytes = total.bytes.saturating_add(recall.bytes);
                     if recall.proxy {
-                        total.proxy_bytes += recall.bytes;
+                        total.proxy_bytes = total.proxy_bytes.saturating_add(recall.bytes);
                     }
                 }
             }
@@ -2376,6 +2445,33 @@ fn format_read_ranges(file: &str, ranges: &[(usize, usize)], stale: bool) -> Str
     out
 }
 
+fn bounded_source_digest(path: &Path, max_bytes: u64) -> Option<String> {
+    use sha2::Digest as _;
+    let file = open_regular(path).ok()?;
+    if file.metadata().ok()?.len() > max_bytes {
+        return None;
+    }
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut hash = sha2::Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut total = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > max_bytes {
+                    return None;
+                }
+                hash.update(&buf[..n]);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
 fn current_cached(
     workspace: &Workspace,
     cache: &mut HashMap<String, Option<String>>,
@@ -2385,11 +2481,14 @@ fn current_cached(
     if let Some(cached) = cache.get(file) {
         return cached.as_deref() == Some(old);
     }
+    let max_bytes = workspace.settings().map_or_else(
+        |_| justless_core::workspace::Settings::default().max_file_bytes,
+        |settings| settings.max_file_bytes,
+    );
     let digest = workspace
         .source_path(file)
         .ok()
-        .and_then(|p| fs::read(p).ok())
-        .map(|b| capture::source_digest(&b));
+        .and_then(|p| bounded_source_digest(&p, max_bytes));
     let matches = digest.as_deref() == Some(old);
     cache.insert(file.to_owned(), digest);
     matches
@@ -3431,5 +3530,130 @@ mod tests {
             pos_fresh < pos_stale,
             "fresh pack must precede stale:\n{text}"
         );
+    }
+
+    #[test]
+    fn archive_recalls_handles_invalid_utf8_giant_lines_oversized_tail_and_symlinks() {
+        let (_dir, ws) = temp_workspace();
+        ws.prepare_state().unwrap();
+        let now = now_ms();
+        let since = now.saturating_sub(10_000);
+
+        // 1. Invalid UTF-8 bytes and a giant 32 KiB line must not truncate later valid recalls.
+        let mut log = Vec::new();
+        log.extend_from_slice(
+            format!("{{\"ms\":{},\"bytes\":111,\"proxy\":false}}\n", now - 3_000).as_bytes(),
+        );
+        log.extend_from_slice(b"\xff\xfe\xfd not utf-8\n");
+        log.extend_from_slice(&vec![b'z'; 32 * 1024]);
+        log.push(b'\n');
+        log.extend_from_slice(
+            format!("{{\"ms\":{},\"bytes\":222,\"proxy\":true}}\n", now - 1_000).as_bytes(),
+        );
+        fs::write(ws.state.join(ARCHIVE_RECALLS), &log).unwrap();
+        let recalls = archive_recalls(&ws.state, since);
+        assert_eq!(recalls.count, 2);
+        assert_eq!(recalls.bytes, 333);
+        assert_eq!(recalls.proxy_bytes, 222);
+
+        // 2. Oversized file (> ARCHIVE_RECALLS_SCAN = 256 KiB) tail-scans cleanly and finds recent tail recalls.
+        let mut huge = Vec::new();
+        for _ in 0..8_000 {
+            huge.extend_from_slice(
+                format!("{{\"ms\":{},\"bytes\":50,\"proxy\":false}}\n", now - 90_000).as_bytes(),
+            );
+        }
+        assert!(huge.len() as u64 > ARCHIVE_RECALLS_SCAN);
+        huge.extend_from_slice(
+            format!("{{\"ms\":{},\"bytes\":400,\"proxy\":false}}\n", now - 500).as_bytes(),
+        );
+        huge.extend_from_slice(
+            format!("{{\"ms\":{},\"bytes\":600,\"proxy\":true}}\n", now - 100).as_bytes(),
+        );
+        fs::write(ws.state.join(ARCHIVE_RECALLS), &huge).unwrap();
+        let tail = archive_recalls(&ws.state, since);
+        assert_eq!(tail.count, 2);
+        assert_eq!(tail.bytes, 1_000);
+        assert_eq!(tail.proxy_bytes, 600);
+
+        // 3. Symlinked `archive-recalls.jsonl` and oversized/symlinked `recalls.json` are rejected.
+        let run_dir = ws.state.join("runs/run-cap");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join("recalls.json"),
+            vec![b' '; (RECORD_SCAN + 64) as usize],
+        )
+        .unwrap();
+        assert!(get::<Recalls>(&run_dir.join("recalls.json")).is_err());
+        assert_eq!(replayed(&run_dir, true), Replayed::default());
+
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            let outside_log = outside.path().join("recalls.jsonl");
+            fs::write(
+                &outside_log,
+                format!("{{\"ms\":{},\"bytes\":9999,\"proxy\":false}}\n", now - 100),
+            )
+            .unwrap();
+            fs::remove_file(ws.state.join(ARCHIVE_RECALLS)).unwrap();
+            std::os::unix::fs::symlink(&outside_log, ws.state.join(ARCHIVE_RECALLS)).unwrap();
+            let sym_recalls = archive_recalls(&ws.state, since);
+            assert_eq!(sym_recalls.count, 0);
+            assert_eq!(sym_recalls.bytes, 0);
+
+            let outside_rec = outside.path().join("recalls.json");
+            fs::write(&outside_rec, r#"{"full":1,"bytes":500}"#).unwrap();
+            fs::remove_file(run_dir.join("recalls.json")).unwrap();
+            std::os::unix::fs::symlink(&outside_rec, run_dir.join("recalls.json")).unwrap();
+            assert!(get::<Recalls>(&run_dir.join("recalls.json")).is_err());
+            assert_eq!(replayed(&run_dir, true), Replayed::default());
+        }
+    }
+
+    #[test]
+    fn current_cached_bounds_file_size_and_refuses_fifo() {
+        let (_dir, ws) = temp_workspace();
+        fs::write(ws.root.join(".justless.toml"), "max_file_bytes = 256\n").unwrap();
+        fs::write(ws.root.join("small.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(ws.root.join("big.rs"), "a".repeat(512)).unwrap();
+
+        let small_digest = capture::source_digest(b"pub fn ok() {}\n");
+        let big_digest = capture::source_digest(&vec![b'a'; 512]);
+        let mut cache = HashMap::new();
+        assert!(current_cached(&ws, &mut cache, "small.rs", &small_digest));
+        assert!(!current_cached(&ws, &mut cache, "big.rs", &big_digest));
+        assert_eq!(cache.get("big.rs"), Some(&None));
+
+        #[cfg(unix)]
+        {
+            use std::process::Command;
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            let fifo_path = ws.root.join("pipe.rs");
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&fifo_path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let root_clone = ws.root.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let ws = Workspace::discover(Some(&root_clone)).unwrap();
+                let mut cache = HashMap::new();
+                let matched = current_cached(&ws, &mut cache, "pipe.rs", "deadbeef");
+                let _ = tx.send((matched, cache.get("pipe.rs").cloned()));
+            });
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok((matched, entry)) => {
+                    assert!(!matched);
+                    assert_eq!(entry, Some(None));
+                }
+                Err(_) => panic!("current_cached blocked on a FIFO"),
+            }
+        }
     }
 }

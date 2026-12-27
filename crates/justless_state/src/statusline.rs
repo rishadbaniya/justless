@@ -362,10 +362,16 @@ fn transcript_start(path: &Path) -> Option<u64> {
         #[serde(borrow)]
         timestamp: Option<Cow<'a, str>>,
     }
-    let file = match open_regular(path) {
+    let file = match open_regular_nofollow(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-        Err(_) => return fs::metadata(path).ok()?.created().ok().map(millis),
+        Err(_) => {
+            let meta = fs::symlink_metadata(path).ok()?;
+            if meta.file_type().is_symlink() || (!meta.is_file() && !meta.is_dir()) {
+                return None;
+            }
+            return meta.created().ok().map(millis);
+        }
     };
     let mut reader = BufReader::new(file.take(TRANSCRIPT_SCAN));
     let mut line = Vec::new();
@@ -2650,6 +2656,95 @@ mod tests {
                 Some("justless · ready")
             );
             assert!(!project.join(".justless/setup.lock").exists());
+        }
+    }
+
+    #[test]
+    fn statusline_bounds_archive_recalls_and_rejects_symlinked_transcript_and_recalls() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let project = base.join("proj");
+        fs::create_dir_all(project.join(".justless/sessions")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"sl-p0\"\n").unwrap();
+
+        let now = 1_770_000_000_000u64;
+        let start = now - 10_000;
+        let digest = session_digest("sess-recalls");
+        fs::write(
+            project.join(format!(".justless/sessions/{digest}.jsonl")),
+            format!(
+                "{}\n",
+                json!({"tool": "Grep", "raw": 20_000, "shown": 2_000})
+            ),
+        )
+        .unwrap();
+
+        // 1. Oversized (> 256 KiB) `archive-recalls.jsonl` containing invalid UTF-8 bytes
+        //    and a giant 64 KiB line before valid tail recalls must not hang, OOM, or drop
+        //    the valid recalls at the tail.
+        let mut raw = Vec::new();
+        for _ in 0..6_000 {
+            raw.extend_from_slice(
+                format!(
+                    "{{\"ms\":{},\"bytes\":10,\"proxy\":false}}\n",
+                    start - 5_000
+                )
+                .as_bytes(),
+            );
+        }
+        assert!(raw.len() > 260_000);
+        raw.extend_from_slice(b"\xff\xfeinvalid-utf8-line\n");
+        raw.extend_from_slice(&vec![b'a'; 64 * 1024]);
+        raw.push(b'\n');
+        raw.extend_from_slice(
+            format!(
+                "{{\"ms\":{},\"bytes\":1500,\"proxy\":false}}\n",
+                start + 500
+            )
+            .as_bytes(),
+        );
+        fs::write(project.join(".justless/archive-recalls.jsonl"), &raw).unwrap();
+
+        let input = json!({
+            "session_id": "sess-recalls",
+            "cwd": project,
+            "workspace": {"current_dir": project, "project_dir": project},
+            "cost": {"total_duration_ms": 10_000},
+        });
+        let out = line(None, &input, now, None).expect("statusline with oversized recalls");
+        assert!(!out.contains(['\n', '\r']), "{out:?}");
+        // Raw 20,000 - shown 2,000 - recalled 1,500 = 16,500 B (~16.1 KB) saved.
+        assert!(out.contains("saved"), "{out}");
+
+        // 2. Symlinked `transcript_path` and symlinked `archive-recalls.jsonl` are rejected cleanly.
+        #[cfg(unix)]
+        {
+            let outside_transcript = base.join("outside-transcript.jsonl");
+            fs::write(
+                &outside_transcript,
+                "{\"timestamp\":\"2026-01-01T00:00:00.000Z\"}\n",
+            )
+            .unwrap();
+            let sym_transcript = base.join("sym-transcript.jsonl");
+            std::os::unix::fs::symlink(&outside_transcript, &sym_transcript).unwrap();
+            assert_eq!(transcript_start(&sym_transcript), None);
+
+            let outside_recalls = base.join("outside-recalls.jsonl");
+            fs::write(
+                &outside_recalls,
+                format!(
+                    "{{\"ms\":{},\"bytes\":18000,\"proxy\":false}}\n",
+                    start + 500
+                ),
+            )
+            .unwrap();
+            let recalls_path = project.join(".justless/archive-recalls.jsonl");
+            fs::remove_file(&recalls_path).unwrap();
+            std::os::unix::fs::symlink(&outside_recalls, &recalls_path).unwrap();
+            let after_sym = line(None, &input, now, None).expect("statusline ignores symlink");
+            // Symlinked recalls (18,000 B) must NOT subtract from the 18,000 B savings!
+            assert!(after_sym.contains("saved"), "{after_sym}");
+            assert!(!after_sym.contains("0 B"), "{after_sym}");
         }
     }
 }

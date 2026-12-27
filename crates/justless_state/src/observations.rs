@@ -148,6 +148,15 @@ struct ObsPruneState {
     obs_upper_bytes: u64,
     tool_use_upper_bytes: u64,
     writes_since_audit: usize,
+    /// True when the last audit left `.justless/observations/` above
+    /// `max_archive_bytes` only because surviving entries were at or below
+    /// `MIN_KEEP_OBSERVATIONS`. Enables a bounded cooldown instead of
+    /// re-scanning the directory on every write.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    obs_at_floor: bool,
+    /// Same floor cooldown for `.justless/tool-uses/`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tool_uses_at_floor: bool,
 }
 
 struct StoredArchiveFile {
@@ -265,31 +274,42 @@ fn verify_observation_file(
 
 /// Prunes the oldest `<64-hex>.json` files under `.justless/observations/` when
 /// total bytes exceed `max_bytes`, always keeping every ID in `keep_obs` and at
-/// least `MIN_KEEP_OBSERVATIONS` newest valid entries. Corrupt or partially
-/// written observation files are skipped cleanly with a warning instead of
-/// aborting pruning or displacing healthy entries. Never follows symlinks,
-/// never deletes `.gitignore` or non-observation files, and ignores benign races.
-/// Returns `(surviving_bytes, removed_observation_ids)`.
+/// least `MIN_KEEP_OBSERVATIONS` newest entries. Routine hot-path pruning uses
+/// metadata only (never reading, hashing, or JSON-parsing healthy files and
+/// never writing to stderr). Never follows symlinks, never deletes `.gitignore`
+/// or non-observation files, and ignores benign races.
+/// Returns `(surviving_bytes, surviving_count, removed_observation_ids)`.
 fn prune_observations_dir(
     ws: &Workspace,
     max_bytes: u64,
     keep_obs: &HashSet<&str>,
-) -> (u64, HashSet<String>) {
-    prune_observations_dir_with_warn(ws, max_bytes, keep_obs, &mut io::stderr())
+) -> (u64, usize, HashSet<String>) {
+    prune_observations_dir_inner(ws, max_bytes, keep_obs, None)
 }
 
+#[cfg(test)]
 fn prune_observations_dir_with_warn(
     ws: &Workspace,
     max_bytes: u64,
     keep_obs: &HashSet<&str>,
     warn: &mut impl Write,
 ) -> (u64, HashSet<String>) {
+    let (bytes, _, removed) = prune_observations_dir_inner(ws, max_bytes, keep_obs, Some(warn));
+    (bytes, removed)
+}
+
+fn prune_observations_dir_inner(
+    ws: &Workspace,
+    max_bytes: u64,
+    keep_obs: &HashSet<&str>,
+    mut warn: Option<&mut dyn Write>,
+) -> (u64, usize, HashSet<String>) {
     let dir = ws.state.join("observations");
     if !is_real_state_dir(&dir) {
-        return (0, HashSet::new());
+        return (0, 0, HashSet::new());
     }
     let Ok(listing) = fs::read_dir(&dir) else {
-        return (0, HashSet::new());
+        return (0, 0, HashSet::new());
     };
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
@@ -308,16 +328,20 @@ fn prune_observations_dir_with_warn(
         if !is_real_regular_file(&meta) {
             continue;
         }
-        if !keep_obs.contains(id)
-            && let Err(reason) = verify_observation_file(&path, id)
-        {
-            let _ = writeln!(
-                warn,
-                "justless: skipping corrupt observation {name} during pruning ({reason})"
-            );
+        let size = meta.len();
+        if let Some(w) = warn.as_deref_mut() {
+            if !keep_obs.contains(id)
+                && let Err(reason) = verify_observation_file(&path, id)
+            {
+                let _ = writeln!(
+                    w,
+                    "justless: skipping corrupt observation {name} during pruning ({reason})"
+                );
+                continue;
+            }
+        } else if !keep_obs.contains(id) && (size == 0 || size > MAX_OBSERVATION_BYTES) {
             continue;
         }
-        let size = meta.len();
         total_bytes = total_bytes.saturating_add(size);
         entries.push(StoredArchiveFile {
             id: id.to_owned(),
@@ -328,7 +352,7 @@ fn prune_observations_dir_with_warn(
         });
     }
     if total_bytes <= max_bytes || entries.len() <= MIN_KEEP_OBSERVATIONS {
-        return (total_bytes, HashSet::new());
+        return (total_bytes, entries.len(), HashSet::new());
     }
     entries.sort_unstable_by(|a, b| {
         a.modified_ns
@@ -361,23 +385,25 @@ fn prune_observations_dir_with_warn(
             Err(_) => {}
         }
     }
-    (total_bytes, removed)
+    (total_bytes, remaining, removed)
 }
 
 /// Removes `.justless/tool-uses/<64-hex>.json` entries whose referenced
 /// observation was just pruned, then enforces the same `max_bytes` /
-/// `MIN_KEEP_OBSERVATIONS` mtime cap on `.justless/tool-uses/`. Corrupt or
-/// partially written tool-use files are skipped cleanly with a warning. Never
-/// deletes `keep_file`, `.gitignore`, non-JSON files, or symlinks.
+/// `MIN_KEEP_OBSERVATIONS` mtime cap on `.justless/tool-uses/`. Routine
+/// hot-path pruning skips reading tool-use files whenever `removed_obs` is
+/// empty and never writes to stderr. Never deletes `keep_file`, `.gitignore`,
+/// non-JSON files, or symlinks.
 fn prune_tool_uses_dir(
     ws: &Workspace,
     max_bytes: u64,
     keep_file: Option<&str>,
     removed_obs: &HashSet<String>,
-) -> u64 {
-    prune_tool_uses_dir_with_warn(ws, max_bytes, keep_file, removed_obs, &mut io::stderr())
+) -> (u64, usize) {
+    prune_tool_uses_dir_inner(ws, max_bytes, keep_file, removed_obs, None)
 }
 
+#[cfg(test)]
 fn prune_tool_uses_dir_with_warn(
     ws: &Workspace,
     max_bytes: u64,
@@ -385,12 +411,22 @@ fn prune_tool_uses_dir_with_warn(
     removed_obs: &HashSet<String>,
     warn: &mut impl Write,
 ) -> u64 {
+    prune_tool_uses_dir_inner(ws, max_bytes, keep_file, removed_obs, Some(warn)).0
+}
+
+fn prune_tool_uses_dir_inner(
+    ws: &Workspace,
+    max_bytes: u64,
+    keep_file: Option<&str>,
+    removed_obs: &HashSet<String>,
+    mut warn: Option<&mut dyn Write>,
+) -> (u64, usize) {
     let dir = ws.state.join("tool-uses");
     if !is_real_state_dir(&dir) {
-        return 0;
+        return (0, 0);
     }
     let Ok(listing) = fs::read_dir(&dir) else {
-        return 0;
+        return (0, 0);
     };
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
@@ -409,17 +445,21 @@ fn prune_tool_uses_dir_with_warn(
         if !is_real_regular_file(&meta) {
             continue;
         }
-        if keep_file != Some(name) {
+        let size = meta.len();
+        let should_read = keep_file != Some(name) && (warn.is_some() || !removed_obs.is_empty());
+        if should_read {
             let parsed =
                 justless_core::text::read_regular_capped_nofollow(&path, MAX_TOOL_USE_META_BYTES)
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<ToolUseObservationRef>(&bytes).ok())
                     .filter(|tu| valid_id(&tu.observation));
             let Some(tu) = parsed else {
-                let _ = writeln!(
-                    warn,
-                    "justless: skipping corrupt tool-use index {name} during pruning"
-                );
+                if let Some(w) = warn.as_deref_mut() {
+                    let _ = writeln!(
+                        w,
+                        "justless: skipping corrupt tool-use index {name} during pruning"
+                    );
+                }
                 continue;
             };
             if !removed_obs.is_empty()
@@ -432,8 +472,9 @@ fn prune_tool_uses_dir_with_warn(
                     Err(_) => {}
                 }
             }
+        } else if keep_file != Some(name) && (size == 0 || size > MAX_TOOL_USE_META_BYTES) {
+            continue;
         }
-        let size = meta.len();
         total_bytes = total_bytes.saturating_add(size);
         entries.push(StoredArchiveFile {
             id: id.to_owned(),
@@ -444,7 +485,7 @@ fn prune_tool_uses_dir_with_warn(
         });
     }
     if total_bytes <= max_bytes || entries.len() <= MIN_KEEP_OBSERVATIONS {
-        return total_bytes;
+        return (total_bytes, entries.len());
     }
     entries.sort_unstable_by(|a, b| {
         a.modified_ns
@@ -474,15 +515,17 @@ fn prune_tool_uses_dir_with_warn(
             Err(_) => {}
         }
     }
-    total_bytes
+    (total_bytes, remaining)
 }
 
 /// Amortized size-bounded retention across `.justless/observations/` and
 /// `.justless/tool-uses/`. Stays O(1) on normal calls via
-/// `.justless/observations-prune-state.json` and runs an exact scan whenever
-/// estimated bytes exceed `max_archive_bytes`, every `OBS_PRUNE_AUDIT_INTERVAL`
-/// writes, or under small caps (`< FAST_PRUNE_MIN_BYTES`). Fail-silent so a
-/// benign pruning race or unreadable settings file never fails `archive()`.
+/// `.justless/observations-prune-state.json` and runs a metadata-only scan
+/// whenever estimated bytes exceed `max_archive_bytes` (with a bounded floor
+/// cooldown when surviving entries are `<= MIN_KEEP_OBSERVATIONS`), every
+/// `OBS_PRUNE_AUDIT_INTERVAL` writes, or under small caps
+/// (`< FAST_PRUNE_MIN_BYTES`). Fail-silent so a benign pruning race or
+/// unreadable settings file never fails `archive()`.
 fn maybe_prune_observations_keeping(
     ws: &Workspace,
     keep_obs: &HashSet<&str>,
@@ -496,28 +539,46 @@ fn maybe_prune_observations_keeping(
     );
     if max_bytes >= FAST_PRUNE_MIN_BYTES
         && let Some(mut state) = load_obs_prune_state(ws)
-        && state.writes_since_audit < OBS_PRUNE_AUDIT_INTERVAL
     {
-        let next_obs = state.obs_upper_bytes.saturating_add(added_obs_bytes);
-        let next_tool_uses = state
-            .tool_use_upper_bytes
-            .saturating_add(added_tool_use_bytes);
-        if next_obs <= max_bytes && next_tool_uses <= max_bytes {
-            state.obs_upper_bytes = next_obs;
-            state.tool_use_upper_bytes = next_tool_uses;
-            state.writes_since_audit += 1;
-            save_obs_prune_state(ws, &state);
-            return;
+        let audit_limit = if state.obs_at_floor || state.tool_uses_at_floor {
+            MIN_KEEP_OBSERVATIONS
+        } else {
+            OBS_PRUNE_AUDIT_INTERVAL
+        };
+        if state.writes_since_audit < audit_limit {
+            let next_obs = state.obs_upper_bytes.saturating_add(added_obs_bytes);
+            let next_tool_uses = state
+                .tool_use_upper_bytes
+                .saturating_add(added_tool_use_bytes);
+            let obs_ok = next_obs <= max_bytes || state.obs_at_floor;
+            let tool_uses_ok = next_tool_uses <= max_bytes || state.tool_uses_at_floor;
+            if obs_ok && tool_uses_ok {
+                state.obs_upper_bytes = next_obs;
+                state.tool_use_upper_bytes = next_tool_uses;
+                state.writes_since_audit += 1;
+                if next_obs <= max_bytes {
+                    state.obs_at_floor = false;
+                }
+                if next_tool_uses <= max_bytes {
+                    state.tool_uses_at_floor = false;
+                }
+                save_obs_prune_state(ws, &state);
+                return;
+            }
         }
     }
-    let (obs_bytes, removed_obs) = prune_observations_dir(ws, max_bytes, keep_obs);
-    let tool_use_bytes = prune_tool_uses_dir(ws, max_bytes, keep_tool_use_file, &removed_obs);
+    let (obs_bytes, obs_count, removed_obs) = prune_observations_dir(ws, max_bytes, keep_obs);
+    let (tool_use_bytes, tool_use_count) =
+        prune_tool_uses_dir(ws, max_bytes, keep_tool_use_file, &removed_obs);
     save_obs_prune_state(
         ws,
         &ObsPruneState {
             obs_upper_bytes: obs_bytes,
             tool_use_upper_bytes: tool_use_bytes,
             writes_since_audit: 0,
+            obs_at_floor: obs_bytes > max_bytes && obs_count <= MIN_KEEP_OBSERVATIONS,
+            tool_uses_at_floor: tool_use_bytes > max_bytes
+                && tool_use_count <= MIN_KEEP_OBSERVATIONS,
         },
     );
 }
@@ -2001,10 +2062,6 @@ fn has_nonzero_exit_code(map: &serde_json::Map<String, Value>) -> bool {
         .is_some_and(|code| code != 0)
 }
 
-fn gemini_response_has_cache_control(content: &Value, part: &Value) -> bool {
-    direct_cache_control(content) || value_has_cache_control(part)
-}
-
 fn classify_gemini_response(response_path: &str, response: &Value) -> (String, OutputShape, bool) {
     let Some(map) = response.as_object() else {
         return (response_path.to_owned(), OutputShape::GeminiObject, true);
@@ -2078,6 +2135,10 @@ fn gemini_outputs(contents: &[Value]) -> Vec<Output> {
         id: Option<&'a str>,
         args: Option<&'a Value>,
     }
+    // Prompt-cache prefix boundary safety (matching `outputs()`): any tool
+    // response at or before the last `cache_control` breakpoint in `contents`
+    // stays unmutated so cached prompt prefixes are never invalidated.
+    let last_cc_content = contents.iter().rposition(value_has_cache_control);
     let mut calls_by_id: HashMap<&str, (&str, Option<&Value>)> = HashMap::new();
     let mut calls_by_name: HashMap<&str, VecDeque<PendingCall<'_>>> = HashMap::new();
     let mut out = Vec::new();
@@ -2085,6 +2146,14 @@ fn gemini_outputs(contents: &[Value]) -> Vec<Output> {
     for (i, content) in contents.iter().enumerate() {
         let Some(parts) = content["parts"].as_array() else {
             continue;
+        };
+        let content_before_cc = last_cc_content.is_some_and(|cc_i| i < cc_i);
+        let content_at_cc = last_cc_content == Some(i);
+        let content_direct_cc = content_at_cc && direct_cache_control(content);
+        let last_cc_part = if content_at_cc && !content_direct_cc {
+            parts.iter().rposition(value_has_cache_control)
+        } else {
+            None
         };
         for (j, part) in parts.iter().enumerate() {
             if let Some(fc) = part
@@ -2195,7 +2264,9 @@ fn gemini_outputs(contents: &[Value]) -> Vec<Output> {
             let media = value_has_media(fr);
             let reasoning = has_protected_reasoning_envelope(part, 0)
                 || has_protected_reasoning_envelope(fr, 0);
-            let cache_protected = gemini_response_has_cache_control(content, part);
+            let cache_protected = content_before_cc
+                || content_direct_cc
+                || (content_at_cc && last_cc_part.is_none_or(|cc_j| j <= cc_j));
             let failed_exit = response_map.is_some_and(has_nonzero_exit_code);
 
             out.push(Output {
@@ -5229,6 +5300,7 @@ mod tests {
                 obs_upper_bytes: st2.obs_upper_bytes,
                 tool_use_upper_bytes: 0,
                 writes_since_audit: OBS_PRUNE_AUDIT_INTERVAL,
+                ..Default::default()
             },
         );
         let v3 = json!("third payload");
@@ -5667,6 +5739,7 @@ mod tests {
         let req = json!({
             "contents": [
                 {"role": "model", "parts": [
+                    {"functionCall": {"id": "cc_id", "name": "cached_read", "args": {}}},
                     {"functionCall": {"id": "e1", "name": "read_file", "args": {"path": "secret.key"}}},
                     {"functionCall": {"id": "e2", "name": "api_call", "args": {}}},
                     {"functionCall": {"id": "e3", "name": "run_shell_command", "args": {"command": "false"}}},
@@ -5674,10 +5747,10 @@ mod tests {
                     {"functionCall": {"id": "ok_null_err", "name": "run_shell_command", "args": {"command": "echo ok"}}},
                     {"functionCall": {"id": "pinned_id", "name": "read_file", "args": {"path": "keep.rs"}}},
                     {"functionCall": {"id": "kept_tool_id", "name": "search_file_content", "args": {"pattern": "foo"}}},
-                    {"functionCall": {"id": "img_id", "name": "screenshot", "args": {}}},
-                    {"functionCall": {"id": "cc_id", "name": "cached_read", "args": {}}}
+                    {"functionCall": {"id": "img_id", "name": "screenshot", "args": {}}}
                 ]},
                 {"role": "user", "parts": [
+                    {"functionResponse": {"id": "cc_id", "name": "cached_read", "response": {"output": big, "cache_control": {"type": "ephemeral"}}}},
                     {"functionResponse": {"id": "e1", "name": "read_file", "response": {"error": err_msg}}},
                     {"functionResponse": {"id": "e2", "name": "api_call", "response": {"error": {"code": 500, "detail": big}}}},
                     {"functionResponse": {"id": "e3", "name": "run_shell_command", "isError": true, "response": {"output": big}}},
@@ -5685,8 +5758,7 @@ mod tests {
                     {"functionResponse": {"id": "ok_null_err", "name": "run_shell_command", "response": {"output": big, "error": null}}},
                     {"functionResponse": {"id": "pinned_id", "name": "read_file", "response": {"output": big}}},
                     {"functionResponse": {"id": "kept_tool_id", "name": "search_file_content", "response": {"output": big}}},
-                    {"functionResponse": {"id": "img_id", "name": "screenshot", "response": {"mimeType": "image/png", "data": big}}},
-                    {"functionResponse": {"id": "cc_id", "name": "cached_read", "response": {"output": big, "cache_control": {"type": "ephemeral"}}}}
+                    {"functionResponse": {"id": "img_id", "name": "screenshot", "response": {"mimeType": "image/png", "data": big}}}
                 ]}
             ]
         });
@@ -5703,14 +5775,14 @@ mod tests {
         };
         let (changed, _) = mask_request(&ws, &mut masked, None, &opts).unwrap();
         assert_eq!(changed, 1);
-        for protected_idx in [0, 1, 2, 3, 5, 6, 7, 8] {
+        for protected_idx in [0, 1, 2, 3, 4, 6, 7, 8] {
             assert_eq!(
                 masked["contents"][1]["parts"][protected_idx],
                 req["contents"][1]["parts"][protected_idx],
                 "part {protected_idx} must stay untouched"
             );
         }
-        let retired = &masked["contents"][1]["parts"][4]["functionResponse"]["response"];
+        let retired = &masked["contents"][1]["parts"][5]["functionResponse"]["response"];
         assert!(marker(&retired["output"]).is_some());
         assert_eq!(retired["error"], Value::Null);
 
@@ -6701,5 +6773,180 @@ mod tests {
         );
         mask_request(&ws, &mut oc_original, None, &restore_opts).unwrap();
         assert_eq!(serde_json::to_vec(&oc_original).unwrap(), oc_bytes);
+    }
+
+    #[test]
+    fn gemini_cache_control_prefix_boundary_protects_earlier_contents_and_parts_and_allows_restore()
+    {
+        let (_dir, ws) = test_workspace();
+        let big = |tag: &str| format!("gemini prefix payload {tag}\n").repeat(80);
+        let (b0, b1, b2, b3, b4) = (big("c0"), big("c1"), big("c2"), big("c3"), big("c4"));
+
+        // 1. Part-level `cache_control` in `contents[2]` protects every earlier content
+        //    (`contents[0]`, `contents[1]`) AND every part `j <= last_cc_part` in `contents[2]`,
+        //    while allowing parts after `last_cc_part` (`c3`) and later contents (`c4`) to retire.
+        let req = json!({
+            "model": "gemini-2.5-pro",
+            "contents": [
+                {"role": "user", "parts": [{"text": "start", "cache_control": {"type": "ephemeral"}}]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c0", "name": "read_file", "response": {"output": b0}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c1", "name": "read_file", "response": {"output": b1}}},
+                    {"functionResponse": {"id": "c2", "name": "read_file", "response": {"output": b2}}, "cache_control": {"type": "ephemeral"}},
+                    {"functionResponse": {"id": "c3", "name": "read_file", "response": {"output": b3}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c4", "name": "read_file", "response": {"output": b4}}}
+                ]}
+            ]
+        });
+
+        let mut masked = req.clone();
+        let (changed, _) = mask_request(&ws, &mut masked, None, &default_opts(1)).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(
+            masked["contents"][1]["parts"][0]["functionResponse"]["response"]["output"],
+            json!(b0),
+            "earlier content before cache_control breakpoint must stay untouched"
+        );
+        assert_eq!(
+            masked["contents"][2]["parts"][0]["functionResponse"]["response"]["output"],
+            json!(b1),
+            "part before same-content cache_control breakpoint must stay untouched"
+        );
+        assert_eq!(
+            masked["contents"][2]["parts"][1]["functionResponse"]["response"]["output"],
+            json!(b2),
+            "part carrying cache_control must stay untouched"
+        );
+        assert!(
+            marker(&masked["contents"][2]["parts"][2]["functionResponse"]["response"]["output"])
+                .is_some(),
+            "part strictly after cache_control in same content must retire"
+        );
+        assert_eq!(
+            masked["contents"][3]["parts"][0]["functionResponse"]["response"]["output"],
+            json!(b4),
+            "newest keep=1 response stays unretired"
+        );
+
+        // 2. Direct `cache_control` on `contents[2]` protects ALL parts of `contents[2]`
+        //    and all earlier contents, while allowing `contents[3]` to retire under keep=0.
+        let direct_req = json!({
+            "model": "gemini-2.5-pro",
+            "contents": [
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "d0", "name": "read_file", "response": {"output": b0}}}
+                ]},
+                {"role": "user", "cache_control": {"type": "ephemeral"}, "parts": [
+                    {"functionResponse": {"id": "d1", "name": "read_file", "response": {"output": b1}}},
+                    {"functionResponse": {"id": "d2", "name": "read_file", "response": {"output": b2}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "d3", "name": "read_file", "response": {"output": b3}}}
+                ]}
+            ]
+        });
+        let mut direct_masked = direct_req.clone();
+        let (direct_changed, _) =
+            mask_request(&ws, &mut direct_masked, None, &default_opts(0)).unwrap();
+        assert_eq!(direct_changed, 1);
+        assert_eq!(direct_masked["contents"][0], direct_req["contents"][0]);
+        assert_eq!(direct_masked["contents"][1], direct_req["contents"][1]);
+        assert!(
+            marker(
+                &direct_masked["contents"][2]["parts"][0]["functionResponse"]["response"]["output"]
+            )
+            .is_some()
+        );
+
+        // 3. Even when a later `cache_control` lands past an already-retired placeholder,
+        //    `--restore` still reproduces the exact original payload.
+        let mut slid = masked.clone();
+        slid["contents"][3]["cache_control"] = json!({"type": "ephemeral"});
+        let mut restore_opts = default_opts(1);
+        restore_opts.restore = true;
+        let (restored_n, _) = mask_request(&ws, &mut slid, None, &restore_opts).unwrap();
+        assert_eq!(restored_n, 1);
+        assert_eq!(
+            slid["contents"][2]["parts"][2]["functionResponse"]["response"]["output"],
+            json!(b3)
+        );
+    }
+
+    #[test]
+    fn observations_oversized_min_keep_floor_uses_cooldown_without_o_n2_rescan_or_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace {
+            state: root.join(".justless"),
+            cwd: root.clone(),
+            origin: root.clone(),
+            root: root.clone(),
+        };
+        // Budget >= FAST_PRUNE_MIN_BYTES (2 MiB) so the amortized path is active,
+        // while 32 files of ~100 KiB (~3.2 MiB) exceed it at the MIN_KEEP_OBSERVATIONS floor.
+        fs::write(root.join(".justless.toml"), "max_archive_bytes = 2097152\n").unwrap();
+        ws.prepare_state().unwrap();
+        let obs_dir = ws.state.join("observations");
+        let tu_dir = ws.state.join("tool-uses");
+        fs::create_dir_all(&obs_dir).unwrap();
+        fs::create_dir_all(&tu_dir).unwrap();
+
+        // Plant corrupt observation and tool-use files alongside healthy ones; hot-path
+        // pruning must never panic, abort, or block on them.
+        fs::write(obs_dir.join(format!("{}.json", "a".repeat(64))), b"").unwrap();
+        fs::write(
+            obs_dir.join(format!("{}.json", "b".repeat(64))),
+            b"{\"corrupt",
+        )
+        .unwrap();
+        fs::write(tu_dir.join(format!("{}.json", "c".repeat(64))), b"{bad").unwrap();
+
+        let started = std::time::Instant::now();
+        let mut ids = Vec::new();
+        let mut saw_floor_cooldown_advance = false;
+        for i in 0..MIN_KEEP_OBSERVATIONS {
+            let payload = json!(format!("oversized-obs-{i:03}-{}", "x".repeat(100 * 1024)));
+            let id = archive(&ws, &payload).unwrap();
+            ids.push(id);
+            let st = load_obs_prune_state(&ws).expect("prune state saved");
+            if st.obs_at_floor && st.writes_since_audit > 0 {
+                saw_floor_cooldown_advance = true;
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "32 oversized observation writes took too long ({elapsed:?})"
+        );
+        assert!(
+            saw_floor_cooldown_advance,
+            "expected floor cooldown to keep writes_since_audit advancing without rescanning every write"
+        );
+        let st_32 = load_obs_prune_state(&ws).unwrap();
+        assert!(st_32.obs_at_floor);
+        assert!(
+            st_32.writes_since_audit > 0,
+            "write #32 must hit the O(1) floor cooldown instead of resetting to 0"
+        );
+        for id in &ids {
+            assert!(recover(&ws, id).is_ok(), "newest 32 must all survive");
+        }
+
+        // Hot-path `prune_observations_dir` / `prune_tool_uses_dir` perform metadata-only
+        // eviction with zero stderr output (and no checksum re-hashing of healthy files).
+        let keep_obs = HashSet::new();
+        let (obs_bytes, obs_count, removed) =
+            prune_observations_dir(&ws, 2 * 1024 * 1024, &keep_obs);
+        assert!(obs_bytes > 2 * 1024 * 1024);
+        assert!(obs_count >= MIN_KEEP_OBSERVATIONS);
+        // Empty 0-byte observation file was skipped at zero I/O cost.
+        assert!(!removed.contains(&"a".repeat(64)));
+        let (tu_bytes, tu_count) = prune_tool_uses_dir(&ws, 2 * 1024 * 1024, None, &HashSet::new());
+        assert!(tu_count <= 1);
+        assert!(tu_bytes <= 1024);
     }
 }

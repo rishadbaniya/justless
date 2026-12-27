@@ -1310,6 +1310,8 @@ mod signals {
     }
 
     pub fn install() {
+        RECEIVED.store(0, Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
         HELD.store(0, Ordering::SeqCst);
         for signal in OBSERVED {
             // SAFETY: the handler only touches atomics and calls kill and
@@ -1392,8 +1394,10 @@ mod signals {
     pub fn reraise(status: Option<std::process::ExitStatus>) {
         use std::os::unix::process::ExitStatusExt;
         let held = HELD.swap(0, Ordering::SeqCst);
+        let received = RECEIVED.swap(0, Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
         if let Some(signal) = status.and_then(|status| status.signal())
-            && RECEIVED.load(Ordering::SeqCst) == signal
+            && received == signal
         {
             let _ = std::io::Write::flush(&mut std::io::stdout());
             // SAFETY: restores the default action and raises the signal on Justless.
@@ -1409,6 +1413,16 @@ mod signals {
                 unsafe { libc::signal(signal, libc::SIG_DFL) };
             }
         }
+        RECEIVED.store(0, Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn state() -> (i32, i32) {
+        (
+            RECEIVED.load(Ordering::SeqCst),
+            PENDING.load(Ordering::SeqCst),
+        )
     }
 
     /// Restore the default action of each signal set by `install`, except the ones
@@ -2773,9 +2787,47 @@ fn read_redacted_pair(
     Some(streams)
 }
 
+fn is_helm_diff_display(words: &[&str]) -> bool {
+    let tool = justless_shell::filters::unwrap_tool(words);
+    let Some((&program, args)) = tool.split_first() else {
+        return false;
+    };
+    if justless_core::view_util::program_name(program) != "helm" {
+        return false;
+    }
+    let args = justless_core::view_util::skip_global_flags(
+        args,
+        &[
+            "-n",
+            "--namespace",
+            "--kube-context",
+            "--kubeconfig",
+            "--kube-apiserver",
+            "--kube-as-user",
+            "--kube-as-group",
+            "--kube-ca-file",
+            "--kube-token",
+            "--registry-config",
+            "--repository-config",
+            "--repository-cache",
+        ],
+        &[],
+    );
+    let ["diff", sub, tail @ ..] = args else {
+        return false;
+    };
+    matches!(*sub, "upgrade" | "release" | "revision" | "rollback")
+        && !justless_core::view_util::has_blocked_flag(
+            tail,
+            &["--json", "-o", "--output", "-h", "--help", "--debug"],
+            true,
+        )
+}
+
 /// Format display-table DevOps inventories handled by `inventory::{events,
-/// helm_list, images, resources}` (`kubectl`/`oc get events|svc|ing|pvc|cj`,
-/// `helm list`, `docker`/`podman images`), redacting before formatting.
+/// helm_diff, helm_list, images, resources}` (`kubectl`/`oc get events|svc|ing|pvc|cj`,
+/// `helm list`, `helm diff upgrade|release|revision|rollback`,
+/// `docker`/`podman images`), redacting before formatting.
 fn extra_inventory_view(
     words: &[&str],
     read_stdout: &dyn Fn(u64) -> Option<String>,
@@ -2783,6 +2835,10 @@ fn extra_inventory_view(
 ) -> Option<String> {
     let unwrapped = justless_shell::wrappers::hook_effective(words)?;
     let refs: Vec<&str> = unwrapped.iter().map(String::as_str).collect();
+    if is_helm_diff_display(&refs) {
+        let text = read_stdout(VIEW_LIMIT)?;
+        return justless_reports::inventory::helm_diff(&text, max_bytes);
+    }
     let kind = justless_reports::inventory::extra_inventory_kind(&refs)?;
     let text = read_stdout(VIEW_LIMIT)?;
     justless_reports::inventory::format_extra_inventory(kind, &text, max_bytes)
@@ -5443,9 +5499,7 @@ fn load_prune_state(workspace: &Workspace) -> Option<PruneState> {
 }
 
 fn save_prune_state(workspace: &Workspace, state: &PruneState) {
-    if let Ok(bytes) = serde_json::to_vec(state) {
-        let _ = fs::write(workspace.state.join(PRUNE_STATE), bytes);
-    }
+    let _ = justless_core::workspace::write_json(&workspace.state.join(PRUNE_STATE), state);
 }
 
 /// Amortized retention check called after recording a single run under
@@ -8360,5 +8414,140 @@ tail = 2
             fs::read(ws.state.join("runs").join(&pa2.id).join("stdout")).unwrap(),
             pip2.as_bytes()
         );
+    }
+
+    #[test]
+    fn helm_diff_wires_through_extra_inventory_view_and_save_prune_state_is_atomic() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+
+        let record_cmd = |cmd: &[&str], out: &str, status: i32, max_bytes: usize| {
+            let args: Vec<OsString> = cmd.iter().map(OsString::from).collect();
+            let joined = cmd.join(" ");
+            record_cut(
+                &ws,
+                &args,
+                out.as_bytes(),
+                status,
+                max_bytes,
+                "helm-diff-test",
+                (
+                    &Origin {
+                        command: joined.clone(),
+                        label: joined,
+                        note: String::new(),
+                        outline: None,
+                    },
+                    &[],
+                    false,
+                ),
+            )
+            .unwrap()
+        };
+
+        let mut diff_raw = String::new();
+        diff_raw.push_str("prod, canary-worker, Deployment (apps) has been added:\n");
+        for i in 1..=18 {
+            let _ = writeln!(diff_raw, "+   field_{i:02}: value_{i:02}");
+        }
+        diff_raw.push_str("prod, api-web, Deployment (apps) has changed:\n");
+        for i in 1..=20 {
+            let _ = writeln!(diff_raw, "    unchanged_meta_{i:02}: keep_{i:02}");
+        }
+        diff_raw.push_str("-   replicas: 3\n+   replicas: 5\n");
+        diff_raw.push_str("prod, legacy-worker, Deployment (apps) has been removed:\n");
+        for i in 1..=12 {
+            let _ = writeln!(diff_raw, "-   old_spec_{i:02}: gone_{i:02}");
+        }
+        diff_raw.push_str("-   db_password: (sensitive value)\n");
+
+        // Display-oriented `helm diff upgrade|release|revision|rollback` (including global
+        // flags and `--detailed-exitcode` exit 2) compact risk-first via `inventory::helm_diff`.
+        for (cmd, exit_code) in [
+            (&["helm", "diff", "upgrade", "web", "./charts/web"][..], 0),
+            (
+                &[
+                    "helm",
+                    "-n",
+                    "prod",
+                    "diff",
+                    "upgrade",
+                    "web",
+                    "./charts/web",
+                    "--detailed-exitcode",
+                ][..],
+                2,
+            ),
+            (&["helm", "diff", "release", "web", "web-canary"][..], 0),
+            (&["helm", "diff", "revision", "web", "1", "2"][..], 0),
+            (&["helm", "diff", "rollback", "web", "1"][..], 0),
+        ] {
+            let rec = record_cmd(cmd, &diff_raw, exit_code, 1024);
+            assert!(rec.report, "expected helm diff to compact for {cmd:?}");
+            let view = String::from_utf8(rec.previews[0].1.clone()).unwrap();
+            assert!(
+                view.starts_with("helm diff: 3 resource(s) (1 destroy, 1 update, 1 create)\n"),
+                "{cmd:?}:\n{view}"
+            );
+            let p_destroy = view
+                .find("- prod/legacy-worker (Deployment (apps))")
+                .expect(&view);
+            let p_create = view
+                .find("+ prod/canary-worker (Deployment (apps))")
+                .expect(&view);
+            assert!(p_destroy < p_create, "{cmd:?}:\n{view}");
+            assert!(view.contains("[stdout:"), "{cmd:?}:\n{view}");
+        }
+
+        // Non-display invocations fail closed (raw output preserved, no report).
+        for blocked in [
+            &["helm", "diff", "upgrade", "web", "./c", "--json"][..],
+            &["helm", "diff", "upgrade", "web", "./c", "-o", "json"][..],
+            &["helm", "diff", "upgrade", "web", "./c", "-o=yaml"][..],
+            &["helm", "diff", "upgrade", "web", "./c", "-ojson"][..],
+            &["helm", "diff", "upgrade", "web", "./c", "--output", "json"][..],
+            &["helm", "diff", "upgrade", "web", "./c", "--output=template"][..],
+            &["helm", "diff", "upgrade", "--help"][..],
+            &["helm", "diff", "upgrade", "-h"][..],
+            &["helm", "diff", "upgrade", "web", "./c", "--debug"][..],
+            &["helm", "--debug", "diff", "upgrade", "web", "./c"][..],
+            &["helm", "diff", "version"][..],
+        ] {
+            assert!(
+                !is_helm_diff_display(blocked),
+                "must reject non-display {blocked:?}"
+            );
+            let rec = record_cmd(blocked, &diff_raw, 0, 4096);
+            assert!(!rec.report, "blocked {blocked:?} must not compact");
+            assert_eq!(rec.previews[0].1, diff_raw.as_bytes());
+        }
+
+        // `save_prune_state` writes atomically via `write_json` and round-trips cleanly.
+        ws.prepare_state().unwrap();
+        let st = PruneState {
+            upper_bytes: 123_456,
+            known_dirs: 7,
+            runs_since_audit: 3,
+            in_flight: false,
+            oldest: vec![("run-abc".to_owned(), 4096)],
+        };
+        save_prune_state(&ws, &st);
+        let loaded = load_prune_state(&ws).expect("prune state loaded");
+        assert_eq!(loaded.upper_bytes, 123_456);
+        assert_eq!(loaded.known_dirs, 7);
+        assert_eq!(loaded.runs_since_audit, 3);
+        assert_eq!(loaded.oldest, vec![("run-abc".to_owned(), 4096)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signals_install_and_reraise_reset_received_and_pending() {
+        signals::install();
+        assert_eq!(signals::state(), (0, 0));
+        signals::restore();
+        signals::reraise(None);
+        assert_eq!(signals::state(), (0, 0));
     }
 }

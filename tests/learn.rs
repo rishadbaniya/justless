@@ -1281,7 +1281,8 @@ fn learn_preview_fails_open() {
     fs::write(lab.root.join("AGENTS.md"), b"# A\n\xff\xfe\n").unwrap();
     for args in [&[][..], &["--target", "agents"]] {
         let report = lab.json(args);
-        let note = "AGENTS.md is not UTF-8: invalid utf-8 sequence of 1 bytes from index 4; `--apply` stops on it.";
+        let note =
+            "AGENTS.md is not UTF-8: stream did not contain valid UTF-8; `--apply` stops on it.";
         assert_eq!(report["notes"], json!([note]), "{report:#}");
         rule(&report["rules"], GLOB_RULE);
         let mut apply = vec!["--apply"];
@@ -2342,4 +2343,37 @@ fn learn_mines_wave_34_recurring_failures_normalizes_wrappers_and_blocks_secrets
             "leaked `{forbidden}` in JSON:\n{json_str}"
         );
     }
+}
+
+#[test]
+fn learn_skips_invalid_utf8_transcript_lines_and_symlinked_transcripts() {
+    let lab = Lab::new();
+    let project_dir = lab.transcripts();
+    // Write two valid sessions, injecting an invalid-UTF-8 line into the first transcript
+    // before its valid Bash calls so `for_each_jsonl_line` must skip only the bad line.
+    lab.sessions("u", 2, &GLOB_CALLS);
+    let t0 = project_dir.join("u0.jsonl");
+    let orig = fs::read(&t0).unwrap();
+    let mut mixed = b"\xff\xfe invalid utf8 header\n".to_vec();
+    mixed.extend_from_slice(&orig);
+    fs::write(&t0, &mixed).unwrap();
+
+    #[cfg(unix)]
+    {
+        // Write a third session outside `project_dir` and symlink it in; `for_each_jsonl_line`
+        // must refuse the symlink so `sessions` stays 2, not 3.
+        lab.transcript(
+            "tmp_outside.jsonl",
+            "sym_session",
+            now_ms() - 3 * DAY,
+            calls(&GLOB_CALLS),
+        );
+        let moved = lab.base.join("outside-transcript.jsonl");
+        fs::rename(project_dir.join("tmp_outside.jsonl"), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, project_dir.join("symlinked.jsonl")).unwrap();
+    }
+
+    let report = lab.json(&[]);
+    let found = rule(&report["rules"], GLOB_RULE);
+    assert_eq!(found["sessions"], 2, "{found:#}");
 }
