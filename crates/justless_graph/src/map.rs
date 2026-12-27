@@ -7907,9 +7907,33 @@ const HTML_MAX_EDGES: usize = 1200;
 const HTML_MAX_BRIDGES: usize = 40;
 const HTML_MAX_ROUTES: usize = 48;
 const HTML_MAX_CYCLES: usize = 32;
+const HTML_MAX_SCHEMA_NODES: usize = 48;
 const HTML_MAX_UNUSED: usize = 100;
 const HTML_MAX_COMMUNITIES: usize = 48;
 const HTML_FOCUS_NEIGHBORS: usize = 60;
+
+/// Classifies API contract and data schema languages for `map --html`
+/// multi-layer visual badges and layer filters (`OpenAPI -> Backend -> SQL`, etc.).
+fn html_schema_layer(lang: &str) -> Option<&'static str> {
+    match lang {
+        "OpenAPI" | "Protobuf" | "GraphQL" => Some("api"),
+        "Prisma" | "SQL" => Some("schema"),
+        _ => None,
+    }
+}
+
+/// Architectural flow order for API / Schema layer pills (API contracts first,
+/// then data schemas).
+fn html_schema_layer_order(lang: &str) -> u8 {
+    match lang {
+        "OpenAPI" => 0,
+        "GraphQL" => 1,
+        "Protobuf" => 2,
+        "Prisma" => 3,
+        "SQL" => 4,
+        _ => 5,
+    }
+}
 
 struct HtmlOutput {
     html: String,
@@ -8227,6 +8251,31 @@ fn build_html_with_workspace(
                 {
                     try_add(&graph, &mut selected_mask, &mut selected, rep, false);
                 }
+            }
+        }
+
+        // Surface API / Schema layer symbols (OpenAPI, GraphQL, Protobuf, Prisma, SQL)
+        // and their direct data/schema callers so multi-layer architectures stand out.
+        if selected.len() < HTML_MAX_NODES {
+            let mut schema_candidates: Vec<(bool, u8, usize)> = (0..def_count)
+                .filter_map(|id| {
+                    if selected_mask[id] || graph.definition(id).kind == "file" {
+                        return None;
+                    }
+                    let lang = graph.def_meta(id).indexed_lang?;
+                    html_schema_layer(lang)?;
+                    let connected =
+                        graph.degrees.dependents[id] > 0 || graph.degrees.dependencies[id] > 0;
+                    Some((!connected, html_schema_layer_order(lang), id))
+                })
+                .collect();
+            schema_candidates
+                .sort_unstable_by_key(|&(unconn, order, id)| (unconn, order, graph.rank(id), id));
+            for (_, _, id) in schema_candidates.into_iter().take(HTML_MAX_SCHEMA_NODES) {
+                if selected.len() >= HTML_MAX_NODES {
+                    break;
+                }
+                try_add(&graph, &mut selected_mask, &mut selected, id, false);
             }
         }
 
@@ -8626,6 +8675,7 @@ fn build_html_with_workspace(
             let fid = graph.files.def_file[def_id];
             let comm = graph.communities.of[def_id].and_then(|cid| comm_to_idx[cid]);
             let pr = (graph.centrality.score[def_id] * 1000.0).round() / 1000.0;
+            let lang = meta.indexed_lang.unwrap_or("text");
             let mut node = json!({
                 "id": idx,
                 "name": name(def),
@@ -8634,7 +8684,7 @@ fn build_html_with_workspace(
                 "file": def.location.file,
                 "start": def.location.start,
                 "end": def.location.end,
-                "lang": meta.indexed_lang.unwrap_or("text"),
+                "lang": lang,
                 "area": area_to_idx[graph.def_area_id(def_id)],
                 "comm": comm,
                 "pr": pr,
@@ -8644,6 +8694,9 @@ fn build_html_with_workspace(
                 "caller_areas": graph.centrality.caller_areas[def_id],
                 "support": meta.is_support,
             });
+            if let Some(layer) = html_schema_layer(lang) {
+                node["layer"] = json!(layer);
+            }
             if let Some(&number) = role.get(def_id) {
                 node["role"] = json!(ROLES[usize::from(number)]);
             }
@@ -8712,6 +8765,29 @@ fn build_html_with_workspace(
             *lang_counts.entry(lang).or_default() += 1;
         }
     }
+    let mut shown_lang_nodes = BTreeMap::<&str, usize>::new();
+    for &def_id in &selected {
+        if let Some(lang) = graph.def_meta(def_id).indexed_lang {
+            *shown_lang_nodes.entry(lang).or_default() += 1;
+        }
+    }
+    let mut schema_layers: Vec<Value> = ["OpenAPI", "GraphQL", "Protobuf", "Prisma", "SQL"]
+        .into_iter()
+        .filter_map(|lang| {
+            let files = lang_counts.get(lang).copied().unwrap_or(0);
+            let shown = shown_lang_nodes.get(lang).copied().unwrap_or(0);
+            if files == 0 && shown == 0 {
+                return None;
+            }
+            Some(json!({
+                "lang": lang,
+                "layer": html_schema_layer(lang)?,
+                "files": files,
+                "nodes": shown,
+            }))
+        })
+        .collect();
+    schema_layers.sort_by_key(|v| html_schema_layer_order(v["lang"].as_str().unwrap_or("")));
     let mut languages: Vec<(&str, usize)> = lang_counts.into_iter().collect();
     languages.sort_by_key(|&(lang, count)| (Reverse(count), lang));
 
@@ -8746,6 +8822,7 @@ fn build_html_with_workspace(
             "unused_files": unused_report.total_files,
             "unused_caveat": UNUSED_CAVEAT,
             "languages": languages,
+            "schema_layers": schema_layers,
             "invocation": invocation,
             "focus_symbol": focus_symbol,
         },
@@ -8839,8 +8916,8 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
 <title>__JUSTLESS_TITLE__</title>
 <style>
-:root{color-scheme:dark;--bg:#0b0f17;--panel:#111827;--panel2:#182133;--border:#243044;--text:#e5edf7;--muted:#8a99b2;--accent:#5b8def;--bridge:#f59e0b;--route:#10b981;--cycle:#f43f5e;--unused:#c084fc;--gap:#ec4899;--in:#2dd4bf;--out:#818cf8;--iso:#7b8798;--pill:#162033}
-:root[data-theme="light"]{color-scheme:light;--bg:#f6f8fb;--panel:#ffffff;--panel2:#eef2f7;--border:#d4dce8;--text:#0f172a;--muted:#526077;--accent:#2563eb;--bridge:#d97706;--route:#059669;--cycle:#e11d48;--unused:#9333ea;--gap:#db2777;--in:#0d9488;--out:#4f46e5;--iso:#64748b;--pill:#edf2fa}
+:root{color-scheme:dark;--bg:#0b0f17;--panel:#111827;--panel2:#182133;--border:#243044;--text:#e5edf7;--muted:#8a99b2;--accent:#5b8def;--bridge:#f59e0b;--route:#10b981;--cycle:#f43f5e;--unused:#c084fc;--gap:#ec4899;--api:#22d3ee;--schema:#84cc16;--in:#2dd4bf;--out:#818cf8;--iso:#7b8798;--pill:#162033}
+:root[data-theme="light"]{color-scheme:light;--bg:#f6f8fb;--panel:#ffffff;--panel2:#eef2f7;--border:#d4dce8;--text:#0f172a;--muted:#526077;--accent:#2563eb;--bridge:#d97706;--route:#059669;--cycle:#e11d48;--unused:#9333ea;--gap:#db2777;--api:#0891b2;--schema:#65a30d;--in:#0d9488;--out:#4f46e5;--iso:#64748b;--pill:#edf2fa}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--text);font:13px/1.4 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
 .app{display:flex;flex-direction:column;height:100%}
@@ -8856,19 +8933,28 @@ input[type="search"]:focus{border-color:var(--accent)}
 .btn.active{background:var(--accent);border-color:var(--accent);color:#fff}
 .btn.bridge.active{background:var(--bridge);border-color:var(--bridge);color:#111}
 .btn.route.active{background:var(--route);border-color:var(--route);color:#06120e}
+.btn.cycle.has-cycles{border-color:var(--cycle);color:var(--cycle);font-weight:600}
 .btn.cycle.active{background:var(--cycle);border-color:var(--cycle);color:#fff}
 .btn.unused.active{background:var(--unused);border-color:var(--unused);color:#fff}
 .btn.muted-btn{opacity:.58}
 .btn.xs{padding:2px 6px;font-size:11px}
 .bar{display:flex;align-items:center;gap:6px;padding:6px 12px;background:var(--panel);border-bottom:1px solid var(--border);overflow-x:auto;scrollbar-width:thin}
+.bar-sep{width:1px;height:16px;background:var(--border);flex:none;margin:0 2px}
 .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;border:1px solid var(--border);background:var(--pill);color:var(--text);font-size:12px;cursor:pointer;white-space:nowrap}
 .pill.active{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.pill.layer-api{border-color:color-mix(in srgb,var(--api) 60%,var(--border))}
+.pill.layer-schema{border-color:color-mix(in srgb,var(--schema) 60%,var(--border))}
+.pill.layer-api.active{border-color:var(--api);box-shadow:inset 0 0 0 1px var(--api)}
+.pill.layer-schema.active{border-color:var(--schema);box-shadow:inset 0 0 0 1px var(--schema)}
 .dot{width:8px;height:8px;border-radius:50%;flex:none}
 .main{display:flex;flex:1;min-height:0}
 .stage{position:relative;flex:1;min-width:0}
 canvas{display:block;width:100%;height:100%;cursor:grab}
 canvas.dragging{cursor:grabbing}
 canvas.hover{cursor:pointer}
+.overlay-badge{position:absolute;top:10px;left:10px;display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;border:1px solid var(--cycle);background:color-mix(in srgb,var(--panel) 92%,transparent);color:var(--cycle);font:600 12px/1.2 inherit;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.25);z-index:2}
+.overlay-badge:hover,.overlay-badge.active{background:var(--cycle);color:#fff}
+.overlay-badge[hidden]{display:none}
 .tip{position:absolute;pointer-events:none;padding:4px 8px;border-radius:6px;background:var(--panel);border:1px solid var(--border);font-size:12px;box-shadow:0 6px 18px rgba(0,0,0,.28);display:none;max-width:360px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hint{position:absolute;left:10px;bottom:8px;font-size:11px;color:var(--muted);background:color-mix(in srgb,var(--panel) 84%,transparent);padding:3px 8px;border-radius:6px;border:1px solid var(--border);pointer-events:none}
 aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid var(--border);overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:12px}
@@ -8881,12 +8967,19 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
 .sym-name{font-size:15px;font-weight:700;word-break:break-word}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;color:var(--muted);word-break:break-all}
 .badges{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
-.badge{padding:2px 7px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);font-size:11px}
+.badge{padding:2px 7px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);color:var(--text);font-size:11px}
+.badge-btn{cursor:pointer;font:11px/1.3 inherit}
+.badge-btn:hover{border-color:var(--accent)}
+.badge-btn.active{background:var(--accent);border-color:var(--accent);color:#fff}
 .badge.route{border-color:var(--route);color:var(--route)}
 .badge.cycle{border-color:var(--cycle);color:var(--cycle)}
 .badge.unused-priv{border-color:var(--unused);color:var(--unused);font-weight:600}
 .badge.unused-exp{border-color:var(--muted);color:var(--muted)}
 .badge.gap{border-color:var(--gap);color:var(--gap);font-weight:600}
+.badge.layer-api{border-color:var(--api);color:var(--api);font-weight:600}
+.badge.layer-schema{border-color:var(--schema);color:var(--schema);font-weight:600}
+.badge-btn.layer-api.active{background:var(--api);border-color:var(--api);color:#061217}
+.badge-btn.layer-schema.active{background:var(--schema);border-color:var(--schema);color:#0c1406}
 .cmd-row{display:flex;align-items:center;gap:6px;padding:5px 7px;border-radius:6px;background:var(--panel2);border:1px solid var(--border);margin-bottom:5px}
 .cmd-row code{flex:1;font:11.5px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-x:auto;white-space:nowrap}
 .list{display:flex;flex-direction:column;gap:4px}
@@ -8930,6 +9023,7 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
   <div class="main">
     <div class="stage" id="stage">
       <canvas id="cv"></canvas>
+      <button class="overlay-badge" id="cycleOverlay" type="button" aria-pressed="false" hidden></button>
       <div class="tip" id="tip"></div>
       <div class="hint">Drag to pan · Scroll to zoom · Drag nodes · / Search · R Reset · Esc Clear</div>
     </div>
@@ -8942,14 +9036,17 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
   const DATA = JSON.parse(document.getElementById('justless-graph').textContent);
   const PALETTE = ['#5b8def','#38bdf8','#34d399','#a78bfa','#f472b6','#fbbf24','#fb7185','#2dd4bf','#818cf8','#a3e635','#f97316','#e879f9'];
   const nodes = DATA.nodes, edges = DATA.edges, comms = DATA.communities, bridges = DATA.bridges, routes = DATA.routes || [], cycles = DATA.cycles || [], unused = DATA.unused || [], sum = DATA.summary;
+  const schemaLayers = sum.schema_layers || [];
+  const layerOfLang = l => (l === 'OpenAPI' || l === 'GraphQL' || l === 'Protobuf') ? 'api' : (l === 'Prisma' || l === 'SQL') ? 'schema' : null;
   const outEdges = nodes.map(() => []), inEdges = nodes.map(() => []), nbrs = nodes.map(() => new Set());
-  const bridgeNodes = new Set(), routeNodes = new Set(), cycleNodes = new Set(), unusedNodes = new Set();
+  const bridgeNodes = new Set(), routeNodes = new Set(), cycleNodes = new Set(), unusedNodes = new Set(), schemaLayerNodes = new Set();
   const unusedTotal = sum.unused || unused.length, unusedPrivateCount = sum.unused_private_count || 0, unusedExportedCount = sum.unused_exported_count || 0;
   let bridgeEdgeCount = 0, routeEdgeCount = 0, cycleEdgeCount = 0;
   for (const n of nodes) {
     if (n.route_role) routeNodes.add(n.id);
     if (n.cycle_scc !== undefined) cycleNodes.add(n.id);
     if (n.unused) unusedNodes.add(n.id);
+    if (n.layer) schemaLayerNodes.add(n.id);
   }
   for (const u of unused) {
     if (u.node !== undefined && u.node !== null) unusedNodes.add(u.node);
@@ -8968,7 +9065,7 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
   const getCss = k => getComputedStyle(document.documentElement).getPropertyValue(k).trim();
 
   const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
-  const stage = document.getElementById('stage'), tip = document.getElementById('tip');
+  const stage = document.getElementById('stage'), tip = document.getElementById('tip'), cycleOverlay = document.getElementById('cycleOverlay');
   const sidebar = document.getElementById('sidebar'), commBar = document.getElementById('commBar');
   const searchEl = document.getElementById('search'), matchCount = document.getElementById('matchCount');
   const bridgeBtn = document.getElementById('bridgeBtn'), routeBtn = document.getElementById('routeBtn'), cycleBtn = document.getElementById('cycleBtn'), unusedBtn = document.getElementById('unusedBtn');
@@ -8980,11 +9077,23 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
   document.getElementById('stats').textContent = sum.files + ' files · ' + sum.symbols + ' symbols' + capNote + ' · ' + sum.links + ' links · ' + sum.communities + ' communities' + extraStats;
   bridgeBtn.textContent = 'Bridges (' + bridgeEdgeCount + ')';
   routeBtn.textContent = 'Routes (' + (sum.routes || routeEdgeCount) + ')';
-  cycleBtn.textContent = 'Cycles (' + (sum.cycles || cycleEdgeCount) + ')';
+  const totalCycles = sum.cycles || cycleEdgeCount;
+  cycleBtn.textContent = 'Cycles (' + totalCycles + ')';
+  if (totalCycles > 0) {
+    cycleBtn.classList.add('has-cycles');
+    cycleOverlay.hidden = false;
+    const cDot = el('span', 'dot'); cDot.style.background = 'currentColor';
+    const fNote = sum.cycle_files ? ' · ' + sum.cycle_files + (sum.cycle_files === 1 ? ' file' : ' files') : '';
+    cycleOverlay.replaceChildren(cDot, document.createTextNode('Import Cycles: ' + totalCycles + fNote));
+    cycleOverlay.title = 'Click to filter and highlight circular import edges';
+  } else {
+    cycleBtn.classList.add('muted-btn');
+    cycleBtn.title = 'No circular imports detected';
+  }
   unusedBtn.textContent = 'Unused (' + unusedTotal + ')';
   if (!unusedTotal) { unusedBtn.classList.add('muted-btn'); unusedBtn.title = 'No unreferenced symbols detected'; }
 
-  const state = { selected: DATA.focus, hovered: null, comm: null, bridgesOnly: false, routesOnly: false, cyclesOnly: false, unusedOnly: false, unusedTier: 'all', unusedFocusFile: null, query: '', matches: new Set(), theme: 'dark' };
+  const state = { selected: DATA.focus, hovered: null, comm: null, layer: null, bridgesOnly: false, routesOnly: false, cyclesOnly: false, unusedOnly: false, unusedTier: 'all', unusedFocusFile: null, query: '', matches: new Set(), theme: 'dark' };
   const cam = { x: 0, y: 0, k: 1 };
   let W = 800, H = 600, dpr = 1;
 
@@ -9069,11 +9178,16 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
     cam.x = W / 2 - n.x * cam.k; cam.y = H / 2 - n.y * cam.k;
     draw();
   }
+  function matchesLayer(n) {
+    if (state.layer === null) return true;
+    return state.layer === '__schema__' ? !!n.layer : n.lang === state.layer;
+  }
   function nodeDimmed(n) {
     if (state.comm !== null) {
       const inComm = state.comm === -1 ? n.comm === null : n.comm === state.comm;
       if (!inComm) return true;
     }
+    if (state.layer !== null && !matchesLayer(n)) return true;
     if (state.bridgesOnly && !bridgeNodes.has(n.id)) return true;
     if (state.routesOnly && !routeNodes.has(n.id)) return true;
     if (state.cyclesOnly && !cycleNodes.has(n.id)) return true;
@@ -9098,6 +9212,7 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
     }
     const textCol = getCss('--text'), mutedCol = getCss('--muted'), bgCol = getCss('--bg');
     const bridgeCol = getCss('--bridge'), routeCol = getCss('--route'), cycleCol = getCss('--cycle'), unusedCol = getCss('--unused');
+    const apiCol = getCss('--api'), schemaCol = getCss('--schema');
     const inCol = getCss('--in'), outCol = getCss('--out'), accCol = getCss('--accent');
     const focus = state.hovered !== null ? state.hovered : state.selected;
 
@@ -9125,19 +9240,20 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
     for (const e of edges) {
       const a = nodes[e.from], b = nodes[e.to];
       const touchesFocus = focus !== null && (e.from === focus || e.to === focus);
-      const dimmed = state.bridgesOnly ? !e.bridge : state.routesOnly ? !e.route : state.cyclesOnly ? !e.cycle : state.unusedOnly ? !touchesFocus : (nodeDimmed(a) && nodeDimmed(b) && !touchesFocus);
-      const isBridge = e.bridge, isRoute = e.route, isCycle = e.cycle;
-      const activeMode = (state.routesOnly && isRoute) || (state.cyclesOnly && isCycle) || (state.bridgesOnly && isBridge);
+      const touchesLayer = state.layer !== null && (matchesLayer(a) || matchesLayer(b));
+      const isBridge = e.bridge, isRoute = e.route, isCycle = e.cycle, isSql = e.kind === 'SQL relation';
+      const dimmed = state.bridgesOnly ? !isBridge : state.routesOnly ? !isRoute : state.cyclesOnly ? !isCycle : state.unusedOnly ? !touchesFocus : state.layer !== null ? (!touchesLayer && !touchesFocus) : (nodeDimmed(a) && nodeDimmed(b) && !touchesFocus);
+      const activeMode = (state.routesOnly && isRoute) || (state.cyclesOnly && isCycle) || (state.bridgesOnly && isBridge) || touchesLayer;
       ctx.save();
-      ctx.globalAlpha = touchesFocus || activeMode ? 0.94 : dimmed ? 0.06 : isRoute ? 0.78 : isCycle ? 0.74 : isBridge ? 0.62 : 0.28;
-      ctx.strokeStyle = (state.cyclesOnly && isCycle) ? cycleCol : (state.routesOnly && isRoute) ? routeCol : touchesFocus ? (isRoute ? routeCol : isCycle ? cycleCol : (e.to === focus ? inCol : outCol)) : isRoute ? routeCol : isCycle ? cycleCol : isBridge ? bridgeCol : mutedCol;
-      ctx.lineWidth = (touchesFocus || activeMode ? 2.1 : (isRoute || isCycle || (isBridge && e.top_bridge)) ? 1.8 : 1.1) / Math.sqrt(Math.max(0.4, cam.k));
+      ctx.globalAlpha = touchesFocus || activeMode ? 0.94 : dimmed ? 0.06 : isRoute ? 0.78 : isCycle ? 0.84 : isSql ? 0.72 : isBridge ? 0.62 : 0.28;
+      ctx.strokeStyle = (state.cyclesOnly && isCycle) ? cycleCol : (state.routesOnly && isRoute) ? routeCol : touchesFocus ? (isRoute ? routeCol : isCycle ? cycleCol : isSql ? schemaCol : (e.to === focus ? inCol : outCol)) : isRoute ? routeCol : isCycle ? cycleCol : isSql ? schemaCol : isBridge ? bridgeCol : mutedCol;
+      ctx.lineWidth = (touchesFocus || activeMode ? 2.2 : (isRoute || isCycle || isSql || (isBridge && e.top_bridge)) ? 1.85 : 1.1) / Math.sqrt(Math.max(0.4, cam.k));
       if (e.possible && !isCycle) ctx.setLineDash([4 / cam.k, 3 / cam.k]);
       const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy) || 1;
       const bend = Math.min(24, dist * 0.12);
       const mx = (a.x + b.x) / 2 - (dy / dist) * bend, my = (a.y + b.y) / 2 + (dx / dist) * bend;
       ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.quadraticCurveTo(mx, my, b.x, b.y); ctx.stroke();
-      if (touchesFocus || activeMode || isRoute || cam.k > 0.9) {
+      if (touchesFocus || activeMode || isRoute || isCycle || isSql || cam.k > 0.9) {
         const ang = Math.atan2(b.y - my, b.x - mx), tipX = b.x - Math.cos(ang) * (b.r + 3), tipY = b.y - Math.sin(ang) * (b.r + 3), sz = 5.5 / Math.sqrt(Math.max(0.5, cam.k));
         ctx.setLineDash([]); ctx.fillStyle = ctx.strokeStyle; ctx.beginPath();
         ctx.moveTo(tipX, tipY); ctx.lineTo(tipX - Math.cos(ang - 0.45) * sz, tipY - Math.sin(ang - 0.45) * sz);
@@ -9166,13 +9282,25 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
       ctx.lineWidth = (sel || hov || matched ? 2.4 : 1.1) / cam.k;
       ctx.strokeStyle = sel || matched ? accCol : hov ? textCol : bgCol;
       ctx.stroke();
+      if (n.layer && !dim) {
+        const lr = n.r + 3.4 / cam.k;
+        ctx.strokeStyle = n.layer === 'api' ? apiCol : schemaCol;
+        ctx.lineWidth = (state.layer !== null ? 2.2 : 1.5) / cam.k;
+        ctx.beginPath();
+        if (n.layer === 'api') {
+          ctx.moveTo(n.x, n.y - lr); ctx.lineTo(n.x + lr, n.y); ctx.lineTo(n.x, n.y + lr); ctx.lineTo(n.x - lr, n.y); ctx.closePath();
+        } else {
+          ctx.rect(n.x - lr, n.y - lr, lr * 2, lr * 2);
+        }
+        ctx.stroke();
+      }
       if (n.route_role && n.route_role.includes('handler') && !dim) {
         ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 2.5 / cam.k, 0, Math.PI * 2);
         ctx.strokeStyle = routeCol; ctx.lineWidth = (state.routesOnly ? 2.2 : 1.4) / cam.k; ctx.stroke();
       }
-      if (n.cycle_scc !== undefined && !dim && (state.cyclesOnly || sel || hov)) {
+      if (n.cycle_scc !== undefined && !dim) {
         ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 3.2 / cam.k, 0, Math.PI * 2);
-        ctx.strokeStyle = cycleCol; ctx.lineWidth = (state.cyclesOnly ? 2.4 : 1.5) / cam.k; ctx.stroke();
+        ctx.strokeStyle = cycleCol; ctx.lineWidth = (state.cyclesOnly ? 2.6 : (sel || hov ? 1.8 : 1.35)) / cam.k; ctx.stroke();
       }
       const isUnusedHit = !!n.unused || (state.unusedOnly && (unusedNodes.has(n.id) || (state.unusedFocusFile && n.file === state.unusedFocusFile)));
       if (isUnusedHit && !dim && (state.unusedOnly || sel || hov)) {
@@ -9183,7 +9311,7 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
         ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 5 / cam.k, 0, Math.PI * 2);
         ctx.strokeStyle = accCol; ctx.lineWidth = 1.6 / cam.k; ctx.stroke();
       }
-      const showLabel = sel || hov || matched || (focus !== null && nbrs[focus].has(n.id)) || (!dim && (n.id < 16 || cam.k > 1.15 || (state.routesOnly && routeNodes.has(n.id)) || (state.cyclesOnly && cycleNodes.has(n.id)) || (state.unusedOnly && isUnusedHit)));
+      const showLabel = sel || hov || matched || (focus !== null && nbrs[focus].has(n.id)) || (!dim && (n.id < 16 || cam.k > 1.15 || state.layer !== null || (state.routesOnly && routeNodes.has(n.id)) || (state.cyclesOnly && cycleNodes.has(n.id)) || (state.unusedOnly && isUnusedHit)));
       if (showLabel) {
         ctx.font = (sel || hov ? '600 ' : '') + (11.5 / Math.sqrt(Math.max(0.55, cam.k))) + 'px system-ui,sans-serif';
         ctx.textAlign = 'center'; ctx.textBaseline = 'top';
@@ -9195,6 +9323,17 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
       ctx.restore();
     }
     ctx.restore();
+  }
+
+  function toggleLayer(val) {
+    state.layer = state.layer === val ? null : val;
+    renderCommBar();
+    renderSidebar();
+    if (state.layer === null) fitView(nodes);
+    else {
+      const sub = nodes.filter(matchesLayer);
+      fitView(sub.length ? sub : nodes);
+    }
   }
 
   function renderCommBar() {
@@ -9215,6 +9354,28 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
     for (const c of comms) mk(c.name + ' (' + c.shown + ')', PALETTE[c.id % PALETTE.length], c.id);
     const isoCnt = nodes.filter(n => n.comm === null).length;
     if (isoCnt) mk('Isolated (' + isoCnt + ')', getCss('--iso'), -1);
+    if (schemaLayers.length) {
+      commBar.appendChild(el('span', 'bar-sep'));
+      const allBtn = el('button', 'pill layer-api' + (state.layer === '__schema__' ? ' active' : ''));
+      allBtn.type = 'button';
+      allBtn.setAttribute('aria-pressed', String(state.layer === '__schema__'));
+      allBtn.title = 'Filter all API contract and data schema layers';
+      allBtn.textContent = 'API / Schema (' + schemaLayerNodes.size + ')';
+      allBtn.onclick = () => toggleLayer('__schema__');
+      commBar.appendChild(allBtn);
+      for (const sl of schemaLayers) {
+        const cls = sl.layer === 'api' ? 'layer-api' : 'layer-schema';
+        const b = el('button', 'pill ' + cls + (state.layer === sl.lang ? ' active' : ''));
+        b.type = 'button';
+        b.setAttribute('aria-pressed', String(state.layer === sl.lang));
+        b.title = (sl.layer === 'api' ? 'API layer: ' : 'Schema layer: ') + sl.lang + ' (' + sl.files + (sl.files === 1 ? ' file)' : ' files)');
+        const d = el('span', 'dot');
+        d.style.background = sl.layer === 'api' ? getCss('--api') : getCss('--schema');
+        b.append(d, document.createTextNode(sl.lang + ' (' + (sl.nodes || sl.files) + ')'));
+        b.onclick = () => toggleLayer(sl.lang);
+        commBar.appendChild(b);
+      }
+    }
   }
 
   function copyText(text, btn) {
@@ -9241,10 +9402,12 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
     bridgeBtn.classList.toggle('active', state.bridgesOnly);
     routeBtn.classList.toggle('active', state.routesOnly);
     cycleBtn.classList.toggle('active', state.cyclesOnly);
+    cycleOverlay.classList.toggle('active', state.cyclesOnly);
     unusedBtn.classList.toggle('active', state.unusedOnly);
     bridgeBtn.setAttribute('aria-pressed', String(state.bridgesOnly));
     routeBtn.setAttribute('aria-pressed', String(state.routesOnly));
     cycleBtn.setAttribute('aria-pressed', String(state.cyclesOnly));
+    cycleOverlay.setAttribute('aria-pressed', String(state.cyclesOnly));
     unusedBtn.setAttribute('aria-pressed', String(state.unusedOnly));
     renderSidebar();
     if (state.routesOnly && routeNodes.size) fitView(nodes.filter(n => routeNodes.has(n.id)));
@@ -9355,7 +9518,10 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
       sidebar.appendChild(el('div', 'mono', n.file + ':' + n.start + (n.end > n.start ? '-' + n.end : '')));
 
       const badges = el('div', 'badges');
-      badges.append(el('span', 'badge', n.kind), el('span', 'badge', n.lang));
+      badges.append(el('span', 'badge', n.kind));
+      if (n.layer === 'api') badges.append(el('span', 'badge layer-api', 'API · ' + n.lang));
+      else if (n.layer === 'schema') badges.append(el('span', 'badge layer-schema', 'Schema · ' + n.lang));
+      else badges.append(el('span', 'badge', n.lang));
       if (n.route_role) badges.append(el('span', 'badge route', 'HTTP ' + n.route_role));
       if (n.cycle_scc !== undefined) badges.append(el('span', 'badge cycle', 'import cycle'));
       if (n.unused) badges.append(el('span', 'badge ' + (n.unused === 'exported' ? 'unused-exp' : 'unused-priv'), 'unused · ' + n.unused));
@@ -9476,9 +9642,17 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
     sidebar.appendChild(grid);
 
     if (sum.languages && sum.languages.length) {
-      const sec = el('div'); sec.appendChild(el('div', 'section-title', 'Languages'));
+      const sec = el('div'); sec.appendChild(el('div', 'section-title', schemaLayers.length ? 'Languages & Layers' : 'Languages'));
       const row = el('div', 'badges');
-      for (const [lang, cnt] of sum.languages.slice(0, 10)) row.appendChild(el('span', 'badge', lang + ' · ' + cnt));
+      for (const [lang, cnt] of sum.languages.slice(0, 12)) {
+        const layer = layerOfLang(lang);
+        const cls = 'badge badge-btn' + (layer === 'api' ? ' layer-api' : layer === 'schema' ? ' layer-schema' : '') + (state.layer === lang ? ' active' : '');
+        const tag = layer === 'api' ? lang + ' · API · ' + cnt : layer === 'schema' ? lang + ' · Schema · ' + cnt : lang + ' · ' + cnt;
+        const b = el('button', cls, tag); b.type = 'button';
+        b.setAttribute('aria-pressed', String(state.layer === lang));
+        b.onclick = () => toggleLayer(lang);
+        row.appendChild(b);
+      }
       sec.appendChild(row); sidebar.appendChild(sec);
     }
 
@@ -9594,7 +9768,7 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
       tip.style.display = 'block';
       tip.style.left = Math.min(W - 220, sx + 14) + 'px';
       tip.style.top = Math.max(8, sy - 28) + 'px';
-      const extra = (hit.routes && hit.routes.length ? ' · ' + hit.routes[0] : '') + (hit.cycle_scc !== undefined ? ' · cycle' : '') + (hit.unused ? ' · unused (' + hit.unused + ')' : '') + (hit.coverage_gap ? ' · 0 tests' : '');
+      const extra = (hit.layer ? ' · ' + (hit.layer === 'api' ? 'API' : 'Schema') + ' (' + hit.lang + ')' : '') + (hit.routes && hit.routes.length ? ' · ' + hit.routes[0] : '') + (hit.cycle_scc !== undefined ? ' · cycle' : '') + (hit.unused ? ' · unused (' + hit.unused + ')' : '') + (hit.coverage_gap ? ' · 0 tests' : '');
       tip.textContent = hit.name + ' [' + hit.kind + '] · ' + hit.file + ':' + hit.start + extra;
     } else tip.style.display = 'none';
     if (next !== state.hovered) { state.hovered = next; draw(); }
@@ -9627,7 +9801,8 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
     if (q) {
       for (const n of nodes) {
         const routeMatch = (n.routes && n.routes.some(p => p.toLowerCase().includes(q))) || outEdges[n.id].some(e => e.route_path && e.route_path.toLowerCase().includes(q));
-        if (routeMatch || n.name.toLowerCase().includes(q) || n.qualified.toLowerCase().includes(q) || n.file.toLowerCase().includes(q) || n.kind.toLowerCase().includes(q) || n.lang.toLowerCase().includes(q)) {
+        const layerMatch = n.layer && n.layer.includes(q);
+        if (routeMatch || layerMatch || n.name.toLowerCase().includes(q) || n.qualified.toLowerCase().includes(q) || n.file.toLowerCase().includes(q) || n.kind.toLowerCase().includes(q) || n.lang.toLowerCase().includes(q)) {
           state.matches.add(n.id);
         }
       }
@@ -9645,22 +9820,25 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
   bridgeBtn.onclick = () => setMode('bridges');
   routeBtn.onclick = () => setMode('routes');
   cycleBtn.onclick = () => setMode('cycles');
+  cycleOverlay.onclick = () => setMode('cycles');
   unusedBtn.onclick = () => setMode('unused');
-  resetBtn.onclick = () => { state.comm = null; state.bridgesOnly = false; state.routesOnly = false; state.cyclesOnly = false; state.unusedOnly = false; state.unusedTier = 'all'; state.unusedFocusFile = null; state.query = ''; state.matches.clear(); searchEl.value = ''; matchCount.textContent = ''; for (const b of [bridgeBtn, routeBtn, cycleBtn, unusedBtn]) { b.classList.remove('active'); b.setAttribute('aria-pressed', 'false'); } renderCommBar(); renderSidebar(); fitView(nodes); };
+  resetBtn.onclick = () => { state.comm = null; state.layer = null; state.bridgesOnly = false; state.routesOnly = false; state.cyclesOnly = false; state.unusedOnly = false; state.unusedTier = 'all'; state.unusedFocusFile = null; state.query = ''; state.matches.clear(); searchEl.value = ''; matchCount.textContent = ''; for (const b of [bridgeBtn, routeBtn, cycleBtn, cycleOverlay, unusedBtn]) { b.classList.remove('active'); b.setAttribute('aria-pressed', 'false'); } renderCommBar(); renderSidebar(); fitView(nodes); };
   const setTheme = t => { state.theme = t; document.documentElement.dataset.theme = t; themeBtn.textContent = t === 'dark' ? 'Light' : 'Dark'; renderCommBar(); draw(); };
   themeBtn.onclick = () => setTheme(state.theme === 'dark' ? 'light' : 'dark');
 
   window.addEventListener('keydown', e => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
-    if (e.key === '/' && document.activeElement !== searchEl) { e.preventDefault(); searchEl.focus(); searchEl.select(); }
+    const active = document.activeElement;
+    const typing = active === searchEl || (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT' || active.isContentEditable));
+    if (e.key === '/' && !typing) { e.preventDefault(); searchEl.focus(); searchEl.select(); }
     else if (e.key === 'Escape') {
       let cleared = false;
       if (searchEl.value) { searchEl.value = ''; searchEl.dispatchEvent(new Event('input')); cleared = true; }
       if (state.unusedFocusFile) { state.unusedFocusFile = null; renderSidebar(); draw(); cleared = true; }
       if (state.selected !== null) { state.selected = null; renderSidebar(); draw(); cleared = true; }
-      if (!cleared && (state.bridgesOnly || state.routesOnly || state.cyclesOnly || state.unusedOnly || state.comm !== null || state.role || state.gapsOnly)) resetBtn.click();
+      if (!cleared && (state.bridgesOnly || state.routesOnly || state.cyclesOnly || state.unusedOnly || state.comm !== null || state.layer !== null || state.role || state.gapsOnly)) resetBtn.click();
       searchEl.blur();
-    } else if ((e.key === 'r' || e.key === 'R') && document.activeElement !== searchEl) resetBtn.click();
+    } else if ((e.key === 'r' || e.key === 'R') && !typing) resetBtn.click();
   });
   window.addEventListener('resize', resize);
 
@@ -12601,5 +12779,212 @@ def list_orders():
                 "OpenAPI symbol {oa_sym} must not be flagged as unused: {unused_names:?}"
             );
         }
+    }
+
+    #[test]
+    fn map_html_highlights_cycle_overlay_schema_layer_badges_shortcuts_and_escapes_xss() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"multilayer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write("src/lib.rs", "pub fn rust_entry() -> u32 { 1 }\n");
+        // OpenAPI spec with both an HTTP endpoint AND a circular $ref to api/billing.yaml.
+        write(
+            "api/orders.yaml",
+            concat!(
+                "openapi: 3.0.3\n",
+                "servers:\n",
+                "  - url: /api/v1\n",
+                "paths:\n",
+                "  /orders/{id}:\n",
+                "    get:\n",
+                "      operationId: getOrder\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          content:\n",
+                "            application/json:\n",
+                "              schema:\n",
+                "                $ref: '#/components/schemas/Order'\n",
+                "components:\n",
+                "  schemas:\n",
+                "    Order:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        billing:\n",
+                "          $ref: './billing.yaml#/components/schemas/BillingRef'\n",
+            ),
+        );
+        write(
+            "api/billing.yaml",
+            concat!(
+                "openapi: 3.0.3\n",
+                "components:\n",
+                "  schemas:\n",
+                "    BillingRef:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        order:\n",
+                "          $ref: './orders.yaml#/components/schemas/Order'\n",
+            ),
+        );
+        write(
+            "proto/orders.proto",
+            "syntax = \"proto3\";\nservice OrderRpc { rpc GetOrder (ProtoOrder) returns (ProtoOrder); }\nmessage ProtoOrder { string id = 1; }\n",
+        );
+        write(
+            "schema/api.graphql",
+            "type Query { order(id: ID!): GqlOrder }\ntype GqlOrder { id: ID! }\n",
+        );
+        write("prisma/schema.prisma", "model PrismaOrder { id Int @id }\n");
+        write(
+            "db/schema.sql",
+            "CREATE TABLE purchase_orders (id INTEGER PRIMARY KEY);\n",
+        );
+        write(
+            "backend/orders.py",
+            concat!(
+                "from fastapi import APIRouter\n",
+                "router = APIRouter(prefix=\"/api/v1\")\n\n",
+                "@router.get(\"/orders/{order_id}\")\n",
+                "def get_order_handler(order_id: str):\n",
+                "    return db.execute(\"SELECT id FROM purchase_orders\")\n",
+            ),
+        );
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let rendered =
+            build_html_with_workspace(Some(&ws), &index, "multilayer-demo", "justless", None, None);
+        let html = &rendered.html;
+
+        // 1. Offline, zero-CDN, zero-innerHTML, CSP-hardened, exactly 2 closing script tags.
+        assert!(!html.contains("http://") && !html.contains("https://"));
+        assert!(!html.contains("<script src") && !html.contains("<link "));
+        assert!(!html.contains("innerHTML"));
+        assert!(html.contains("Content-Security-Policy"));
+        assert_eq!(html.matches("</script>").count(), 2);
+
+        // 2. Import Cycles overlay badge, API / Schema layer pills & legend, and `/` + `Escape` shortcuts.
+        assert!(html.contains(r#"id="cycleOverlay""#));
+        assert!(html.contains("Import Cycles: "));
+        assert!(html.contains("has-cycles"));
+        assert!(html.contains("API / Schema ("));
+        assert!(html.contains("Languages & Layers"));
+        assert!(html.contains("layer-api"));
+        assert!(html.contains("layer-schema"));
+        assert!(html.contains("e.key === '/'"));
+        assert!(html.contains("searchEl.focus()"));
+        assert!(html.contains("e.key === 'Escape'"));
+        assert!(html.contains("state.layer !== null"));
+
+        // 3. Embedded JSON payload carries cycle summary/edges AND all API/Schema layer metadata.
+        let payload = extract_embedded_json(html);
+        assert!(
+            payload["summary"]["cycles"].as_u64().unwrap_or(0) >= 1,
+            "{payload:#}"
+        );
+        let schema_layers = payload["summary"]["schema_layers"].as_array().unwrap();
+        let layer_pairs: Vec<(&str, &str)> = schema_layers
+            .iter()
+            .map(|v| (v["lang"].as_str().unwrap(), v["layer"].as_str().unwrap()))
+            .collect();
+        for expected in [
+            ("OpenAPI", "api"),
+            ("GraphQL", "api"),
+            ("Protobuf", "api"),
+            ("Prisma", "schema"),
+        ] {
+            assert!(
+                layer_pairs.contains(&expected),
+                "missing schema layer {expected:?} in {layer_pairs:?}"
+            );
+        }
+        if Grammar::Sql.is_available() {
+            assert!(
+                layer_pairs.contains(&("SQL", "schema")),
+                "missing SQL schema layer in {layer_pairs:?}"
+            );
+        }
+        // Verify architectural order (API layers before Schema layers).
+        let first_schema_pos = layer_pairs
+            .iter()
+            .position(|(_, layer)| *layer == "schema")
+            .unwrap();
+        assert!(
+            layer_pairs[..first_schema_pos]
+                .iter()
+                .all(|(_, layer)| *layer == "api"),
+            "expected API layers ahead of schema layers: {layer_pairs:?}"
+        );
+
+        let nodes = payload["nodes"].as_array().unwrap();
+        let oa_node = nodes.iter().find(|n| n["name"] == "getOrder").unwrap();
+        assert_eq!(oa_node["lang"], "OpenAPI");
+        assert_eq!(oa_node["layer"], "api");
+        let proto_node = nodes.iter().find(|n| n["lang"] == "Protobuf").unwrap();
+        assert_eq!(proto_node["layer"], "api");
+        let gql_node = nodes.iter().find(|n| n["lang"] == "GraphQL").unwrap();
+        assert_eq!(gql_node["layer"], "api");
+        let prisma_node = nodes.iter().find(|n| n["lang"] == "Prisma").unwrap();
+        assert_eq!(prisma_node["layer"], "schema");
+        if Grammar::Sql.is_available() {
+            let sql_node = nodes
+                .iter()
+                .find(|n| n["name"] == "purchase_orders")
+                .unwrap();
+            assert_eq!(sql_node["lang"], "SQL");
+            assert_eq!(sql_node["layer"], "schema");
+        }
+        let rust_node = nodes.iter().find(|n| n["name"] == "rust_entry").unwrap();
+        assert!(
+            rust_node.get("layer").is_none(),
+            "regular code nodes should not carry a schema layer tag: {rust_node}"
+        );
+
+        let edges = payload["edges"].as_array().unwrap();
+        assert!(
+            edges.iter().any(|e| e["cycle"] == true),
+            "expected circular OpenAPI $ref edges highlighted in graph: {edges:?}"
+        );
+
+        // 4. Adversarial XSS payload in title, OpenAPI endpoint, and cycle path stays airtight.
+        let mut hostile_index = index;
+        let xss = "</script><img src=x onerror=alert(1)><!--";
+        for def in &mut hostile_index.definitions {
+            if def.qualified.ends_with("::getOrder") {
+                def.qualified = format!("api/orders.yaml::{xss}");
+            }
+        }
+        let hostile_html = render_html(&hostile_index, xss, "justless", None);
+        assert!(!hostile_html.contains(xss));
+        assert!(!hostile_html.contains("<img src=x"));
+        assert!(!hostile_html.contains("<!--"));
+        assert_eq!(hostile_html.matches("</script>").count(), 2);
+        let hostile_payload = extract_embedded_json(&hostile_html);
+        assert!(
+            hostile_payload["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["name"] == xss && n["layer"] == "api"),
+            "hostile OpenAPI node must round-trip safely through JSON: {hostile_payload:#}"
+        );
+
+        // 5. Cycle-free repo reports 0 cycles and keeps cycle overlay hidden.
+        let (_clean_dir, clean_idx) = write_repo(&[(
+            "src/lib.rs",
+            "pub fn helper() -> u32 { 1 }\npub fn main_entry() -> u32 { helper() }\n",
+        )]);
+        let clean_html = render_html(&clean_idx, "clean-dag", "justless", None);
+        let clean_payload = extract_embedded_json(&clean_html);
+        assert_eq!(clean_payload["summary"]["cycles"], 0);
+        assert_eq!(clean_payload["summary"]["schema_layers"], json!([]));
     }
 }

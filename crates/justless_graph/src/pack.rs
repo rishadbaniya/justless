@@ -6,8 +6,8 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 
 use crate::context::{
-    Report, SourceCache, format_line_spans_with_base, format_location_with_base,
-    format_same_file_spans, hoistable_dir_prefix, relationship,
+    Report, SourceCache, edge_relationship, format_line_spans_with_base, format_location_with_base,
+    format_same_file_spans, hoistable_dir_prefix, is_trait_dispatch_edge, rust_trait_methods,
 };
 use crate::index::{Definition, Edge, Fingerprint, Index, is_call, nul_paths};
 use justless_core::workspace::{Location, Workspace, display_path};
@@ -1133,11 +1133,14 @@ fn is_cross_language(index: &Index, left_file: &str, right_file: &str) -> bool {
     )
 }
 
-/// Priority tier for dependency-cone BFS edges so direct structural calls and
-/// cross-language HTTP/SQL/polyglot bridges outrank weak imports/references.
+/// Priority tier for dependency-cone BFS edges so direct structural calls,
+/// Rust trait-dispatch links, and cross-language HTTP/SQL/polyglot bridges
+/// outrank weak imports/references.
 fn cone_edge_tier(index: &Index, parent: &Definition, target: &Definition, edge: &Edge) -> usize {
-    if is_call(edge.kind) && !edge.inferred {
+    if is_trait_dispatch_edge(index, edge) {
         0
+    } else if is_call(edge.kind) && !edge.inferred {
+        if parent.kind == "trait" { 1 } else { 0 }
     } else if matches!(edge.kind, Kind::Route | Kind::Data)
         || is_cross_language(index, &parent.location.file, &target.location.file)
     {
@@ -1904,6 +1907,7 @@ fn apply_cone_boost(
         let cand_is_idl = is_idl_file(index, &index.definitions[cand_id].location.file);
         let cone_edge = |edge: &Edge, other: usize| {
             !edge.inferred
+                || is_trait_dispatch_edge(index, edge)
                 || matches!(edge.kind, Kind::Route | Kind::Data)
                 || cand_is_idl != is_idl_file(index, &index.definitions[other].location.file)
         };
@@ -1927,8 +1931,10 @@ fn apply_cone_boost(
             }
             let cross_idl =
                 cand_is_idl != is_idl_file(index, &index.definitions[other].location.file);
-            let strong_edge =
-                is_call(edge.kind) || matches!(edge.kind, Kind::Route | Kind::Data) || cross_idl;
+            let strong_edge = is_call(edge.kind)
+                || is_trait_dispatch_edge(index, edge)
+                || matches!(edge.kind, Kind::Route | Kind::Data)
+                || cross_idl;
             for (mod_members, mod_stems) in &expansion.code_modules {
                 if !mod_members.contains(&cand_id)
                     && mod_members.contains(&other)
@@ -1997,6 +2003,11 @@ fn pack_report_with_cache(
     let (code_names, all_caps) = identifiers(task);
     let is_code_name =
         |name: &str, lower: &str| code_names.contains(lower) || all_caps.contains(name);
+    let wants_trait = stems.contains("trait")
+        || stems.contains("implement")
+        || stems.contains("implementation")
+        || stems.contains("implementor")
+        || words.iter().any(|word| word.starts_with("impl"));
     let wants_support = words.iter().any(|word| {
         matches!(
             word.as_str(),
@@ -2106,7 +2117,12 @@ fn pack_report_with_cache(
         } else {
             0
         };
-        let mut score = pure_name + file_hits * 3 + schema_bonus;
+        let trait_bonus = if def.kind == "trait" && pure_name > 0 && wants_trait {
+            24
+        } else {
+            0
+        };
+        let mut score = pure_name + file_hits * 3 + schema_bonus + trait_bonus;
         if score > 0 || (changes.contains(&def.location.file) && question.contains("chang")) {
             score += usize::from(changes.contains(&def.location.file)) * 4;
             ranks.insert(id, score);
@@ -2421,6 +2437,24 @@ fn pack_report_with_cache(
         for edge in index.outgoing(id) {
             seed_neighbors.insert(edge.to);
         }
+        if def.kind == "trait" && def.location.file.ends_with(".rs") {
+            for tm_id in rust_trait_methods(index, id) {
+                seed_neighbors.insert(tm_id);
+                for edge in index.outgoing(tm_id) {
+                    if is_trait_dispatch_edge(index, edge) {
+                        seed_neighbors.insert(edge.to);
+                    }
+                }
+                for edge in index.incoming(tm_id) {
+                    if is_call(edge.kind)
+                        && !is_trait_dispatch_edge(index, edge)
+                        && let Some(from) = edge.from
+                    {
+                        seed_neighbors.insert(from);
+                    }
+                }
+            }
+        }
         queue.push_back((id, 0));
         seeds_shown += 1;
     }
@@ -2469,10 +2503,31 @@ fn pack_report_with_cache(
         let mut grouped: Vec<NeighborAcc<'_>> = Vec::new();
         let mut by_neighbor: HashMap<(usize, &'static str), usize> = HashMap::new();
 
+        let mut trait_virtual: Vec<(usize, &Edge, &'static str)> = Vec::new();
+        if parent_def.kind == "trait" && parent_def.location.file.ends_with(".rs") {
+            for tm_id in rust_trait_methods(index, id) {
+                for edge in index.outgoing(tm_id) {
+                    if is_trait_dispatch_edge(index, edge) {
+                        trait_virtual.push((edge.to, edge, "to"));
+                    }
+                }
+                for edge in index.incoming(tm_id) {
+                    if is_call(edge.kind)
+                        && !is_trait_dispatch_edge(index, edge)
+                        && let Some(from) = edge.from
+                        && from != id
+                    {
+                        trait_virtual.push((from, edge, "from"));
+                    }
+                }
+            }
+        }
+
         let adjacent = index
             .incoming(id)
             .filter_map(|edge| edge.from.map(|from| (from, edge, "from")))
-            .chain(index.outgoing(id).map(|edge| (edge.to, edge, "to")));
+            .chain(index.outgoing(id).map(|edge| (edge.to, edge, "to")))
+            .chain(trait_virtual);
 
         for (other, edge, direction) in adjacent {
             let raw_key = (edge.from, edge.to, edge.kind);
@@ -2495,7 +2550,7 @@ fn pack_report_with_cache(
                 other,
             );
             let label_key = (
-                relationship(edge.kind),
+                edge_relationship(index, edge),
                 edge.inferred,
                 edge.location.file.as_str(),
             );
@@ -4022,6 +4077,146 @@ mod tests {
         assert!(
             swagger_pack.contains("web/invoices.ts::fetchInvoice"),
             "swagger pack must surface frontend caller:\n{swagger_pack}"
+        );
+    }
+
+    #[test]
+    fn pack_rust_trait_query_pulls_trait_and_concrete_implementations_ahead_of_docs() {
+        let manifest = "[package]\nname = \"traitpack\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = "pub mod scanner;\npub mod workers;\npub mod callers;\n";
+        let scanner = concat!(
+            "pub trait Scanner {\n",
+            "    fn scan(&self) -> u32;\n",
+            "}\n",
+        );
+        let workers = concat!(
+            "use crate::scanner::Scanner;\n\n",
+            "pub struct Worker;\n\n",
+            "impl Worker {\n",
+            "    fn scan_detail(&self) -> u32 {\n",
+            "        42\n",
+            "    }\n",
+            "}\n\n",
+            "impl Scanner for Worker {\n",
+            "    fn scan(&self) -> u32 {\n",
+            "        self.scan_detail()\n",
+            "    }\n",
+            "}\n\n",
+            "pub struct FastWorker;\n\n",
+            "impl Scanner for FastWorker {\n",
+            "    fn scan(&self) -> u32 {\n",
+            "        99\n",
+            "    }\n",
+            "}\n",
+        );
+        let callers = concat!(
+            "use crate::scanner::Scanner;\n\n",
+            "pub fn run_all(s: &dyn Scanner) -> u32 {\n",
+            "    s.scan()\n",
+            "}\n",
+        );
+        let docs = concat!(
+            "# Scanner trait implementations\n\n",
+            "Scanner trait implementations are documented here for operators.\n",
+            "Scanner trait implementations include Worker and FastWorker.\n",
+        );
+        let changelog = concat!(
+            "# Changelog\n\n",
+            "- Added Scanner trait implementations support.\n",
+        );
+
+        let (_dir, workspace) = temp_workspace(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", lib),
+            ("src/scanner.rs", scanner),
+            ("src/workers.rs", workers),
+            ("src/callers.rs", callers),
+            ("docs/scanner.md", docs),
+            ("CHANGELOG.md", changelog),
+        ]);
+        let index = Index::open(&workspace).unwrap();
+
+        // 1. Trait query leads with `Scanner` trait and pulls concrete implementations
+        //    (`Worker::scan`, `FastWorker::scan`), their helpers, and callers ahead of docs.
+        let out = pack_report(
+            &workspace,
+            &index,
+            "Scanner trait implementations",
+            4096,
+            None,
+        )
+        .unwrap()
+        .0
+        .into_string();
+        assert!(
+            out.starts_with("traitpack::scanner::Scanner [trait] src/scanner.rs:1-3\n"),
+            "trait query must lead with the trait definition:\n{out}"
+        );
+        assert!(
+            out.contains("possible dispatch to traitpack::workers::Worker::scan [method]"),
+            "pack must pull Worker::scan into dependency cone:\n{out}"
+        );
+        assert!(
+            out.contains("possible dispatch to traitpack::workers::FastWorker::scan [method]"),
+            "pack must pull FastWorker::scan into dependency cone:\n{out}"
+        );
+        assert!(
+            out.contains("traitpack::workers::Worker::scan_detail [method]"),
+            "pack must expand concrete implementor helper callee:\n{out}"
+        );
+        assert!(
+            out.contains("traitpack::callers::run_all [function]"),
+            "pack must surface `&dyn Scanner` caller:\n{out}"
+        );
+        assert!(
+            !out.contains("CHANGELOG.md"),
+            "CHANGELOG must not displace trait code pack:\n{out}"
+        );
+        if let Some(doc_pos) = out.find("docs/scanner.md") {
+            let worker_pos = out.find("Worker::scan").unwrap();
+            let fast_pos = out.find("FastWorker::scan").unwrap();
+            let caller_pos = out.find("run_all").unwrap();
+            assert!(
+                worker_pos < doc_pos && fast_pos < doc_pos && caller_pos < doc_pos,
+                "trait implementations and callers must rank ahead of docs:\n{out}"
+            );
+        }
+
+        // 2. Tight budget still packs the trait and concrete implementation cleanly without docs.
+        let tight = pack_report(
+            &workspace,
+            &index,
+            "Scanner trait implementations",
+            650,
+            None,
+        )
+        .unwrap()
+        .0
+        .into_string();
+        assert!(tight.len() <= 650, "len={} > 650\n{tight}", tight.len());
+        assert!(
+            tight.contains("traitpack::scanner::Scanner [trait]") && tight.contains("Worker::scan"),
+            "tight budget must retain trait + concrete implementation:\n{tight}"
+        );
+        assert!(!tight.contains("docs/scanner.md"), "{tight}");
+        assert!(!tight.contains("CHANGELOG.md"), "{tight}");
+
+        // 3. Querying a concrete trait-impl method pulls its parent trait method and `&dyn` caller.
+        let impl_pack = pack_report(&workspace, &index, "Worker::scan", 4096, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            impl_pack.starts_with("traitpack::workers::Worker::scan [method]"),
+            "{impl_pack}"
+        );
+        assert!(
+            impl_pack.contains("possible dispatch from traitpack::scanner::Scanner::scan"),
+            "{impl_pack}"
+        );
+        assert!(
+            impl_pack.contains("traitpack::callers::run_all"),
+            "{impl_pack}"
         );
     }
 }

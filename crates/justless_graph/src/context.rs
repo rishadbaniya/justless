@@ -530,6 +530,177 @@ fn query_report(index: &Index, name: &str, view: &str, cap: usize) -> Result<Rep
     query_report_with_files(index, name, view, cap, &Exclude::default()).map(|(report, _)| report)
 }
 
+/// Direct methods defined inside a Rust `trait` block (e.g. `Scanner::scan`
+/// inside `pub trait Scanner`).
+pub(crate) fn rust_trait_methods(index: &Index, trait_id: usize) -> Vec<usize> {
+    let Some(def) = index.definitions.get(trait_id) else {
+        return Vec::new();
+    };
+    if def.kind != "trait" || !def.location.file.ends_with(".rs") {
+        return Vec::new();
+    }
+    let prefix = format!("{}::", def.qualified);
+    let mut methods: Vec<usize> = index
+        .at(&def.location)
+        .into_iter()
+        .filter(|&mid| {
+            if mid == trait_id {
+                return false;
+            }
+            let mdef = &index.definitions[mid];
+            mdef.kind == "method"
+                && mdef.location.start >= def.location.start
+                && mdef.location.end <= def.location.end
+                && mdef
+                    .qualified
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| !rest.contains("::"))
+        })
+        .collect();
+    methods.sort_unstable_by_key(|&mid| (index.definitions[mid].location.start, mid));
+    methods
+}
+
+/// If `method_id` is a Rust method declared inside a `trait` block, returns
+/// the enclosing trait's definition id.
+pub(crate) fn parent_rust_trait(index: &Index, method_id: usize) -> Option<usize> {
+    let def = index.definitions.get(method_id)?;
+    if def.kind != "method" || !def.location.file.ends_with(".rs") {
+        return None;
+    }
+    let (prefix, _) = def.qualified.rsplit_once("::")?;
+    index.at(&def.location).into_iter().find(|&tid| {
+        if tid == method_id {
+            return false;
+        }
+        let tdef = &index.definitions[tid];
+        tdef.kind == "trait"
+            && tdef.qualified == prefix
+            && tdef.location.start <= def.location.start
+            && def.location.end <= tdef.location.end
+    })
+}
+
+/// True when `edge` is a Rust trait-dispatch edge emitted by the index from a
+/// local trait method (`Trait::m`) to a concrete `impl Trait for Type` method
+/// (`Type::m`).
+pub(crate) fn is_trait_dispatch_edge(index: &Index, edge: &Edge) -> bool {
+    if edge.kind != Kind::Method || !edge.inferred {
+        return false;
+    }
+    let Some(from_id) = edge.from else {
+        return false;
+    };
+    if from_id == edge.to {
+        return false;
+    }
+    let Some(from_def) = index.definitions.get(from_id) else {
+        return false;
+    };
+    let Some(to_def) = index.definitions.get(edge.to) else {
+        return false;
+    };
+    if from_def.kind != "method"
+        || to_def.kind != "method"
+        || edge.location.file != to_def.location.file
+        || edge.location.start != to_def.declaration
+        || edge.location.end != to_def.declaration
+    {
+        return false;
+    }
+    if from_def.qualified.rsplit("::").next() != to_def.qualified.rsplit("::").next() {
+        return false;
+    }
+    parent_rust_trait(index, from_id).is_some() && parent_rust_trait(index, edge.to).is_none()
+}
+
+pub(crate) fn edge_relationship(index: &Index, edge: &Edge) -> &'static str {
+    if is_trait_dispatch_edge(index, edge) {
+        "dispatch"
+    } else {
+        relationship(edge.kind)
+    }
+}
+
+fn short_trait_method(qualified: &str) -> &str {
+    let Some((prefix, method)) = qualified.rsplit_once("::") else {
+        return qualified;
+    };
+    let trait_name = prefix.rsplit("::").next().unwrap_or(prefix);
+    let start = qualified.len() - trait_name.len() - 2 - method.len();
+    &qualified[start..]
+}
+
+fn resolve_impl_type_def(
+    index: &Index,
+    trait_id: usize,
+    impl_method_id: usize,
+    keep: &impl Fn(&str) -> bool,
+) -> Option<usize> {
+    let impl_def = index.definitions.get(impl_method_id)?;
+    let (type_prefix, _) = impl_def.qualified.rsplit_once("::")?;
+    let type_short = type_prefix.rsplit("::").next().unwrap_or(type_prefix);
+    let is_concrete_type =
+        |def: &Definition| matches!(def.kind.as_str(), "struct" | "enum" | "union");
+
+    // 1. Exact qualified match in the same file as the `impl` block.
+    if let Some(tid) = index
+        .at(&Location {
+            file: impl_def.location.file.clone(),
+            start: 1,
+            end: usize::MAX,
+        })
+        .into_iter()
+        .find(|&cand| {
+            let def = &index.definitions[cand];
+            def.qualified == type_prefix && is_concrete_type(def) && keep(&def.location.file)
+        })
+    {
+        return Some(tid);
+    }
+
+    // 2. Exact qualified match anywhere in the index.
+    if let Some((tid, _)) = index.definitions.iter().enumerate().find(|(_, def)| {
+        def.qualified == type_prefix && is_concrete_type(def) && keep(&def.location.file)
+    }) {
+        return Some(tid);
+    }
+
+    // 3. Cross-module `impl Trait for ImportedType`: match the concrete type
+    //    referenced at file scope on the nearest preceding `impl` header line.
+    let impl_line = index
+        .incoming(trait_id)
+        .filter(|edge| {
+            edge.from.is_none()
+                && edge.kind == Kind::Reference
+                && edge.location.file == impl_def.location.file
+                && edge.location.start <= impl_def.declaration
+        })
+        .map(|edge| edge.location.start)
+        .max()?;
+    let mut matches: Vec<usize> = index
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.from.is_none()
+                && edge.kind == Kind::Reference
+                && edge.location.file == impl_def.location.file
+                && edge.location.start >= impl_line
+                && edge.location.start <= impl_def.declaration
+        })
+        .map(|edge| edge.to)
+        .filter(|&cand| {
+            let def = &index.definitions[cand];
+            is_concrete_type(def)
+                && keep(&def.location.file)
+                && def.qualified.rsplit("::").next() == Some(type_short)
+        })
+        .collect();
+    matches.sort_unstable();
+    matches.dedup();
+    (matches.len() == 1).then(|| matches[0])
+}
+
 fn query_report_with_files(
     index: &Index,
     name: &str,
@@ -557,30 +728,177 @@ fn query_report_with_files(
         report.line(&header);
         return Ok((report, files));
     }
-    type IncomingKey<'a> = (Option<usize>, &'static str, bool, &'a str);
+
+    enum TraitHighlight {
+        ImplementedBy(usize),
+        DispatchTarget {
+            trait_method_id: usize,
+            impl_method_id: usize,
+        },
+        Implements(usize),
+    }
+
+    let is_rust_trait = index.definitions[id].kind == "trait"
+        && index.definitions[id].location.file.ends_with(".rs");
+    let trait_methods = if is_rust_trait {
+        rust_trait_methods(index, id)
+    } else {
+        Vec::new()
+    };
+
+    // Parent trait methods when querying a concrete `impl Trait for Type` method.
+    let mut parent_trait_methods: Vec<usize> = index
+        .incoming(id)
+        .filter(|edge| is_trait_dispatch_edge(index, edge))
+        .filter_map(|edge| edge.from)
+        .filter(|&tm_id| keep(&index.definitions[tm_id].location.file))
+        .collect();
+    parent_trait_methods.sort_unstable_by_key(|&tm_id| {
+        let def = &index.definitions[tm_id];
+        (def.location.file.as_str(), def.location.start, tm_id)
+    });
+    parent_trait_methods.dedup();
+
+    // Trait-level implementations section (`implemented by` / `possible dispatch →`)
+    // or concrete trait-impl parent section (`implements`).
+    let trait_highlights: Option<Vec<TraitHighlight>> = if is_rust_trait
+        && matches!(view, "references" | "dependencies" | "all")
+    {
+        let mut dispatches: Vec<(usize, usize, Option<usize>)> = Vec::new();
+        let mut seen_dispatch = HashSet::new();
+        for &tm_id in &trait_methods {
+            for edge in index.outgoing(tm_id) {
+                if is_trait_dispatch_edge(index, edge)
+                    && keep(&index.definitions[edge.to].location.file)
+                    && seen_dispatch.insert((tm_id, edge.to))
+                {
+                    let type_id = resolve_impl_type_def(index, id, edge.to, &keep);
+                    dispatches.push((tm_id, edge.to, type_id));
+                }
+            }
+        }
+        dispatches.sort_by(|&(tm_a, imp_a, _), &(tm_b, imp_b, _)| {
+            let da = &index.definitions[imp_a];
+            let db = &index.definitions[imp_b];
+            (da.location.file.as_str(), da.location.start, imp_a, tm_a).cmp(&(
+                db.location.file.as_str(),
+                db.location.start,
+                imp_b,
+                tm_b,
+            ))
+        });
+        if dispatches.is_empty() {
+            None
+        } else {
+            let mut items = Vec::with_capacity(dispatches.len() * 2);
+            let mut seen_types = HashSet::new();
+            for (tm_id, impl_method_id, type_id) in dispatches {
+                if let Some(tid) = type_id
+                    && seen_types.insert(tid)
+                {
+                    items.push(TraitHighlight::ImplementedBy(tid));
+                }
+                items.push(TraitHighlight::DispatchTarget {
+                    trait_method_id: tm_id,
+                    impl_method_id,
+                });
+            }
+            Some(items)
+        }
+    } else if !parent_trait_methods.is_empty() && matches!(view, "references" | "callers" | "all") {
+        Some(
+            parent_trait_methods
+                .iter()
+                .copied()
+                .map(TraitHighlight::Implements)
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    type IncomingKey<'a> = (Option<usize>, &'static str, bool, &'a str, Option<&'a str>);
     type OutgoingKey<'a> = (usize, &'static str, bool, &'a str);
 
     let incoming_groups = if matches!(view, "references" | "callers" | "all") {
         let mut groups: Vec<(IncomingKey<'_>, BTreeSet<(usize, usize)>)> = Vec::new();
         let mut by_key: HashMap<IncomingKey<'_>, usize> = HashMap::new();
-        for edge in index
-            .incoming(id)
-            .filter(|edge| (view != "callers" || is_call(edge.kind)) && keep(&edge.location.file))
-        {
-            let key = (
-                edge.from,
-                relationship(edge.kind),
-                edge.inferred,
-                edge.location.file.as_str(),
-            );
+        fn push_incoming<'a>(
+            groups: &mut Vec<(IncomingKey<'a>, BTreeSet<(usize, usize)>)>,
+            by_key: &mut HashMap<IncomingKey<'a>, usize>,
+            key: IncomingKey<'a>,
+            loc: &Location,
+        ) {
             let slot = *by_key.entry(key).or_insert_with(|| {
                 let pos = groups.len();
                 groups.push((key, BTreeSet::new()));
                 pos
             });
-            groups[slot]
-                .1
-                .insert((edge.location.start, edge.location.end));
+            groups[slot].1.insert((loc.start, loc.end));
+        }
+        for edge in index
+            .incoming(id)
+            .filter(|edge| (view != "callers" || is_call(edge.kind)) && keep(&edge.location.file))
+        {
+            // When `implements <Trait::method>` is already emitted for a concrete
+            // trait-impl method, omit the redundant raw `possible dispatch from
+            // Trait::method` line and surface its trait callers below instead.
+            if !parent_trait_methods.is_empty() && is_trait_dispatch_edge(index, edge) {
+                continue;
+            }
+            let key = (
+                edge.from,
+                edge_relationship(index, edge),
+                edge.inferred,
+                edge.location.file.as_str(),
+                None,
+            );
+            push_incoming(&mut groups, &mut by_key, key, &edge.location);
+        }
+        // Surface callers via `&dyn Trait` / `<T: Trait>` when querying a concrete
+        // trait-impl method (e.g. `query Worker::scan`).
+        for &tm_id in &parent_trait_methods {
+            let via = short_trait_method(&index.definitions[tm_id].qualified);
+            for caller_edge in index.incoming(tm_id) {
+                if !is_call(caller_edge.kind)
+                    || is_trait_dispatch_edge(index, caller_edge)
+                    || caller_edge.from == Some(id)
+                    || !keep(&caller_edge.location.file)
+                {
+                    continue;
+                }
+                let key = (
+                    caller_edge.from,
+                    "dispatch call",
+                    true,
+                    caller_edge.location.file.as_str(),
+                    Some(via),
+                );
+                push_incoming(&mut groups, &mut by_key, key, &caller_edge.location);
+            }
+        }
+        // When querying a Rust trait with `--view callers`, surface callers of its
+        // trait methods (`&dyn Trait` / `<T: Trait>` calls).
+        if is_rust_trait && view == "callers" {
+            for &tm_id in &trait_methods {
+                let via = short_trait_method(&index.definitions[tm_id].qualified);
+                for caller_edge in index.incoming(tm_id) {
+                    if !is_call(caller_edge.kind)
+                        || is_trait_dispatch_edge(index, caller_edge)
+                        || !keep(&caller_edge.location.file)
+                    {
+                        continue;
+                    }
+                    let key = (
+                        caller_edge.from,
+                        "call",
+                        caller_edge.inferred,
+                        caller_edge.location.file.as_str(),
+                        Some(via),
+                    );
+                    push_incoming(&mut groups, &mut by_key, key, &caller_edge.location);
+                }
+            }
         }
         Some(groups)
     } else {
@@ -597,7 +915,7 @@ fn query_report_with_files(
         {
             let key = (
                 edge.to,
-                relationship(edge.kind),
+                edge_relationship(index, edge),
                 edge.inferred,
                 edge.location.file.as_str(),
             );
@@ -624,8 +942,18 @@ fn query_report_with_files(
     // Collect every rendered file path occurrence inside the body sections so we
     // can hoist a deep `>= 2`-segment shared directory prefix when strictly smaller.
     let mut section_paths: Vec<&str> = Vec::new();
+    if let Some(items) = &trait_highlights {
+        for item in items {
+            let target_id = match *item {
+                TraitHighlight::ImplementedBy(tid) => tid,
+                TraitHighlight::DispatchTarget { impl_method_id, .. } => impl_method_id,
+                TraitHighlight::Implements(tm_id) => tm_id,
+            };
+            section_paths.push(index.definitions[target_id].location.file.as_str());
+        }
+    }
     if let Some(groups) = &incoming_groups {
-        for &((_, _, _, file), _) in groups {
+        for &((_, _, _, file, _), _) in groups {
             section_paths.push(file);
         }
     }
@@ -644,19 +972,57 @@ fn query_report_with_files(
     }
 
     let build_sections = |base: Option<&str>| -> Vec<QuerySection> {
-        let mut sections = Vec::with_capacity(3);
+        let mut sections = Vec::with_capacity(4);
+        if let Some(items) = &trait_highlights {
+            let lines = items
+                .iter()
+                .map(|item| match *item {
+                    TraitHighlight::ImplementedBy(tid) => {
+                        format!(
+                            "  implemented by {}",
+                            describe_with_base(&index.definitions[tid], base)
+                        )
+                    }
+                    TraitHighlight::DispatchTarget {
+                        trait_method_id,
+                        impl_method_id,
+                    } => {
+                        let via = short_trait_method(&index.definitions[trait_method_id].qualified);
+                        format!(
+                            "  possible dispatch → {} (for {via})",
+                            describe_with_base(&index.definitions[impl_method_id], base)
+                        )
+                    }
+                    TraitHighlight::Implements(tm_id) => {
+                        format!(
+                            "  implements {}",
+                            describe_with_base(&index.definitions[tm_id], base)
+                        )
+                    }
+                })
+                .collect();
+            let (singular, plural) = if is_rust_trait {
+                ("implementation", "implementations")
+            } else {
+                ("trait method", "trait methods")
+            };
+            sections.push(QuerySection::new(lines, None, singular, plural));
+        }
         if let Some(groups) = &incoming_groups {
             let lines = groups
                 .iter()
-                .map(|((from, kind, inferred, file), spans)| {
+                .map(|((from, kind, inferred, file, via), spans)| {
                     let owner = from
                         .map(|owner_id| index.definitions[owner_id].qualified.as_str())
                         .unwrap_or("file scope");
                     let confidence = if *inferred { "possible " } else { "" };
-                    format!(
-                        "  {confidence}{kind} from {owner} at {}",
-                        format_line_spans_with_base(file, spans, base)
-                    )
+                    let loc = format_line_spans_with_base(file, spans, base);
+                    match via {
+                        Some(via_name) => {
+                            format!("  {confidence}{kind} from {owner} at {loc} (via {via_name})")
+                        }
+                        None => format!("  {confidence}{kind} from {owner} at {loc}"),
+                    }
                 })
                 .collect();
             let (singular, plural) = if view == "callers" {
@@ -770,9 +1136,21 @@ fn query_report_with_files(
         }
     }
     let mut sec_idx = 0usize;
+    if let Some(items) = &trait_highlights {
+        let emitted = rendered_counts.get(sec_idx).copied().unwrap_or(0);
+        for item in &items[..emitted] {
+            let target_id = match *item {
+                TraitHighlight::ImplementedBy(tid) => tid,
+                TraitHighlight::DispatchTarget { impl_method_id, .. } => impl_method_id,
+                TraitHighlight::Implements(tm_id) => tm_id,
+            };
+            files.insert(index.definitions[target_id].location.file.clone());
+        }
+        sec_idx += 1;
+    }
     if let Some(groups) = &incoming_groups {
         let emitted = rendered_counts.get(sec_idx).copied().unwrap_or(0);
-        for &((from, _, _, file), _) in &groups[..emitted] {
+        for &((from, _, _, file, _), _) in &groups[..emitted] {
             files.insert(file.to_owned());
             if let Some(owner_id) = from {
                 files.insert(index.definitions[owner_id].location.file.clone());
@@ -817,7 +1195,7 @@ fn is_test_module_member(def: &Definition, module_prefix: &str) -> bool {
 
 fn relationship_rank(rel: &str) -> u8 {
     match rel {
-        "call" => 0,
+        "call" | "dispatch" => 0,
         "HTTP route" => 1,
         "SQL relation" => 2,
         "reference" => 3,
@@ -947,7 +1325,7 @@ fn query_module_report_with_files(
                     }
                     let key = (
                         edge.from,
-                        relationship(edge.kind),
+                        edge_relationship(index, edge),
                         edge.inferred,
                         edge.location.file.as_str(),
                     );
@@ -1073,7 +1451,7 @@ fn query_module_report_with_files(
                 }
                 let key = (
                     edge.to,
-                    relationship(edge.kind),
+                    edge_relationship(index, edge),
                     edge.inferred,
                     edge.location.file.as_str(),
                 );
@@ -1478,10 +1856,13 @@ fn path_endpoint_rank(def: &Definition) -> u8 {
 }
 
 struct PathEndpoint {
-    /// Qualified name of the Rust module when expanded from a file-backed `pub mod`.
-    expanded_module: Option<String>,
-    /// Candidate `(definition_id, is_test_member)` endpoints.
-    members: Vec<(usize, bool)>,
+    /// Label printed in `(in ...)` when an endpoint resolves through an expanded
+    /// member (e.g. `module crate::gate` or `trait crate::Scanner`).
+    expanded_label: Option<String>,
+    /// True when expanded from a file-backed Rust module (uses module member ranking).
+    expanded_module: bool,
+    /// Candidate `(definition_id, is_test_member, is_expanded_member)` endpoints.
+    members: Vec<(usize, bool, bool)>,
 }
 
 fn expand_path_endpoint(index: &Index, id: usize) -> PathEndpoint {
@@ -1497,17 +1878,36 @@ fn expand_path_endpoint(index: &Index, id: usize) -> PathEndpoint {
             .into_iter()
             .map(|mid| {
                 let is_test = is_test_module_member(&index.definitions[mid], &module_prefix);
-                (mid, is_test)
+                (mid, is_test, false)
             })
             .collect();
         return PathEndpoint {
-            expanded_module: Some(qualified),
+            expanded_label: Some(format!("module {qualified}")),
+            expanded_module: true,
             members,
         };
     }
+    if index.definitions[id].kind == "trait" && index.definitions[id].location.file.ends_with(".rs")
+    {
+        let methods = rust_trait_methods(index, id);
+        if !methods.is_empty() {
+            let qualified = index.definitions[id].qualified.clone();
+            let mut members = Vec::with_capacity(methods.len() + 1);
+            members.push((id, false, false));
+            for mid in methods {
+                members.push((mid, index.definitions[mid].test, true));
+            }
+            return PathEndpoint {
+                expanded_label: Some(format!("trait {qualified}")),
+                expanded_module: false,
+                members,
+            };
+        }
+    }
     PathEndpoint {
-        expanded_module: None,
-        members: vec![(id, false)],
+        expanded_label: None,
+        expanded_module: false,
+        members: vec![(id, false, false)],
     }
 }
 
@@ -1521,6 +1921,8 @@ struct PathCost {
     file_hops: u16,
     dir_tier: u8,
     hops: u16,
+    exact_mismatch: u8,
+    trait_dispatches: u16,
     kind_score: u32,
     degree_sum: u32,
     endpoint_rank: u8,
@@ -1570,12 +1972,12 @@ fn find_semantic_path<'a>(
         is_test.push(is_test_definition(def));
     }
 
-    let from_expanded = from_ep.expanded_module.is_some();
-    let to_expanded = to_ep.expanded_module.is_some();
+    let from_expanded = from_ep.expanded_module;
+    let to_expanded = to_ep.expanded_module;
 
-    let mut to_target = vec![None::<bool>; node_count];
-    for &(id, test_member) in &to_ep.members {
-        to_target[id] = Some(test_member);
+    let mut to_target = vec![None::<(bool, bool)>; node_count];
+    for &(id, test_member, expanded_member) in &to_ep.members {
+        to_target[id] = Some((test_member, expanded_member));
     }
 
     let num_states = node_count * 4;
@@ -1586,10 +1988,11 @@ fn find_semantic_path<'a>(
     let mut neighbors_buf = Vec::<(usize, &'a Edge, bool)>::with_capacity(32);
     let mut best_goal: Option<(PathCost, usize)> = None;
 
-    for &(seed_id, test_member) in &from_ep.members {
+    for &(seed_id, test_member, expanded_member) in &from_ep.members {
         let state = seed_id * 4 + DIR_START;
         let cost = PathCost {
             test_nodes: u16::from(from_expanded && test_member),
+            exact_mismatch: u8::from(expanded_member),
             endpoint_rank: if from_expanded {
                 path_endpoint_rank(&index.definitions[seed_id])
             } else {
@@ -1634,9 +2037,12 @@ fn find_semantic_path<'a>(
         let node = state / 4;
         let dir = state % 4;
         if dir != DIR_START
-            && let Some(test_target) = to_target[node]
+            && let Some((test_target, expanded_target)) = to_target[node]
         {
             let mut goal_cost = cost;
+            goal_cost.exact_mismatch = goal_cost
+                .exact_mismatch
+                .saturating_add(u8::from(expanded_target));
             if to_expanded {
                 if test_target {
                     goal_cost.test_nodes = goal_cost.test_nodes.saturating_add(1);
@@ -1676,7 +2082,10 @@ fn find_semantic_path<'a>(
                 })),
         );
         neighbors_buf.sort_by(|&(target_a, edge_a, rev_a), &(target_b, edge_b, rev_b)| {
+            let inf_a = edge_a.inferred && !is_trait_dispatch_edge(index, edge_a);
+            let inf_b = edge_b.inferred && !is_trait_dispatch_edge(index, edge_b);
             (
+                inf_a,
                 edge_a.inferred,
                 path_kind_rank(edge_a.kind),
                 &edge_a.location,
@@ -1684,6 +2093,7 @@ fn find_semantic_path<'a>(
                 target_a,
             )
                 .cmp(&(
+                    inf_b,
                     edge_b.inferred,
                     path_kind_rank(edge_b.kind),
                     &edge_b.location,
@@ -1703,10 +2113,13 @@ fn find_semantic_path<'a>(
                 (DIR_MIXED, _) => (DIR_MIXED, 2u8, 0u16),
                 _ => unreachable!(),
             };
+            let dispatch = is_trait_dispatch_edge(index, edge);
             let next_cost = PathCost {
                 mega_hubs: cost.mega_hubs.saturating_add(inter_mega),
                 test_nodes: cost.test_nodes.saturating_add(inter_test),
-                inferred: cost.inferred.saturating_add(u16::from(edge.inferred)),
+                inferred: cost
+                    .inferred
+                    .saturating_add(u16::from(edge.inferred && !dispatch)),
                 effective_hops: cost
                     .effective_hops
                     .saturating_add(1)
@@ -1717,6 +2130,8 @@ fn find_semantic_path<'a>(
                 file_hops: cost.file_hops.saturating_add(inter_file),
                 dir_tier: next_dir_tier,
                 hops: cost.hops.saturating_add(1),
+                exact_mismatch: cost.exact_mismatch,
+                trait_dispatches: cost.trait_dispatches.saturating_add(u16::from(dispatch)),
                 kind_score: cost
                     .kind_score
                     .saturating_add(u32::from(path_kind_rank(edge.kind))),
@@ -1756,25 +2171,25 @@ fn path_report_with_files(
 
     let mut from_ep = expand_path_endpoint(index, from_id);
     let mut to_ep = expand_path_endpoint(index, to_id);
-    let from_ids: HashSet<usize> = from_ep.members.iter().map(|&(id, _)| id).collect();
-    let to_ids: HashSet<usize> = to_ep.members.iter().map(|&(id, _)| id).collect();
-    if from_ep.expanded_module.is_some() {
-        let disjoint: Vec<(usize, bool)> = from_ep
+    let from_ids: HashSet<usize> = from_ep.members.iter().map(|&(id, _, _)| id).collect();
+    let to_ids: HashSet<usize> = to_ep.members.iter().map(|&(id, _, _)| id).collect();
+    if from_ep.expanded_label.is_some() {
+        let disjoint: Vec<(usize, bool, bool)> = from_ep
             .members
             .iter()
             .copied()
-            .filter(|(id, _)| !to_ids.contains(id))
+            .filter(|(id, _, _)| !to_ids.contains(id))
             .collect();
         if !disjoint.is_empty() {
             from_ep.members = disjoint;
         }
     }
-    if to_ep.expanded_module.is_some() {
-        let disjoint: Vec<(usize, bool)> = to_ep
+    if to_ep.expanded_label.is_some() {
+        let disjoint: Vec<(usize, bool, bool)> = to_ep
             .members
             .iter()
             .copied()
-            .filter(|(id, _)| !from_ids.contains(id))
+            .filter(|(id, _, _)| !from_ids.contains(id))
             .collect();
         if !disjoint.is_empty() {
             to_ep.members = disjoint;
@@ -1797,12 +2212,14 @@ fn path_report_with_files(
     let mut report = Report::new(cap);
     let mut files = BTreeSet::new();
     files.insert(index.definitions[resolved_from].location.file.clone());
-    let start_line = match &from_ep.expanded_module {
-        Some(module_name) => format!(
-            "{} (in module {module_name})",
-            describe(&index.definitions[resolved_from])
-        ),
-        None => describe(&index.definitions[resolved_from]),
+    let start_line = match &from_ep.expanded_label {
+        Some(label) if resolved_from != from_id => {
+            format!(
+                "{} (in {label})",
+                describe(&index.definitions[resolved_from])
+            )
+        }
+        _ => describe(&index.definitions[resolved_from]),
     };
     report.line(start_line);
     if let Some(prefix) = &base {
@@ -1814,9 +2231,10 @@ fn path_report_with_files(
         let other = if reverse { edge.from.unwrap() } else { edge.to };
         let confidence = if edge.inferred { "possible " } else { "" };
         let end_suffix = if idx + 1 == hop_count
-            && let Some(module_name) = &to_ep.expanded_module
+            && other != to_id
+            && let Some(label) = &to_ep.expanded_label
         {
-            format!(" (in module {module_name})")
+            format!(" (in {label})")
         } else {
             String::new()
         };
@@ -1824,7 +2242,7 @@ fn path_report_with_files(
         files.insert(index.definitions[other].location.file.clone());
         report.line(format!(
             "  {direction} {confidence}{} at {} → {}{end_suffix}",
-            relationship(edge.kind),
+            edge_relationship(index, edge),
             format_location_with_base(&edge.location, base.as_deref()),
             describe_with_base(&index.definitions[other], base.as_deref())
         ));
@@ -5439,5 +5857,482 @@ mod tests {
             .into_string();
         assert!(inferred.contains("possible call"), "{inferred}");
         assert!(inferred.contains("Runner::only_dynamic"), "{inferred}");
+    }
+
+    #[test]
+    fn query_and_path_traverse_rust_trait_dispatch_and_surface_implementors_and_callers() {
+        let manifest = "[package]\nname = \"traitdemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = concat!(
+            "pub mod types;\n",
+            "pub mod traits;\n",
+            "pub mod impls;\n",
+            "pub mod dispatch;\n",
+            "pub mod callers;\n",
+        );
+        let types = concat!(
+            "pub struct Workspace;\n",
+            "pub struct Input { pub n: u32 }\n",
+            "pub struct Worker;\n",
+            "pub struct FastWorker;\n",
+        );
+        let traits = concat!(
+            "use crate::types::{Input, Workspace};\n\n",
+            "pub trait Base {\n",
+            "    fn base_op(&self) -> u32;\n",
+            "}\n\n",
+            "pub trait Scanner: Base {\n",
+            "    fn scan(&self, input: &Input, ws: &Workspace) -> u32;\n",
+            "    fn describe(&self, input: &Input, ws: &Workspace) -> u32 {\n",
+            "        self.scan(input, ws)\n",
+            "    }\n",
+            "}\n",
+        );
+        let impls = concat!(
+            "use crate::traits::{Base, Scanner};\n",
+            "use crate::types::{FastWorker, Input, Worker, Workspace};\n\n",
+            "impl Worker {\n",
+            "    fn scan_detail(&self, input: &Input) -> u32 {\n",
+            "        input.n + 1\n",
+            "    }\n",
+            "}\n\n",
+            "impl Base for Worker {\n",
+            "    fn base_op(&self) -> u32 {\n",
+            "        7\n",
+            "    }\n",
+            "}\n\n",
+            "impl Scanner for Worker {\n",
+            "    fn scan(&self, input: &Input, _ws: &Workspace) -> u32 {\n",
+            "        self.scan_detail(input)\n",
+            "    }\n",
+            "}\n\n",
+            "impl Base for FastWorker {\n",
+            "    fn base_op(&self) -> u32 {\n",
+            "        9\n",
+            "    }\n",
+            "}\n\n",
+            "impl Scanner for FastWorker {\n",
+            "    fn scan(&self, input: &Input, _ws: &Workspace) -> u32 {\n",
+            "        input.n * 2\n",
+            "    }\n",
+            "}\n",
+        );
+        let dispatch = concat!(
+            "use crate::traits::Scanner;\n",
+            "use crate::types::{Input, Worker, Workspace};\n\n",
+            "pub fn via_dyn(s: &dyn Scanner, input: &Input, ws: &Workspace) -> u32 {\n",
+            "    s.scan(input, ws) + s.base_op()\n",
+            "}\n\n",
+            "pub fn via_generic<T: Scanner>(s: &T, input: &Input, ws: &Workspace) -> u32 {\n",
+            "    s.scan(input, ws)\n",
+            "}\n\n",
+            "pub fn direct_worker(w: &Worker, input: &Input, ws: &Workspace) -> u32 {\n",
+            "    w.scan(input, ws)\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use super::*;\n",
+            "    #[test]\n",
+            "    fn test_dyn_and_generic() {\n",
+            "        let w = Worker;\n",
+            "        let inp = Input { n: 3 };\n",
+            "        let ws = Workspace;\n",
+            "        assert_eq!(via_dyn(&w, &inp, &ws), 11);\n",
+            "        assert_eq!(via_generic(&w, &inp, &ws), 4);\n",
+            "    }\n",
+            "}\n",
+        );
+        // Make `Workspace` a genuine mega-hub (>64 incoming references).
+        let mut callers = String::from("use crate::types::Workspace;\n");
+        for i in 0..70 {
+            callers.push_str(&format!("pub fn hub_user_{i}(_ws: &Workspace) {{}}\n"));
+        }
+
+        let (_dir, workspace) = temp_workspace(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", lib),
+            ("src/types.rs", types),
+            ("src/traits.rs", traits),
+            ("src/impls.rs", impls),
+            ("src/dispatch.rs", dispatch),
+            ("src/callers.rs", &callers),
+        ]);
+        let index = Index::open(&workspace).unwrap();
+
+        // 1. `query Scanner` surfaces cross-file implementing types AND concrete dispatch methods.
+        let trait_all = query_report(&index, "Scanner", "all", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            trait_all.contains("implemented by traitdemo::types::Worker [struct] at src/types.rs:"),
+            "{trait_all}"
+        );
+        assert!(
+            trait_all
+                .contains("implemented by traitdemo::types::FastWorker [struct] at src/types.rs:"),
+            "{trait_all}"
+        );
+        assert!(
+            trait_all.contains(
+                "possible dispatch → traitdemo::impls::Worker::scan [method] at src/impls.rs:"
+            ) && trait_all.contains("(for Scanner::scan)"),
+            "{trait_all}"
+        );
+        assert!(
+            trait_all.contains(
+                "possible dispatch → traitdemo::impls::FastWorker::scan [method] at src/impls.rs:"
+            ),
+            "{trait_all}"
+        );
+        assert!(
+            trait_all.contains("reference → traitdemo::traits::Base [trait]"),
+            "{trait_all}"
+        );
+        assert!(trait_all.contains("test_dyn_and_generic"), "{trait_all}");
+
+        // `query Scanner --view callers` surfaces `&dyn Scanner` and `<T: Scanner>` callers.
+        let trait_callers = query_report(&index, "Scanner", "callers", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            trait_callers.contains(
+                "call from traitdemo::dispatch::via_dyn at src/dispatch.rs:5 (via Scanner::scan)"
+            ),
+            "{trait_callers}"
+        );
+        assert!(
+            trait_callers
+                .contains("call from traitdemo::dispatch::via_generic at src/dispatch.rs:9 (via Scanner::scan)"),
+            "{trait_callers}"
+        );
+
+        // `query Scanner --exclude src/impls.rs` honors exclusions cleanly.
+        let excl = Exclude::new(&workspace.root, &["src/impls.rs"]).unwrap();
+        let excluded = query_report_with_files(&index, "Scanner", "all", 8000, &excl)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(!excluded.contains("src/impls.rs"), "{excluded}");
+
+        // 2. `query Scanner::scan` labels outgoing trait-dispatch edges as `possible dispatch →`.
+        let trait_method = query_report(&index, "Scanner::scan", "all", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            trait_method.contains("possible dispatch → traitdemo::impls::Worker::scan"),
+            "{trait_method}"
+        );
+        assert!(
+            trait_method.contains("possible dispatch → traitdemo::impls::FastWorker::scan"),
+            "{trait_method}"
+        );
+
+        // 3. `query Worker::scan` shows parent trait method + direct caller + `&dyn`/`<T:>` dispatch callers.
+        let impl_all = query_report(&index, "Worker::scan", "all", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            impl_all
+                .contains("implements traitdemo::traits::Scanner::scan [method] at src/traits.rs:"),
+            "{impl_all}"
+        );
+        assert!(
+            impl_all.contains("call from traitdemo::dispatch::direct_worker at src/dispatch.rs:13"),
+            "{impl_all}"
+        );
+        assert!(
+            impl_all.contains(
+                "possible dispatch call from traitdemo::dispatch::via_dyn at src/dispatch.rs:5 (via Scanner::scan)"
+            ),
+            "{impl_all}"
+        );
+        assert!(
+            impl_all.contains(
+                "possible dispatch call from traitdemo::dispatch::via_generic at src/dispatch.rs:9 (via Scanner::scan)"
+            ),
+            "{impl_all}"
+        );
+        assert!(
+            !impl_all.contains("possible call from traitdemo::traits::Scanner::scan"),
+            "must not duplicate raw dispatch edge alongside `implements`:\n{impl_all}"
+        );
+        let impl_callers = query_report(&index, "Worker::scan", "callers", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            impl_callers.contains("implements traitdemo::traits::Scanner::scan")
+                && impl_callers.contains("via_dyn")
+                && impl_callers.contains("via_generic")
+                && impl_callers.contains("direct_worker"),
+            "{impl_callers}"
+        );
+
+        // 4. `path` traverses Rust trait dispatch cleanly without detouring via shared `Input` or mega-hub `Workspace`.
+        let dyn_to_impl = path_report(&index, "via_dyn", "Worker::scan", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            dyn_to_impl.contains("→ call at src/dispatch.rs:5 → traitdemo::traits::Scanner::scan"),
+            "{dyn_to_impl}"
+        );
+        assert!(
+            dyn_to_impl.contains("→ possible dispatch at src/impls.rs:")
+                && dyn_to_impl.contains("traitdemo::impls::Worker::scan"),
+            "{dyn_to_impl}"
+        );
+        assert!(
+            !dyn_to_impl.contains("types::Input") && !dyn_to_impl.contains("types::Workspace"),
+            "must not detour through shared param Input or mega-hub Workspace:\n{dyn_to_impl}"
+        );
+
+        // Generic `<T: Scanner>` -> concrete impl -> private helper.
+        let gen_to_detail = path_report(&index, "via_generic", "Worker::scan_detail", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            gen_to_detail.contains("traits::Scanner::scan"),
+            "{gen_to_detail}"
+        );
+        assert!(
+            gen_to_detail.contains("possible dispatch"),
+            "{gen_to_detail}"
+        );
+        assert!(
+            gen_to_detail.contains("impls::Worker::scan"),
+            "{gen_to_detail}"
+        );
+        assert!(
+            gen_to_detail.contains("impls::Worker::scan_detail"),
+            "{gen_to_detail}"
+        );
+        assert!(
+            !gen_to_detail.contains("types::Input") && !gen_to_detail.contains("types::Workspace"),
+            "{gen_to_detail}"
+        );
+
+        // Reverse direction (`Worker::scan` -> `via_dyn`).
+        let impl_to_dyn = path_report(&index, "Worker::scan", "via_dyn", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            impl_to_dyn.contains("← possible dispatch")
+                && impl_to_dyn.contains("traits::Scanner::scan")
+                && impl_to_dyn.contains("← call")
+                && impl_to_dyn.contains("dispatch::via_dyn"),
+            "{impl_to_dyn}"
+        );
+
+        // Supertrait dispatch (`via_dyn` -> `Base::base_op` -> `Worker::base_op`).
+        let supertrait_path = path_report(&index, "via_dyn", "Worker::base_op", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            supertrait_path.contains("traits::Base::base_op")
+                && supertrait_path.contains("possible dispatch")
+                && supertrait_path.contains("impls::Worker::base_op"),
+            "{supertrait_path}"
+        );
+
+        // Trait endpoint to concrete impl method (`Scanner` -> `Worker::scan`) expands via `Scanner::scan`.
+        let trait_to_impl = path_report(&index, "Scanner", "Worker::scan", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            trait_to_impl.starts_with(
+                "traitdemo::traits::Scanner::scan [method] at src/traits.rs:8 (in trait traitdemo::traits::Scanner)\n"
+            ),
+            "{trait_to_impl}"
+        );
+        assert!(
+            trait_to_impl.contains("→ possible dispatch") && trait_to_impl.contains("Worker::scan"),
+            "{trait_to_impl}"
+        );
+
+        // Direct trait reference (`via_dyn` -> `Scanner`) stays exact 1-hop without unnecessary expansion.
+        let direct_trait = path_report(&index, "via_dyn", "Scanner", 8000)
+            .unwrap()
+            .into_string();
+        assert_eq!(direct_trait.lines().count(), 2, "{direct_trait}");
+        assert!(
+            direct_trait
+                .contains("→ reference at src/dispatch.rs:4 → traitdemo::traits::Scanner [trait]")
+                && !direct_trait.contains("(in trait"),
+            "{direct_trait}"
+        );
+    }
+
+    #[test]
+    fn path_traverses_openapi_backend_sql_and_rust_trait_stack_avoiding_megahubs() {
+        let manifest = "[package]\nname = \"fullstack\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let openapi_orders = concat!(
+            "openapi: 3.0.3\n",
+            "servers:\n",
+            "  - url: /api/v1\n",
+            "paths:\n",
+            "  /orders/{id}:\n",
+            "    get:\n",
+            "      operationId: getOrder\n",
+            "      responses:\n",
+            "        '200':\n",
+            "          content:\n",
+            "            application/json:\n",
+            "              schema:\n",
+            "                $ref: '#/components/schemas/Order'\n",
+            "components:\n",
+            "  schemas:\n",
+            "    Order:\n",
+            "      type: object\n",
+        );
+        let openapi_invoices = concat!(
+            "openapi: 3.0.3\n",
+            "paths:\n",
+            "  /api/v2/invoices/{id}:\n",
+            "    get:\n",
+            "      operationId: getInvoice\n",
+            "      responses:\n",
+            "        '200':\n",
+            "          description: ok\n",
+        );
+        let sql_schema = concat!(
+            "CREATE TABLE purchase_orders (\n",
+            "  order_id INTEGER PRIMARY KEY\n",
+            ");\n\n",
+            "CREATE TABLE invoice_records (\n",
+            "  invoice_id INTEGER PRIMARY KEY\n",
+            ");\n",
+        );
+        let py_backend = concat!(
+            "from fastapi import APIRouter\n\n",
+            "router = APIRouter(prefix=\"/api/v1\")\n\n",
+            "@router.get(\"/orders/{order_id}\")\n",
+            "def get_order_handler(order_id: str):\n",
+            "    return db.execute(\"SELECT order_id FROM purchase_orders WHERE order_id = %s\", (order_id,))\n",
+        );
+        let ts_frontend = concat!(
+            "export async function fetchOrder(id: string) {\n",
+            "  return fetch(`/api/v1/orders/${id}`);\n",
+            "}\n",
+        );
+        let proto_invoices = concat!(
+            "syntax = \"proto3\";\n",
+            "package billing;\n",
+            "message InvoiceRecord {\n",
+            "  string invoice_id = 1;\n",
+            "}\n",
+        );
+        let mut rust_callers = String::from("use crate::Workspace;\n");
+        for i in 0..70 {
+            rust_callers.push_str(&format!("pub fn ws_user_{i}(_ws: &Workspace) {{}}\n"));
+        }
+        let rust_lib = concat!(
+            "pub mod callers;\n",
+            "pub struct Workspace;\n",
+            "pub trait InvoiceRepo {\n",
+            "    fn load_invoice(&self, ws: &Workspace) -> pb::InvoiceRecord;\n",
+            "}\n",
+            "pub struct PgInvoiceRepo;\n",
+            "impl PgInvoiceRepo {\n",
+            "    fn fetch_record(&self, _ws: &Workspace) -> pb::InvoiceRecord {\n",
+            "        pb::InvoiceRecord { invoice_id: String::new() }\n",
+            "    }\n",
+            "}\n",
+            "impl InvoiceRepo for PgInvoiceRepo {\n",
+            "    fn load_invoice(&self, ws: &Workspace) -> pb::InvoiceRecord {\n",
+            "        self.fetch_record(ws)\n",
+            "    }\n",
+            "}\n",
+            "pub fn get_invoice_handler(repo: &dyn InvoiceRepo, ws: &Workspace) -> pb::InvoiceRecord {\n",
+            "    repo.load_invoice(ws)\n",
+            "}\n",
+            "pub fn mount_routes() {\n",
+            "    let _r = Router::new().route(\"/api/v2/invoices/:id\", get(get_invoice_handler));\n",
+            "}\n",
+        );
+
+        let (_dir, workspace) = temp_workspace(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", rust_lib),
+            ("src/callers.rs", &rust_callers),
+            ("api/orders.yaml", openapi_orders),
+            ("api/invoices.yaml", openapi_invoices),
+            ("proto/invoices.proto", proto_invoices),
+            ("db/schema.sql", sql_schema),
+            ("backend/orders.py", py_backend),
+            ("web/orders.ts", ts_frontend),
+        ]);
+        let index = Index::open(&workspace).unwrap();
+
+        // OpenAPI -> Python backend -> SQL table.
+        if justless_syntax::polyglot::Grammar::Python.is_available()
+            && justless_syntax::polyglot::Grammar::Sql.is_available()
+        {
+            let oa_to_sql = path_report(&index, "getOrder", "purchase_orders", 8000)
+                .unwrap()
+                .into_string();
+            assert!(
+                oa_to_sql.contains("api/orders.yaml::getOrder"),
+                "{oa_to_sql}"
+            );
+            assert!(
+                oa_to_sql.contains("HTTP route")
+                    && oa_to_sql.contains("backend/orders.py::get_order_handler"),
+                "{oa_to_sql}"
+            );
+            assert!(
+                oa_to_sql.contains("SQL relation")
+                    && oa_to_sql.contains("db/schema.sql::purchase_orders"),
+                "{oa_to_sql}"
+            );
+
+            if justless_syntax::polyglot::Grammar::TypeScript.is_available() {
+                let web_to_sql = path_report(&index, "fetchOrder", "purchase_orders", 8000)
+                    .unwrap()
+                    .into_string();
+                assert!(
+                    web_to_sql.contains("web/orders.ts::fetchOrder")
+                        && web_to_sql.contains("backend/orders.py::get_order_handler")
+                        && web_to_sql.contains("db/schema.sql::purchase_orders"),
+                    "{web_to_sql}"
+                );
+            }
+        }
+
+        // Full cross-layer stack: OpenAPI -> Rust Axum handler -> Trait dispatch -> Impl -> Protobuf,
+        // without detouring via mega-hub `Workspace`.
+        let full_stack = path_report(&index, "getInvoice", "PgInvoiceRepo::fetch_record", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            full_stack.contains("api/invoices.yaml::getInvoice"),
+            "{full_stack}"
+        );
+        assert!(
+            full_stack.contains("HTTP route") && full_stack.contains("get_invoice_handler"),
+            "{full_stack}"
+        );
+        assert!(
+            full_stack.contains("InvoiceRepo::load_invoice")
+                && full_stack.contains("possible dispatch")
+                && full_stack.contains("PgInvoiceRepo::load_invoice")
+                && full_stack.contains("PgInvoiceRepo::fetch_record"),
+            "{full_stack}"
+        );
+        assert!(
+            !full_stack.contains("fullstack::Workspace"),
+            "must avoid mega-hub Workspace:\n{full_stack}"
+        );
+
+        let oa_to_proto = path_report(&index, "getInvoice", "InvoiceRecord", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            oa_to_proto.contains("api/invoices.yaml::getInvoice")
+                && oa_to_proto.contains("get_invoice_handler")
+                && oa_to_proto.contains("proto/invoices.proto::InvoiceRecord"),
+            "{oa_to_proto}"
+        );
+        assert!(
+            !oa_to_proto.contains("fullstack::Workspace"),
+            "must avoid mega-hub Workspace:\n{oa_to_proto}"
+        );
     }
 }
