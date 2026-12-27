@@ -13,12 +13,12 @@ use justless_core::text::source_digest;
 use justless_core::workspace::{Location, Workspace, display_path, lock_state};
 use justless_syntax::polyglot::{self, Grammar, Parsers};
 use justless_syntax::rust_syntax::{
-    self, HttpMethod, Import, Kind, ReceiverChain, ReceiverRoot, ReceiverStep, Reference,
-    RouteHandler, Syntax, TypeRef,
+    self, GenericPassthrough, HttpMethod, Import, Kind, MAX_WRAPPERS, ReceiverChain, ReceiverExpr,
+    ReceiverRoot, ReceiverStep, Reference, RouteHandler, Syntax, TypeRef, Wrapper,
 };
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 20;
+const FACTS_VERSION: u32 = 21;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -869,6 +869,8 @@ impl Index {
         }
 
         let mut def_returns: Vec<Option<&TypeRef>> = vec![None; index.definitions.len()];
+        let mut def_passthroughs: Vec<Option<&GenericPassthrough>> =
+            vec![None; index.definitions.len()];
         let mut struct_fields: HashMap<usize, HashMap<&str, &TypeRef>> = HashMap::new();
         for (unit, &origin) in units.iter().zip(&origins) {
             let syntax = &parsed(&unit.file).syntax;
@@ -879,6 +881,11 @@ impl Index {
                     let id = origin + entry.symbol;
                     def_returns[id] = Some(&entry.ty);
                     def_module_len[id] = unit.module.len() + entry.module_len;
+                }
+            }
+            for passthrough in &syntax.passthroughs {
+                if passthrough.symbol < syntax.symbols.len() {
+                    def_passthroughs[origin + passthrough.symbol] = Some(passthrough);
                 }
             }
             for field in &syntax.fields {
@@ -927,6 +934,7 @@ impl Index {
             def_path,
             def_module_len,
             def_returns,
+            def_passthroughs,
             struct_fields,
             targets: &targets,
             definitions: &index.definitions,
@@ -3378,6 +3386,8 @@ struct Resolver<'a> {
     def_module_len: Vec<usize>,
     /// Return/declared type of each Rust function, method, alias, const, or static.
     def_returns: Vec<Option<&'a TypeRef>>,
+    /// Generic pass-through signature for functions like `fn lock<T>(&Mutex<T>) -> MutexGuard<T>`.
+    def_passthroughs: Vec<Option<&'a GenericPassthrough>>,
     /// Named/tuple fields of each Rust struct/union, indexed by struct `def_id`.
     struct_fields: HashMap<usize, HashMap<&'a str, &'a TypeRef>>,
     targets: &'a [Target],
@@ -3385,82 +3395,162 @@ struct Resolver<'a> {
     by_name: HashMap<&'a str, &'a [usize]>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LockFlavor {
+    Std,
+    ParkingLot,
+    Tokio,
+}
+
 /// The evaluated type of a deferred receiver expression.
 #[derive(Clone, Eq, PartialEq)]
 enum EvalType<'a> {
     Workspace {
         def_id: usize,
-        wrap: u8,
+        wrappers: Vec<Wrapper>,
+        key: Option<Box<EvalType<'a>>>,
         is_async: bool,
     },
     External {
         namespace: usize,
         module: Vec<&'a str>,
         path: Vec<&'a str>,
-        wrap: u8,
+        wrappers: Vec<Wrapper>,
+        key: Option<Box<EvalType<'a>>>,
         is_async: bool,
+    },
+    Pair {
+        first: Option<Box<EvalType<'a>>>,
+        second: Option<Box<EvalType<'a>>>,
     },
 }
 
 impl<'a> EvalType<'a> {
-    fn wrap(&self) -> u8 {
+    fn workspace(def_id: usize) -> Self {
+        Self::Workspace {
+            def_id,
+            wrappers: Vec::new(),
+            key: None,
+            is_async: false,
+        }
+    }
+
+    fn wrappers(&self) -> &[Wrapper] {
         match self {
-            Self::Workspace { wrap, .. } | Self::External { wrap, .. } => *wrap,
+            Self::Workspace { wrappers, .. } | Self::External { wrappers, .. } => wrappers,
+            Self::Pair { .. } => &[],
         }
     }
 
     fn is_async(&self) -> bool {
         match self {
             Self::Workspace { is_async, .. } | Self::External { is_async, .. } => *is_async,
+            Self::Pair { .. } => false,
         }
     }
 
-    fn with_wrap(self, new_wrap: u8) -> Self {
-        match self {
-            Self::Workspace {
-                def_id, is_async, ..
-            } => Self::Workspace {
-                def_id,
-                wrap: new_wrap,
-                is_async,
-            },
-            Self::External {
-                namespace,
-                module,
-                path,
-                is_async,
-                ..
-            } => Self::External {
-                namespace,
-                module,
-                path,
-                wrap: new_wrap,
-                is_async,
-            },
-        }
+    fn is_empty_external(&self) -> bool {
+        matches!(self, Self::External { path, .. } if path.is_empty())
     }
 
     fn with_async(self, new_async: bool) -> Self {
         match self {
-            Self::Workspace { def_id, wrap, .. } => Self::Workspace {
+            Self::Workspace {
                 def_id,
-                wrap,
+                wrappers,
+                key,
+                ..
+            } => Self::Workspace {
+                def_id,
+                wrappers,
+                key,
                 is_async: new_async,
             },
             Self::External {
                 namespace,
                 module,
                 path,
-                wrap,
+                wrappers,
+                key,
                 ..
             } => Self::External {
                 namespace,
                 module,
                 path,
-                wrap,
+                wrappers,
+                key,
                 is_async: new_async,
             },
+            Self::Pair { .. } => self,
         }
+    }
+
+    fn push_wrapper(mut self, wrapper: Wrapper) -> Option<Self> {
+        match &mut self {
+            Self::Workspace { wrappers, .. } | Self::External { wrappers, .. } => {
+                if wrappers.len() >= MAX_WRAPPERS {
+                    return None;
+                }
+                wrappers.insert(0, wrapper);
+                Some(self)
+            }
+            Self::Pair { .. } => None,
+        }
+    }
+
+    fn pop_wrapper(mut self) -> Option<(Wrapper, Self)> {
+        match &mut self {
+            Self::Workspace { wrappers, .. } | Self::External { wrappers, .. } => {
+                if wrappers.is_empty() {
+                    return None;
+                }
+                let top = wrappers.remove(0);
+                Some((top, self))
+            }
+            Self::Pair { .. } => None,
+        }
+    }
+
+    fn replace_top_wrapper(mut self, replacement: &[Wrapper]) -> Option<Self> {
+        match &mut self {
+            Self::Workspace { wrappers, .. } | Self::External { wrappers, .. } => {
+                if wrappers.is_empty() {
+                    return None;
+                }
+                if wrappers.len() - 1 + replacement.len() > MAX_WRAPPERS {
+                    return None;
+                }
+                wrappers.splice(0..1, replacement.iter().copied());
+                Some(self)
+            }
+            Self::Pair { .. } => None,
+        }
+    }
+
+    fn clear_key(mut self) -> Self {
+        match &mut self {
+            Self::Workspace { key, .. } | Self::External { key, .. } => *key = None,
+            Self::Pair { .. } => {}
+        }
+        self
+    }
+
+    fn take_key(&self) -> Option<EvalType<'a>> {
+        match self {
+            Self::Workspace { key, .. } | Self::External { key, .. } => key.as_deref().cloned(),
+            Self::Pair { .. } => None,
+        }
+    }
+
+    fn into_pair_from_map(self) -> Option<Self> {
+        let key = self.take_key();
+        let (_, val) = self.pop_wrapper()?;
+        let val = val.clear_key();
+        let second = (!val.is_empty_external()).then(|| Box::new(val));
+        Some(Self::Pair {
+            first: key.map(Box::new),
+            second,
+        })
     }
 }
 
@@ -3642,9 +3732,32 @@ impl<'a> Resolver<'a> {
         from: Option<usize>,
         chain: &'a ReceiverChain,
     ) -> Option<EvalType<'a>> {
-        let mut cur = self.eval_root(unit, module, from, &chain.root)?;
-        for step in &chain.steps {
-            cur = self.apply_step(cur, step, 0)?;
+        self.eval_chain_parts(unit, module, from, &chain.root, &chain.steps, 0)
+    }
+
+    fn eval_expr(
+        &self,
+        unit: &'a Unit,
+        module: &[&'a str],
+        from: Option<usize>,
+        expr: &'a ReceiverExpr,
+        arg_depth: u8,
+    ) -> Option<EvalType<'a>> {
+        self.eval_chain_parts(unit, module, from, &expr.root, &expr.steps, arg_depth)
+    }
+
+    fn eval_chain_parts(
+        &self,
+        unit: &'a Unit,
+        module: &[&'a str],
+        from: Option<usize>,
+        root: &'a ReceiverRoot,
+        steps: &'a [ReceiverStep],
+        arg_depth: u8,
+    ) -> Option<EvalType<'a>> {
+        let mut cur = self.eval_root(unit, module, from, root, arg_depth)?;
+        for step in steps {
+            cur = self.apply_step(unit, module, from, cur, step, 0)?;
         }
         Some(cur)
     }
@@ -3655,66 +3768,15 @@ impl<'a> Resolver<'a> {
         module: &[&'a str],
         from: Option<usize>,
         root: &'a ReceiverRoot,
+        arg_depth: u8,
     ) -> Option<EvalType<'a>> {
         match root {
-            ReceiverRoot::Type { path, wrap } => {
-                let slices: Vec<&'a str> = path.iter().map(String::as_str).collect();
-                self.resolve_type_slices(unit.namespace(), module, from, slices, *wrap, false)
-            }
+            ReceiverRoot::Type(ty) => self.resolve_type_ref(unit.namespace(), module, from, ty),
             ReceiverRoot::Call(path) => {
-                let slices: Vec<&'a str> = path.iter().map(String::as_str).collect();
-                if let Some(ids) = self.lookup_value_path(unit, module, from, &slices) {
-                    return self.resolve_call_return(ids);
-                }
-                let (&last, parent) = slices.split_last()?;
-                if parent.is_empty() {
-                    return None;
-                }
-                let parent_ids = self.lookup_value_path(unit, module, from, parent)?;
-                let [parent_id] = parent_ids else {
-                    return None;
-                };
-                let concrete = match self.peel_aliases(EvalType::Workspace {
-                    def_id: *parent_id,
-                    wrap: 0,
-                    is_async: false,
-                }) {
-                    EvalType::Workspace {
-                        def_id,
-                        wrap: 0,
-                        is_async: false,
-                    } => def_id,
-                    _ => return None,
-                };
-                if concrete != *parent_id
-                    && let Some(ids) = self.lookup_method_on_def(concrete, last)
-                {
-                    return self.resolve_call_return(ids);
-                }
-                let kind = self.definitions[concrete].kind.as_str();
-                if kind == "enum" && last.starts_with(|c: char| c.is_ascii_uppercase()) {
-                    return Some(EvalType::Workspace {
-                        def_id: concrete,
-                        wrap: 0,
-                        is_async: false,
-                    });
-                }
-                if matches!(kind, "struct" | "enum" | "union") {
-                    return match last {
-                        "default" | "from" | "clone" => Some(EvalType::Workspace {
-                            def_id: concrete,
-                            wrap: 0,
-                            is_async: false,
-                        }),
-                        "try_from" | "from_str" => Some(EvalType::Workspace {
-                            def_id: concrete,
-                            wrap: 1,
-                            is_async: false,
-                        }),
-                        _ => None,
-                    };
-                }
-                None
+                self.eval_call_root(unit, module, from, path, None, arg_depth)
+            }
+            ReceiverRoot::CallWithArg { path, arg } => {
+                self.eval_call_root(unit, module, from, path, Some(arg.as_ref()), arg_depth)
             }
             ReceiverRoot::Value(path) => {
                 let slices: Vec<&'a str> = path.iter().map(String::as_str).collect();
@@ -3722,11 +3784,7 @@ impl<'a> Resolver<'a> {
                     if let [only] = ids
                         && self.definitions[*only].kind == "struct"
                     {
-                        return Some(EvalType::Workspace {
-                            def_id: *only,
-                            wrap: 0,
-                            is_async: false,
-                        });
+                        return Some(EvalType::workspace(*only));
                     }
                     let mut agreed: Option<EvalType<'a>> = None;
                     for &id in ids {
@@ -3758,58 +3816,442 @@ impl<'a> Resolver<'a> {
                 let [parent_id] = self.lookup_value_path(unit, module, from, parent)? else {
                     return None;
                 };
-                match self.peel_aliases(EvalType::Workspace {
-                    def_id: *parent_id,
-                    wrap: 0,
-                    is_async: false,
-                }) {
+                match self.peel_aliases(EvalType::workspace(*parent_id)) {
                     EvalType::Workspace {
                         def_id,
-                        wrap: 0,
+                        wrappers,
                         is_async: false,
-                    } if self.definitions[def_id].kind == "enum" => Some(EvalType::Workspace {
-                        def_id,
-                        wrap: 0,
-                        is_async: false,
-                    }),
+                        ..
+                    } if wrappers.is_empty() && self.definitions[def_id].kind == "enum" => {
+                        Some(EvalType::workspace(def_id))
+                    }
                     _ => None,
                 }
             }
         }
     }
 
+    fn eval_call_root(
+        &self,
+        unit: &'a Unit,
+        module: &[&'a str],
+        from: Option<usize>,
+        path: &'a [String],
+        arg: Option<&'a ReceiverExpr>,
+        arg_depth: u8,
+    ) -> Option<EvalType<'a>> {
+        let slices: Vec<&'a str> = path.iter().map(String::as_str).collect();
+        if let Some(ids) = self.lookup_value_path(unit, module, from, &slices) {
+            if let Some(ret) = self.resolve_call_return(ids) {
+                return Some(ret);
+            }
+            if let Some(arg_expr) = arg
+                && arg_depth < 4
+            {
+                return self.resolve_passthrough_return(
+                    ids,
+                    unit,
+                    module,
+                    from,
+                    arg_expr,
+                    arg_depth + 1,
+                );
+            }
+            return None;
+        }
+        let (&last, parent) = slices.split_last()?;
+        if parent.is_empty() {
+            return None;
+        }
+        let parent_ids = self.lookup_value_path(unit, module, from, parent)?;
+        let [parent_id] = parent_ids else {
+            return None;
+        };
+        let concrete = match self.peel_aliases(EvalType::workspace(*parent_id)) {
+            EvalType::Workspace {
+                def_id,
+                wrappers,
+                is_async: false,
+                ..
+            } if wrappers.is_empty() => def_id,
+            _ => return None,
+        };
+        if concrete != *parent_id
+            && let Some(ids) = self.lookup_method_on_def(concrete, last)
+        {
+            if let Some(ret) = self.resolve_call_return(ids) {
+                return Some(ret);
+            }
+            if let Some(arg_expr) = arg
+                && arg_depth < 4
+            {
+                return self.resolve_passthrough_return(
+                    ids,
+                    unit,
+                    module,
+                    from,
+                    arg_expr,
+                    arg_depth + 1,
+                );
+            }
+            return None;
+        }
+        let kind = self.definitions[concrete].kind.as_str();
+        if kind == "enum" && last.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return Some(EvalType::workspace(concrete));
+        }
+        if matches!(kind, "struct" | "enum" | "union") {
+            return match last {
+                "default" | "from" | "clone" => Some(EvalType::workspace(concrete)),
+                "try_from" | "from_str" => Some(EvalType::Workspace {
+                    def_id: concrete,
+                    wrappers: vec![Wrapper::Fallible],
+                    key: None,
+                    is_async: false,
+                }),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    fn resolve_passthrough_return(
+        &self,
+        ids: &[usize],
+        unit: &'a Unit,
+        module: &[&'a str],
+        from: Option<usize>,
+        arg_expr: &'a ReceiverExpr,
+        arg_depth: u8,
+    ) -> Option<EvalType<'a>> {
+        let mut arg_eval: Option<EvalType<'a>> = None;
+        let mut agreed: Option<EvalType<'a>> = None;
+        for &id in ids {
+            if !matches!(self.definitions[id].kind.as_str(), "function" | "method") {
+                return None;
+            }
+            let pt = self.def_passthroughs.get(id).copied().flatten()?;
+            let evaluated = match &arg_eval {
+                Some(cached) => cached.clone(),
+                None => {
+                    let ev = self.eval_expr(unit, module, from, arg_expr, arg_depth)?;
+                    arg_eval = Some(ev.clone());
+                    ev
+                }
+            };
+            let mut inner = self.match_passthrough_param(evaluated, &pt.param_wrappers)?;
+            let mut ret_wrappers = self.upgrade_lock_wrappers(
+                self.def_namespace[id],
+                self.def_module(id),
+                None,
+                &pt.return_wrappers,
+            );
+            for w in ret_wrappers.drain(..).rev() {
+                inner = inner.push_wrapper(w)?;
+            }
+            let result = inner.with_async(pt.is_async);
+            match &agreed {
+                Some(prev) if prev != &result => return None,
+                None => agreed = Some(result),
+                Some(_) => {}
+            }
+        }
+        agreed
+    }
+
+    fn match_passthrough_param(
+        &self,
+        mut arg: EvalType<'a>,
+        param_wrappers: &[Wrapper],
+    ) -> Option<EvalType<'a>> {
+        if arg.is_async() || matches!(arg, EvalType::Pair { .. }) {
+            return None;
+        }
+        for &expected in param_wrappers {
+            let mut matched = false;
+            for _ in 0..=(ALIAS_HOPS + MAX_WRAPPERS) {
+                arg = self.peel_aliases(arg);
+                if arg.is_async() {
+                    return None;
+                }
+                let Some(&top) = arg.wrappers().first() else {
+                    break;
+                };
+                if expected == Wrapper::Fallible && top == Wrapper::LockPending {
+                    arg = arg.replace_top_wrapper(&[Wrapper::Guard])?;
+                    matched = true;
+                    break;
+                }
+                if wrappers_compatible_for_param(expected, top) {
+                    let (_, rest) = arg.pop_wrapper()?;
+                    arg = rest;
+                    matched = true;
+                    break;
+                }
+                if top.is_auto_deref() {
+                    let (_, rest) = arg.pop_wrapper()?;
+                    arg = rest;
+                    continue;
+                }
+                break;
+            }
+            if !matched {
+                return None;
+            }
+        }
+        Some(arg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn apply_step(
         &self,
+        unit: &'a Unit,
+        module: &[&'a str],
+        from: Option<usize>,
         cur: EvalType<'a>,
         step: &'a ReceiverStep,
-        alias_depth: usize,
+        depth: usize,
     ) -> Option<EvalType<'a>> {
+        if depth > ALIAS_HOPS + MAX_WRAPPERS {
+            return None;
+        }
         match step {
-            ReceiverStep::Await => cur.is_async().then(|| cur.with_async(false)),
+            ReceiverStep::Await => {
+                if cur.is_async() {
+                    return Some(cur.with_async(false));
+                }
+                if cur.wrappers().first() == Some(&Wrapper::LockPending) {
+                    return cur.replace_top_wrapper(&[Wrapper::Guard]);
+                }
+                if cur.wrappers().is_empty()
+                    && let EvalType::Workspace { def_id, .. } = &cur
+                    && let Some(next) = self.expand_alias_once(*def_id)
+                {
+                    return self.apply_step(unit, module, from, next, step, depth + 1);
+                }
+                None
+            }
+            ReceiverStep::Wrap(wrapper) => {
+                if cur.is_async() {
+                    return None;
+                }
+                let upgraded = self.upgrade_lock_wrapper(unit.namespace(), module, from, *wrapper);
+                cur.push_wrapper(upgraded)
+            }
             ReceiverStep::Unwrap => {
                 if cur.is_async() {
                     return None;
                 }
-                let wrap = cur.wrap();
-                if wrap > 0 {
-                    return Some(cur.with_wrap(wrap - 1));
+                match cur.wrappers().first().copied() {
+                    Some(Wrapper::Fallible) => cur.pop_wrapper().map(|(_, rest)| rest),
+                    Some(Wrapper::LockPending) => cur.replace_top_wrapper(&[Wrapper::Guard]),
+                    Some(w) if w.is_auto_deref() => {
+                        let (_, rest) = cur.pop_wrapper()?;
+                        self.apply_step(unit, module, from, rest, step, depth + 1)
+                    }
+                    None => {
+                        let peeled = self.peel_aliases(cur);
+                        if peeled.wrappers().is_empty() {
+                            None
+                        } else {
+                            self.apply_step(unit, module, from, peeled, step, depth + 1)
+                        }
+                    }
+                    _ => None,
                 }
-                let peeled = self.peel_aliases(cur);
-                let peeled_wrap = peeled.wrap();
-                (peeled_wrap > 0 && !peeled.is_async()).then(|| peeled.with_wrap(peeled_wrap - 1))
             }
-            ReceiverStep::Field(name) => {
-                if cur.is_async() || cur.wrap() > 0 {
+            ReceiverStep::UnwrapErr => {
+                if cur.is_async() {
                     return None;
+                }
+                if cur.wrappers().first() == Some(&Wrapper::LockPending) {
+                    cur.replace_top_wrapper(&[Wrapper::PoisonError, Wrapper::Guard])
+                } else {
+                    None
+                }
+            }
+            ReceiverStep::Deref => {
+                if cur.is_async() || matches!(cur, EvalType::Pair { .. }) {
+                    return None;
+                }
+                match cur.wrappers().first().copied() {
+                    Some(w) if w.is_auto_deref() => cur.pop_wrapper().map(|(_, rest)| rest),
+                    None => {
+                        if let EvalType::Workspace { def_id, .. } = &cur
+                            && let Some(next) = self.expand_alias_once(*def_id)
+                        {
+                            return self.apply_step(unit, module, from, next, step, depth + 1);
+                        }
+                        Some(cur)
+                    }
+                    _ => None,
+                }
+            }
+            ReceiverStep::Index => {
+                if cur.is_async() {
+                    return None;
+                }
+                match cur.wrappers().first().copied() {
+                    Some(Wrapper::Collection) => cur.pop_wrapper().map(|(_, rest)| rest),
+                    Some(Wrapper::Map) => {
+                        let (_, val) = cur.pop_wrapper()?;
+                        let val = val.clear_key();
+                        (!val.is_empty_external()).then_some(val)
+                    }
+                    Some(w) if w.is_auto_deref() => {
+                        let (_, rest) = cur.pop_wrapper()?;
+                        self.apply_step(unit, module, from, rest, step, depth + 1)
+                    }
+                    None => {
+                        let peeled = self.peel_aliases(cur);
+                        if peeled.wrappers().is_empty() {
+                            None
+                        } else {
+                            self.apply_step(unit, module, from, peeled, step, depth + 1)
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            ReceiverStep::IterElem => {
+                if cur.is_async() {
+                    return None;
+                }
+                match cur.wrappers().first().copied() {
+                    Some(
+                        Wrapper::Collection | Wrapper::Set | Wrapper::Iter | Wrapper::Fallible,
+                    ) => {
+                        let (_, rest) = cur.pop_wrapper()?;
+                        (!rest.is_empty_external()).then_some(rest)
+                    }
+                    Some(Wrapper::Map | Wrapper::MapIter) => cur.into_pair_from_map(),
+                    Some(Wrapper::EnumerateIter) => {
+                        let (_, val) = cur.pop_wrapper()?;
+                        let second = (!val.is_empty_external()).then(|| Box::new(val));
+                        Some(EvalType::Pair {
+                            first: None,
+                            second,
+                        })
+                    }
+                    Some(w) if w.is_auto_deref() => {
+                        let (_, rest) = cur.pop_wrapper()?;
+                        self.apply_step(unit, module, from, rest, step, depth + 1)
+                    }
+                    None => {
+                        let peeled = self.peel_aliases(cur);
+                        if peeled.wrappers().is_empty() {
+                            None
+                        } else {
+                            self.apply_step(unit, module, from, peeled, step, depth + 1)
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            ReceiverStep::ClosureItem => {
+                if cur.is_async() {
+                    return None;
+                }
+                match cur.wrappers().first().copied() {
+                    Some(
+                        Wrapper::Iter
+                        | Wrapper::Fallible
+                        | Wrapper::Collection
+                        | Wrapper::Set
+                        | Wrapper::MapEntry,
+                    ) => {
+                        let (top, rest) = cur.pop_wrapper()?;
+                        let rest = if top == Wrapper::MapEntry {
+                            rest.clear_key()
+                        } else {
+                            rest
+                        };
+                        (!rest.is_empty_external()).then_some(rest)
+                    }
+                    Some(Wrapper::Map | Wrapper::MapIter) => cur.into_pair_from_map(),
+                    Some(Wrapper::EnumerateIter) => {
+                        let (_, val) = cur.pop_wrapper()?;
+                        let second = (!val.is_empty_external()).then(|| Box::new(val));
+                        Some(EvalType::Pair {
+                            first: None,
+                            second,
+                        })
+                    }
+                    Some(w) if w.is_auto_deref() => {
+                        let (_, rest) = cur.pop_wrapper()?;
+                        self.apply_step(unit, module, from, rest, step, depth + 1)
+                    }
+                    None => {
+                        let peeled = self.peel_aliases(cur);
+                        if peeled.wrappers().is_empty() {
+                            None
+                        } else {
+                            self.apply_step(unit, module, from, peeled, step, depth + 1)
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            ReceiverStep::TupleField(idx) => match cur {
+                EvalType::Pair { first, second } => match idx {
+                    0 => first.map(|b| *b),
+                    1 => second.map(|b| *b),
+                    _ => None,
+                },
+                other => {
+                    if other.is_async() {
+                        return None;
+                    }
+                    match other.wrappers().first().copied() {
+                        Some(Wrapper::MapPair) => match idx {
+                            0 => other.take_key(),
+                            1 => {
+                                let (_, val) = other.pop_wrapper()?;
+                                let val = val.clear_key();
+                                (!val.is_empty_external()).then_some(val)
+                            }
+                            _ => None,
+                        },
+                        Some(w) if w.is_auto_deref() => {
+                            let (_, rest) = other.pop_wrapper()?;
+                            self.apply_step(unit, module, from, rest, step, depth + 1)
+                        }
+                        _ => None,
+                    }
+                }
+            },
+            ReceiverStep::Field(name) => {
+                if cur.is_async() || matches!(cur, EvalType::Pair { .. }) {
+                    return None;
+                }
+                let mut target = cur;
+                for _ in 0..=(ALIAS_HOPS + MAX_WRAPPERS) {
+                    target = self.peel_aliases(target);
+                    if target.is_async() {
+                        return None;
+                    }
+                    if let Some(&top) = target.wrappers().first() {
+                        if top.is_auto_deref() {
+                            let (_, rest) = target.pop_wrapper()?;
+                            target = rest;
+                            continue;
+                        }
+                        return None;
+                    }
+                    break;
                 }
                 let EvalType::Workspace {
                     def_id,
-                    wrap: 0,
+                    wrappers,
                     is_async: false,
-                } = self.peel_aliases(cur)
+                    ..
+                } = target
                 else {
                     return None;
                 };
+                if !wrappers.is_empty() {
+                    return None;
+                }
                 let field_ty = self.struct_fields.get(&def_id)?.get(name.as_str())?;
                 self.resolve_type_ref(
                     self.def_namespace[def_id],
@@ -3819,51 +4261,285 @@ impl<'a> Resolver<'a> {
                 )
             }
             ReceiverStep::Method(name) => {
-                if cur.is_async() {
+                if cur.is_async() || matches!(cur, EvalType::Pair { .. }) {
                     return None;
                 }
                 let method = name.as_str();
-                if cur.wrap() > 0 {
-                    return apply_fallible_method(cur, method);
+                if let Some(&top) = cur.wrappers().first() {
+                    if let Some(outer_name) = top.outer_type_name()
+                        && let Some(ids) = self.resolve_path(
+                            unit.namespace(),
+                            module,
+                            from,
+                            &[outer_name, method],
+                            IMPORT_HOPS,
+                            0,
+                        )
+                    {
+                        return self.resolve_call_return(ids);
+                    }
+                    return match top {
+                        Wrapper::Fallible => apply_fallible_method(cur, method),
+                        Wrapper::Mutex => match method {
+                            "lock" => cur.replace_top_wrapper(&[Wrapper::LockPending]),
+                            "try_lock" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible, Wrapper::Guard])
+                            }
+                            "into_inner" | "get_mut" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible])
+                            }
+                            _ => None,
+                        },
+                        Wrapper::DirectMutex => match method {
+                            "lock" => cur.replace_top_wrapper(&[Wrapper::Guard]),
+                            "try_lock" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible, Wrapper::Guard])
+                            }
+                            "into_inner" | "get_mut" => cur.pop_wrapper().map(|(_, r)| r),
+                            _ => None,
+                        },
+                        Wrapper::AsyncMutex => match method {
+                            "lock" => cur
+                                .replace_top_wrapper(&[Wrapper::Guard])
+                                .map(|t| t.with_async(true)),
+                            "try_lock" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible, Wrapper::Guard])
+                            }
+                            "into_inner" | "get_mut" => cur.pop_wrapper().map(|(_, r)| r),
+                            _ => None,
+                        },
+                        Wrapper::RwLock => match method {
+                            "read" | "write" => cur.replace_top_wrapper(&[Wrapper::LockPending]),
+                            "try_read" | "try_write" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible, Wrapper::Guard])
+                            }
+                            "into_inner" | "get_mut" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible])
+                            }
+                            _ => None,
+                        },
+                        Wrapper::DirectRwLock => match method {
+                            "read" | "write" => cur.replace_top_wrapper(&[Wrapper::Guard]),
+                            "try_read" | "try_write" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible, Wrapper::Guard])
+                            }
+                            "into_inner" | "get_mut" => cur.pop_wrapper().map(|(_, r)| r),
+                            _ => None,
+                        },
+                        Wrapper::AsyncRwLock => match method {
+                            "read" | "write" => cur
+                                .replace_top_wrapper(&[Wrapper::Guard])
+                                .map(|t| t.with_async(true)),
+                            "try_read" | "try_write" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible, Wrapper::Guard])
+                            }
+                            "into_inner" | "get_mut" => cur.pop_wrapper().map(|(_, r)| r),
+                            _ => None,
+                        },
+                        Wrapper::LockPending => match method {
+                            "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else"
+                            | "unwrap_or_default" | "unwrap_unchecked" => {
+                                cur.replace_top_wrapper(&[Wrapper::Guard])
+                            }
+                            "unwrap_err" | "expect_err" => {
+                                cur.replace_top_wrapper(&[Wrapper::PoisonError, Wrapper::Guard])
+                            }
+                            "ok" => cur.replace_top_wrapper(&[Wrapper::Fallible, Wrapper::Guard]),
+                            "map_err" | "context" | "with_context" | "inspect" | "inspect_err"
+                            | "as_ref" | "as_mut" => Some(cur),
+                            _ => None,
+                        },
+                        Wrapper::PoisonError => match method {
+                            "into_inner" | "get_ref" | "get_mut" => {
+                                cur.pop_wrapper().map(|(_, r)| r)
+                            }
+                            _ => None,
+                        },
+                        Wrapper::RefCell => match method {
+                            "borrow" | "borrow_mut" => cur.replace_top_wrapper(&[Wrapper::Guard]),
+                            "try_borrow" | "try_borrow_mut" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible, Wrapper::Guard])
+                            }
+                            "into_inner" | "get_mut" | "take" | "replace" => {
+                                cur.pop_wrapper().map(|(_, r)| r)
+                            }
+                            "clone" => Some(cur),
+                            _ => None,
+                        },
+                        Wrapper::Cell => match method {
+                            "get" | "get_mut" | "into_inner" | "take" | "replace" | "as_ref"
+                            | "as_mut" => cur.pop_wrapper().map(|(_, r)| r),
+                            "clone" => Some(cur),
+                            _ => None,
+                        },
+                        Wrapper::OnceCell => match method {
+                            "get" | "get_mut" | "into_inner" | "take" | "get_or_try_init" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible])
+                            }
+                            "get_or_init" | "wait" => cur.pop_wrapper().map(|(_, r)| r),
+                            "clone" => Some(cur),
+                            _ => None,
+                        },
+                        Wrapper::Collection => match method {
+                            "iter" | "iter_mut" | "into_iter" | "drain" => {
+                                cur.replace_top_wrapper(&[Wrapper::Iter])
+                            }
+                            "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut"
+                            | "pop" | "pop_front" | "pop_back" | "peek" | "peek_mut" | "front"
+                            | "front_mut" | "back" | "back_mut" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible])
+                            }
+                            "remove" | "swap_remove" => cur.pop_wrapper().map(|(_, r)| r),
+                            "clone" | "to_vec" | "as_slice" | "as_mut_slice" | "to_owned"
+                            | "into_boxed_slice" => Some(cur),
+                            "windows" | "chunks" | "chunks_mut" | "chunks_exact"
+                            | "chunks_exact_mut" | "rchunks" | "rchunks_mut" => {
+                                cur.push_wrapper(Wrapper::Iter)
+                            }
+                            _ => None,
+                        },
+                        Wrapper::Set => match method {
+                            "iter" | "into_iter" | "drain" => {
+                                cur.replace_top_wrapper(&[Wrapper::Iter])
+                            }
+                            "get" | "take" | "first" | "last" | "pop_first" | "pop_last" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible])
+                            }
+                            "clone" => Some(cur),
+                            _ => None,
+                        },
+                        Wrapper::Map => match method {
+                            "get" | "get_mut" | "remove" => {
+                                let next = cur.clear_key();
+                                (!next.is_empty_external())
+                                    .then(|| next.replace_top_wrapper(&[Wrapper::Fallible]))
+                                    .flatten()
+                            }
+                            "get_key_value" | "remove_entry" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible, Wrapper::MapPair])
+                            }
+                            "entry" => {
+                                let next = cur.clear_key();
+                                (!next.is_empty_external())
+                                    .then(|| next.replace_top_wrapper(&[Wrapper::MapEntry]))
+                                    .flatten()
+                            }
+                            "values" | "values_mut" | "into_values" => {
+                                let next = cur.clear_key();
+                                (!next.is_empty_external())
+                                    .then(|| next.replace_top_wrapper(&[Wrapper::Iter]))
+                                    .flatten()
+                            }
+                            "keys" | "into_keys" => cur.take_key()?.push_wrapper(Wrapper::Iter),
+                            "iter" | "iter_mut" | "into_iter" | "drain" => {
+                                cur.replace_top_wrapper(&[Wrapper::MapIter])
+                            }
+                            "clone" => Some(cur),
+                            _ => None,
+                        },
+                        Wrapper::MapEntry => match method {
+                            "or_insert" | "or_insert_with" | "or_insert_with_key"
+                            | "or_default" => {
+                                let (_, val) = cur.clear_key().pop_wrapper()?;
+                                (!val.is_empty_external()).then_some(val)
+                            }
+                            "and_modify" => Some(cur),
+                            _ => None,
+                        },
+                        Wrapper::Iter => match method {
+                            "next" | "next_back" | "last" | "nth" | "find" | "min" | "max"
+                            | "min_by" | "max_by" | "min_by_key" | "max_by_key" | "peek"
+                            | "peek_mut" => cur.replace_top_wrapper(&[Wrapper::Fallible]),
+                            "into_iter" | "rev" | "skip" | "take" | "step_by" | "cloned"
+                            | "copied" | "peekable" | "fuse" | "cycle" | "filter"
+                            | "take_while" | "skip_while" | "inspect" | "chain" | "by_ref" => {
+                                Some(cur)
+                            }
+                            "enumerate" => cur.replace_top_wrapper(&[Wrapper::EnumerateIter]),
+                            "collect" => cur.replace_top_wrapper(&[Wrapper::Collection]),
+                            "flatten" => {
+                                if matches!(
+                                    cur.wrappers().get(1),
+                                    Some(
+                                        Wrapper::Collection
+                                            | Wrapper::Set
+                                            | Wrapper::Fallible
+                                            | Wrapper::Iter
+                                    )
+                                ) {
+                                    let (_, rest) = cur.pop_wrapper()?;
+                                    rest.replace_top_wrapper(&[Wrapper::Iter])
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        },
+                        Wrapper::MapIter => match method {
+                            "into_iter" | "rev" | "skip" | "take" | "step_by" | "cloned"
+                            | "copied" | "peekable" | "fuse" | "filter" | "take_while"
+                            | "skip_while" | "inspect" | "by_ref" => Some(cur),
+                            "next" | "next_back" | "last" | "nth" | "find" => {
+                                cur.replace_top_wrapper(&[Wrapper::Fallible, Wrapper::MapPair])
+                            }
+                            "collect" => cur.replace_top_wrapper(&[Wrapper::Map]),
+                            _ => None,
+                        },
+                        Wrapper::EnumerateIter => match method {
+                            "into_iter" | "rev" | "skip" | "take" | "step_by" | "peekable"
+                            | "fuse" | "filter" | "take_while" | "skip_while" | "inspect"
+                            | "by_ref" => Some(cur),
+                            _ => None,
+                        },
+                        Wrapper::MapPair => None,
+                        w if w.is_auto_deref() => match apply_auto_deref_method(w, cur, method) {
+                            AutoDerefStep::Handled(result) => result,
+                            AutoDerefStep::Deref(inner) => {
+                                self.apply_step(unit, module, from, inner, step, depth + 1)
+                            }
+                        },
+                        _ => None,
+                    };
                 }
                 match cur {
                     EvalType::Workspace { def_id, .. } => {
                         if let Some(ids) = self.lookup_method_on_def(def_id, method) {
                             return self.resolve_call_return(ids);
                         }
-                        if alias_depth < ALIAS_HOPS
+                        if depth < ALIAS_HOPS
                             && let Some(next) = self.expand_alias_once(def_id)
                         {
-                            return self.apply_step(next, step, alias_depth + 1);
+                            return self.apply_step(unit, module, from, next, step, depth + 1);
                         }
-                        (method == "clone").then_some(EvalType::Workspace {
-                            def_id,
-                            wrap: 0,
-                            is_async: false,
-                        })
+                        (method == "clone").then_some(EvalType::workspace(def_id))
                     }
                     EvalType::External {
                         namespace,
-                        module,
+                        module: ext_module,
                         path,
                         ..
                     } => {
+                        if path.is_empty() {
+                            return None;
+                        }
                         let mut full = Vec::with_capacity(path.len() + 1);
                         full.extend_from_slice(&path);
                         full.push(method);
                         if let Some(ids) =
-                            self.resolve_path(namespace, &module, None, &full, IMPORT_HOPS, 0)
+                            self.resolve_path(namespace, &ext_module, None, &full, IMPORT_HOPS, 0)
                         {
                             return self.resolve_call_return(ids);
                         }
                         (method == "clone").then_some(EvalType::External {
                             namespace,
-                            module,
+                            module: ext_module,
                             path,
-                            wrap: 0,
+                            wrappers: Vec::new(),
+                            key: None,
                             is_async: false,
                         })
                     }
+                    EvalType::Pair { .. } => None,
                 }
             }
         }
@@ -3880,9 +4556,36 @@ impl<'a> Resolver<'a> {
         method: &'a str,
         resolved: &mut Vec<(usize, Kind, bool)>,
     ) {
-        for _ in 0..=ALIAS_HOPS {
-            if eval.is_async() || eval.wrap() > 0 {
+        for _ in 0..=(ALIAS_HOPS + MAX_WRAPPERS + 1) {
+            if eval.is_async() || matches!(eval, EvalType::Pair { .. }) {
                 return;
+            }
+            if let Some(&top) = eval.wrappers().first() {
+                if let Some(outer_name) = top.outer_type_name()
+                    && let Some(ids) = self.resolve_path(
+                        unit.namespace(),
+                        module,
+                        from,
+                        &[outer_name, method],
+                        IMPORT_HOPS,
+                        0,
+                    )
+                {
+                    let inferred = ids.len() > 1;
+                    resolved.extend(ids.iter().map(|&id| (id, reference.kind, inferred)));
+                    return;
+                }
+                if !top.is_auto_deref() {
+                    return;
+                }
+                if is_wrapper_own_method(top, method) {
+                    return;
+                }
+                let Some((_, inner)) = eval.pop_wrapper() else {
+                    return;
+                };
+                eval = inner;
+                continue;
             }
             match eval {
                 EvalType::Workspace { def_id, .. } => {
@@ -3903,6 +4606,9 @@ impl<'a> Resolver<'a> {
                     path,
                     ..
                 } => {
+                    if path.is_empty() {
+                        return;
+                    }
                     let mut full = Vec::with_capacity(path.len() + 1);
                     full.extend_from_slice(&path);
                     full.push(method);
@@ -3935,8 +4641,87 @@ impl<'a> Resolver<'a> {
                     }
                     return;
                 }
+                EvalType::Pair { .. } => return,
             }
         }
+    }
+
+    fn lock_flavor(
+        &self,
+        namespace: usize,
+        module: &[&'a str],
+        from: Option<usize>,
+        name: &str,
+    ) -> LockFlavor {
+        let Some(bindings) = self
+            .imports
+            .get(&namespace)
+            .and_then(|table| table.get(module))
+        else {
+            return LockFlavor::Std;
+        };
+        let mut saw_parking_lot = false;
+        let mut saw_tokio = false;
+        for binding in bindings
+            .iter()
+            .filter(|b| b.from.is_none() || b.from == from)
+        {
+            let matches_name = match binding.import.alias.as_deref() {
+                Some(alias) => alias == name,
+                None => true,
+            };
+            if !matches_name {
+                continue;
+            }
+            match binding.import.path.first().map(String::as_str) {
+                Some("parking_lot") => saw_parking_lot = true,
+                Some("tokio") => saw_tokio = true,
+                Some("std") if binding.import.alias.as_deref() == Some(name) => {
+                    return LockFlavor::Std;
+                }
+                _ => {}
+            }
+        }
+        match (saw_parking_lot, saw_tokio) {
+            (true, false) => LockFlavor::ParkingLot,
+            (false, true) => LockFlavor::Tokio,
+            _ => LockFlavor::Std,
+        }
+    }
+
+    fn upgrade_lock_wrapper(
+        &self,
+        namespace: usize,
+        module: &[&'a str],
+        from: Option<usize>,
+        wrapper: Wrapper,
+    ) -> Wrapper {
+        match wrapper {
+            Wrapper::Mutex => match self.lock_flavor(namespace, module, from, "Mutex") {
+                LockFlavor::ParkingLot => Wrapper::DirectMutex,
+                LockFlavor::Tokio => Wrapper::AsyncMutex,
+                LockFlavor::Std => Wrapper::Mutex,
+            },
+            Wrapper::RwLock => match self.lock_flavor(namespace, module, from, "RwLock") {
+                LockFlavor::ParkingLot => Wrapper::DirectRwLock,
+                LockFlavor::Tokio => Wrapper::AsyncRwLock,
+                LockFlavor::Std => Wrapper::RwLock,
+            },
+            other => other,
+        }
+    }
+
+    fn upgrade_lock_wrappers(
+        &self,
+        namespace: usize,
+        module: &[&'a str],
+        from: Option<usize>,
+        wrappers: &[Wrapper],
+    ) -> Vec<Wrapper> {
+        wrappers
+            .iter()
+            .map(|&w| self.upgrade_lock_wrapper(namespace, module, from, w))
+            .collect()
     }
 
     fn resolve_type_ref(
@@ -3946,17 +4731,35 @@ impl<'a> Resolver<'a> {
         from: Option<usize>,
         ty: &'a TypeRef,
     ) -> Option<EvalType<'a>> {
+        let wrappers = self.upgrade_lock_wrappers(namespace, module, from, &ty.wrappers);
+        let key = ty
+            .key
+            .as_deref()
+            .and_then(|k| self.resolve_type_ref(namespace, module, from, k))
+            .map(Box::new);
+        if ty.path.is_empty() {
+            return key.is_some().then(|| EvalType::External {
+                namespace,
+                module: module.to_vec(),
+                path: Vec::new(),
+                wrappers,
+                key,
+                is_async: ty.is_async,
+            });
+        }
         let slices: Vec<&'a str> = ty.path.iter().map(String::as_str).collect();
-        self.resolve_type_slices(namespace, module, from, slices, ty.wrap, ty.is_async)
+        self.resolve_type_slices(namespace, module, from, slices, wrappers, key, ty.is_async)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_type_slices(
         &self,
         namespace: usize,
         module: &[&'a str],
         from: Option<usize>,
         slices: Vec<&'a str>,
-        wrap: u8,
+        wrappers: Vec<Wrapper>,
+        key: Option<Box<EvalType<'a>>>,
         is_async: bool,
     ) -> Option<EvalType<'a>> {
         match self.resolve_path(namespace, module, from, &slices, IMPORT_HOPS, 0) {
@@ -3966,7 +4769,8 @@ impl<'a> Resolver<'a> {
             )
             .then_some(EvalType::Workspace {
                 def_id: *id,
-                wrap,
+                wrappers,
+                key,
                 is_async,
             }),
             Some(_) => None,
@@ -3974,7 +4778,8 @@ impl<'a> Resolver<'a> {
                 namespace,
                 module: module.to_vec(),
                 path: slices,
-                wrap,
+                wrappers,
+                key,
                 is_async,
             }),
         }
@@ -4000,18 +4805,71 @@ impl<'a> Resolver<'a> {
         for _ in 0..ALIAS_HOPS {
             let EvalType::Workspace {
                 def_id,
-                wrap,
+                wrappers,
+                key,
                 is_async,
             } = ty
             else {
                 break;
             };
             let Some(next) = self.expand_alias_once(def_id) else {
+                ty = EvalType::Workspace {
+                    def_id,
+                    wrappers,
+                    key,
+                    is_async,
+                };
                 break;
             };
-            let combined_wrap = wrap.saturating_add(next.wrap()).min(3);
             let combined_async = is_async || next.is_async();
-            ty = next.with_wrap(combined_wrap).with_async(combined_async);
+            match next {
+                EvalType::Workspace {
+                    def_id: next_id,
+                    wrappers: next_wrappers,
+                    key: next_key,
+                    ..
+                } => {
+                    let mut combined = wrappers;
+                    for w in next_wrappers {
+                        if combined.len() < MAX_WRAPPERS {
+                            combined.push(w);
+                        }
+                    }
+                    ty = EvalType::Workspace {
+                        def_id: next_id,
+                        wrappers: combined,
+                        key: key.or(next_key),
+                        is_async: combined_async,
+                    };
+                }
+                EvalType::External {
+                    namespace,
+                    module,
+                    path,
+                    wrappers: next_wrappers,
+                    key: next_key,
+                    ..
+                } => {
+                    let mut combined = wrappers;
+                    for w in next_wrappers {
+                        if combined.len() < MAX_WRAPPERS {
+                            combined.push(w);
+                        }
+                    }
+                    ty = EvalType::External {
+                        namespace,
+                        module,
+                        path,
+                        wrappers: combined,
+                        key: key.or(next_key),
+                        is_async: combined_async,
+                    };
+                }
+                EvalType::Pair { .. } => {
+                    ty = next;
+                    break;
+                }
+            }
         }
         ty
     }
@@ -4032,11 +4890,7 @@ impl<'a> Resolver<'a> {
                     let ty = self.def_returns.get(id).copied().flatten()?;
                     self.resolve_type_ref(self.def_namespace[id], self.def_module(id), None, ty)?
                 }
-                "struct" | "union" => EvalType::Workspace {
-                    def_id: id,
-                    wrap: 0,
-                    is_async: false,
-                },
+                "struct" | "union" => EvalType::workspace(id),
                 _ => return None,
             };
             match &agreed {
@@ -4355,9 +5209,8 @@ impl<'a> Resolver<'a> {
 }
 
 /// Applies a standard `Option<T>` / `Result<T, E>` method step when the
-/// current value has `wrap > 0`.
+/// outermost wrapper is `Wrapper::Fallible`.
 fn apply_fallible_method<'a>(cur: EvalType<'a>, method: &str) -> Option<EvalType<'a>> {
-    let wrap = cur.wrap();
     match method {
         "unwrap"
         | "expect"
@@ -4368,14 +5221,207 @@ fn apply_fallible_method<'a>(cur: EvalType<'a>, method: &str) -> Option<EvalType
         | "get_or_insert"
         | "get_or_insert_with"
         | "get_or_insert_default"
-        | "insert" => Some(cur.with_wrap(wrap - 1)),
-        "flatten" if wrap >= 2 => Some(cur.with_wrap(wrap - 1)),
-        "transpose" if wrap >= 2 => Some(cur),
+        | "insert" => cur.pop_wrapper().map(|(_, rest)| rest),
+        "as_deref" | "as_deref_mut" => {
+            if cur.wrappers().get(1).is_some_and(|w| w.is_auto_deref()) {
+                let (_, rest) = cur.pop_wrapper()?;
+                let (_, inner) = rest.pop_wrapper()?;
+                inner.push_wrapper(Wrapper::Fallible)
+            } else {
+                Some(cur)
+            }
+        }
+        "flatten" if cur.wrappers().get(1) == Some(&Wrapper::Fallible) => {
+            cur.pop_wrapper().map(|(_, rest)| rest)
+        }
+        "transpose" if cur.wrappers().get(1) == Some(&Wrapper::Fallible) => Some(cur),
+        "iter" | "iter_mut" | "into_iter" => cur.replace_top_wrapper(&[Wrapper::Iter]),
         "ok" | "context" | "with_context" | "map_err" | "inspect" | "inspect_err" | "as_ref"
         | "as_mut" | "cloned" | "copied" | "ok_or" | "ok_or_else" | "or" | "or_else" | "filter"
-        | "take" | "replace" => Some(cur),
+        | "take" | "replace" | "clone" => Some(cur),
         _ => None,
     }
+}
+
+enum AutoDerefStep<'a> {
+    Handled(Option<EvalType<'a>>),
+    Deref(EvalType<'a>),
+}
+
+fn apply_auto_deref_method<'a>(
+    wrapper: Wrapper,
+    cur: EvalType<'a>,
+    method: &str,
+) -> AutoDerefStep<'a> {
+    match wrapper {
+        Wrapper::Box => match method {
+            "clone" => AutoDerefStep::Handled(Some(cur)),
+            "deref" | "deref_mut" | "as_ref" | "as_mut" | "as_deref" | "as_deref_mut"
+            | "into_inner" | "leak" => AutoDerefStep::Handled(cur.pop_wrapper().map(|(_, r)| r)),
+            "into_pin" => AutoDerefStep::Handled(cur.push_wrapper(Wrapper::Pin)),
+            "into_raw" | "downcast" | "downcast_ref" | "downcast_mut" => {
+                AutoDerefStep::Handled(None)
+            }
+            _ => match cur.pop_wrapper() {
+                Some((_, inner)) => AutoDerefStep::Deref(inner),
+                None => AutoDerefStep::Handled(None),
+            },
+        },
+        Wrapper::Arc | Wrapper::Rc => match method {
+            "clone" => AutoDerefStep::Handled(Some(cur)),
+            "deref" | "as_ref" | "make_mut" => {
+                AutoDerefStep::Handled(cur.pop_wrapper().map(|(_, r)| r))
+            }
+            "try_unwrap" | "into_inner" | "get_mut" => {
+                AutoDerefStep::Handled(cur.replace_top_wrapper(&[Wrapper::Fallible]))
+            }
+            "strong_count" | "weak_count" | "downgrade" | "ptr_eq" | "into_raw" | "as_ptr"
+            | "downcast" => AutoDerefStep::Handled(None),
+            _ => match cur.pop_wrapper() {
+                Some((_, inner)) => AutoDerefStep::Deref(inner),
+                None => AutoDerefStep::Handled(None),
+            },
+        },
+        Wrapper::Pin => match method {
+            "clone" | "as_ref" | "as_mut" => AutoDerefStep::Handled(Some(cur)),
+            "deref" | "deref_mut" | "into_inner" | "get_ref" | "get_mut" => {
+                AutoDerefStep::Handled(cur.pop_wrapper().map(|(_, r)| r))
+            }
+            "set" => AutoDerefStep::Handled(None),
+            _ => match cur.pop_wrapper() {
+                Some((_, inner)) => AutoDerefStep::Deref(inner),
+                None => AutoDerefStep::Handled(None),
+            },
+        },
+        Wrapper::Cow => match method {
+            "clone" => AutoDerefStep::Handled(Some(cur)),
+            "deref" | "as_ref" | "to_mut" | "into_owned" | "to_owned" => {
+                AutoDerefStep::Handled(cur.pop_wrapper().map(|(_, r)| r))
+            }
+            "is_borrowed" | "is_owned" => AutoDerefStep::Handled(None),
+            _ => match cur.pop_wrapper() {
+                Some((_, inner)) => AutoDerefStep::Deref(inner),
+                None => AutoDerefStep::Handled(None),
+            },
+        },
+        Wrapper::ManuallyDrop => match method {
+            "clone" => AutoDerefStep::Handled(Some(cur)),
+            "deref" | "deref_mut" | "into_inner" | "take" => {
+                AutoDerefStep::Handled(cur.pop_wrapper().map(|(_, r)| r))
+            }
+            "drop" => AutoDerefStep::Handled(None),
+            _ => match cur.pop_wrapper() {
+                Some((_, inner)) => AutoDerefStep::Deref(inner),
+                None => AutoDerefStep::Handled(None),
+            },
+        },
+        Wrapper::Guard => match method {
+            "deref" | "deref_mut" | "as_ref" | "as_mut" => {
+                AutoDerefStep::Handled(cur.pop_wrapper().map(|(_, r)| r))
+            }
+            _ => match cur.pop_wrapper() {
+                Some((_, inner)) => AutoDerefStep::Deref(inner),
+                None => AutoDerefStep::Handled(None),
+            },
+        },
+        _ => AutoDerefStep::Handled(None),
+    }
+}
+
+/// Well-known stdlib methods implemented directly on an auto-Deref wrapper
+/// itself, which must NOT be redirected to an inner type's method of the same name.
+fn is_wrapper_own_method(wrapper: Wrapper, method: &str) -> bool {
+    match wrapper {
+        Wrapper::Box => matches!(
+            method,
+            "clone"
+                | "clone_from"
+                | "as_ref"
+                | "as_mut"
+                | "deref"
+                | "deref_mut"
+                | "borrow"
+                | "borrow_mut"
+                | "into_raw"
+                | "leak"
+                | "into_pin"
+                | "into_inner"
+                | "pin"
+                | "downcast"
+                | "downcast_ref"
+                | "downcast_mut"
+        ),
+        Wrapper::Arc | Wrapper::Rc => matches!(
+            method,
+            "clone"
+                | "clone_from"
+                | "as_ref"
+                | "deref"
+                | "borrow"
+                | "strong_count"
+                | "weak_count"
+                | "downgrade"
+                | "ptr_eq"
+                | "try_unwrap"
+                | "into_inner"
+                | "get_mut"
+                | "make_mut"
+                | "into_raw"
+                | "as_ptr"
+                | "downcast"
+                | "pin"
+        ),
+        Wrapper::Pin => matches!(
+            method,
+            "as_ref"
+                | "as_mut"
+                | "deref"
+                | "deref_mut"
+                | "into_inner"
+                | "get_ref"
+                | "get_mut"
+                | "set"
+                | "clone"
+        ),
+        Wrapper::Cow => matches!(
+            method,
+            "clone"
+                | "clone_from"
+                | "as_ref"
+                | "deref"
+                | "borrow"
+                | "to_mut"
+                | "into_owned"
+                | "to_owned"
+                | "is_borrowed"
+                | "is_owned"
+        ),
+        Wrapper::ManuallyDrop => matches!(
+            method,
+            "deref" | "deref_mut" | "into_inner" | "take" | "drop" | "clone"
+        ),
+        Wrapper::Guard => matches!(
+            method,
+            "deref" | "deref_mut" | "as_ref" | "as_mut" | "borrow" | "borrow_mut"
+        ),
+        _ => false,
+    }
+}
+
+fn wrappers_compatible_for_param(expected: Wrapper, actual: Wrapper) -> bool {
+    if expected == actual {
+        return true;
+    }
+    matches!(
+        (expected, actual),
+        (
+            Wrapper::Mutex | Wrapper::DirectMutex | Wrapper::AsyncMutex,
+            Wrapper::Mutex | Wrapper::DirectMutex | Wrapper::AsyncMutex
+        ) | (
+            Wrapper::RwLock | Wrapper::DirectRwLock | Wrapper::AsyncRwLock,
+            Wrapper::RwLock | Wrapper::DirectRwLock | Wrapper::AsyncRwLock
+        )
+    )
 }
 
 /// A declared receiver type that can deref to a workspace type: a smart
@@ -4447,7 +5493,27 @@ fn is_std_inferred_method(name: &str) -> bool {
             | "unwrap_or"
             | "unwrap_or_default"
             | "unwrap_or_else"
+            | "unwrap_err"
             | "expect"
+            | "expect_err"
+            | "get_or_init"
+            | "get_or_try_init"
+            | "get_or_insert"
+            | "get_or_insert_with"
+            | "get_or_insert_default"
+            | "or_insert"
+            | "or_insert_with"
+            | "or_insert_with_key"
+            | "or_default"
+            | "and_modify"
+            | "lock"
+            | "try_lock"
+            | "try_read"
+            | "try_write"
+            | "try_borrow"
+            | "try_borrow_mut"
+            | "into_inner"
+            | "to_mut"
             | "ok"
             | "err"
             | "ok_or"
@@ -4988,12 +6054,13 @@ mod binary {
     use justless_core::workspace::Location;
     use justless_syntax::polyglot::{self, Grammar};
     use justless_syntax::rust_syntax::{
-        Field, HttpMethod, Import, Kind, ModuleFile, ReceiverChain, ReceiverRoot, ReceiverStep,
-        Reference, RouteHandler, RustRoute, Symbol, SymbolType, Syntax, TypeRef,
+        Field, GenericPassthrough, HttpMethod, Import, Kind, MAX_WRAPPERS, ModuleFile,
+        ReceiverChain, ReceiverExpr, ReceiverRoot, ReceiverStep, Reference, RouteHandler,
+        RustRoute, Symbol, SymbolType, Syntax, TypeRef, Wrapper,
     };
 
     const MAGIC: &[u8; 4] = b"JLIX";
-    const FORMAT_VERSION: u32 = 3;
+    const FORMAT_VERSION: u32 = 4;
 
     /// Minimum serialized bytes for one `FileMeta` entry (flags + 2 string lengths).
     const MIN_FILE_META_BYTES: usize = 3;
@@ -5614,6 +6681,7 @@ mod binary {
             || !parsed.syntax.symbol_types.is_empty()
             || !parsed.syntax.fields.is_empty()
             || !parsed.syntax.receivers.is_empty()
+            || !parsed.syntax.passthroughs.is_empty()
             || !parsed.syntax.routes.is_empty();
         let has_fingerprint = parsed.fingerprint.0.iter().any(|&word| word != 0);
         let mut flags = 0u8;
@@ -5826,36 +6894,16 @@ mod binary {
         write_varint(out, syntax.receivers.len() as u64);
         for chain in &syntax.receivers {
             write_varint(out, chain.reference as u64);
-            match &chain.root {
-                ReceiverRoot::Type { path, wrap } => {
-                    out.push(0);
-                    out.push(*wrap);
-                    write_interned_slice(out, interner, path);
-                }
-                ReceiverRoot::Call(path) => {
-                    out.push(1);
-                    write_interned_slice(out, interner, path);
-                }
-                ReceiverRoot::Value(path) => {
-                    out.push(2);
-                    write_interned_slice(out, interner, path);
-                }
-            }
-            write_varint(out, chain.steps.len() as u64);
-            for step in &chain.steps {
-                match step {
-                    ReceiverStep::Unwrap => out.push(0),
-                    ReceiverStep::Await => out.push(1),
-                    ReceiverStep::Field(name) => {
-                        out.push(2);
-                        write_varint(out, u64::from(interner.intern(name)));
-                    }
-                    ReceiverStep::Method(name) => {
-                        out.push(3);
-                        write_varint(out, u64::from(interner.intern(name)));
-                    }
-                }
-            }
+            encode_receiver_root(out, interner, &chain.root);
+            encode_receiver_steps(out, interner, &chain.steps);
+        }
+
+        write_varint(out, syntax.passthroughs.len() as u64);
+        for pt in &syntax.passthroughs {
+            write_varint(out, pt.symbol as u64);
+            out.push(u8::from(pt.is_async));
+            encode_wrappers(out, &pt.param_wrappers);
+            encode_wrappers(out, &pt.return_wrappers);
         }
 
         write_varint(out, syntax.routes.len() as u64);
@@ -5877,20 +6925,230 @@ mod binary {
         }
     }
 
-    fn encode_type_ref<'a>(out: &mut Vec<u8>, interner: &mut Interner<'a>, ty: &'a TypeRef) {
-        let flags = (ty.wrap & 0x7f) | if ty.is_async { 0x80 } else { 0 };
-        out.push(flags);
-        write_interned_slice(out, interner, &ty.path);
+    fn encode_wrapper(w: Wrapper) -> u8 {
+        match w {
+            Wrapper::Fallible => 0,
+            Wrapper::Box => 1,
+            Wrapper::Arc => 2,
+            Wrapper::Rc => 3,
+            Wrapper::Pin => 4,
+            Wrapper::Cow => 5,
+            Wrapper::ManuallyDrop => 6,
+            Wrapper::Guard => 7,
+            Wrapper::Mutex => 8,
+            Wrapper::DirectMutex => 9,
+            Wrapper::AsyncMutex => 10,
+            Wrapper::RwLock => 11,
+            Wrapper::DirectRwLock => 12,
+            Wrapper::AsyncRwLock => 13,
+            Wrapper::LockPending => 14,
+            Wrapper::PoisonError => 15,
+            Wrapper::RefCell => 16,
+            Wrapper::Cell => 17,
+            Wrapper::OnceCell => 18,
+            Wrapper::Collection => 19,
+            Wrapper::Set => 20,
+            Wrapper::Map => 21,
+            Wrapper::MapEntry => 22,
+            Wrapper::Iter => 23,
+            Wrapper::MapIter => 24,
+            Wrapper::EnumerateIter => 25,
+            Wrapper::MapPair => 26,
+        }
     }
 
-    fn decode_type_ref(reader: &mut Reader<'_>, strings: &[String]) -> Result<TypeRef> {
+    fn decode_wrapper(tag: u8) -> Result<Wrapper> {
+        Ok(match tag {
+            0 => Wrapper::Fallible,
+            1 => Wrapper::Box,
+            2 => Wrapper::Arc,
+            3 => Wrapper::Rc,
+            4 => Wrapper::Pin,
+            5 => Wrapper::Cow,
+            6 => Wrapper::ManuallyDrop,
+            7 => Wrapper::Guard,
+            8 => Wrapper::Mutex,
+            9 => Wrapper::DirectMutex,
+            10 => Wrapper::AsyncMutex,
+            11 => Wrapper::RwLock,
+            12 => Wrapper::DirectRwLock,
+            13 => Wrapper::AsyncRwLock,
+            14 => Wrapper::LockPending,
+            15 => Wrapper::PoisonError,
+            16 => Wrapper::RefCell,
+            17 => Wrapper::Cell,
+            18 => Wrapper::OnceCell,
+            19 => Wrapper::Collection,
+            20 => Wrapper::Set,
+            21 => Wrapper::Map,
+            22 => Wrapper::MapEntry,
+            23 => Wrapper::Iter,
+            24 => Wrapper::MapIter,
+            25 => Wrapper::EnumerateIter,
+            26 => Wrapper::MapPair,
+            other => bail!("invalid wrapper tag {other}"),
+        })
+    }
+
+    fn encode_wrappers(out: &mut Vec<u8>, wrappers: &[Wrapper]) {
+        out.push(wrappers.len().min(MAX_WRAPPERS) as u8);
+        for &w in wrappers.iter().take(MAX_WRAPPERS) {
+            out.push(encode_wrapper(w));
+        }
+    }
+
+    fn decode_wrappers(reader: &mut Reader<'_>) -> Result<Vec<Wrapper>> {
+        let len = usize::from(reader.read_u8()?);
+        ensure!(len <= MAX_WRAPPERS, "wrapper stack exceeds limit {len}");
+        let mut wrappers = Vec::with_capacity(len);
+        for _ in 0..len {
+            wrappers.push(decode_wrapper(reader.read_u8()?)?);
+        }
+        Ok(wrappers)
+    }
+
+    fn encode_type_ref<'a>(out: &mut Vec<u8>, interner: &mut Interner<'a>, ty: &'a TypeRef) {
+        let flags = (u8::from(ty.is_async) << 7) | (u8::from(ty.key.is_some()) << 6);
+        out.push(flags);
+        encode_wrappers(out, &ty.wrappers);
+        write_interned_slice(out, interner, &ty.path);
+        if let Some(key) = &ty.key {
+            encode_type_ref(out, interner, key);
+        }
+    }
+
+    fn decode_type_ref(reader: &mut Reader<'_>, strings: &[String], depth: u8) -> Result<TypeRef> {
+        ensure!(depth < 4, "nested type ref exceeds depth limit");
         let flags = reader.read_u8()?;
+        let is_async = flags & 0x80 != 0;
+        let has_key = flags & 0x40 != 0;
+        let wrappers = decode_wrappers(reader)?;
         let path = reader.read_interned_slice(strings)?;
+        let key = if has_key {
+            Some(Box::new(decode_type_ref(reader, strings, depth + 1)?))
+        } else {
+            None
+        };
         Ok(TypeRef {
             path,
-            wrap: flags & 0x7f,
-            is_async: flags & 0x80 != 0,
+            wrappers,
+            key,
+            is_async,
         })
+    }
+
+    fn encode_receiver_root<'a>(
+        out: &mut Vec<u8>,
+        interner: &mut Interner<'a>,
+        root: &'a ReceiverRoot,
+    ) {
+        match root {
+            ReceiverRoot::Type(ty) => {
+                out.push(0);
+                encode_type_ref(out, interner, ty);
+            }
+            ReceiverRoot::Call(path) => {
+                out.push(1);
+                write_interned_slice(out, interner, path);
+            }
+            ReceiverRoot::Value(path) => {
+                out.push(2);
+                write_interned_slice(out, interner, path);
+            }
+            ReceiverRoot::CallWithArg { path, arg } => {
+                out.push(3);
+                write_interned_slice(out, interner, path);
+                encode_receiver_root(out, interner, &arg.root);
+                encode_receiver_steps(out, interner, &arg.steps);
+            }
+        }
+    }
+
+    fn encode_receiver_steps<'a>(
+        out: &mut Vec<u8>,
+        interner: &mut Interner<'a>,
+        steps: &'a [ReceiverStep],
+    ) {
+        write_varint(out, steps.len() as u64);
+        for step in steps {
+            match step {
+                ReceiverStep::Unwrap => out.push(0),
+                ReceiverStep::Await => out.push(1),
+                ReceiverStep::Field(name) => {
+                    out.push(2);
+                    write_varint(out, u64::from(interner.intern(name)));
+                }
+                ReceiverStep::Method(name) => {
+                    out.push(3);
+                    write_varint(out, u64::from(interner.intern(name)));
+                }
+                ReceiverStep::UnwrapErr => out.push(4),
+                ReceiverStep::Deref => out.push(5),
+                ReceiverStep::Index => out.push(6),
+                ReceiverStep::IterElem => out.push(7),
+                ReceiverStep::ClosureItem => out.push(8),
+                ReceiverStep::TupleField(idx) => {
+                    out.push(9);
+                    out.push(*idx);
+                }
+                ReceiverStep::Wrap(w) => {
+                    out.push(10);
+                    out.push(encode_wrapper(*w));
+                }
+            }
+        }
+    }
+
+    fn decode_receiver_root(
+        reader: &mut Reader<'_>,
+        strings: &[String],
+        depth: u8,
+    ) -> Result<ReceiverRoot> {
+        ensure!(depth < 6, "nested receiver root exceeds depth limit");
+        match reader.read_u8()? {
+            0 => Ok(ReceiverRoot::Type(decode_type_ref(reader, strings, 0)?)),
+            1 => Ok(ReceiverRoot::Call(reader.read_interned_slice(strings)?)),
+            2 => Ok(ReceiverRoot::Value(reader.read_interned_slice(strings)?)),
+            3 => {
+                let path = reader.read_interned_slice(strings)?;
+                let arg_root = decode_receiver_root(reader, strings, depth + 1)?;
+                let arg_steps = decode_receiver_steps(reader, strings)?;
+                Ok(ReceiverRoot::CallWithArg {
+                    path,
+                    arg: Box::new(ReceiverExpr {
+                        root: arg_root,
+                        steps: arg_steps,
+                    }),
+                })
+            }
+            other => bail!("invalid receiver root tag {other}"),
+        }
+    }
+
+    fn decode_receiver_steps(
+        reader: &mut Reader<'_>,
+        strings: &[String],
+    ) -> Result<Vec<ReceiverStep>> {
+        let step_count = reader.read_usize()?;
+        let mut steps = Vec::with_capacity(step_count.min(reader.remaining()));
+        for _ in 0..step_count {
+            let step = match reader.read_u8()? {
+                0 => ReceiverStep::Unwrap,
+                1 => ReceiverStep::Await,
+                2 => ReceiverStep::Field(reader.read_interned(strings)?),
+                3 => ReceiverStep::Method(reader.read_interned(strings)?),
+                4 => ReceiverStep::UnwrapErr,
+                5 => ReceiverStep::Deref,
+                6 => ReceiverStep::Index,
+                7 => ReceiverStep::IterElem,
+                8 => ReceiverStep::ClosureItem,
+                9 => ReceiverStep::TupleField(reader.read_u8()?),
+                10 => ReceiverStep::Wrap(decode_wrapper(reader.read_u8()?)?),
+                other => bail!("invalid receiver step tag {other}"),
+            };
+            steps.push(step);
+        }
+        Ok(steps)
     }
 
     fn decode_syntax(reader: &mut Reader<'_>, strings: &[String]) -> Result<Syntax> {
@@ -6017,7 +7275,7 @@ mod binary {
                 module_len <= symbols[symbol].path.len(),
                 "invalid symbol type module length {module_len}"
             );
-            let ty = decode_type_ref(reader, strings)?;
+            let ty = decode_type_ref(reader, strings, 0)?;
             symbol_types.push(SymbolType {
                 symbol,
                 module_len,
@@ -6031,7 +7289,7 @@ mod binary {
             let owner = reader.read_usize()?;
             ensure!(owner < symbols.len(), "invalid field owner {owner}");
             let name = reader.read_interned(strings)?;
-            let ty = decode_type_ref(reader, strings)?;
+            let ty = decode_type_ref(reader, strings, 0)?;
             fields.push(Field { owner, name, ty });
         }
 
@@ -6043,32 +7301,35 @@ mod binary {
                 reference < references.len(),
                 "invalid receiver chain reference {reference}"
             );
-            let root = match reader.read_u8()? {
-                0 => {
-                    let wrap = reader.read_u8()?;
-                    let path = reader.read_interned_slice(strings)?;
-                    ReceiverRoot::Type { path, wrap }
-                }
-                1 => ReceiverRoot::Call(reader.read_interned_slice(strings)?),
-                2 => ReceiverRoot::Value(reader.read_interned_slice(strings)?),
-                other => bail!("invalid receiver root tag {other}"),
-            };
-            let step_count = reader.read_usize()?;
-            let mut steps = Vec::with_capacity(step_count.min(reader.remaining()));
-            for _ in 0..step_count {
-                let step = match reader.read_u8()? {
-                    0 => ReceiverStep::Unwrap,
-                    1 => ReceiverStep::Await,
-                    2 => ReceiverStep::Field(reader.read_interned(strings)?),
-                    3 => ReceiverStep::Method(reader.read_interned(strings)?),
-                    other => bail!("invalid receiver step tag {other}"),
-                };
-                steps.push(step);
-            }
+            let root = decode_receiver_root(reader, strings, 0)?;
+            let steps = decode_receiver_steps(reader, strings)?;
             receivers.push(ReceiverChain {
                 reference,
                 root,
                 steps,
+            });
+        }
+
+        let passthrough_count = reader.read_usize()?;
+        let mut passthroughs = Vec::with_capacity(passthrough_count.min(reader.remaining() / 4));
+        for _ in 0..passthrough_count {
+            let symbol = reader.read_usize()?;
+            ensure!(
+                symbol < symbols.len(),
+                "invalid generic passthrough symbol {symbol}"
+            );
+            let is_async = match reader.read_u8()? {
+                0 => false,
+                1 => true,
+                other => bail!("invalid bool byte {other}"),
+            };
+            let param_wrappers = decode_wrappers(reader)?;
+            let return_wrappers = decode_wrappers(reader)?;
+            passthroughs.push(GenericPassthrough {
+                symbol,
+                param_wrappers,
+                return_wrappers,
+                is_async,
             });
         }
 
@@ -6110,6 +7371,7 @@ mod binary {
             symbol_types,
             fields,
             receivers,
+            passthroughs,
             routes,
         })
     }
@@ -6756,7 +8018,8 @@ mod tests {
                         module_len: 0,
                         ty: TypeRef {
                             path: vec!["alpha".into()],
-                            wrap: 1,
+                            wrappers: vec![Wrapper::Fallible],
+                            key: None,
                             is_async: true,
                         },
                     }],
@@ -6765,19 +8028,37 @@ mod tests {
                         name: "inner".into(),
                         ty: TypeRef {
                             path: vec!["alpha".into()],
-                            wrap: 0,
+                            wrappers: Vec::new(),
+                            key: None,
                             is_async: false,
                         },
                     }],
                     receivers: vec![ReceiverChain {
                         reference: 1,
-                        root: ReceiverRoot::Call(vec!["alpha".into()]),
+                        root: ReceiverRoot::CallWithArg {
+                            path: vec!["alpha".into()],
+                            arg: Box::new(ReceiverExpr {
+                                root: ReceiverRoot::Type(TypeRef {
+                                    path: vec!["alpha".into()],
+                                    wrappers: vec![Wrapper::Mutex],
+                                    key: None,
+                                    is_async: false,
+                                }),
+                                steps: Vec::new(),
+                            }),
+                        },
                         steps: vec![
                             ReceiverStep::Await,
                             ReceiverStep::Unwrap,
                             ReceiverStep::Field("inner".into()),
                             ReceiverStep::Method("run".into()),
                         ],
+                    }],
+                    passthroughs: vec![GenericPassthrough {
+                        symbol: 0,
+                        param_wrappers: vec![Wrapper::Mutex],
+                        return_wrappers: vec![Wrapper::Guard],
+                        is_async: false,
                     }],
                     routes: vec![
                         rust_syntax::RustRoute {
@@ -8690,7 +9971,7 @@ mod rust_receiver_tests {
         assert!(
             alias_edges.contains(&("core_pkg::Owner::run".into(), 68, false))
                 && alias_edges.contains(&("core_pkg::Owner::run".into(), 69, false))
-                && alias_edges.contains(&("core_pkg::Owner::unique_launch".into(), 70, true)),
+                && alias_edges.contains(&("core_pkg::Owner::unique_launch".into(), 70, false)),
             "{alias_edges:?}"
         );
 
@@ -8824,6 +10105,7 @@ mod rust_receiver_tests {
                         root: ReceiverRoot::Call(vec!["Owner".into(), "new".into()]),
                         steps: vec![ReceiverStep::Unwrap],
                     }],
+                    passthroughs: Vec::new(),
                     routes: Vec::new(),
                 },
                 error: None,
@@ -8848,6 +10130,465 @@ mod rust_receiver_tests {
         assert!(
             err.to_string().contains("invalid receiver chain reference"),
             "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn corrupt_passthrough_symbol_index_is_rejected_on_decode() {
+        let mut cache = Cache {
+            version: VERSION,
+            files: BTreeMap::new(),
+            skipped_binaries: BTreeMap::new(),
+        };
+        cache.files.insert(
+            "src/lib.rs".into(),
+            Parsed {
+                digest: "d2".into(),
+                syntax: Syntax {
+                    passthroughs: vec![GenericPassthrough {
+                        symbol: 99,
+                        param_wrappers: vec![Wrapper::Mutex],
+                        return_wrappers: vec![Wrapper::Guard],
+                        is_async: false,
+                    }],
+                    ..Syntax::default()
+                },
+                error: None,
+                foreign: None,
+                helm: None,
+                fingerprint: Fingerprint::default(),
+                stamp: None,
+            },
+        );
+        let (assembled, _) = Index::assemble(
+            &cache,
+            &BTreeMap::new(),
+            &ProjectConfigs::default(),
+            Refresh::default(),
+            &Overlay::default(),
+        );
+        let encoded = binary::encode(&cache, &BTreeMap::new(), &assembled);
+        let sections = binary::split_sections(&encoded).unwrap();
+        let err = binary::decode_raw_cache(sections.raw)
+            .err()
+            .expect("corrupt passthrough symbol index must fail decode");
+        assert!(
+            err.to_string()
+                .contains("invalid generic passthrough symbol"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn resolves_smart_pointers_locks_cells_guards_and_generic_passthrough_as_certain() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"locks\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            concat!(
+                "use std::borrow::Cow;\n",
+                "use std::cell::{Cell, OnceCell, RefCell};\n",
+                "use std::mem::ManuallyDrop;\n",
+                "use std::pin::Pin;\n",
+                "use std::rc::Rc;\n",
+                "use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};\n",
+                "\n",
+                "#[derive(Clone, Copy, Default)]\n",
+                "pub struct Store;\n",
+                "pub struct Competing;\n",
+                "impl Store {\n",
+                "    pub fn new() -> Self { Store }\n",
+                "    pub fn update(&self) {}\n",
+                "    pub fn lookup(&self) {}\n",
+                "}\n",
+                "impl Competing {\n",
+                "    pub fn update(&self) {}\n",
+                "    pub fn lookup(&self) {}\n",
+                "}\n",
+                "pub struct Shared {\n",
+                "    pub store: Mutex<Store>,\n",
+                "    pub totals: Arc<Mutex<Store>>,\n",
+                "    pub rw: RwLock<Store>,\n",
+                "}\n",
+                "fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {\n",
+                "    m.lock().unwrap_or_else(|e| e.into_inner())\n",
+                "}\n",
+                "static GLOBAL_LAZY: LazyLock<Store> = LazyLock::new(|| Store::new());\n",
+                "static GLOBAL_ONCE: OnceLock<Store> = OnceLock::new();\n",
+                "\n",
+                "pub fn mutex_and_option_lock(opt: Option<&Mutex<Store>>) -> Option<()> {\n",
+                "    let m = opt?;\n",
+                "    m.lock().unwrap_or_else(|e| e.into_inner()).lookup();\n",
+                "    if let Some(inner) = opt {\n",
+                "        inner.lock().unwrap().update();\n",
+                "    }\n",
+                "    let built = Mutex::new(Store::default());\n",
+                "    built.lock().expect(\"ok\").update();\n",
+                "    let arc_m = Arc::new(Mutex::new(Store::new()));\n",
+                "    let arc_m2 = Arc::clone(&arc_m);\n",
+                "    arc_m2.lock().unwrap().lookup();\n",
+                "    Some(())\n",
+                "}\n",
+                "pub fn rwlock_cells_and_deref(\n",
+                "    rw: &RwLock<Store>,\n",
+                "    rc_cell: Rc<RefCell<Store>>,\n",
+                "    cell: &Cell<Store>,\n",
+                "    once: &OnceCell<Store>,\n",
+                "    boxed: Box<Store>,\n",
+                "    pinned: Pin<Box<Store>>,\n",
+                "    mut cow: Cow<'_, Store>,\n",
+                "    md: ManuallyDrop<Store>,\n",
+                ") {\n",
+                "    rw.read().unwrap().lookup();\n",
+                "    rw.write().unwrap().update();\n",
+                "    rc_cell.borrow().lookup();\n",
+                "    rc_cell.borrow_mut().update();\n",
+                "    cell.get().lookup();\n",
+                "    once.get_or_init(|| Store::new()).lookup();\n",
+                "    if let Some(s) = once.get() {\n",
+                "        s.update();\n",
+                "    }\n",
+                "    boxed.lookup();\n",
+                "    pinned.update();\n",
+                "    cow.lookup();\n",
+                "    cow.to_mut().update();\n",
+                "    cow.into_owned().lookup();\n",
+                "    md.update();\n",
+                "    GLOBAL_LAZY.lookup();\n",
+                "    GLOBAL_ONCE.get_or_init(|| Store::new()).update();\n",
+                "    let local_lazy = LazyLock::new(|| Store::new());\n",
+                "    local_lazy.lookup();\n",
+                "}\n",
+                "pub fn passthrough_calls(shared: &Arc<Shared>) {\n",
+                "    lock(&shared.store).update();\n",
+                "    lock(&shared.totals).lookup();\n",
+                "    let guard = lock(&shared.store);\n",
+                "    guard.lookup();\n",
+                "    shared.rw.read().unwrap().lookup();\n",
+                "}\n",
+                "pub mod pl {\n",
+                "    use super::Store;\n",
+                "    use parking_lot::Mutex;\n",
+                "    pub fn direct_lock(m: &Mutex<Store>) {\n",
+                "        m.lock().update();\n",
+                "    }\n",
+                "}\n",
+                "pub mod tk {\n",
+                "    use super::Store;\n",
+                "    use tokio::sync::Mutex;\n",
+                "    pub async fn async_lock(m: &Mutex<Store>) {\n",
+                "        m.lock().await.update();\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = canonical_workspace(root);
+        let index = Index::open(&ws).unwrap();
+
+        // Notice `Store` and `Competing` BOTH define `update` and `lookup`, so
+        // name-only fallback would be ambiguous and produce 0 links!
+        let check_certain = |caller: &str, expected: &[(&str, usize)]| {
+            let edges = method_edges_from(&index, caller);
+            for &(target, line) in expected {
+                assert!(
+                    edges.contains(&(target.to_owned(), line, false)),
+                    "missing certain edge ({target}, line {line}) in {caller}: {edges:?}"
+                );
+            }
+            assert!(
+                !edges.iter().any(|(to, _, _)| to.contains("Competing")),
+                "unexpected Competing edge in {caller}: {edges:?}"
+            );
+        };
+
+        check_certain(
+            "locks::mutex_and_option_lock",
+            &[
+                ("locks::Store::lookup", 33),
+                ("locks::Store::update", 35),
+                ("locks::Store::update", 38),
+                ("locks::Store::lookup", 41),
+            ],
+        );
+        check_certain(
+            "locks::rwlock_cells_and_deref",
+            &[
+                ("locks::Store::lookup", 54),
+                ("locks::Store::update", 55),
+                ("locks::Store::lookup", 56),
+                ("locks::Store::update", 57),
+                ("locks::Store::lookup", 58),
+                ("locks::Store::lookup", 59),
+                ("locks::Store::update", 61),
+                ("locks::Store::lookup", 63),
+                ("locks::Store::update", 64),
+                ("locks::Store::lookup", 65),
+                ("locks::Store::update", 66),
+                ("locks::Store::lookup", 67),
+                ("locks::Store::update", 68),
+                ("locks::Store::lookup", 69),
+                ("locks::Store::update", 70),
+                ("locks::Store::lookup", 72),
+            ],
+        );
+        check_certain(
+            "locks::passthrough_calls",
+            &[
+                ("locks::Store::update", 75),
+                ("locks::Store::lookup", 76),
+                ("locks::Store::lookup", 78),
+                ("locks::Store::lookup", 79),
+            ],
+        );
+        check_certain("locks::pl::direct_lock", &[("locks::Store::update", 85)]);
+        check_certain("locks::tk::async_lock", &[("locks::Store::update", 92)]);
+
+        // Warm reopen from `.justless/index.bin` matches cold open identically.
+        let warm = Index::open(&ws).unwrap();
+        assert_eq!(warm.refresh.parsed, 0);
+        assert_eq!(
+            method_edges_from(&warm, "locks::passthrough_calls"),
+            method_edges_from(&index, "locks::passthrough_calls")
+        );
+        assert_eq!(
+            method_edges_from(&warm, "locks::rwlock_cells_and_deref"),
+            method_edges_from(&index, "locks::rwlock_cells_and_deref")
+        );
+    }
+
+    #[test]
+    fn resolves_collections_maps_loops_indexing_and_closures_as_certain() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"colls\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            concat!(
+                "use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};\n",
+                "\n",
+                "pub struct Key;\n",
+                "pub struct Item;\n",
+                "pub struct Other;\n",
+                "impl Key {\n",
+                "    pub fn tag(&self) -> usize { 1 }\n",
+                "}\n",
+                "impl Item {\n",
+                "    pub fn new() -> Self { Item }\n",
+                "    pub fn run(&self) {}\n",
+                "    pub fn is_valid(&self) -> bool { true }\n",
+                "    pub fn to_other(&self) -> Other { Other }\n",
+                "    pub fn maybe_other(&self) -> Option<Other> { Some(Other) }\n",
+                "}\n",
+                "impl Other {\n",
+                "    pub fn run(&self) {}\n",
+                "    pub fn tag(&self) -> usize { 2 }\n",
+                "    pub fn is_valid(&self) -> bool { false }\n",
+                "}\n",
+                "pub fn loops_and_indexing(\n",
+                "    items: Vec<Item>,\n",
+                "    slice: &[Item],\n",
+                "    deque: VecDeque<Item>,\n",
+                "    set: HashSet<Item>,\n",
+                "    mut map: HashMap<Key, Item>,\n",
+                "    btree: BTreeMap<Key, Item>,\n",
+                ") {\n",
+                "    items[0].run();\n",
+                "    slice[1].run();\n",
+                "    map[&Key].run();\n",
+                "    for x in &items {\n",
+                "        x.run();\n",
+                "    }\n",
+                "    for x in deque.iter() {\n",
+                "        x.run();\n",
+                "    }\n",
+                "    for x in &set {\n",
+                "        x.run();\n",
+                "    }\n",
+                "    for (k, v) in &map {\n",
+                "        let _ = k.tag();\n",
+                "        v.run();\n",
+                "    }\n",
+                "    for v in btree.values() {\n",
+                "        v.run();\n",
+                "    }\n",
+                "    for k in map.keys() {\n",
+                "        let _ = k.tag();\n",
+                "    }\n",
+                "    for (_i, x) in slice.iter().enumerate() {\n",
+                "        x.run();\n",
+                "    }\n",
+                "    if let Some(v) = map.get(&Key) {\n",
+                "        v.run();\n",
+                "    }\n",
+                "    map.entry(Key).and_modify(|v| v.run()).or_insert(Item::new()).run();\n",
+                "}\n",
+                "pub fn closure_combinators(\n",
+                "    items: &[Item],\n",
+                "    opt: Option<Item>,\n",
+                "    res: Result<Item, ()>,\n",
+                ") {\n",
+                "    let _ = items.iter().map(|x| x.run()).count();\n",
+                "    let _ = items.iter().filter(|x| x.is_valid()).find(|x| x.is_valid());\n",
+                "    items.iter().for_each(|x| x.run());\n",
+                "    let _ = items.iter().any(|x| x.is_valid());\n",
+                "    let _ = items.iter().all(|x| x.is_valid());\n",
+                "    let _ = items.iter().map(|x| x.to_other()).for_each(|y| y.run());\n",
+                "    let _ = items.iter().filter_map(|x| x.maybe_other()).for_each(|y| y.run());\n",
+                "    let _ = items[..1].iter().map(|x| x.run()).count();\n",
+                "    let _ = opt.as_ref().map(|x| x.run());\n",
+                "    let _ = opt.and_then(|x| x.maybe_other());\n",
+                "    let _ = res.map(|x| x.run());\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = canonical_workspace(root);
+        let index = Index::open(&ws).unwrap();
+
+        let loop_edges = method_edges_from(&index, "colls::loops_and_indexing");
+        for expected in [
+            ("colls::Item::run", 29),
+            ("colls::Item::run", 30),
+            ("colls::Item::run", 31),
+            ("colls::Item::run", 33),
+            ("colls::Item::run", 36),
+            ("colls::Item::run", 39),
+            ("colls::Key::tag", 42),
+            ("colls::Item::run", 43),
+            ("colls::Item::run", 46),
+            ("colls::Key::tag", 49),
+            ("colls::Item::run", 52),
+            ("colls::Item::run", 55),
+            ("colls::Item::run", 57),
+        ] {
+            assert!(
+                loop_edges.contains(&(expected.0.to_owned(), expected.1, false)),
+                "missing certain edge {expected:?} in loops_and_indexing: {loop_edges:?}"
+            );
+        }
+
+        let closure_edges = method_edges_from(&index, "colls::closure_combinators");
+        for expected in [
+            ("colls::Item::run", 64),
+            ("colls::Item::is_valid", 65),
+            ("colls::Item::run", 66),
+            ("colls::Item::is_valid", 67),
+            ("colls::Item::is_valid", 68),
+            ("colls::Item::to_other", 69),
+            ("colls::Other::run", 69),
+            ("colls::Item::maybe_other", 70),
+            ("colls::Other::run", 70),
+            ("colls::Item::run", 71),
+            ("colls::Item::run", 72),
+            ("colls::Item::maybe_other", 73),
+            ("colls::Item::run", 74),
+        ] {
+            assert!(
+                closure_edges.contains(&(expected.0.to_owned(), expected.1, false)),
+                "missing certain edge {expected:?} in closure_combinators: {closure_edges:?}"
+            );
+        }
+
+        // Warm reopen matches cold open identically.
+        let warm = Index::open(&ws).unwrap();
+        assert_eq!(warm.refresh.parsed, 0);
+        assert_eq!(
+            method_edges_from(&warm, "colls::loops_and_indexing"),
+            loop_edges
+        );
+        assert_eq!(
+            method_edges_from(&warm, "colls::closure_combinators"),
+            closure_edges
+        );
+    }
+
+    #[test]
+    fn non_deref_wrappers_and_wrapper_methods_never_produce_spurious_inner_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"guard\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            concat!(
+                "use std::borrow::Cow;\n",
+                "use std::cell::{Cell, RefCell};\n",
+                "use std::collections::HashMap;\n",
+                "use std::sync::{Arc, Mutex, OnceLock, RwLock};\n",
+                "\n",
+                "#[derive(Clone)]\n",
+                "pub struct Target;\n",
+                "impl Target {\n",
+                "    pub fn lock(&self) {}\n",
+                "    pub fn borrow(&self) {}\n",
+                "    pub fn get(&self) {}\n",
+                "    pub fn clone(&self) -> Self { Target }\n",
+                "    pub fn into_owned(self) -> Self { self }\n",
+                "    pub fn solo(&self) {}\n",
+                "}\n",
+                "pub fn check_guards(\n",
+                "    m: &Mutex<Target>,\n",
+                "    rw: &RwLock<Target>,\n",
+                "    rc: &RefCell<Target>,\n",
+                "    cell: &Cell<Target>,\n",
+                "    once: &OnceLock<Target>,\n",
+                "    arc: &Arc<Target>,\n",
+                "    cow: Cow<'_, Target>,\n",
+                "    vec: &Vec<Target>,\n",
+                "    map: &HashMap<u32, Target>,\n",
+                ") {\n",
+                "    let r = m.lock();\n",
+                "    r.solo();\n",
+                "    m.solo();\n",
+                "    rw.solo();\n",
+                "    let _ = rc.borrow();\n",
+                "    rc.solo();\n",
+                "    cell.solo();\n",
+                "    let _ = once.get();\n",
+                "    once.solo();\n",
+                "    let _ = arc.clone();\n",
+                "    let _ = cow.into_owned();\n",
+                "    vec.solo();\n",
+                "    map.solo();\n",
+                "    let err = m.lock().unwrap_err();\n",
+                "    err.solo();\n",
+                "    err.into_inner().solo();\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = canonical_workspace(root);
+        let index = Index::open(&ws).unwrap();
+        let edges = method_edges_from(&index, "guard::check_guards");
+
+        // ONLY line 42 (`err.into_inner().solo()`, after recovering the guard
+        // from `PoisonError`) may link to `Target::solo` — none of the direct
+        // wrapper calls (`m.lock()`, `rc.borrow()`, `once.get()`, `arc.clone()`,
+        // `cow.into_owned()`, un-unwrapped `r.solo()`, `m.solo()`, `vec.solo()`,
+        // `map.solo()`, or `err.solo()`) may spuriously link to `Target`!
+        assert_eq!(
+            edges,
+            vec![("guard::Target::solo".to_owned(), 42, false)],
+            "unexpected wrapper method links: {edges:?}"
         );
     }
 }

@@ -54,11 +54,108 @@ pub struct ModuleFile {
     pub override_path: Option<String>,
 }
 
+/// Maximum wrapper layers tracked in one `TypeRef` or `EvalType`.
+pub const MAX_WRAPPERS: usize = 6;
+
+/// Outer-to-inner wrapper kind around a concrete Rust type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum Wrapper {
+    /// `Option<T>`, `Result<T, E>`, `LockResult<T>`, `TryLockResult<T>`.
+    Fallible,
+    /// `Box<T>` (auto-Deref; checks workspace `Box::*` impls first).
+    Box,
+    /// `Arc<T>` (auto-Deref; checks workspace `Arc::*` impls first).
+    Arc,
+    /// `Rc<T>` (auto-Deref; checks workspace `Rc::*` impls first).
+    Rc,
+    /// `Pin<T>` (auto-Deref; checks workspace `Pin::*` impls first).
+    Pin,
+    /// `Cow<'_, T>` (auto-Deref; checks workspace `Cow::*` impls first).
+    Cow,
+    /// `ManuallyDrop<T>` (auto-Deref; checks workspace `ManuallyDrop::*` impls first).
+    ManuallyDrop,
+    /// Auto-Deref guard and lazy wrappers: `MutexGuard`, `RwLockReadGuard`,
+    /// `RwLockWriteGuard`, `OwnedMutexGuard`, `OwnedRwLockReadGuard`,
+    /// `OwnedRwLockWriteGuard`, `MappedMutexGuard`, `MappedRwLockReadGuard`,
+    /// `MappedRwLockWriteGuard`, `Ref`, `RefMut`, `LazyCell`, `LazyLock`.
+    Guard,
+    /// `Mutex<T>` (default/std; upgraded in `Resolver` if imported from `parking_lot` or `tokio`).
+    Mutex,
+    /// `parking_lot::Mutex<T>` (`.lock()` returns `Guard` directly).
+    DirectMutex,
+    /// `tokio::sync::Mutex<T>` (`.lock()` returns `async Guard`).
+    AsyncMutex,
+    /// `RwLock<T>` (default/std; upgraded in `Resolver` if imported from `parking_lot` or `tokio`).
+    RwLock,
+    /// `parking_lot::RwLock<T>` (`.read()`/`.write()` return `Guard` directly).
+    DirectRwLock,
+    /// `tokio::sync::RwLock<T>` (`.read()`/`.write()` return `async Guard`).
+    AsyncRwLock,
+    /// Output of `.lock()`/`.read()`/`.write()` on std or unqualified `Mutex`/`RwLock`:
+    /// never auto-Derefs directly; unwraps to `Guard` via `Result` methods, `?`,
+    /// `Ok(g)`, or `.await`.
+    LockPending,
+    /// `PoisonError<T>`, `TryLockError<T>`: unwraps via `.into_inner()`/`.get_ref()`/`.get_mut()`.
+    PoisonError,
+    /// `RefCell<T>`: `.borrow()`/`.borrow_mut()` -> `Guard`; `.try_borrow*()` -> `[Fallible, Guard]`.
+    RefCell,
+    /// `Cell<T>`, `UnsafeCell<T>`, `NonNull<T>`: `.get()`/`.get_mut()`/`.into_inner()`/`.as_ref()`/`.as_mut()`.
+    Cell,
+    /// `OnceCell<T>`, `OnceLock<T>`: `.get()`/`.get_mut()` -> `Fallible`; `.get_or_init()` -> inner.
+    OnceCell,
+    /// Sequential collection: `Vec<T>`, `VecDeque<T>`, `LinkedList<T>`, `BinaryHeap<T>`,
+    /// `[T; N]`, `&[T]`, `&mut [T]`.
+    Collection,
+    /// Set collection: `HashSet<T>`, `BTreeSet<T>`, `IndexSet<T>`.
+    Set,
+    /// Map collection: `HashMap<K, V>`, `BTreeMap<K, V>`, `IndexMap<K, V>`.
+    Map,
+    /// Map entry: `Entry<'_, K, V>`.
+    MapEntry,
+    /// Iterator yielding `T`.
+    Iter,
+    /// Iterator yielding `(K, V)` from `Map::iter()`/`iter_mut()`/`into_iter()`.
+    MapIter,
+    /// Iterator yielding `(usize, T)` from `Iterator::enumerate()`.
+    EnumerateIter,
+    /// A `(K, V)` pair inside another wrapper (e.g. `Option<(&K, &V)>`).
+    MapPair,
+}
+
+impl Wrapper {
+    pub const fn is_auto_deref(self) -> bool {
+        matches!(
+            self,
+            Self::Box
+                | Self::Arc
+                | Self::Rc
+                | Self::Pin
+                | Self::Cow
+                | Self::ManuallyDrop
+                | Self::Guard
+        )
+    }
+
+    pub const fn outer_type_name(self) -> Option<&'static str> {
+        match self {
+            Self::Box => Some("Box"),
+            Self::Arc => Some("Arc"),
+            Self::Rc => Some("Rc"),
+            Self::Pin => Some("Pin"),
+            Self::Cow => Some("Cow"),
+            Self::ManuallyDrop => Some("ManuallyDrop"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TypeRef {
     pub path: Vec<String>,
     #[serde(default)]
-    pub wrap: u8,
+    pub wrappers: Vec<Wrapper>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<Box<TypeRef>>,
     #[serde(default)]
     pub is_async: bool,
 }
@@ -70,6 +167,18 @@ pub struct SymbolType {
     pub ty: TypeRef,
 }
 
+/// Generic pass-through function whose return type wraps/unwraps the same
+/// generic type parameter `T` as its first parameter, e.g.
+/// `fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T>`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GenericPassthrough {
+    pub symbol: usize,
+    pub param_wrappers: Vec<Wrapper>,
+    pub return_wrappers: Vec<Wrapper>,
+    #[serde(default)]
+    pub is_async: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Field {
     pub owner: usize,
@@ -78,16 +187,33 @@ pub struct Field {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReceiverExpr {
+    pub root: ReceiverRoot,
+    pub steps: Vec<ReceiverStep>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ReceiverRoot {
-    Type { path: Vec<String>, wrap: u8 },
+    Type(TypeRef),
     Call(Vec<String>),
+    CallWithArg {
+        path: Vec<String>,
+        arg: Box<ReceiverExpr>,
+    },
     Value(Vec<String>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ReceiverStep {
     Unwrap,
+    UnwrapErr,
     Await,
+    Deref,
+    Index,
+    IterElem,
+    ClosureItem,
+    TupleField(u8),
+    Wrap(Wrapper),
     Field(String),
     Method(String),
 }
@@ -304,6 +430,8 @@ pub struct Syntax {
     #[serde(default)]
     pub receivers: Vec<ReceiverChain>,
     #[serde(default)]
+    pub passthroughs: Vec<GenericPassthrough>,
+    #[serde(default)]
     pub routes: Vec<RustRoute>,
 }
 
@@ -426,6 +554,7 @@ fn extract(text: &str, every_macro: bool) -> syn::Result<Syntax> {
             symbol_types: Vec::new(),
             fields: Vec::new(),
             receivers: Vec::new(),
+            passthroughs: Vec::new(),
             routes: Vec::new(),
         },
         locals: Vec::with_capacity(32),
@@ -486,11 +615,14 @@ pub fn first_error(text: &str) -> Option<(std::ops::Range<usize>, String)> {
 
 /// Cap on postfix steps tracked in one deferred receiver chain, so deeply
 /// chained builder expressions stay bounded in memory and index cache size.
-const MAX_CHAIN_STEPS: usize = 12;
+const MAX_CHAIN_STEPS: usize = 16;
+
+/// Cap on nested `ReceiverRoot::CallWithArg` argument chains.
+const MAX_CALL_ARG_DEPTH: u8 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum LocalType {
-    /// Concrete type path with `wrap == 0`, resolved directly without a chain.
+    /// Concrete type path with no wrappers, resolved directly without a chain.
     Direct(Vec<String>),
     /// Deferred receiver chain evaluated against whole-workspace facts.
     Chain {
@@ -500,10 +632,30 @@ enum LocalType {
 }
 
 impl LocalType {
+    fn into_expr(self) -> ReceiverExpr {
+        match self {
+            Self::Direct(path) => ReceiverExpr {
+                root: ReceiverRoot::Type(TypeRef {
+                    path,
+                    wrappers: Vec::new(),
+                    key: None,
+                    is_async: false,
+                }),
+                steps: Vec::new(),
+            },
+            Self::Chain { root, steps } => ReceiverExpr { root, steps },
+        }
+    }
+
     fn with_step(self, step: ReceiverStep) -> Option<Self> {
         match self {
             Self::Direct(path) => Some(Self::Chain {
-                root: ReceiverRoot::Type { path, wrap: 0 },
+                root: ReceiverRoot::Type(TypeRef {
+                    path,
+                    wrappers: Vec::new(),
+                    key: None,
+                    is_async: false,
+                }),
                 steps: vec![step],
             }),
             Self::Chain { root, mut steps } => {
@@ -516,20 +668,43 @@ impl LocalType {
         }
     }
 
+    fn wrap_with(self, wrapper: Wrapper) -> Option<Self> {
+        match self {
+            Self::Direct(path) => Some(Self::Chain {
+                root: ReceiverRoot::Type(TypeRef {
+                    path,
+                    wrappers: vec![wrapper],
+                    key: None,
+                    is_async: false,
+                }),
+                steps: Vec::new(),
+            }),
+            Self::Chain {
+                root: ReceiverRoot::Type(mut ty),
+                steps,
+            } if steps.is_empty() && ty.wrappers.len() < MAX_WRAPPERS => {
+                ty.wrappers.insert(0, wrapper);
+                Some(Self::Chain {
+                    root: ReceiverRoot::Type(ty),
+                    steps,
+                })
+            }
+            other => other.with_step(ReceiverStep::Wrap(wrapper)),
+        }
+    }
+
     fn unwrap_once(self) -> Option<Self> {
         match self {
             Self::Chain {
-                root: ReceiverRoot::Type { path, wrap },
+                root: ReceiverRoot::Type(mut ty),
                 steps,
-            } if steps.is_empty() && wrap > 0 => {
-                if wrap == 1 {
-                    Some(Self::Direct(path))
+            } if steps.is_empty() && ty.wrappers.first().copied() == Some(Wrapper::Fallible) => {
+                ty.wrappers.remove(0);
+                if ty.wrappers.is_empty() && ty.key.is_none() && !ty.is_async {
+                    Some(Self::Direct(ty.path))
                 } else {
                     Some(Self::Chain {
-                        root: ReceiverRoot::Type {
-                            path,
-                            wrap: wrap - 1,
-                        },
+                        root: ReceiverRoot::Type(ty),
                         steps,
                     })
                 }
@@ -563,6 +738,8 @@ struct Extractor {
     refutable: bool,
     /// Enclosing Axum `.nest("/prefix", ...)` route prefixes.
     route_prefixes: Vec<String>,
+    /// Current nesting depth of `ReceiverRoot::CallWithArg` extraction.
+    call_arg_depth: u8,
 }
 
 impl Extractor {
@@ -741,10 +918,24 @@ impl Extractor {
         filter_generics: bool,
         is_async: bool,
     ) -> Option<TypeRef> {
-        let (path, wrap) = self.extract_type_inner(ty, filter_generics, 0)?;
+        self.extract_type_ref_inner(ty, filter_generics, is_async, true)
+    }
+
+    fn extract_type_ref_inner(
+        &self,
+        ty: &Type,
+        filter_generics: bool,
+        is_async: bool,
+        allow_key: bool,
+    ) -> Option<TypeRef> {
+        let mut wrappers = Vec::new();
+        let mut key = None;
+        let path =
+            self.extract_type_inner(ty, filter_generics, &mut wrappers, &mut key, allow_key)?;
         Some(TypeRef {
             path,
-            wrap,
+            wrappers,
+            key,
             is_async,
         })
     }
@@ -753,31 +944,92 @@ impl Extractor {
         &self,
         ty: &Type,
         filter_generics: bool,
-        wrap: u8,
-    ) -> Option<(Vec<String>, u8)> {
+        wrappers: &mut Vec<Wrapper>,
+        key_out: &mut Option<Box<TypeRef>>,
+        allow_key: bool,
+    ) -> Option<Vec<String>> {
         match ty {
-            Type::Reference(reference) => {
-                self.extract_type_inner(&reference.elem, filter_generics, wrap)
+            Type::Reference(reference) => self.extract_type_inner(
+                &reference.elem,
+                filter_generics,
+                wrappers,
+                key_out,
+                allow_key,
+            ),
+            Type::Paren(paren) => {
+                self.extract_type_inner(&paren.elem, filter_generics, wrappers, key_out, allow_key)
             }
-            Type::Paren(paren) => self.extract_type_inner(&paren.elem, filter_generics, wrap),
-            Type::Group(group) => self.extract_type_inner(&group.elem, filter_generics, wrap),
+            Type::Group(group) => {
+                self.extract_type_inner(&group.elem, filter_generics, wrappers, key_out, allow_key)
+            }
+            Type::Slice(slice) => {
+                if wrappers.len() >= MAX_WRAPPERS {
+                    return None;
+                }
+                wrappers.push(Wrapper::Collection);
+                self.extract_type_inner(&slice.elem, filter_generics, wrappers, key_out, allow_key)
+            }
+            Type::Array(array) => {
+                if wrappers.len() >= MAX_WRAPPERS {
+                    return None;
+                }
+                wrappers.push(Wrapper::Collection);
+                self.extract_type_inner(&array.elem, filter_generics, wrappers, key_out, allow_key)
+            }
             Type::Path(path) if path.qself.is_none() => {
-                if wrap < 3
+                if wrappers.len() < MAX_WRAPPERS
                     && let Some(last) = path.path.segments.last()
-                    && (last.ident == "Option" || last.ident == "Result")
                     && let syn::PathArguments::AngleBracketed(args) = &last.arguments
-                    && let Some(inner) = args.args.iter().find_map(|arg| match arg {
-                        syn::GenericArgument::Type(inner) => Some(inner),
-                        _ => None,
-                    })
                 {
-                    return self.extract_type_inner(inner, filter_generics, wrap + 1);
+                    if is_map_type_ident(&last.ident) {
+                        let mut type_args = args.args.iter().filter_map(|arg| match arg {
+                            syn::GenericArgument::Type(inner) => Some(inner),
+                            _ => None,
+                        });
+                        if let (Some(k_ty), Some(v_ty)) = (type_args.next(), type_args.next()) {
+                            wrappers.push(Wrapper::Map);
+                            if allow_key
+                                && key_out.is_none()
+                                && let Some(k_ref) =
+                                    self.extract_type_ref_inner(k_ty, filter_generics, false, false)
+                            {
+                                *key_out = Some(Box::new(k_ref));
+                            }
+                            if let Some(val_path) = self.extract_type_inner(
+                                v_ty,
+                                filter_generics,
+                                wrappers,
+                                key_out,
+                                false,
+                            ) {
+                                return Some(val_path);
+                            }
+                            if key_out.is_some() {
+                                return Some(Vec::new());
+                            }
+                            return None;
+                        }
+                    } else if let Some(wrapper) = classify_wrapper(&path.path)
+                        && let Some(inner) = args.args.iter().find_map(|arg| match arg {
+                            syn::GenericArgument::Type(inner) => Some(inner),
+                            _ => None,
+                        })
+                    {
+                        wrappers.push(wrapper);
+                        return self.extract_type_inner(
+                            inner,
+                            filter_generics,
+                            wrappers,
+                            key_out,
+                            allow_key,
+                        );
+                    }
                 }
                 let expanded = self.expand_self_path(&path.path)?;
                 if filter_generics && expanded.len() == 1 && self.is_generic(&expanded[0]) {
                     return None;
                 }
-                Some((expanded, wrap))
+                Some(expanded)
             }
             _ => None,
         }
@@ -785,27 +1037,98 @@ impl Extractor {
 
     fn local_type_from_syn(&self, ty: &Type) -> Option<LocalType> {
         let extracted = self.extract_type_ref(ty, false, false)?;
-        if extracted.wrap == 0 {
+        if extracted.wrappers.is_empty() && extracted.key.is_none() && !extracted.is_async {
             Some(LocalType::Direct(extracted.path))
         } else {
             Some(LocalType::Chain {
-                root: ReceiverRoot::Type {
-                    path: extracted.path,
-                    wrap: extracted.wrap,
-                },
+                root: ReceiverRoot::Type(extracted),
                 steps: Vec::new(),
             })
         }
     }
 
-    fn record_symbol_type(&mut self, symbol: usize, ty: &Type, is_async: bool) {
+    fn extract_turbofish_wrapper_ctor(&self, path: &syn::Path) -> Option<LocalType> {
+        let len = path.segments.len();
+        if len < 2 {
+            return None;
+        }
+        let method = path.segments[len - 1].ident.to_string();
+        if !matches!(method.as_str(), "new" | "with_capacity" | "default") {
+            return None;
+        }
+        let owner_seg = &path.segments[len - 2];
+        if !matches!(owner_seg.arguments, syn::PathArguments::AngleBracketed(_)) {
+            return None;
+        }
+        let mut type_path = path.clone();
+        type_path.segments.pop();
+        type_path.segments.pop_punct();
+        if !is_map_type_ident(&owner_seg.ident) && classify_wrapper(&type_path).is_none() {
+            return None;
+        }
+        let ty = Type::Path(syn::TypePath {
+            qself: None,
+            path: type_path,
+        });
+        self.local_type_from_syn(&ty)
+    }
+
+    fn record_symbol_type(&mut self, symbol: usize, ty: &Type, is_async: bool) -> bool {
         if let Some(ty) = self.extract_type_ref(ty, true, is_async) {
             self.syntax.symbol_types.push(SymbolType {
                 symbol,
                 module_len: self.module.len(),
                 ty,
             });
+            true
+        } else {
+            false
         }
+    }
+
+    fn record_generic_passthrough(
+        &mut self,
+        symbol: usize,
+        signature: &syn::Signature,
+        ret_ty: &Type,
+        is_async: bool,
+    ) {
+        if self.generics.len() <= self.generics_floor {
+            return;
+        }
+        let mut return_wrappers = Vec::new();
+        let mut ret_key = None;
+        let Some(ret_path) =
+            self.extract_type_inner(ret_ty, false, &mut return_wrappers, &mut ret_key, false)
+        else {
+            return;
+        };
+        if ret_key.is_some() || ret_path.len() != 1 || !self.is_generic(&ret_path[0]) {
+            return;
+        }
+        let Some(syn::FnArg::Typed(first_param)) = signature.inputs.first() else {
+            return;
+        };
+        let mut param_wrappers = Vec::new();
+        let mut param_key = None;
+        let Some(param_path) = self.extract_type_inner(
+            &first_param.ty,
+            false,
+            &mut param_wrappers,
+            &mut param_key,
+            false,
+        ) else {
+            return;
+        };
+        if param_key.is_some() || param_path.len() != 1 || param_path[0] != ret_path[0] {
+            return;
+        }
+        self.syntax.passthroughs.push(GenericPassthrough {
+            symbol,
+            param_wrappers,
+            return_wrappers,
+            is_async,
+        });
     }
 
     fn record_struct_fields(&mut self, owner: usize, fields: &syn::Fields) {
@@ -860,6 +1183,9 @@ impl Extractor {
             Expr::Paren(paren) => self.expr_type(&paren.expr),
             Expr::Group(group) => self.expr_type(&group.expr),
             Expr::Reference(reference) => self.expr_type(&reference.expr),
+            Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
+                self.expr_type(&unary.expr)?.with_step(ReceiverStep::Deref)
+            }
             Expr::Block(block) if block.label.is_none() => {
                 tail_expr_without_bindings(&block.block).and_then(|tail| self.expr_type(tail))
             }
@@ -867,6 +1193,50 @@ impl Extractor {
                 tail_expr_without_bindings(&block.block).and_then(|tail| self.expr_type(tail))
             }
             Expr::Struct(value) => self.expand_self_path(&value.path).map(LocalType::Direct),
+            Expr::Array(array) => array
+                .elems
+                .first()
+                .and_then(|first| self.expr_type(first))
+                .and_then(|ty| ty.wrap_with(Wrapper::Collection)),
+            Expr::Repeat(repeat) => self
+                .expr_type(&repeat.expr)
+                .and_then(|ty| ty.wrap_with(Wrapper::Collection)),
+            Expr::Macro(mac) => {
+                let name = mac
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| identifier(&seg.ident));
+                if name.as_deref() != Some("vec") {
+                    return None;
+                }
+                if let Ok(expressions) = mac
+                    .mac
+                    .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                {
+                    return expressions
+                        .first()
+                        .and_then(|first| self.expr_type(first))
+                        .and_then(|ty| ty.wrap_with(Wrapper::Collection));
+                }
+                if let Ok((elem, _count)) = mac.mac.parse_body_with(
+                    |input: syn::parse::ParseStream<'_>| -> syn::Result<(Expr, Expr)> {
+                        let elem: Expr = input.parse()?;
+                        let _: Token![;] = input.parse()?;
+                        let count: Expr = input.parse()?;
+                        if !input.is_empty() {
+                            return Err(input.error("unexpected trailing tokens in vec!"));
+                        }
+                        Ok((elem, count))
+                    },
+                ) {
+                    return self
+                        .expr_type(&elem)
+                        .and_then(|ty| ty.wrap_with(Wrapper::Collection));
+                }
+                None
+            }
             Expr::Path(path) if path.qself.is_none() => {
                 if path.path.is_ident("self") {
                     return self.owner.clone().map(LocalType::Direct);
@@ -900,7 +1270,7 @@ impl Extractor {
                 };
                 if let Some(qself) = &path.qself {
                     let owner = self.extract_type_ref(&qself.ty, false, false)?;
-                    if owner.wrap != 0 {
+                    if !owner.wrappers.is_empty() || owner.key.is_some() {
                         return None;
                     }
                     let last = path.path.segments.last()?;
@@ -921,35 +1291,68 @@ impl Extractor {
                         return None;
                     }
                 }
-                if call.args.len() == 1 && is_some_or_ok_path(&path.path) {
-                    return match self.expr_type(&call.args[0])? {
-                        LocalType::Direct(p) => Some(LocalType::Chain {
-                            root: ReceiverRoot::Type { path: p, wrap: 1 },
-                            steps: Vec::new(),
-                        }),
-                        LocalType::Chain {
-                            root: ReceiverRoot::Type { path: p, wrap },
-                            steps,
-                        } if steps.is_empty() && wrap < 3 => Some(LocalType::Chain {
-                            root: ReceiverRoot::Type {
-                                path: p,
-                                wrap: wrap + 1,
-                            },
-                            steps,
-                        }),
-                        _ => None,
+                if let Some(ctor) = classify_transparent_ctor(&path.path, call.args.len()) {
+                    return match ctor {
+                        TransparentCtor::Wrap(wrapper) => {
+                            self.expr_type(&call.args[0])?.wrap_with(wrapper)
+                        }
+                        TransparentCtor::Wrap2(outer, inner) => self
+                            .expr_type(&call.args[0])?
+                            .wrap_with(inner)?
+                            .wrap_with(outer),
+                        TransparentCtor::Identity => self.expr_type(&call.args[0]),
+                        TransparentCtor::DerefUnwrap => self
+                            .expr_type(&call.args[0])?
+                            .with_step(ReceiverStep::Deref),
+                        TransparentCtor::LazyInit => {
+                            let closure = expr_closure(&call.args[0])?;
+                            if !closure.inputs.is_empty() {
+                                return None;
+                            }
+                            self.expr_type(&closure.body)?.wrap_with(Wrapper::Guard)
+                        }
                     };
                 }
-                self.expand_self_path(&path.path)
-                    .map(|path| LocalType::Chain {
-                        root: ReceiverRoot::Call(path),
-                        steps: Vec::new(),
-                    })
+                if let Some(turbofish_ty) = self.extract_turbofish_wrapper_ctor(&path.path) {
+                    return Some(turbofish_ty);
+                }
+                let expanded = self.expand_self_path(&path.path)?;
+                let maybe_passthrough_call = !call.args.is_empty()
+                    && self.call_arg_depth < MAX_CALL_ARG_DEPTH
+                    && expanded
+                        .last()
+                        .is_some_and(|seg| !seg.starts_with(|c: char| c.is_ascii_uppercase()));
+                if maybe_passthrough_call {
+                    self.call_arg_depth += 1;
+                    let arg0 = self.expr_type(&call.args[0]);
+                    self.call_arg_depth -= 1;
+                    if let Some(arg_ty) = arg0 {
+                        return Some(LocalType::Chain {
+                            root: ReceiverRoot::CallWithArg {
+                                path: expanded,
+                                arg: Box::new(arg_ty.into_expr()),
+                            },
+                            steps: Vec::new(),
+                        });
+                    }
+                }
+                Some(LocalType::Chain {
+                    root: ReceiverRoot::Call(expanded),
+                    steps: Vec::new(),
+                })
             }
             Expr::Try(tried) => self.expr_type(&tried.expr)?.unwrap_once(),
             Expr::Await(awaited) => self
                 .expr_type(&awaited.base)?
                 .with_step(ReceiverStep::Await),
+            Expr::Index(index) => {
+                let base = self.expr_type(&index.expr)?;
+                if matches!(unwrap_parens(&index.index), Expr::Range(_)) {
+                    Some(base)
+                } else {
+                    base.with_step(ReceiverStep::Index)
+                }
+            }
             Expr::Field(field) => {
                 let name = match &field.member {
                     syn::Member::Named(ident) => identifier(ident),
@@ -958,9 +1361,65 @@ impl Extractor {
                 self.expr_type(&field.base)?
                     .with_step(ReceiverStep::Field(name))
             }
-            Expr::MethodCall(call) => self
-                .expr_type(&call.receiver)?
-                .with_step(ReceiverStep::Method(identifier(&call.method))),
+            Expr::MethodCall(call) => {
+                let method = identifier(&call.method);
+                if let Some(recv) = self.expr_type(&call.receiver) {
+                    if matches!(
+                        method.as_str(),
+                        "map" | "and_then" | "filter_map" | "flat_map"
+                    ) && call.args.len() == 1
+                        && let Some(closure) = expr_closure(&call.args[0])
+                        && closure.inputs.len() == 1
+                        && let Some(kind) = manifest_combinator_kind(&recv)
+                    {
+                        let param_ty = recv.clone().with_step(ReceiverStep::ClosureItem);
+                        self.push_scope();
+                        self.bind(&closure.inputs[0], param_ty);
+                        let body_ty = self.expr_type(&closure.body);
+                        self.pop_scope();
+                        let body_ty = body_ty?;
+                        return match (method.as_str(), kind) {
+                            ("and_then", _) => Some(body_ty),
+                            ("filter_map", _) => body_ty
+                                .unwrap_once()
+                                .and_then(|t| t.wrap_with(Wrapper::Iter)),
+                            ("flat_map", _) => body_ty
+                                .with_step(ReceiverStep::IterElem)
+                                .and_then(|t| t.wrap_with(Wrapper::Iter)),
+                            ("map", CombinatorKind::Iter) => body_ty.wrap_with(Wrapper::Iter),
+                            ("map", CombinatorKind::Fallible) => {
+                                body_ty.wrap_with(Wrapper::Fallible)
+                            }
+                            _ => None,
+                        };
+                    }
+                    if method == "collect"
+                        && let Some(turbofish) = &call.turbofish
+                        && let Some(syn::GenericArgument::Type(target_ty)) = turbofish.args.first()
+                        && !type_contains_infer(target_ty)
+                        && let Some(explicit) = self.local_type_from_syn(target_ty)
+                    {
+                        return Some(explicit);
+                    }
+                    return recv.with_step(ReceiverStep::Method(method));
+                }
+                match method.as_str() {
+                    "get_or_init" | "get_or_insert_with" | "or_insert_with"
+                        if call.args.len() == 1 =>
+                    {
+                        let closure = expr_closure(&call.args[0])?;
+                        if closure.inputs.is_empty() {
+                            self.expr_type(&closure.body)
+                        } else {
+                            None
+                        }
+                    }
+                    "get_or_insert" | "or_insert" if call.args.len() == 1 => {
+                        self.expr_type(&call.args[0])
+                    }
+                    _ => None,
+                }
+            }
             Expr::If(branch) => {
                 let (_, else_expr) = branch.else_branch.as_ref()?;
                 let then_div = block_diverges(&branch.then_branch);
@@ -1037,17 +1496,30 @@ impl Extractor {
                 }
             }
             Pat::Type(annotated) => {
-                let annotated_ty = if matches!(annotated.ty.as_ref(), Type::Infer(_)) {
-                    ty
+                let annotated_ty = if type_contains_infer(&annotated.ty) {
+                    self.local_type_from_syn(&annotated.ty).or(ty)
                 } else {
                     self.local_type_from_syn(&annotated.ty)
                 };
                 self.bind(&annotated.pat, annotated_ty);
             }
-            Pat::Tuple(tuple) => tuple.elems.iter().for_each(|item| self.bind(item, None)),
+            Pat::Tuple(tuple) => {
+                for (idx, item) in tuple.elems.iter().enumerate() {
+                    let elem_ty = if idx <= 1 {
+                        ty.clone()
+                            .and_then(|t| t.with_step(ReceiverStep::TupleField(idx as u8)))
+                    } else {
+                        None
+                    };
+                    self.bind(item, elem_ty);
+                }
+            }
             Pat::TupleStruct(tuple) => {
                 if tuple.elems.len() == 1 && is_some_or_ok_path(&tuple.path) {
                     let inner = ty.and_then(LocalType::unwrap_once);
+                    self.bind(&tuple.elems[0], inner);
+                } else if tuple.elems.len() == 1 && is_err_path(&tuple.path) {
+                    let inner = ty.and_then(|t| t.with_step(ReceiverStep::UnwrapErr));
                     self.bind(&tuple.elems[0], inner);
                 } else {
                     tuple.elems.iter().for_each(|item| self.bind(item, None));
@@ -1083,7 +1555,10 @@ impl Extractor {
             if let Some(symbol) = this.symbol
                 && let syn::ReturnType::Type(_, ty) = &signature.output
             {
-                this.record_symbol_type(symbol, ty, signature.asyncness.is_some());
+                let is_async = signature.asyncness.is_some();
+                if !this.record_symbol_type(symbol, ty, is_async) {
+                    this.record_generic_passthrough(symbol, signature, ty, is_async);
+                }
             }
             this.push_scope();
             for parameter in &signature.inputs {
@@ -1095,6 +1570,27 @@ impl Extractor {
             walk(this);
             this.pop_scope();
         });
+    }
+
+    fn visit_expr_closure_with(
+        &mut self,
+        closure: &syn::ExprClosure,
+        inferred_inputs: &[Option<LocalType>],
+    ) {
+        for attr in &closure.attrs {
+            self.visit_attribute(attr);
+        }
+        self.push_scope();
+        for (idx, input) in closure.inputs.iter().enumerate() {
+            self.visit_pat(input);
+            let inferred = inferred_inputs.get(idx).cloned().flatten();
+            self.bind(input, inferred);
+        }
+        if let syn::ReturnType::Type(_, ty) = &closure.output {
+            self.visit_type(ty);
+        }
+        self.visit_expr(&closure.body);
+        self.pop_scope();
     }
 
     fn combined_route_prefix(&self) -> String {
@@ -1452,29 +1948,17 @@ impl<'ast> Visit<'ast> for Extractor {
     // bind locals for their body only, so a binding named like an item there is
     // no reference to the item, and a use after the body still is.
     fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
-        self.push_scope();
-        for input in &closure.inputs {
-            self.visit_pat(input);
-            // An annotation such as `&Box<Widget>` can name a wrapper rather than
-            // the type whose methods the body calls, so the parameter stays untyped.
-            let pattern = match input {
-                Pat::Type(annotated) => annotated.pat.as_ref(),
-                other => other,
-            };
-            self.bind(pattern, None);
-        }
-        if let syn::ReturnType::Type(_, ty) = &closure.output {
-            self.visit_type(ty);
-        }
-        self.visit_expr(&closure.body);
-        self.pop_scope();
+        self.visit_expr_closure_with(closure, &[]);
     }
 
     fn visit_expr_for_loop(&mut self, looped: &'ast syn::ExprForLoop) {
         self.visit_expr(&looped.expr);
+        let elem_ty = self
+            .expr_type(&looped.expr)
+            .and_then(|ty| ty.with_step(ReceiverStep::IterElem));
         self.push_scope();
         self.visit_pat(&looped.pat);
-        self.bind(&looped.pat, None);
+        self.bind(&looped.pat, elem_ty);
         self.visit_block(&looped.body);
         self.pop_scope();
     }
@@ -1551,7 +2035,8 @@ impl<'ast> Visit<'ast> for Extractor {
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         let method = identifier(&call.method);
-        match self.expr_type(&call.receiver) {
+        let recv_ty = self.expr_type(&call.receiver);
+        match recv_ty.clone() {
             Some(LocalType::Direct(mut owner)) => {
                 owner.push(method.clone());
                 self.reference(owner, Kind::Method, call.method.span(), false);
@@ -1593,6 +2078,54 @@ impl<'ast> Visit<'ast> for Extractor {
             && let Some(raw_path) = expr_str_lit(&call.args[0])
         {
             self.record_axum_routes(&raw_path, &call.args[1]);
+        }
+        if let Some(recv) = recv_ty
+            && let Some((closure_arg_idx, binding)) = closure_binding_for_method(&method)
+            && let Some(arg) = call.args.iter().nth(closure_arg_idx)
+            && let Some(closure) = expr_closure(arg)
+        {
+            for attr in &call.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_expr(&call.receiver);
+            if let Some(turbofish) = &call.turbofish {
+                self.visit_angle_bracketed_generic_arguments(turbofish);
+            }
+            for (idx, expr) in call.args.iter().enumerate() {
+                if idx == closure_arg_idx {
+                    let inferred = match binding {
+                        ClosureBinding::FirstItem => {
+                            vec![recv.clone().with_step(ReceiverStep::ClosureItem)]
+                        }
+                        ClosureBinding::BothItems => {
+                            let item = recv.clone().with_step(ReceiverStep::ClosureItem);
+                            vec![item.clone(), item]
+                        }
+                        ClosureBinding::SecondItem => {
+                            vec![None, recv.clone().with_step(ReceiverStep::ClosureItem)]
+                        }
+                        ClosureBinding::RetainItem => {
+                            let item = recv.clone().with_step(ReceiverStep::ClosureItem);
+                            if closure.inputs.len() == 2 {
+                                let k = item
+                                    .clone()
+                                    .and_then(|t| t.with_step(ReceiverStep::TupleField(0)));
+                                let v = item.and_then(|t| t.with_step(ReceiverStep::TupleField(1)));
+                                vec![k, v]
+                            } else {
+                                vec![item]
+                            }
+                        }
+                        ClosureBinding::ErrItem => {
+                            vec![recv.clone().with_step(ReceiverStep::UnwrapErr)]
+                        }
+                    };
+                    self.visit_expr_closure_with(closure, &inferred);
+                } else {
+                    self.visit_expr(expr);
+                }
+            }
+            return;
         }
         visit::visit_expr_method_call(self, call);
     }
@@ -1843,6 +2376,277 @@ fn is_some_or_ok_path(path: &syn::Path) -> bool {
             )
         ),
         _ => false,
+    }
+}
+
+fn is_err_path(path: &syn::Path) -> bool {
+    let mut parts = path.segments.iter().map(|s| s.ident.to_string());
+    match path.segments.len() {
+        1 => matches!(parts.next().as_deref(), Some("Err")),
+        2 => matches!(
+            (parts.next().as_deref(), parts.next().as_deref()),
+            (Some("Result"), Some("Err"))
+        ),
+        4 => matches!(
+            (
+                parts.next().as_deref(),
+                parts.next().as_deref(),
+                parts.next().as_deref(),
+                parts.next().as_deref(),
+            ),
+            (
+                Some("std" | "core"),
+                Some("result"),
+                Some("Result"),
+                Some("Err")
+            )
+        ),
+        _ => false,
+    }
+}
+
+fn is_map_type_ident(ident: &syn::Ident) -> bool {
+    ident == "HashMap" || ident == "BTreeMap" || ident == "IndexMap"
+}
+
+fn classify_wrapper(path: &syn::Path) -> Option<Wrapper> {
+    let last = path.segments.last()?.ident.to_string();
+    let has_seg = |needle: &str| path.segments.iter().any(|s| s.ident == needle);
+    match last.as_str() {
+        "Option" | "Result" | "LockResult" | "TryLockResult" => Some(Wrapper::Fallible),
+        "Box" => Some(Wrapper::Box),
+        "Arc" => Some(Wrapper::Arc),
+        "Rc" => Some(Wrapper::Rc),
+        "Pin" => Some(Wrapper::Pin),
+        "Cow" => Some(Wrapper::Cow),
+        "ManuallyDrop" => Some(Wrapper::ManuallyDrop),
+        "MutexGuard"
+        | "RwLockReadGuard"
+        | "RwLockWriteGuard"
+        | "OwnedMutexGuard"
+        | "OwnedRwLockReadGuard"
+        | "OwnedRwLockWriteGuard"
+        | "MappedMutexGuard"
+        | "MappedRwLockReadGuard"
+        | "MappedRwLockWriteGuard"
+        | "Ref"
+        | "RefMut"
+        | "LazyCell"
+        | "LazyLock" => Some(Wrapper::Guard),
+        "Mutex" => Some(if has_seg("parking_lot") {
+            Wrapper::DirectMutex
+        } else if has_seg("tokio") {
+            Wrapper::AsyncMutex
+        } else {
+            Wrapper::Mutex
+        }),
+        "RwLock" => Some(if has_seg("parking_lot") {
+            Wrapper::DirectRwLock
+        } else if has_seg("tokio") {
+            Wrapper::AsyncRwLock
+        } else {
+            Wrapper::RwLock
+        }),
+        "RefCell" => Some(Wrapper::RefCell),
+        "Cell" | "UnsafeCell" | "NonNull" => Some(Wrapper::Cell),
+        "OnceCell" | "OnceLock" => Some(Wrapper::OnceCell),
+        "PoisonError" | "TryLockError" => Some(Wrapper::PoisonError),
+        "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" => Some(Wrapper::Collection),
+        "HashSet" | "BTreeSet" | "IndexSet" => Some(Wrapper::Set),
+        _ => None,
+    }
+}
+
+enum TransparentCtor {
+    Wrap(Wrapper),
+    Wrap2(Wrapper, Wrapper),
+    Identity,
+    DerefUnwrap,
+    LazyInit,
+}
+
+fn classify_transparent_ctor(path: &syn::Path, arg_count: usize) -> Option<TransparentCtor> {
+    if arg_count != 1 {
+        return None;
+    }
+    if is_some_or_ok_path(path) {
+        return Some(TransparentCtor::Wrap(Wrapper::Fallible));
+    }
+    let len = path.segments.len();
+    if len < 2 {
+        return None;
+    }
+    let ty = path.segments[len - 2].ident.to_string();
+    let method = path.segments[len - 1].ident.to_string();
+    let has_seg = |needle: &str| path.segments.iter().any(|s| s.ident == needle);
+    match (ty.as_str(), method.as_str()) {
+        ("Mutex", "new") => Some(TransparentCtor::Wrap(if has_seg("parking_lot") {
+            Wrapper::DirectMutex
+        } else if has_seg("tokio") {
+            Wrapper::AsyncMutex
+        } else {
+            Wrapper::Mutex
+        })),
+        ("RwLock", "new") => Some(TransparentCtor::Wrap(if has_seg("parking_lot") {
+            Wrapper::DirectRwLock
+        } else if has_seg("tokio") {
+            Wrapper::AsyncRwLock
+        } else {
+            Wrapper::RwLock
+        })),
+        ("RefCell", "new") => Some(TransparentCtor::Wrap(Wrapper::RefCell)),
+        ("Cell" | "UnsafeCell", "new") => Some(TransparentCtor::Wrap(Wrapper::Cell)),
+        ("NonNull", "from" | "new_unchecked") => Some(TransparentCtor::Wrap(Wrapper::Cell)),
+        ("NonNull", "new") => Some(TransparentCtor::Wrap2(Wrapper::Fallible, Wrapper::Cell)),
+        ("OnceCell" | "OnceLock", "from") => Some(TransparentCtor::Wrap(Wrapper::OnceCell)),
+        ("LazyCell" | "LazyLock", "new") => Some(TransparentCtor::LazyInit),
+        ("Box", "new") => Some(TransparentCtor::Wrap(Wrapper::Box)),
+        ("Box", "pin") => Some(TransparentCtor::Wrap2(Wrapper::Pin, Wrapper::Box)),
+        ("Arc", "new") => Some(TransparentCtor::Wrap(Wrapper::Arc)),
+        ("Rc", "new") => Some(TransparentCtor::Wrap(Wrapper::Rc)),
+        ("Pin", "new" | "new_unchecked") => Some(TransparentCtor::Wrap(Wrapper::Pin)),
+        ("ManuallyDrop", "new") => Some(TransparentCtor::Wrap(Wrapper::ManuallyDrop)),
+        ("Cow", "Borrowed" | "Owned") => Some(TransparentCtor::Wrap(Wrapper::Cow)),
+        ("Arc" | "Rc", "clone") => Some(TransparentCtor::Identity),
+        ("Box", "leak")
+        | ("ManuallyDrop" | "Pin", "into_inner")
+        | ("LazyLock" | "LazyCell", "force") => Some(TransparentCtor::DerefUnwrap),
+        ("Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "HashSet" | "BTreeSet", "from") => {
+            Some(TransparentCtor::Identity)
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_parens(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Paren(p) => expr = &p.expr,
+            Expr::Group(g) => expr = &g.expr,
+            _ => return expr,
+        }
+    }
+}
+
+fn expr_closure(expr: &Expr) -> Option<&syn::ExprClosure> {
+    match unwrap_parens(expr) {
+        Expr::Closure(closure) => Some(closure),
+        _ => None,
+    }
+}
+
+fn type_contains_infer(ty: &Type) -> bool {
+    match ty {
+        Type::Infer(_) => true,
+        Type::Reference(r) => type_contains_infer(&r.elem),
+        Type::Paren(p) => type_contains_infer(&p.elem),
+        Type::Group(g) => type_contains_infer(&g.elem),
+        Type::Slice(s) => type_contains_infer(&s.elem),
+        Type::Array(a) => type_contains_infer(&a.elem),
+        Type::Path(p) => p.path.segments.iter().any(|seg| match &seg.arguments {
+            syn::PathArguments::AngleBracketed(args) => args.args.iter().any(|arg| match arg {
+                syn::GenericArgument::Type(inner) => type_contains_infer(inner),
+                _ => false,
+            }),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CombinatorKind {
+    Iter,
+    Fallible,
+}
+
+fn manifest_combinator_kind(recv: &LocalType) -> Option<CombinatorKind> {
+    let LocalType::Chain { root, steps } = recv else {
+        return None;
+    };
+    if let Some(last) = steps.last() {
+        return match last {
+            ReceiverStep::Method(m) => match m.as_str() {
+                "iter" | "iter_mut" | "into_iter" | "values" | "values_mut" | "into_values"
+                | "keys" | "into_keys" | "drain" | "filter" | "rev" | "skip" | "take"
+                | "step_by" | "cloned" | "copied" | "peekable" | "fuse" | "cycle"
+                | "take_while" | "skip_while" | "inspect" | "enumerate" | "windows" | "chunks"
+                | "chunks_mut" | "chain" | "by_ref" => Some(CombinatorKind::Iter),
+                "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut" | "pop"
+                | "pop_front" | "pop_back" | "peek" | "next" | "next_back" | "nth" | "find"
+                | "ok" | "ok_or" | "ok_or_else" | "as_ref" | "as_mut" | "as_deref"
+                | "as_deref_mut" | "try_lock" | "try_read" | "try_write" | "try_borrow"
+                | "try_borrow_mut" => Some(CombinatorKind::Fallible),
+                _ => None,
+            },
+            ReceiverStep::Wrap(Wrapper::Iter | Wrapper::MapIter | Wrapper::EnumerateIter) => {
+                Some(CombinatorKind::Iter)
+            }
+            ReceiverStep::Wrap(Wrapper::Fallible) => Some(CombinatorKind::Fallible),
+            _ => None,
+        };
+    }
+    if let ReceiverRoot::Type(ty) = root {
+        let first_non_deref = ty.wrappers.iter().copied().find(|w| !w.is_auto_deref())?;
+        return match first_non_deref {
+            Wrapper::Iter | Wrapper::MapIter | Wrapper::EnumerateIter => Some(CombinatorKind::Iter),
+            Wrapper::Fallible => Some(CombinatorKind::Fallible),
+            _ => None,
+        };
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum ClosureBinding {
+    FirstItem,
+    BothItems,
+    SecondItem,
+    RetainItem,
+    ErrItem,
+}
+
+fn closure_binding_for_method(method: &str) -> Option<(usize, ClosureBinding)> {
+    match method {
+        "map"
+        | "and_then"
+        | "for_each"
+        | "try_for_each"
+        | "filter"
+        | "find"
+        | "find_map"
+        | "any"
+        | "all"
+        | "flat_map"
+        | "filter_map"
+        | "position"
+        | "rposition"
+        | "inspect"
+        | "take_while"
+        | "skip_while"
+        | "partition"
+        | "max_by_key"
+        | "min_by_key"
+        | "is_some_and"
+        | "is_none_or"
+        | "is_ok_and"
+        | "sort_by_key"
+        | "sort_unstable_by_key"
+        | "binary_search_by_key"
+        | "binary_search_by"
+        | "dedup_by_key"
+        | "map_while"
+        | "and_modify" => Some((0, ClosureBinding::FirstItem)),
+        "map_or" | "map_or_else" => Some((1, ClosureBinding::FirstItem)),
+        "sort_by" | "sort_unstable_by" | "min_by" | "max_by" | "dedup_by" => {
+            Some((0, ClosureBinding::BothItems))
+        }
+        "fold" | "try_fold" | "rfold" => Some((1, ClosureBinding::SecondItem)),
+        "retain" | "retain_mut" => Some((0, ClosureBinding::RetainItem)),
+        "unwrap_or_else" | "map_err" | "inspect_err" | "or_else" => {
+            Some((0, ClosureBinding::ErrItem))
+        }
+        _ => None,
     }
 }
 
@@ -2295,11 +3099,14 @@ mod tests {
             .fields
             .iter()
             .filter(|f| f.owner == holder_idx)
-            .map(|f| (f.name.as_str(), f.ty.path.join("::"), f.ty.wrap))
+            .map(|f| (f.name.as_str(), f.ty.path.join("::"), f.ty.wrappers.clone()))
             .collect();
         assert_eq!(
             holder_fields,
-            [("inner", "Inner".into(), 0), ("maybe", "Inner".into(), 1),]
+            [
+                ("inner", "Inner".into(), vec![]),
+                ("maybe", "Inner".into(), vec![Wrapper::Fallible]),
+            ]
         );
         let newtype_idx = syntax
             .symbols
@@ -2331,7 +3138,8 @@ mod tests {
             sym_ty("Holder::new"),
             Some(&TypeRef {
                 path: vec!["Holder".into()],
-                wrap: 0,
+                wrappers: vec![],
+                key: None,
                 is_async: false,
             })
         );
@@ -2339,7 +3147,8 @@ mod tests {
             sym_ty("Holder::load"),
             Some(&TypeRef {
                 path: vec!["Holder".into()],
-                wrap: 1,
+                wrappers: vec![Wrapper::Fallible],
+                key: None,
                 is_async: true,
             })
         );
@@ -2348,7 +3157,8 @@ mod tests {
             sym_ty("Alias"),
             Some(&TypeRef {
                 path: vec!["Inner".into()],
-                wrap: 0,
+                wrappers: vec![],
+                key: None,
                 is_async: false,
             })
         );
@@ -2461,5 +3271,197 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn extracts_wrapper_types_constructors_passthroughs_and_collections() {
+        let src = concat!(
+            "use std::collections::HashMap;\n",
+            "use std::sync::{Arc, Mutex, MutexGuard};\n",
+            "pub struct Key;\n",
+            "pub struct Val;\n",
+            "pub struct Cache {\n",
+            "    pub shared: Arc<Mutex<Val>>,\n",
+            "    pub map: HashMap<Key, Vec<Val>>,\n",
+            "    pub maybe_lock: Option<&'static Mutex<Val>>,\n",
+            "}\n",
+            "fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {\n",
+            "    m.lock().unwrap_or_else(|e| e.into_inner())\n",
+            "}\n",
+            "fn exercise(cache: &Cache, slice: &[Val], sticky: Option<&Mutex<Val>>) -> Option<()> {\n",
+            "    let guard = sticky?;\n",
+            "    guard.lock().unwrap_or_else(|e| e.into_inner()).ping();\n",
+            "    lock(&cache.shared).ping();\n",
+            "    let built = Arc::new(Mutex::new(Val));\n",
+            "    let cloned = Arc::clone(&built);\n",
+            "    cloned.lock().unwrap().ping();\n",
+            "    for item in slice { item.ping(); }\n",
+            "    for (k, vs) in &cache.map { k.tag(); vs[0].ping(); }\n",
+            "    slice.iter().map(|x| x.ping()).count();\n",
+            "    let typed = Vec::<Val>::new();\n",
+            "    typed[0].ping();\n",
+            "    Some(())\n",
+            "}\n",
+        );
+        let syntax = parse(src).unwrap();
+
+        let cache_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.name == "Cache")
+            .unwrap();
+        let field_ty = |name: &str| {
+            &syntax
+                .fields
+                .iter()
+                .find(|f| f.owner == cache_idx && f.name == name)
+                .unwrap()
+                .ty
+        };
+        assert_eq!(
+            field_ty("shared"),
+            &TypeRef {
+                path: vec!["Val".into()],
+                wrappers: vec![Wrapper::Arc, Wrapper::Mutex],
+                key: None,
+                is_async: false,
+            }
+        );
+        assert_eq!(
+            field_ty("map"),
+            &TypeRef {
+                path: vec!["Val".into()],
+                wrappers: vec![Wrapper::Map, Wrapper::Collection],
+                key: Some(Box::new(TypeRef {
+                    path: vec!["Key".into()],
+                    wrappers: vec![],
+                    key: None,
+                    is_async: false,
+                })),
+                is_async: false,
+            }
+        );
+        assert_eq!(
+            field_ty("maybe_lock"),
+            &TypeRef {
+                path: vec!["Val".into()],
+                wrappers: vec![Wrapper::Fallible, Wrapper::Mutex],
+                key: None,
+                is_async: false,
+            }
+        );
+
+        let lock_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.name == "lock")
+            .unwrap();
+        assert_eq!(
+            syntax.passthroughs,
+            vec![GenericPassthrough {
+                symbol: lock_idx,
+                param_wrappers: vec![Wrapper::Mutex],
+                return_wrappers: vec![Wrapper::Guard],
+                is_async: false,
+            }]
+        );
+
+        let receiver_for = |line: usize, method: &str| {
+            let ref_idx = syntax
+                .references
+                .iter()
+                .position(|r| r.line == line && r.kind == Kind::Method && r.path == [method])
+                .unwrap();
+            syntax
+                .receivers
+                .iter()
+                .find(|rc| rc.reference == ref_idx)
+                .unwrap()
+        };
+
+        // Line 15: `guard.lock().unwrap_or_else(...).ping()` where `guard = sticky?`
+        let line15 = receiver_for(15, "ping");
+        assert_eq!(
+            line15.root,
+            ReceiverRoot::Type(TypeRef {
+                path: vec!["Val".into()],
+                wrappers: vec![Wrapper::Mutex],
+                key: None,
+                is_async: false,
+            })
+        );
+        assert_eq!(
+            line15.steps,
+            vec![
+                ReceiverStep::Method("lock".into()),
+                ReceiverStep::Method("unwrap_or_else".into()),
+            ]
+        );
+
+        // Line 16: `lock(&cache.shared).ping()` records `CallWithArg`.
+        let line16 = receiver_for(16, "ping");
+        assert_eq!(
+            line16.root,
+            ReceiverRoot::CallWithArg {
+                path: vec!["lock".into()],
+                arg: Box::new(ReceiverExpr {
+                    root: ReceiverRoot::Type(TypeRef {
+                        path: vec!["Cache".into()],
+                        wrappers: vec![],
+                        key: None,
+                        is_async: false,
+                    }),
+                    steps: vec![ReceiverStep::Field("shared".into())],
+                }),
+            }
+        );
+
+        // Line 20: `for item in slice { item.ping(); }`
+        let line20 = receiver_for(20, "ping");
+        assert_eq!(line20.steps, vec![ReceiverStep::IterElem]);
+
+        // Line 21: `for (k, vs) in &cache.map { k.tag(); vs[0].ping(); }`
+        let line21_k = receiver_for(21, "tag");
+        assert_eq!(
+            line21_k.steps,
+            vec![
+                ReceiverStep::Field("map".into()),
+                ReceiverStep::IterElem,
+                ReceiverStep::TupleField(0),
+            ]
+        );
+        let line21_v = receiver_for(21, "ping");
+        assert_eq!(
+            line21_v.steps,
+            vec![
+                ReceiverStep::Field("map".into()),
+                ReceiverStep::IterElem,
+                ReceiverStep::TupleField(1),
+                ReceiverStep::Index,
+            ]
+        );
+
+        // Line 22: `slice.iter().map(|x| x.ping())`
+        let line22 = receiver_for(22, "ping");
+        assert_eq!(
+            line22.steps,
+            vec![
+                ReceiverStep::Method("iter".into()),
+                ReceiverStep::ClosureItem,
+            ]
+        );
+
+        // Line 24: `let typed = Vec::<Val>::new(); typed[0].ping();`
+        let line24 = receiver_for(24, "ping");
+        assert_eq!(
+            line24.root,
+            ReceiverRoot::Type(TypeRef {
+                path: vec!["Val".into()],
+                wrappers: vec![Wrapper::Collection],
+                key: None,
+                is_async: false,
+            })
+        );
+        assert_eq!(line24.steps, vec![ReceiverStep::Index]);
     }
 }
