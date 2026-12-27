@@ -728,11 +728,18 @@ impl ShellRead {
         self.cut.is_some()
     }
 
-    /// Whether the command names a file that holds credentials, judged from its
-    /// text as [`secret_path`] judges a path, for a prediction made without the
-    /// files.
+    /// Whether the command names a file that holds credentials or unredacted
+    /// `.justless/` state, judged from its text for a prediction made without
+    /// reading the files.
     pub fn names_secret(&self) -> bool {
-        secret_path(&Path::new(self.dir.as_deref().unwrap_or("")).join(&self.file))
+        let file = if self.range.object {
+            blob_path(&self.file).unwrap_or(&self.file)
+        } else {
+            &self.file
+        };
+        let joined = Path::new(self.dir.as_deref().unwrap_or("")).join(file);
+        crate::read_gate::is_secret_read_path(&joined)
+            || crate::read_gate::has_justless_state_segment(&joined.to_string_lossy())
     }
 
     /// Whether the read stays in `root` when it runs from `cwd`, judged from the
@@ -950,11 +957,17 @@ impl Selection {
         &self.text
     }
 
-    /// Whether the read may print a credential: its file's name or a folder it is
-    /// in marks the file as holding one (see [`secret_path`]), or the lines it
-    /// prints hold text that a run would redact.
+    /// Whether the read may print a credential or unredacted `.justless/`
+    /// state: its file's name or folder marks it as sensitive or internal state,
+    /// its YAML/JSON content declares a Kubernetes Secret manifest, or the lines
+    /// it prints hold text that a run would redact.
     fn may_show_secret(&self) -> bool {
-        secret_path(Path::new(&self.file)) || justless_core::redact::finds_secret(&self.text)
+        let path = Path::new(&self.file);
+        crate::read_gate::is_secret_read_path(path)
+            || crate::read_gate::has_justless_state_segment(&self.file)
+            || crate::read_gate::is_k8s_secret_manifest(path, &self.text)
+            || crate::read_gate::is_k8s_secret_manifest(path, &self.source.text)
+            || justless_core::redact::finds_secret(&self.text)
     }
 
     fn observe(&self, ws: &Workspace, outline: bool) {
@@ -1017,6 +1030,14 @@ impl Selection {
     fn outline(&mut self, ws: &Workspace, baseline: usize, claude: bool) -> Option<String> {
         let settings = ws.settings().ok()?;
         if settings.lossless_only {
+            return None;
+        }
+        let path = Path::new(&self.file);
+        if crate::read_gate::is_secret_read_path(path)
+            || crate::read_gate::has_justless_state_segment(&self.file)
+            || crate::read_gate::is_k8s_secret_manifest(path, &self.text)
+            || crate::read_gate::is_k8s_secret_manifest(path, &self.source.text)
+        {
             return None;
         }
         let bytes = self.text.len() as u64;
@@ -1211,7 +1232,10 @@ pub fn rewrite(
         &shell.file,
         &shell.range,
     )?;
-    if read.closed && !read.text().ends_with('\n') || !checked && read.may_show_secret() {
+    if read.closed && !read.text().ends_with('\n')
+        || crate::read_gate::has_justless_state_segment(&read.file)
+        || !checked && read.may_show_secret()
+    {
         return None;
     }
     // A read into `cut` prints its lines as they are into the stage as written, so
@@ -1282,7 +1306,10 @@ pub fn piece(
         &shell.file,
         &shell.range,
     )?;
-    if read.closed && !read.text().ends_with('\n') || !checked && read.may_show_secret() {
+    if read.closed && !read.text().ends_with('\n')
+        || crate::read_gate::has_justless_state_segment(&read.file)
+        || !checked && read.may_show_secret()
+    {
         return None;
     }
     if let Some(cut) = &shell.cut {
@@ -1449,9 +1476,15 @@ pub fn claude(
     shell: &ShellRead,
     fallback: impl FnOnce() -> Option<Value>,
 ) -> Option<Value> {
+    if shell.names_secret() {
+        return None;
+    }
     let Some((mut read, cwd, baseline)) = ran(ws, input, shell) else {
         return fallback();
     };
+    if read.may_show_secret() {
+        return None;
+    }
     let id = input["session_id"].as_str();
     let digest = id.map(|s| capture::source_digest(s.as_bytes())[..24].to_owned());
     let session = digest.as_deref().unwrap_or("terminal");
@@ -1967,5 +2000,104 @@ mod tests {
         ] {
             assert_eq!(shown(rejected), None, "{rejected}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p0_shellread_blocks_tfvars_tfstate_k8s_secrets_and_justless_state() {
+        use super::{Workspace, parse_script, piece, rewrite};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+
+        let tfvars = (0..80)
+            .map(|i| format!("var_{i:02} = \"value-{i:02}\"\n"))
+            .collect::<String>();
+        let tfstate = "{\n  \"version\": 4,\n  \"resources\": []\n}\n".repeat(15);
+        let k8s_secret_named = (0..80)
+            .map(|i| format!("  key_{i:02}: dmFsdWUt{i:02}\n"))
+            .collect::<String>();
+        let k8s_bundle = format!(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app-creds\ndata:\n{k8s_secret_named}"
+        );
+        let k8s_flow =
+            "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{\"db\":\"c2VjcmV0\"}}\n"
+                .repeat(60);
+        let k8s_json = "{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"Secret\",\n  \"data\": {\"db\": \"c2VjcmV0\"}\n}\n";
+        let raw_stdout = (0..120)
+            .map(|i| format!("archived raw output line {i:03}\n"))
+            .collect::<String>();
+        let normal_rs = (0..80)
+            .map(|i| format!("pub fn f_{i:02}() -> usize {{ {i} }}\n"))
+            .collect::<String>();
+
+        std::fs::write(root.join("prod.tfvars"), &tfvars).unwrap();
+        std::fs::write(root.join("terraform.tfstate"), &tfstate).unwrap();
+        std::fs::write(root.join("k8s-secret.yaml"), &k8s_bundle).unwrap();
+        std::fs::create_dir_all(root.join("k8s")).unwrap();
+        std::fs::write(root.join("k8s/bundle.yaml"), &k8s_bundle).unwrap();
+        std::fs::write(root.join("k8s/flow.yaml"), &k8s_flow).unwrap();
+        std::fs::write(root.join("k8s/bundle.json"), k8s_json).unwrap();
+        std::fs::create_dir_all(root.join(".justless/runs/run-abc")).unwrap();
+        std::fs::write(root.join(".justless/runs/run-abc/stdout"), &raw_stdout).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), &normal_rs).unwrap();
+
+        // Unchecked (auto-approving) clients MUST NOT rewrite any secret or `.justless/` read.
+        for cmd in [
+            "head -n 50 prod.tfvars",
+            "head -n 50 k8s-secret.yaml",
+            "head -n 50 terraform.tfstate",
+            "head -n 50 k8s/bundle.yaml",
+            "sed -n '20,60p' k8s/bundle.yaml",
+            "head -n 50 k8s/flow.yaml",
+            "head -n 50 k8s/bundle.json",
+            "sed -n '1,100p' .justless/runs/run-abc/stdout",
+            "cd .justless/runs/run-abc && head -n 50 stdout",
+        ] {
+            let parsed = parse(cmd).unwrap_or_else(|| panic!("expected parse for `{cmd}`"));
+            assert_eq!(
+                rewrite(&ws, &root, &parsed, Some("sess-1"), false, false),
+                None,
+                "rewrite(checked=false) must refuse `{cmd}`"
+            );
+            if let Some(script_read) = parse_script(cmd) {
+                assert_eq!(
+                    piece(&ws, &root, &script_read, Some("sess-1"), false),
+                    None,
+                    "piece(checked=false) must refuse `{cmd}`"
+                );
+            }
+        }
+
+        // `names_secret` flags secret filenames and `.justless/` segments case-insensitively.
+        for cmd in [
+            "head -n 50 prod.tfvars",
+            "head -n 50 k8s-secret.yaml",
+            "head -n 50 k8s-secret.json",
+            "head -n 50 terraform.tfstate",
+            "sed -n '1,100p' .justless/runs/run-abc/stdout",
+            "sed -n '1,100p' .JUSTLESS/runs/run-abc/stdout",
+            "cd .JustLess/runs/run-abc && head -n 50 stdout",
+        ] {
+            let parsed = parse(cmd).unwrap_or_else(|| panic!("expected parse for `{cmd}`"));
+            assert!(parsed.names_secret(), "names_secret must flag `{cmd}`");
+        }
+
+        // Even with `checked = true`, `.justless/` state paths are never rewritten.
+        let justless_read = parse("sed -n '1,100p' .justless/runs/run-abc/stdout").unwrap();
+        assert_eq!(
+            rewrite(&ws, &root, &justless_read, Some("sess-1"), false, true),
+            None,
+            "rewrite(checked=true) must still refuse .justless/ state"
+        );
+
+        // Control: ordinary source reads still rewrite normally.
+        let ok = parse("head -n 50 src/lib.rs").unwrap();
+        assert!(!ok.names_secret());
+        assert!(
+            rewrite(&ws, &root, &ok, Some("sess-1"), false, false)
+                .is_some_and(|cmd| cmd.contains("read --shell-range 1-50"))
+        );
     }
 }

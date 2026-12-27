@@ -32,6 +32,17 @@ const SECRET_NAMES = new Set([
   "id_ed25519", "id_ed25519_sk",
 ]);
 const SECRET_EXTS = new Set(["pem", "key", "p12", "pfx", "jks", "keystore", "ppk", "tfvars", "tfstate", "kubeconfig"]);
+const NON_SECRET_CODE_EXTS = new Set([
+  "rs", "go", "py", "pyi", "ts", "tsx", "js", "jsx", "mjs", "cjs",
+  "java", "kt", "kts", "scala", "cs", "rb", "php", "c", "h", "cc", "cpp", "hpp",
+  "swift", "dart", "zig", "ex", "exs", "lua", "md", "markdown", "pub",
+]);
+const SECRET_KEY_PREFIXES = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
+const FILE_READ_VALUE_FLAGS = new Set([
+  "--match", "--filter", "--kind", "--after", "--depth", "--session",
+  "--limit", "--budget", "--max-bytes", "--revision", "--from", "--to",
+  "--shell-range", "--shell-object", "--shell-numbered", "--shell-session",
+]);
 
 const MAP_BLOCKED_FLAGS = new Set(["--html", "--out", "--serve", "--port", "--no-open"]);
 const FILTERS_ALLOWED_SUBCOMMANDS = new Set(["list", "show", "check"]);
@@ -84,6 +95,41 @@ function readPath(args) {
   return "";
 }
 
+function hasJustlessSegment(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath) return false;
+  const cleaned = rawPath.trim().replace(/^file:\/\//i, "").replace(/\\/g, "/");
+  return cleaned.split("/").some((part) => part.toLowerCase() === ".justless");
+}
+
+function pathArgCandidates(arg) {
+  const raw = [arg];
+  const eq = arg.indexOf("=");
+  if (eq > 0 && arg.startsWith("-")) {
+    raw.push(arg.slice(eq + 1));
+  }
+  const out = [];
+  for (const item of raw) {
+    out.push(item);
+    const trimmed = item.trim().replace(/^file:\/\//i, "");
+    const start = /^[a-zA-Z]:[\\/]/.test(trimmed) ? 2 : 0;
+    const firstColon = trimmed.indexOf(":", start);
+    if (firstColon > start) {
+      out.push(trimmed.slice(0, firstColon));
+    }
+    const lastColon = trimmed.lastIndexOf(":");
+    if (lastColon > start && lastColon !== firstColon) {
+      out.push(trimmed.slice(0, lastColon));
+    }
+  }
+  return out;
+}
+
+function hasTargetColon(arg) {
+  const trimmed = arg.trim().replace(/^file:\/\//i, "");
+  const start = /^[a-zA-Z]:[\\/]/.test(trimmed) ? 2 : 0;
+  return trimmed.indexOf(":", start) > start;
+}
+
 function isSecretPath(rawPath) {
   if (typeof rawPath !== "string" || !rawPath) return false;
   const cleaned = rawPath.trim().replace(/^file:\/\//i, "").replace(/\\/g, "/");
@@ -93,23 +139,39 @@ function isSecretPath(rawPath) {
     if (SECRET_DIRS.has(part)) return true;
   }
   const name = parts[parts.length - 1];
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 ? name.slice(dot + 1) : "";
+  const isCodeExt = NON_SECRET_CODE_EXTS.has(ext);
   if (
     name.startsWith(".env")
     || (name.length > 4 && name.endsWith(".env"))
     || name.includes(".tfvars")
     || name.includes(".tfstate")
     || name.startsWith("terraform.tfstate")
-    || name.startsWith("kubeconfig.")
-    || name.startsWith("kubeconfig-")
-    || name.startsWith("kubeconfig_")
-    || name.endsWith("-kubeconfig")
-    || name.endsWith("_kubeconfig")
+    || ((ext === "yaml" || ext === "yml" || ext === "json") && name.includes("secret"))
+    || (!isCodeExt && (
+      name.startsWith("kubeconfig.")
+      || name.startsWith("kubeconfig-")
+      || name.startsWith("kubeconfig_")
+      || name.endsWith("-kubeconfig")
+      || name.endsWith("_kubeconfig")
+      || SECRET_KEY_PREFIXES.some((prefix) => name.startsWith(prefix))
+    ))
+    || name.endsWith(".credentials.json")
+    || name.endsWith("-credentials.json")
+    || name.endsWith("_credentials.json")
+    || (ext === "json" && (
+      name.startsWith("service-account")
+      || name.startsWith("service_account")
+      || name.includes("-service-account")
+      || name.includes("_service_account")
+      || name.startsWith("client_secret")
+    ))
   ) {
     return true;
   }
   if (SECRET_NAMES.has(name)) return true;
-  const dot = name.lastIndexOf(".");
-  return dot > 0 && SECRET_EXTS.has(name.slice(dot + 1));
+  return dot > 0 && SECRET_EXTS.has(ext);
 }
 
 const TARGET_TOOLS = new Set([
@@ -185,6 +247,47 @@ function runReadonly(directory, command, args, signal) {
   }
   if (list.some((arg) => flagName(arg) === "--unredacted")) {
     return Promise.reject(new Error("justless: --unredacted is not available through this tool"));
+  }
+  if (list.some((arg) => pathArgCandidates(arg).some(hasJustlessSegment))) {
+    return Promise.reject(new Error("justless: .justless/ state paths are not available through this tool"));
+  }
+  if (command === "read" || command === "expand" || command === "code") {
+    let afterDashDash = false;
+    let skipValue = false;
+    const positionals = [];
+    for (const arg of list) {
+      if (skipValue) {
+        skipValue = false;
+        continue;
+      }
+      if (!afterDashDash) {
+        if (arg === "--") {
+          afterDashDash = true;
+          continue;
+        }
+        if (arg.startsWith("-")) {
+          const name = flagName(arg);
+          if (FILE_READ_VALUE_FLAGS.has(name)) {
+            if (!arg.includes("=")) skipValue = true;
+            continue;
+          }
+          const eq = arg.indexOf("=");
+          if (eq > 0 && pathArgCandidates(arg.slice(eq + 1)).some(isSecretPath)) {
+            return Promise.reject(new Error("justless: secret files are not available through this tool"));
+          }
+          continue;
+        }
+      }
+      positionals.push(arg);
+    }
+    const multiExpand = command === "expand"
+      && (positionals.length > 2 || positionals.some(hasTargetColon));
+    for (let i = 0; i < positionals.length; i += 1) {
+      const checkPositional = command !== "expand" || i === 0 || multiExpand;
+      if (checkPositional && pathArgCandidates(positionals[i]).some(isSecretPath)) {
+        return Promise.reject(new Error("justless: secret files are not available through this tool"));
+      }
+    }
   }
   if (command === "map") {
     for (const arg of list) {

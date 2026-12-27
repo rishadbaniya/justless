@@ -1815,6 +1815,12 @@ pub(crate) fn claude_read(ws: &Workspace, input: &Value) -> Option<Value> {
     {
         return None;
     }
+    if result["content"]
+        .as_str()
+        .is_some_and(|native| crate::read_gate::has_secret_content(ws, native))
+    {
+        return None;
+    }
     let lines = result["numLines"].as_u64()?;
     let Some((ws, file)) = read_file(ws, path) else {
         if lines <= outline_lines(ws)? {
@@ -1839,6 +1845,8 @@ pub(crate) fn claude_read(ws: &Workspace, input: &Value) -> Option<Value> {
     }
     if crate::read_gate::is_k8s_secret_manifest(path, native)
         || crate::read_gate::is_k8s_secret_manifest(Path::new(&file), &source.text)
+        || crate::read_gate::has_secret_content(ws, native)
+        || crate::read_gate::has_secret_content(ws, &source.text)
     {
         return None;
     }
@@ -1926,7 +1934,9 @@ fn outside_read(ws: &Workspace, path: &Path, mut response: Value) -> Option<Valu
         return None;
     }
     let native = result["content"].as_str()?.to_owned();
-    if crate::read_gate::is_k8s_secret_manifest(path, &native) {
+    if crate::read_gate::is_k8s_secret_manifest(path, &native)
+        || crate::read_gate::has_secret_content(ws, &native)
+    {
         return None;
     }
     let settings = ws.settings().ok()?;
@@ -2076,6 +2086,9 @@ fn claude_read_window(ws: &Workspace, args: &Value, response: &Value) -> Option<
         return None;
     }
     let native = result["content"].as_str()?;
+    if crate::read_gate::has_secret_content(ws, native) {
+        return None;
+    }
     let (ws, file) = read_file(ws, path)?;
     if crate::read_gate::is_secret_read_path(Path::new(&file)) {
         return None;
@@ -2087,7 +2100,10 @@ fn claude_read_window(ws: &Workspace, args: &Value, response: &Value) -> Option<
         return None;
     }
     let mut source = justless_source::source::Snapshot::open(ws, &file).ok()?;
-    if crate::read_gate::is_k8s_secret_manifest(Path::new(&file), &source.text) {
+    if crate::read_gate::is_k8s_secret_manifest(Path::new(&file), &source.text)
+        || crate::read_gate::has_secret_content(ws, native)
+        || crate::read_gate::has_secret_content(ws, &source.text)
+    {
         return None;
     }
     let normalized = source.text.replace("\r\n", "\n");
@@ -3590,9 +3606,14 @@ fn vouches_for_session(command: &str) -> bool {
             .into_iter()
             .flatten()
             .any(|text| {
-                let path = text.split_once(':').map_or(text, |(path, _)| path);
-                crate::read_gate::is_secret_read_path(Path::new(text))
-                    || crate::read_gate::is_secret_read_path(Path::new(path))
+                let before_first = text.split_once(':').map_or(text, |(path, _)| path);
+                let before_last = text.rsplit_once(':').map_or(text, |(path, _)| path);
+                [text, before_first, before_last]
+                    .into_iter()
+                    .any(|candidate| {
+                        crate::read_gate::is_secret_read_path(Path::new(candidate))
+                            || crate::read_gate::has_justless_state_segment(candidate)
+                    })
             })
     };
     words.first().is_some_and(|program| program == "justless")
@@ -3918,11 +3939,15 @@ pub fn read_instead(workspace: &Workspace, cwd: &Path, file: &str) -> Option<Str
     }
     let file: PathBuf = path.components().collect();
     let file = file.to_str()?;
-    if crate::read_gate::is_secret_read_path(Path::new(file)) {
+    if crate::read_gate::is_secret_read_path(Path::new(file))
+        || crate::read_gate::has_justless_state_segment(file)
+    {
         return None;
     }
     let mut snapshot = justless_source::source::Snapshot::open(workspace, file).ok()?;
-    if crate::read_gate::is_k8s_secret_manifest(Path::new(file), &snapshot.text) {
+    if crate::read_gate::is_k8s_secret_manifest(Path::new(file), &snapshot.text)
+        || crate::read_gate::has_secret_content(workspace, &snapshot.text)
+    {
         return None;
     }
     let settings = workspace.settings().ok()?;
@@ -8723,5 +8748,231 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p0_vouches_for_session_rejects_justless_state_and_claude_read_guards_secret_content() {
+        use super::{
+            Agent, Workspace, agy_hook, claude_read, client_command, fs, json, vouches_for_session,
+        };
+
+        // 1. `vouches_for_session` rejects any `.justless` path component case-insensitively
+        //    across `/` and `\`, preventing auto-approval of raw run/observation reads.
+        for blocked in [
+            "justless read .justless/runs/run-abc/stdout",
+            "justless expand .justless/runs/run-abc/stdout L1-500",
+            "justless expand .justless/runs/run-abc/stdout:L1-500",
+            "justless read ./.JUSTLESS/observations/deadbeef",
+            r"justless read sub\.JustLess\runs\run-abc\stdout",
+            "justless context --at .justless/runs/run-abc/stdout:10",
+            "justless context --at=.justless/runs/run-abc/stdout:10",
+            "justless read .justless",
+        ] {
+            assert!(
+                !vouches_for_session(blocked),
+                "vouches_for_session must reject `{blocked}`"
+            );
+        }
+        for allowed in [
+            "justless read src/main.rs --outline",
+            "justless expand src/main.rs 'rev#1'",
+            "justless read src/.justless-notes.md",
+            "justless read .justless.toml",
+        ] {
+            assert!(
+                vouches_for_session(allowed),
+                "vouches_for_session must allow `{allowed}`"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_root = outside_dir.path().canonicalize().unwrap();
+        fs::write(root.join(".justless.toml"), "read_outline_lines = 40\n").unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+
+        // Auto-approving clients must NOT vouch/rewrite `justless read .justless/...`.
+        let agy_cmd = json!({
+            "conversationId": "conv-p0",
+            "workspacePaths": [root],
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "justless read .justless/runs/run-abc/stdout"}
+            }
+        });
+        assert_eq!(agy_hook(&ws, "before-command", &agy_cmd), None);
+        let cursor_cmd = json!({
+            "tool_name": "Shell",
+            "conversation_id": "conv-p0",
+            "cwd": root,
+            "tool_input": {"command": "justless expand .justless/runs/run-abc/stdout L1-500"}
+        });
+        assert_eq!(client_command(&ws, Agent::Cursor, &cursor_cmd), None);
+
+        // 2. Large non-secret-named files containing AWS/GitHub/Stripe keys, PEM private keys,
+        //    or DB credentials fail open across `claude_read`, `outside_read`, and
+        //    `claude_read_window`, writing ZERO `.justless/observations/` archives and never
+        //    quoting secrets under "Code outside these rows".
+        let aws_key = ["AKIA", "7K3M4Q2W5X6Z4P6R"].concat();
+        let gh_token = ["ghp_", "A7bK9mQ2xR4vL8nP1wZ6cT3yF5hJ0dS8eU2g"].concat();
+        let stripe_key = ["sk_", "live_", "A7bK9mQ2xR4vL8nP1wZ6cT3yF5hJ"].concat();
+        let pem_key = [
+            "-----BEGIN",
+            " RSA ",
+            "PRIVATE KEY-----\n",
+            "MIIEpAIBAAKCAQEA7K3M9Q2W5X8Z4P6R1T2V3Y5B7D9F1H3J5L7N9P1R3T5V7X9Z\n",
+            "-----END",
+            " RSA ",
+            "PRIVATE KEY-----",
+        ]
+        .concat();
+        let db_url = [
+            "postgres",
+            "://",
+            "admin",
+            ":",
+            "S3cr3tP4ssW0rd99",
+            "@db.internal:5432/prod",
+        ]
+        .concat();
+
+        let make_python = |secret_snippet: &str| {
+            let mut body = String::new();
+            for i in 0..70 {
+                body.push_str(&format!(
+                    "def handler_{i:02}(req):\n\
+                     \x20   item = req.get('id', {i})\n\
+                     \x20   label = f'record-{{item}}'\n\
+                     \x20   return {{'ok': True, 'label': label, 'index': {i}}}\n\n"
+                ));
+            }
+            body.push_str(&format!(
+                "if __name__ == '__main__':\n    BOOT_CRED = \"\"\"{secret_snippet}\"\"\"\n"
+            ));
+            body
+        };
+
+        // Control: clean non-secret file DOES outline in both workspace and outside reads.
+        let clean_body = make_python("public-example");
+        let clean_total = clean_body.lines().count() as u64;
+        let clean_ws = root.join("src/clean_service.py");
+        fs::create_dir_all(clean_ws.parent().unwrap()).unwrap();
+        fs::write(&clean_ws, &clean_body).unwrap();
+        let clean_reply = claude_read(
+            &ws,
+            &json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "cwd": root,
+                "tool_input": {"file_path": clean_ws},
+                "tool_response": {
+                    "type": "text",
+                    "file": {
+                        "filePath": clean_ws,
+                        "content": clean_body,
+                        "startLine": 1,
+                        "numLines": clean_total,
+                        "totalLines": clean_total,
+                    }
+                }
+            }),
+        );
+        assert!(
+            clean_reply.is_some(),
+            "control clean python file should outline"
+        );
+
+        for (label, secret) in [
+            ("aws", aws_key.as_str()),
+            ("github", gh_token.as_str()),
+            ("stripe", stripe_key.as_str()),
+            ("pem", pem_key.as_str()),
+            ("db_url", db_url.as_str()),
+        ] {
+            let body = make_python(secret);
+            let total = body.lines().count() as u64;
+            assert!(body.len() > 8_192 && total > 300, "{label}");
+
+            // Workspace whole read (`claude_read`)
+            let ws_file = root.join(format!("src/service_{label}.py"));
+            fs::write(&ws_file, &body).unwrap();
+            let whole = json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "cwd": root,
+                "tool_input": {"file_path": ws_file},
+                "tool_response": {
+                    "type": "text",
+                    "file": {
+                        "filePath": ws_file,
+                        "content": body,
+                        "startLine": 1,
+                        "numLines": total,
+                        "totalLines": total,
+                    }
+                }
+            });
+            assert_eq!(
+                claude_read(&ws, &whole),
+                None,
+                "claude_read must fail open on {label} secret"
+            );
+
+            // Workspace ranged read (`claude_read_window`) covering 1..=200 (even before the secret line!)
+            let lines: Vec<&str> = body.split('\n').collect();
+            let ranged_slice = lines[..200].join("\n");
+            let ranged = json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "cwd": root,
+                "tool_input": {"file_path": ws_file, "offset": 1, "limit": 200},
+                "tool_response": {
+                    "type": "text",
+                    "file": {
+                        "filePath": ws_file,
+                        "content": ranged_slice,
+                        "startLine": 1,
+                        "numLines": 200,
+                        "totalLines": lines.len() as u64,
+                    }
+                }
+            });
+            assert_eq!(
+                claude_read(&ws, &ranged),
+                None,
+                "claude_read_window must fail open on {label} secret"
+            );
+
+            // Outside-workspace whole read (`outside_read`) must fail open with ZERO observations.
+            let out_file = outside_root.join(format!("ext_{label}.py"));
+            fs::write(&out_file, &body).unwrap();
+            let outside = json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "cwd": root,
+                "tool_input": {"file_path": out_file},
+                "tool_response": {
+                    "type": "text",
+                    "file": {
+                        "filePath": out_file,
+                        "content": body,
+                        "startLine": 1,
+                        "numLines": total,
+                        "totalLines": total,
+                    }
+                }
+            });
+            assert_eq!(
+                claude_read(&ws, &outside),
+                None,
+                "outside_read must fail open on {label} secret"
+            );
+        }
+        assert!(
+            !ws.state.join("observations").exists(),
+            "outside_read must never write .justless/observations/ when content holds secrets"
+        );
     }
 }

@@ -499,13 +499,13 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             Option<justless_reports::summary::Summary>,
         )> = None;
         // 1. Extended DevOps inventories (`kubectl get events|svc|ing|pvc|cj`,
-        //    `helm list|ls`, `docker|podman images|network ls|volume ls`) when
-        //    capture did not match them directly (e.g. flags before subcommands,
-        //    aliases, or pipes).
+        //    `helm list|ls`, `helm diff upgrade|release|revision|rollback`,
+        //    `docker|podman images|network ls|volume ls`) when capture did not
+        //    match them directly (e.g. flags before subcommands, aliases, or pipes).
         if single_cmd
             && !rejected_by_display_gate(&cmd_refs)
-            && let Some(kind) = extra_inventory_kind(&cmd_refs)
-            && let Some(view) = format_extra_inventory(kind, &redacted_text, budget)
+            && let Some(kind) = post_extra_inventory_kind(&cmd_refs)
+            && let Some(view) = format_post_extra_inventory(kind, &redacted_text, budget)
             && view.len() <= budget
             && view.len() < output.len()
             && (was_clipped || view.len() + 64 < text.len())
@@ -1411,7 +1411,7 @@ fn plan(command: &str) -> Option<Plan> {
         if rejected_by_display_gate(&refs) {
             return None;
         }
-        let extra_inv = extra_inventory_kind(&refs).map(ExtraInventory::tag);
+        let extra_inv = post_extra_inventory_kind(&refs).map(PostExtraInventory::tag);
         let cli_view = justless_views::cli_views::kind_tag(&refs);
         let cloud_view = justless_views::cloud_views::kind_tag(&refs);
         let lint = lint_target(&refs).map(LintTarget::tag);
@@ -1547,7 +1547,7 @@ fn lone(command: &str) -> Option<Plan> {
         return None;
     }
     let rejected = rejected_by_display_gate(&refs);
-    let drop_words = rejected && extra_inventory_kind(&refs).is_some();
+    let drop_words = rejected && post_extra_inventory_kind(&refs).is_some();
     Some(Plan {
         words: if drop_words {
             vec!["sh".to_owned()]
@@ -1608,7 +1608,7 @@ fn loose(commands: &Commands, alone: bool) -> Option<Plan> {
         || justless_views::cli_views::kind_tag(&prog_slice).is_some()
         || justless_views::cloud_views::kind_tag(&prog_slice).is_some()
         || justless_views::deptree::is_supported(&prog_slice)
-        || extra_inventory_kind(&prog_slice).is_some()
+        || post_extra_inventory_kind(&prog_slice).is_some()
         || justless_views::buildkit::is_build_command(&prog_slice);
     let recorded = if reported { "sh" } else { program.as_str() };
     Some(Plan {
@@ -1891,8 +1891,99 @@ fn runs(command: &str) -> Option<(Commands, bool)> {
     (!commands.is_empty()).then_some((commands, alone))
 }
 
-use justless_core::view_util::{program_name as basename, skip_global_flags, strip_ansi_cow};
+use justless_core::view_util::{
+    has_blocked_flag, program_name as basename, skip_global_flags, strip_ansi_cow,
+};
 use justless_reports::inventory::{ExtraInventory, extra_inventory_kind, format_extra_inventory};
+
+const HELM_GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "-n",
+    "--namespace",
+    "--kube-context",
+    "--kubeconfig",
+    "--kube-apiserver",
+    "--kube-as-user",
+    "--kube-as-group",
+    "--kube-ca-file",
+    "--kube-tls-server-name",
+    "--kube-token",
+    "--registry-config",
+    "--repository-config",
+    "--repository-cache",
+    "--burst-limit",
+    "--qps",
+];
+
+const HELM_GLOBAL_BOOL_FLAGS: &[&str] = &["--kube-insecure-skip-tls-verify"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostExtraInventory<'a> {
+    Inventory(ExtraInventory<'a>),
+    HelmDiff,
+}
+
+impl PostExtraInventory<'_> {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Inventory(kind) => kind.tag(),
+            Self::HelmDiff => "helm_diff",
+        }
+    }
+}
+
+fn is_helm_diff_command(words: &[&str]) -> bool {
+    let Some(unwrapped) = justless_shell::wrappers::hook_effective_slice(words) else {
+        return false;
+    };
+    let tool = justless_shell::filters::unwrap_tool(unwrapped);
+    let Some((&program, args)) = tool.split_first() else {
+        return false;
+    };
+    if basename(program) != "helm" || has_blocked_flag(args, &["--debug"], false) {
+        return false;
+    }
+    let rest = skip_global_flags(args, HELM_GLOBAL_VALUE_FLAGS, HELM_GLOBAL_BOOL_FLAGS);
+    let [
+        "diff",
+        "upgrade" | "release" | "revision" | "rollback",
+        tail @ ..,
+    ] = rest
+    else {
+        return false;
+    };
+    !has_blocked_flag(
+        tail,
+        &[
+            "-o",
+            "--output",
+            "--json",
+            "--yaml",
+            "--template",
+            "-h",
+            "--help",
+            "--debug",
+        ],
+        true,
+    )
+}
+
+fn post_extra_inventory_kind<'a>(words: &'a [&'a str]) -> Option<PostExtraInventory<'a>> {
+    if let Some(kind) = extra_inventory_kind(words) {
+        return Some(PostExtraInventory::Inventory(kind));
+    }
+    is_helm_diff_command(words).then_some(PostExtraInventory::HelmDiff)
+}
+
+fn format_post_extra_inventory(
+    kind: PostExtraInventory<'_>,
+    text: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    match kind {
+        PostExtraInventory::Inventory(kind) => format_extra_inventory(kind, text, max_bytes),
+        PostExtraInventory::HelmDiff => justless_reports::inventory::helm_diff(text, max_bytes),
+    }
+}
 
 /// Normalize a command through shell wrappers and safe leading `dart`/`flutter`
 /// display flags, returning `[base, subcommand, ...]` if it invokes `dart` or
@@ -2073,6 +2164,20 @@ fn rejected_by_display_gate(words: &[&str]) -> bool {
                 let gh_args = skip_global_flags(args, &["-R", "--repo", "--hostname"], &[]);
                 if matches!(gh_args, ["pr" | "issue" | "run", "list" | "ls", ..])
                     && !justless_shell::known::is_gh_list_display_args(gh_args)
+                {
+                    return true;
+                }
+            }
+            "helm" => {
+                let hargs = skip_global_flags(
+                    args,
+                    HELM_GLOBAL_VALUE_FLAGS,
+                    &["--kube-insecure-skip-tls-verify", "--debug"],
+                );
+                if matches!(
+                    hargs,
+                    ["diff", "upgrade" | "release" | "revision" | "rollback", ..]
+                ) && !is_helm_diff_command(unwrapped)
                 {
                     return true;
                 }
@@ -6203,5 +6308,158 @@ Name           Version  ID                  Fix Versions  Aliases         Descri
                 "postroute must honor exclude_commands for `{cmd}`"
             );
         }
+    }
+
+    #[test]
+    fn p0_postroute_wires_helm_diff_with_display_gating_mixed_loose_and_byte_guards() {
+        let (_dir, ws) = test_workspace("");
+
+        // Build realistic `helm diff upgrade` output large enough to exceed context_budget.
+        let mut helm_diff_raw = String::new();
+        helm_diff_raw.push_str("prod, canary-worker, Deployment (apps) has been added:\n");
+        for i in 1..=65 {
+            helm_diff_raw.push_str(&format!(
+                "+   added_setting_{i:02}: canary-configuration-value-{i:02}\n"
+            ));
+        }
+        helm_diff_raw.push_str("prod, api-web, Deployment (apps) has changed:\n");
+        for i in 1..=70 {
+            helm_diff_raw.push_str(&format!(
+                "    unchanged_spec_field_{i:02}: stable-runtime-value-{i:02}\n"
+            ));
+        }
+        helm_diff_raw.push_str(concat!(
+            "-   replicas: 3\n",
+            "+   replicas: 5\n",
+            "-   image: registry.io/api:v2.0.0\n",
+            "+   image: registry.io/api:v2.1.0\n",
+            "    env_secret: (sensitive value)\n",
+        ));
+        helm_diff_raw.push_str(concat!(
+            "prod, cache-sts, StatefulSet (apps) has been replaced:\n",
+            "-   storageClassName: gp2\n",
+            "+   storageClassName: gp3\n",
+        ));
+        helm_diff_raw.push_str("prod, legacy-worker, Deployment (apps) has been removed:\n");
+        for i in 1..=45 {
+            helm_diff_raw.push_str(&format!(
+                "-   removed_spec_field_{i:02}: deprecated-value-{i:02}\n"
+            ));
+        }
+        helm_diff_raw.push_str("-   db_password: (sensitive value)\n");
+        assert!(helm_diff_raw.len() > 8_000);
+
+        // 1. Display-oriented `helm diff upgrade|release|revision|rollback` (direct, global flags,
+        //    chart `--version`, `--detailed-exitcode`, wrapper, and pipe into `head`).
+        for cmd in [
+            "helm diff upgrade api ./charts/api -f values-prod.yaml --version 2.1.0",
+            "helm -n prod diff upgrade api ./charts/api --detailed-exitcode",
+            "helm --kube-context staging diff release api-a api-b",
+            "helm diff revision api 11 12",
+            "helm diff rollback api 10",
+            "mise exec -- helm -n prod diff upgrade api ./charts/api",
+            "helm diff upgrade api ./charts/api | head -n 500",
+        ] {
+            assert!(plan(cmd).is_some(), "plan() should accept `{cmd}`");
+            let shown = post_bash(&ws, cmd, &helm_diff_raw)
+                .unwrap_or_else(|| panic!("`{cmd}` should compact via inventory::helm_diff"));
+            assert!(
+                shown.contains(
+                    "helm diff: 4 resource(s) (1 destroy, 1 replace, 1 update, 1 create)"
+                ),
+                "{cmd}:\n{shown}"
+            );
+            let p_destroy = shown
+                .find("- prod/legacy-worker (Deployment (apps))")
+                .unwrap();
+            let p_replace = shown
+                .find("-/+ prod/cache-sts (StatefulSet (apps))")
+                .unwrap();
+            let p_update = shown.find("~ prod/api-web (Deployment (apps))").unwrap();
+            let p_create = shown
+                .find("+ prod/canary-worker (Deployment (apps))")
+                .unwrap();
+            assert!(
+                p_destroy < p_replace && p_replace < p_update && p_update < p_create,
+                "{cmd} must keep risk-first order:\n{shown}"
+            );
+            assert!(shown.contains("db_password: (sensitive value)"), "{cmd}");
+            assert!(shown.contains("env_secret: (sensitive value)"), "{cmd}");
+            assert!(shown.len() * 3 < helm_diff_raw.len(), "{cmd}:\n{shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &helm_diff_raw);
+        }
+
+        // 2. Rejected machine-output, template, debug, and help flags stay out of `plan()`
+        //    and NEVER emit the `helm diff:` report.
+        for rejected in [
+            "helm diff upgrade api ./charts/api --json",
+            "helm diff upgrade api ./charts/api --yaml",
+            "helm diff upgrade api ./charts/api -o json",
+            "helm diff upgrade api ./charts/api -ojson",
+            "helm diff upgrade api ./charts/api -osimple",
+            "helm diff upgrade api ./charts/api --output json",
+            "helm diff upgrade api ./charts/api --output=template",
+            "helm diff upgrade api ./charts/api --template '{{ . }}'",
+            "helm diff upgrade api ./charts/api --help",
+            "helm diff upgrade api ./charts/api -h",
+            "helm diff upgrade api ./charts/api --debug",
+            "helm --debug diff upgrade api ./charts/api",
+            "helm diff version",
+            "helm diff --help",
+        ] {
+            assert!(plan(rejected).is_none(), "plan() must reject `{rejected}`");
+            if let Some(shown) = post_bash(&ws, rejected, &helm_diff_raw) {
+                assert!(
+                    !shown.contains("helm diff: 4 resource(s)"),
+                    "`{rejected}` must not apply helm_diff view:\n{shown}"
+                );
+            }
+        }
+
+        // 3. `Plan::mixed_loose`: compound/piped loose commands must not apply `helm_diff`.
+        let with_done = format!("{helm_diff_raw}DONE\n");
+        if let Some(shown) = post_bash(
+            &ws,
+            "helm diff upgrade api ./charts/api && echo DONE",
+            &with_done,
+        ) {
+            assert!(
+                !shown.contains("helm diff: 4 resource(s)"),
+                "mixed_loose compound command must not apply helm_diff:\n{shown}"
+            );
+        }
+        if let Some(shown) = post_bash(
+            &ws,
+            "helm diff upgrade api ./charts/api | python3 x.py",
+            &helm_diff_raw,
+        ) {
+            assert!(
+                !shown.contains("helm diff: 4 resource(s)"),
+                "mixed_loose piped command must not apply helm_diff:\n{shown}"
+            );
+        }
+
+        // 4. Byte-saving guard, `lossless_only`, and `exclude_commands`.
+        let tiny =
+            "prod, api-web, Deployment (apps) has changed:\n-   replicas: 3\n+   replicas: 4\n";
+        assert_eq!(
+            post_bash(&ws, "helm diff upgrade api ./charts/api", tiny),
+            None
+        );
+
+        let (_lo_dir, lo_ws) = test_workspace("lossless_only = true\n");
+        if let Some(shown) = post_bash(&lo_ws, "helm diff upgrade api ./charts/api", &helm_diff_raw)
+        {
+            assert!(
+                !shown.contains("helm diff: 4 resource(s)"),
+                "lossless_only must not apply helm_diff:\n{shown}"
+            );
+        }
+
+        let (_ex_dir, ex_ws) = test_workspace("exclude_commands = [\"helm diff\"]\n");
+        assert_eq!(
+            post_bash(&ex_ws, "helm diff upgrade api ./charts/api", &helm_diff_raw),
+            None
+        );
     }
 }

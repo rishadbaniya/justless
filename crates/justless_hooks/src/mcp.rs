@@ -1423,9 +1423,16 @@ fn validate(param: &Param, value: &Value) -> Result<String, String> {
                 && bytes[0].is_ascii_alphabetic()
                 && bytes[1] == b':'
                 && matches!(bytes[2], b'/' | b'\\');
-            let touches_state = Path::new(text)
-                .components()
-                .any(|part| matches!(part, Component::Normal(seg) if seg == ".justless"));
+            let touches_state = Path::new(text).components().any(|part| {
+                matches!(
+                    part,
+                    Component::Normal(seg)
+                        if seg.to_string_lossy().split('\\').any(|piece| {
+                            let piece = piece.split_once(':').map_or(piece, |(p, _)| p);
+                            piece.eq_ignore_ascii_case(".justless")
+                        })
+                )
+            });
             (!drive && !touches_state)
                 .then(|| text.split_once(':'))
                 .flatten()
@@ -1573,13 +1580,11 @@ fn normalize_relative(text: &str, allow_dot: bool) -> Option<String> {
     // holds raw, unredacted run archives and internal state, which only `log`,
     // `search` and the other history tools may show (redacted). Also guard
     // Windows-style backslash segments (`..\` or `.justless\`) cross-platform.
-    if parts.contains(&".justless")
-        || parts.iter().any(|segment| {
-            segment
-                .split('\\')
-                .any(|piece| matches!(piece, ".." | ".justless"))
-        })
-    {
+    if parts.iter().any(|segment| {
+        segment
+            .split('\\')
+            .any(|piece| piece == ".." || piece.eq_ignore_ascii_case(".justless"))
+    }) {
         return None;
     }
     if parts.is_empty() {
@@ -3700,20 +3705,160 @@ console.log("ok");
 
 #[cfg(test)]
 mod justless_state_tests {
-    use super::normalize_relative;
+    use super::{TOOLS, Tool, normalize_relative};
+    use serde_json::{Map, Value, json};
+
+    fn map(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    fn tool(name: &str) -> &'static Tool {
+        TOOLS.iter().find(|item| item.name == name).unwrap()
+    }
 
     #[test]
     fn file_tools_cannot_reach_raw_run_archives() {
-        assert_eq!(normalize_relative(".justless/runs/r1/stdout", false), None);
-        assert_eq!(normalize_relative("./.justless/index.bin", false), None);
-        assert_eq!(
-            normalize_relative("sub/.justless/runs/r1/stdout", false),
-            None
-        );
-        assert_eq!(normalize_relative(".justless", true), None);
+        for blocked in [
+            ".justless/runs/r1/stdout",
+            ".JUSTLESS/runs/r1/stdout",
+            ".JustLess/observations/abc",
+            "./.justless/index.bin",
+            "./.JUSTLESS/index.bin",
+            "sub/.justless/runs/r1/stdout",
+            "sub/.JUSTLESS/runs/r1/stdout",
+            r"sub\.JustLess\runs\r1\stdout",
+            ".justless",
+            ".JUSTLESS",
+        ] {
+            assert_eq!(
+                normalize_relative(blocked, false),
+                None,
+                "normalize_relative(false) must reject `{blocked}`"
+            );
+            assert_eq!(
+                normalize_relative(blocked, true),
+                None,
+                "normalize_relative(true) must reject `{blocked}`"
+            );
+            assert!(
+                tool("read").argv(&map(json!({"file": blocked}))).is_err(),
+                "mcp read must reject `{blocked}`"
+            );
+            assert!(
+                tool("expand")
+                    .argv(&map(json!({"targets": [format!("{blocked}:L1-50")]})))
+                    .is_err(),
+                "mcp expand must reject `{blocked}:L1-50`"
+            );
+        }
         assert_eq!(
             normalize_relative("src/.justless-notes.md", false).as_deref(),
             Some("src/.justless-notes.md")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_run_readonly_blocks_justless_state_and_secret_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        if Command::new("node").arg("--version").output().is_err() {
+            eprintln!("skipped: node is not on PATH");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let plugin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../integrations/opencode.js")
+            .canonicalize()
+            .unwrap();
+        let fake = root.join("fake-justless");
+        std::fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$*\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let harness = r#"
+const plugin = (await import(process.env.PLUGIN)).default;
+let v2Tool;
+await plugin.setup({
+  location: { directory: process.env.PROJECT },
+  tool: {
+    hook: async () => {},
+    transform: async (cb) => cb({ add: (def) => { v2Tool = def; } }),
+  },
+  session: { hook: async () => {} },
+});
+
+const blocked = [
+  // `.justless` segments (case-insensitive, `/` and `\`) across readonly commands
+  ["read", [".justless/runs/run-1/stdout"]],
+  ["read", [".JUSTLESS/observations/deadbeef"]],
+  ["read", ["sub\\.JustLess\\runs\\run-1\\stdout"]],
+  ["expand", [".justless/runs/run-1/stdout", "L1-500"]],
+  ["expand", [".justless/runs/run-1/stdout:L1-500"]],
+  ["code", [".justless/runs/run-1/stdout", "--from", "1", "--to", "50"]],
+  ["context", ["--at=.justless/runs/run-1/stdout:10"]],
+  ["find", ["token", "--path", ".JUSTLESS/runs"]],
+  // Secret paths across read / expand / code
+  ["read", [".env"]],
+  ["read", [".env.local"]],
+  ["read", ["--outline", "infra/prod.tfvars"]],
+  ["read", ["--", "infra/prod.auto.tfvars.json"]],
+  ["read", ["infra/prod.tfvars.bak"]],
+  ["read", ["terraform.tfstate"]],
+  ["read", ["terraform.tfstate.backup"]],
+  ["read", ["keys/id_rsa"]],
+  ["read", ["keys/id_rsa_deploy"]],
+  ["read", ["kubeconfig"]],
+  ["read", ["clusters/kubeconfig-prod"]],
+  ["read", ["k8s/k8s-secret.yaml"]],
+  ["read", ["k8s/k8s-secret.json"]],
+  ["expand", [".env", "L1-50"]],
+  ["expand", [".env:L1-50"]],
+  ["expand", ["src/lib.rs:foo", "infra/prod.tfvars:L1-10"]],
+  ["code", ["terraform.tfstate", "--from", "1", "--to", "50"]],
+  ["code", ["keys/id_rsa_deploy", "--from", "1", "--to", "50"]],
+  ["code", ["kubeconfig", "--from", "1", "--to", "50"]],
+];
+for (const [command, args] of blocked) {
+  let threw = false;
+  try {
+    await v2Tool.execute({ command, args }, {});
+  } catch {
+    threw = true;
+  }
+  if (!threw) throw new Error(`expected block for ${command} ${JSON.stringify(args)}`);
+}
+
+// Control: legitimate non-secret reads/expands/code calls still pass through.
+const allowed = [
+  ["read", ["src/lib.rs", "--outline"]],
+  ["read", ["src/.justless-notes.md"]],
+  ["read", ["src/auth.rs", "--match", "credentials"]],
+  ["expand", ["src/auth.rs", "credentials"]],
+  ["code", ["src/lib.rs", "--from", "1", "--to", "20"]],
+];
+for (const [command, args] of allowed) {
+  const res = await v2Tool.execute({ command, args }, {});
+  if (!res?.content?.includes(command)) {
+    throw new Error(`expected allow for ${command} ${JSON.stringify(args)}, got ${JSON.stringify(res)}`);
+  }
+}
+console.log("ok");
+"#;
+        let output = Command::new("node")
+            .args(["--input-type=module", "-e", harness])
+            .current_dir(&root)
+            .env("PLUGIN", format!("file://{}", plugin.display()))
+            .env("PROJECT", &root)
+            .env("JUSTLESS_BIN", &fake)
+            .env_remove("JUSTLESS_DISABLE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "ok",
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

@@ -303,11 +303,25 @@ pub fn slice_byte_len(text: &str, first: usize, last: usize) -> usize {
 }
 
 /// Returns `true` when `ws`'s secret redactor fails to load or matches `text`.
-fn has_secret_content(ws: &Workspace, text: &str) -> bool {
+pub(crate) fn has_secret_content(ws: &Workspace, text: &str) -> bool {
     let Ok(redactor) = justless_core::redact::for_run(ws) else {
         return true;
     };
     redactor.is_some_and(|r| matches!(r.text(text), std::borrow::Cow::Owned(_)))
+}
+
+/// Returns `true` when `text` contains a `.justless` path component
+/// (case-insensitively, splitting on both `/` and `\`).
+pub(crate) fn has_justless_state_segment(text: &str) -> bool {
+    let trimmed = text.trim();
+    let stripped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    stripped
+        .split(['/', '\\'])
+        .any(|segment| segment.eq_ignore_ascii_case(".justless"))
 }
 
 /// File extensions belonging to source code or public keys, which should not
@@ -374,8 +388,8 @@ fn normalized_file_name(path: &Path) -> Option<String> {
 /// history, or archive as an outside read.
 ///
 /// Extends [`justless_core::text::secret_path`] with native-read-specific guards
-/// (`*.tfvars`, `*.auto.tfvars`, `*.tfvars.json`, `terraform.tfstate*`, `*.tfstate*`,
-/// `kubeconfig*`, `*secret*.yaml`/`*secret*.yml`,
+/// (`*.tfvars`, `*.auto.tfvars`, `*.tfvars.*`, `terraform.tfstate*`, `*.tfstate*`,
+/// `kubeconfig*`, `*secret*.yaml`/`*secret*.yml`/`*secret*.json`,
 /// `id_rsa*`/`id_ed25519*`/`id_ecdsa*`/`id_dsa*` variants excluding `.pub`,
 /// `credentials.json`, and `service-account*.json`) while leaving `justless_core`
 /// and `config_outline`'s explicit CLI key-only outlines untouched.
@@ -386,10 +400,12 @@ pub fn is_secret_read_path(path: &Path) -> bool {
     let Some(name) = normalized_file_name(path) else {
         return false;
     };
-    if (name.ends_with(".yaml") || name.ends_with(".yml")) && name.contains("secret") {
+    if (name.ends_with(".yaml") || name.ends_with(".yml") || name.ends_with(".json"))
+        && name.contains("secret")
+    {
         return true;
     }
-    if name == ".tfvars" || name.ends_with(".tfvars") || name.ends_with(".tfvars.json") {
+    if name == ".tfvars" || name.ends_with(".tfvars") || name.contains(".tfvars.") {
         return true;
     }
     if name == "terraform.tfstate"
@@ -429,6 +445,36 @@ pub fn is_secret_read_path(path: &Path) -> bool {
 
 fn is_yaml_path(path: &Path) -> bool {
     normalized_file_name(path).is_some_and(|name| name.ends_with(".yaml") || name.ends_with(".yml"))
+}
+
+fn is_json_path(path: &Path) -> bool {
+    normalized_file_name(path).is_some_and(|name| name.ends_with(".json"))
+}
+
+fn json_value_has_secret_kind(root: &serde_json::Value) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    if key.eq_ignore_ascii_case("kind")
+                        && let Some(kind) = value.as_str()
+                    {
+                        let lower = kind.trim().to_ascii_lowercase();
+                        if lower.ends_with("secret") || lower.ends_with("secretlist") {
+                            return true;
+                        }
+                    }
+                    stack.push(value);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                stack.extend(items.iter());
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn yaml_strip_comment_and_flow_tail(raw: &str) -> &str {
@@ -497,15 +543,25 @@ fn yaml_kind_value_is_secret(raw: &str) -> bool {
     lower.ends_with("secret") || lower.ends_with("secretlist")
 }
 
-/// Returns `true` when `path` is a YAML file whose contents declare a
+/// Returns `true` when `path` is a YAML or JSON file whose contents declare a
 /// Kubernetes Secret-like resource (`kind: Secret`, `SecretList`,
 /// `SealedSecret`, `ExternalSecret`, including inside multi-doc `---`
-/// streams, `List` items, flow mappings, explicit `? kind`, or multiline
-/// `kind:\n  Secret`). Non-secret manifests that merely reference a secret
-/// name (e.g. `Deployment` with `secretName:` / `secretKeyRef:`) return
-/// `false`.
+/// streams, `List` items, YAML 1.2 JSON-style flow mappings, explicit `? kind`,
+/// or multiline `kind:\n  Secret`). Non-secret manifests that merely reference
+/// a secret name (e.g. `Deployment` with `secretName:` / `secretKeyRef:`)
+/// return `false`.
 pub(crate) fn is_k8s_secret_manifest(path: &Path, text: &str) -> bool {
-    if !is_yaml_path(path) {
+    if is_json_path(path) {
+        if justless_core::view_util::find_ascii_ci_bytes(text.as_bytes(), b"kind").is_none()
+            && !text.contains("\\u")
+        {
+            return false;
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+            return json_value_has_secret_kind(&value);
+        }
+        // Fall through to the YAML 1.2 line scanner for NDJSON, JSONC, or malformed JSON.
+    } else if !is_yaml_path(path) {
         return false;
     }
     let mut pending_kind = false;
@@ -557,19 +613,29 @@ pub(crate) fn is_k8s_secret_manifest(path: &Path, text: &str) -> bool {
                 continue;
             }
         }
-        for segment in t.split([',', '{', '[']) {
+        let mut segments = t.split([',', '{', '[']).peekable();
+        while let Some(segment) = segments.next() {
             let seg = segment.trim();
             let Some((raw_key, val)) = seg.split_once(':') else {
                 continue;
             };
-            if !val.is_empty() && !val.starts_with([' ', '\t', ',', '}', ']']) {
+            let trimmed_key = raw_key.trim();
+            let key_is_quoted = trimmed_key.len() >= 2
+                && ((trimmed_key.starts_with('"') && trimmed_key.ends_with('"'))
+                    || (trimmed_key.starts_with('\'') && trimmed_key.ends_with('\'')));
+            if !(val.is_empty()
+                || val.starts_with([' ', '\t', ',', '}', ']'])
+                || key_is_quoted && val.starts_with(['"', '\'', '*', '&', '!']))
+            {
                 continue;
             }
-            let key = raw_key.trim().trim_matches(['"', '\'']);
+            let key = trimmed_key.trim_matches(['"', '\'']);
             if key.eq_ignore_ascii_case("kind") {
                 let val_trimmed = val.trim();
                 if val_trimmed.is_empty() || val_trimmed.starts_with('#') {
-                    pending_kind = true;
+                    if segments.peek().is_none() {
+                        pending_kind = true;
+                    }
                 } else if yaml_kind_value_is_secret(val_trimmed) {
                     return true;
                 }
@@ -2471,5 +2537,185 @@ mod tests {
                 "outside 1-shot retry must allow `{rel}`"
             );
         }
+    }
+
+    #[test]
+    fn p0_yaml12_flow_json_k8s_secrets_and_tfvars_tfstate_secret_json_paths() {
+        let (_temp, ws) = temp_workspace();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_base = outside_dir.path().canonicalize().unwrap();
+
+        // 1. `is_secret_read_path` guards `*secret*.json`, `*.tfvars.*`, and `*.tfstate.*`.
+        for secret in [
+            "secret.json",
+            "k8s/secrets.json",
+            "deploy/k8s-secret.json",
+            "deploy/PROD_SECRETS.JSON",
+            "k8s/sealed-secret.json",
+            "infra/prod.tfvars.bak",
+            "infra/prod.auto.tfvars.old",
+            "infra/.tfvars.bak",
+            "infra/prod.tfstate.bak",
+            "infra/.tfstate.backup",
+            r"C:\infra\prod.tfvars.bak",
+            r"C:\k8s\app-secret.json",
+        ] {
+            assert!(
+                is_secret_read_path(Path::new(secret)),
+                "must guard secret path `{secret}`"
+            );
+        }
+        for allowed in [
+            "package.json",
+            "k8s/deploy.json",
+            "openapi.json",
+            "src/tfvars.rs",
+            "src/secret.rs",
+        ] {
+            assert!(
+                !is_secret_read_path(Path::new(allowed)),
+                "must NOT falsely guard `{allowed}`"
+            );
+        }
+
+        // 2. YAML 1.2 JSON-style flow mappings & `.json` Kubernetes Secret manifests.
+        for (path, body) in [
+            (
+                "k8s/flow.yaml",
+                r#"{"apiVersion":"v1","kind":"Secret","data":{"db_pass":"c2VjcmV0"}}"#,
+            ),
+            (
+                "k8s/flow-single.yml",
+                "{'apiVersion':'v1','kind':'Secret','data':{'db_pass':'c2VjcmV0'}}\n",
+            ),
+            (
+                "k8s/flow-list.yaml",
+                r#"{"apiVersion":"v1","kind":"SecretList","items":[]}"#,
+            ),
+            (
+                "k8s/flow-sealed.yaml",
+                r#"{"apiVersion":"bitnami.com/v1alpha1","kind":"SealedSecret","spec":{}}"#,
+            ),
+            (
+                "k8s/flow-ext.yaml",
+                r#"{"apiVersion":"external-secrets.io/v1beta1","kind":"ExternalSecret"}"#,
+            ),
+            (
+                "k8s/flow-esc.yaml",
+                r#"{"apiVersion":"v1","kind":"Sec\u0072et"}"#,
+            ),
+            (
+                "k8s/bundle.json",
+                r#"{"apiVersion":"v1","kind":"Secret","metadata":{"name":"app-creds"},"data":{"db_pass":"c2VjcmV0"}}"#,
+            ),
+            (
+                "k8s/pretty.json",
+                "{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"Secret\",\n  \"data\": {\n    \"db_pass\": \"c2VjcmV0\"\n  }\n}\n",
+            ),
+            (
+                "k8s/list.json",
+                r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Secret","data":{"k":"dg=="}}]}"#,
+            ),
+            (
+                "k8s/secretlist.json",
+                r#"{"apiVersion":"v1","kind":"SecretList","items":[]}"#,
+            ),
+            (
+                "k8s/sealed.json",
+                r#"{"apiVersion":"bitnami.com/v1alpha1","kind":"SealedSecret"}"#,
+            ),
+            (
+                "k8s/escaped.json",
+                r#"{"apiVersion":"v1","k\u0069nd":"Sec\u0072et"}"#,
+            ),
+            (
+                "k8s/ndjson.json",
+                "{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\"}\n{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{\"k\":\"dg==\"}}\n",
+            ),
+        ] {
+            assert!(
+                is_k8s_secret_manifest(Path::new(path), body),
+                "must detect K8s secret manifest in `{path}`"
+            );
+        }
+
+        // Non-secret JSON & YAML 1.2 flow manifests stay allowed.
+        for (path, body) in [
+            (
+                "k8s/deploy.json",
+                r#"{"apiVersion":"apps/v1","kind":"Deployment","spec":{"volumes":[{"secret":{"secretName":"app-secret"}}]}}"#,
+            ),
+            (
+                "openapi.json",
+                r#"{"openapi":"3.1.0","components":{"schemas":{"Item":{"properties":{"kind":{"type":"string","description":"kind of secret"}}}}}}"#,
+            ),
+            (
+                "package.json",
+                r#"{"name":"app","description":"example {\"kind\":\"Secret\"} doc"}"#,
+            ),
+            (
+                "k8s/flow-deploy.yaml",
+                r#"{"apiVersion":"apps/v1","kind":"Deployment","spec":{"note":"kind: Secret"}}"#,
+            ),
+        ] {
+            assert!(
+                !is_k8s_secret_manifest(Path::new(path), body),
+                "must NOT falsely flag `{path}`"
+            );
+        }
+
+        // 3. End-to-end read_gate fails open on large YAML 1.2 flow and JSON K8s Secret files
+        //    with zero `.justless/` state written.
+        let mut big_json_secret = String::from(
+            "{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"Secret\",\n  \"metadata\": {\"name\": \"prod\"},\n  \"data\": {\n",
+        );
+        for i in 0..650 {
+            let comma = if i + 1 == 650 { "" } else { "," };
+            big_json_secret.push_str(&format!(
+                "    \"k_{i:04}\": \"dGVzdC12YWx1ZS0{i:04}\"{comma}\n"
+            ));
+        }
+        big_json_secret.push_str("  }\n}\n");
+
+        let mut big_yaml_flow =
+            String::from("{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{\n");
+        for i in 0..650 {
+            let comma = if i + 1 == 650 { "" } else { "," };
+            big_yaml_flow.push_str(&format!(
+                "  \"k_{i:04}\":\"dGVzdC12YWx1ZS0{i:04}\"{comma}\n"
+            ));
+        }
+        big_yaml_flow.push_str("}}\n");
+
+        for (rel, body) in [
+            ("k8s/bundle.json", big_json_secret.as_str()),
+            ("k8s/flow-bundle.yaml", big_yaml_flow.as_str()),
+        ] {
+            let full = ws.root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, body).unwrap();
+            assert!(prepare_outline(&ws, rel, body).is_none(), "{rel}");
+            let req = WorkspaceRead {
+                base_ws: &ws,
+                file_ws: &ws,
+                file: rel,
+                start_line: None,
+                end_line: None,
+                conv_id: Some("conv-p0-k8s"),
+                step_idx: Some(1),
+            };
+            assert_eq!(evaluate_workspace(&AGY, &req), Decision::Allow, "{rel}");
+            let outside_file = outside_base.join(Path::new(rel).file_name().unwrap());
+            fs::write(&outside_file, body).unwrap();
+            assert_eq!(
+                evaluate_outside(&AGY, &ws, &outside_file, &outside_file, Some("conv-p0-out")),
+                Decision::Allow,
+                "outside {rel}"
+            );
+        }
+        assert!(
+            !ws.state.exists(),
+            "YAML 1.2 flow and JSON K8s secrets must never create .justless/"
+        );
     }
 }
