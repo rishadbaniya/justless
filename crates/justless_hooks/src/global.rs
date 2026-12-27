@@ -1115,4 +1115,81 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn global_hooks_are_idempotent_and_noop_on_unmarked_unreadable_and_outside_dirs() {
+        // 1. Idempotent global hook merge across all 7 global clients: writing once then
+        //    calling `merge_hooks(..., " --global")` again returns `Ok(None)`.
+        let global_dir = tempfile::tempdir().unwrap();
+        for agent in CLIENTS {
+            let file_name = match agent {
+                Agent::Claude | Agent::Gemini => "settings.json",
+                Agent::OpenCode => "justless.js",
+                _ => "hooks.json",
+            };
+            let path = global_dir
+                .path()
+                .join(format!("idem-{}-{file_name}", name(agent)));
+            let first = agents::merge_hooks(&path, agent, SUFFIX)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected initial global hooks for {agent:?}"));
+            fs::write(&path, &first).unwrap();
+            assert_eq!(
+                agents::merge_hooks(&path, agent, SUFFIX).unwrap(),
+                None,
+                "second global merge must be a no-op for {agent:?}"
+            );
+        }
+
+        // 2. Unmarked folder, unreadable `.justless.toml`, and outside root all return
+        //    the expected `Skip` reason so `run_hook` answers with the client's no-op.
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+
+        let unmarked = base.join("scratch");
+        fs::create_dir_all(&unmarked).unwrap();
+        let unmarked_ws = Workspace {
+            state: unmarked.join(".justless"),
+            origin: unmarked.clone(),
+            cwd: unmarked.clone(),
+            root: unmarked.clone(),
+        };
+        for agent in CLIENTS {
+            assert_eq!(
+                skip(agent, Some("before-command"), &unmarked, &unmarked_ws),
+                Some(Skip::Unmarked),
+                "{agent:?} must skip unmarked dir"
+            );
+        }
+
+        let broken = base.join("broken-toml");
+        fs::create_dir_all(broken.join(".git")).unwrap();
+        fs::write(broken.join(".justless.toml"), "context_budget = [invalid\n").unwrap();
+        let broken_ws = Workspace::for_hook(Some(&broken), None).unwrap();
+        for agent in CLIENTS {
+            assert_eq!(
+                skip(agent, Some("before-command"), &broken, &broken_ws),
+                Some(Skip::Unreadable),
+                "{agent:?} must skip unreadable .justless.toml"
+            );
+        }
+
+        // Outside root (temp dir root itself) always skips with `Skip::Outside`.
+        let temp_root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let outside_ws = Workspace {
+            state: temp_root.join(".justless"),
+            origin: temp_root.clone(),
+            cwd: temp_root.clone(),
+            root: temp_root.clone(),
+        };
+        for agent in CLIENTS {
+            assert_eq!(
+                skip(agent, None, &temp_root, &outside_ws),
+                Some(Skip::Outside),
+                "{agent:?} must skip outside root"
+            );
+        }
+    }
 }

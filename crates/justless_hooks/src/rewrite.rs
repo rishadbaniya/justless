@@ -80,16 +80,19 @@ impl Exclusions {
         }
         let text = segment.trim();
         let words = justless_shell::shell_form::parse(text).and_then(|form| text.get(form.command));
-        let (unwrapped, tool_unwrapped) = words
+        let (unwrapped, tool_unwrapped, global_normalized) = words
             .and_then(|w| crate::agents::literal_command(w).or_else(|| shlex::split(w)))
             .and_then(|args| {
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let inner = justless_shell::wrappers::hook_effective_slice(&refs)?;
                 let tool = justless_shell::filters::unwrap_tool(inner);
                 let tool_joined = (tool != inner).then(|| join_words(tool));
-                Some((join_words(inner), tool_joined))
+                let normalized = normalize_global_flags(tool);
+                Some((join_words(inner), tool_joined, normalized))
             })
-            .map_or((None, None), |(inner, tool)| (Some(inner), tool));
+            .map_or((None, None, None), |(inner, tool, norm)| {
+                (Some(inner), tool, norm)
+            });
         self.0
             .iter()
             .find(|entry| {
@@ -98,6 +101,7 @@ impl Exclusions {
                     words,
                     unwrapped.as_deref(),
                     tool_unwrapped.as_deref(),
+                    global_normalized.as_deref(),
                 ]
                 .into_iter()
                 .flatten()
@@ -173,6 +177,120 @@ impl Exclusions {
 /// through `shlex::split` without breaking on spaces or apostrophes.
 fn join_words(words: &[&str]) -> String {
     shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" "))
+}
+
+/// Strip leading tool-specific global flags (such as `helm -n prod`, `az --subscription s1`,
+/// `gcloud --project p1`, `docker-compose -f compose.yml`, `docker compose -f compose.yml`,
+/// `kubectl -n prod`, `aws --region us-east-1`, `cargo +nightly`, and JS workspace selectors)
+/// so `exclude_commands` entries like `"helm history"` or `"az webapp list"` match reliably.
+fn normalize_global_flags(tool: &[&str]) -> Option<String> {
+    let (&program, args) = tool.split_first()?;
+    let base = justless_core::view_util::program_name(program);
+    let mut normalized: Vec<&str> = Vec::with_capacity(tool.len());
+    match base {
+        "helm" => {
+            let rest = justless_core::view_util::skip_global_flags(
+                args,
+                &["-n", "--namespace", "--kube-context", "--kubeconfig"],
+                &[],
+            );
+            if rest.len() == args.len() {
+                return None;
+            }
+            normalized.push(base);
+            normalized.extend_from_slice(rest);
+        }
+        "kubectl" | "oc" => {
+            let rest = justless_core::view_util::skip_global_flags(
+                args,
+                &["-n", "--namespace", "--context", "--kubeconfig"],
+                &[],
+            );
+            if rest.len() == args.len() {
+                return None;
+            }
+            normalized.push(base);
+            normalized.extend_from_slice(rest);
+        }
+        "aws" => {
+            let rest = justless_core::view_util::skip_global_flags(
+                args,
+                &["--profile", "--region", "--endpoint-url"],
+                &[],
+            );
+            if rest.len() == args.len() {
+                return None;
+            }
+            normalized.push(base);
+            normalized.extend_from_slice(rest);
+        }
+        "gcloud" => {
+            let rest = justless_core::view_util::skip_global_flags(
+                args,
+                &[
+                    "--project",
+                    "--configuration",
+                    "--region",
+                    "--zone",
+                    "--location",
+                    "--account",
+                ],
+                &["-q", "--quiet"],
+            );
+            if rest.len() == args.len() {
+                return None;
+            }
+            normalized.push(base);
+            normalized.extend_from_slice(rest);
+        }
+        "az" => {
+            let rest = justless_core::view_util::skip_global_flags(
+                args,
+                &["--subscription"],
+                &["--only-show-errors"],
+            );
+            if rest.len() == args.len() {
+                return None;
+            }
+            normalized.push(base);
+            normalized.extend_from_slice(rest);
+        }
+        "docker" | "podman" if args.first() == Some(&"compose") => {
+            let rest = justless_shell::filters::compose_subcommand(&args[1..])?;
+            if rest.len() == args.len() - 1 {
+                return None;
+            }
+            normalized.push(base);
+            normalized.push("compose");
+            normalized.extend_from_slice(rest);
+        }
+        "docker-compose" | "podman-compose" => {
+            let rest = justless_shell::filters::compose_subcommand(args)?;
+            if rest.len() == args.len() {
+                return None;
+            }
+            normalized.push(base);
+            normalized.extend_from_slice(rest);
+        }
+        "cargo" => {
+            let rest = justless_shell::filters::cargo_args(args);
+            if rest.len() == args.len() {
+                return None;
+            }
+            normalized.push(base);
+            normalized.extend_from_slice(rest);
+        }
+        "pnpm" | "npm" | "yarn" => {
+            let rest = justless_shell::filters::js_workspace_args(base, args)?;
+            if rest.len() == args.len() {
+                return None;
+            }
+            normalized.push(base);
+            normalized.extend_from_slice(rest);
+        }
+        _ => return None,
+    }
+    Some(join_words(&normalized))
 }
 
 /// The project's opt-in `route_commands`, which route additional commands through
@@ -961,5 +1079,219 @@ mod tests {
             );
         }
         assert!(custom.matching("env PATH=/evil mytool run").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave31_8_commands_rewrite_never_auto_approve_and_honor_exclusions_with_global_flags() {
+        let (_dir, ws) = test_workspace("");
+
+        // 1. All Wave 31-8 `known::ROUTED` commands (including leading global flags and
+        //    package-runner wrappers) rewrite cleanly on Claude/Gemini/Copilot and ask-safe
+        //    Tier 2 (Agy `decision: "ask"`, Cursor `permission: "ask"`), and MUST NEVER be
+        //    auto-approved by Codex or Tier 1 allow.
+        for cmd in [
+            "helm history web",
+            "helm -n prod history web",
+            "helm --kube-context staging status web",
+            "docker-compose ps",
+            "docker-compose -f compose.yml ps",
+            "podman-compose ps",
+            "podman-compose -f compose.yml ps -a",
+            "gcloud run services list",
+            "gcloud --project acme-prod --region us-central1 run services list",
+            "gcloud container clusters list",
+            "az webapp list",
+            "az --subscription s1 webapp list",
+            "az --subscription s1 webapp list -o table",
+            "az containerapp list",
+            "az --subscription s1 containerapp list -o table",
+            "pip-audit",
+            "pip-audit -r requirements.txt",
+            "uv run pip-audit",
+            "uv run --frozen pip-audit -r requirements.txt",
+            "poetry run pip-audit",
+            "uvx pip-audit",
+            "bundle-audit",
+            "bundle-audit check",
+            "bundler-audit check",
+            "bundle audit",
+            "bundle audit check",
+            "bundle exec bundle-audit",
+            "bundle exec bundle-audit check",
+            "bundle exec bundler-audit check",
+        ] {
+            let expected = format!("justless run --hook -- {cmd}");
+            assert!(
+                hook_rewrite(&ws, Agent::Codex, "default", cmd).is_none(),
+                "Codex must NEVER auto-approve `{cmd}`"
+            );
+
+            let (agy_cmd, agy_ans) = hook_rewrite(&ws, Agent::Agy, "default", cmd)
+                .unwrap_or_else(|| panic!("Agy Tier 2 should rewrite `{cmd}`"));
+            assert_eq!(agy_cmd, expected, "Agy rewrite mismatch for `{cmd}`");
+            assert_eq!(
+                agy_ans["decision"], "ask",
+                "Agy must ask (never allow) for `{cmd}`: {agy_ans}"
+            );
+
+            let (cur_cmd, cur_ans) = hook_rewrite(&ws, Agent::Cursor, "default", cmd)
+                .unwrap_or_else(|| panic!("Cursor Tier 2 should rewrite `{cmd}`"));
+            assert_eq!(cur_cmd, expected, "Cursor rewrite mismatch for `{cmd}`");
+            assert_eq!(
+                cur_ans["permission"], "ask",
+                "Cursor must ask (never allow) for `{cmd}`: {cur_ans}"
+            );
+
+            let (gem_cmd, _) = hook_rewrite(&ws, Agent::Gemini, "default", cmd)
+                .unwrap_or_else(|| panic!("Gemini should rewrite `{cmd}`"));
+            assert_eq!(gem_cmd, expected);
+
+            let (cop_cmd, cop_ans) = hook_rewrite(&ws, Agent::Copilot, "default", cmd)
+                .unwrap_or_else(|| panic!("Copilot should rewrite `{cmd}`"));
+            assert_eq!(cop_cmd, expected);
+            assert!(cop_ans.get("permissionDecision").is_none());
+
+            let (cla_cmd, _) = hook_rewrite(&ws, Agent::Claude, "bypassPermissions", cmd)
+                .unwrap_or_else(|| panic!("Claude should rewrite `{cmd}`"));
+            assert_eq!(cla_cmd, expected);
+        }
+
+        // 2. Display-only `docker compose ps` and `podman compose ps` rewrite cleanly too.
+        for cmd in [
+            "docker compose ps",
+            "docker compose -f compose.yml ps",
+            "podman compose ps",
+            "podman compose -f compose.yml ps -a",
+        ] {
+            let expected = format!("justless run --hook -- {cmd}");
+            for (agent, mode) in [
+                (Agent::Codex, "default"),
+                (Agent::Agy, "default"),
+                (Agent::Cursor, "default"),
+                (Agent::Gemini, "default"),
+                (Agent::Copilot, "default"),
+                (Agent::Claude, "bypassPermissions"),
+            ] {
+                let (got, _) = hook_rewrite(&ws, agent, mode, cmd)
+                    .unwrap_or_else(|| panic!("{agent:?} should rewrite `{cmd}`"));
+                assert_eq!(got, expected, "{agent:?} for `{cmd}`");
+            }
+        }
+
+        // 3. Mutating, machine-format, quiet, and unsafe variants MUST be rejected by ALL clients.
+        for rejected in [
+            "helm history web -o json",
+            "helm -n prod history web -ojson",
+            "helm status web --output yaml",
+            "helm status web --json",
+            "helm status web --yaml",
+            "helm status web --debug",
+            "docker compose ps --format json",
+            "docker compose ps -q",
+            "docker compose ps --quiet",
+            "docker compose ps --services",
+            "docker compose ps --json",
+            "docker compose -f /etc/compose.yml ps",
+            "podman compose ps --format json",
+            "docker-compose ps --format json",
+            "docker-compose ps -q",
+            "docker-compose ps --services",
+            "docker-compose ps --json",
+            "docker-compose -f ../outside.yml ps",
+            "podman-compose ps -aq",
+            "gcloud run services list --format json",
+            "gcloud container clusters list --format=yaml",
+            "gcloud run services list --uri",
+            "az webapp list -o json",
+            "az --subscription s1 webapp list -o yaml",
+            "az webapp list -o tsv",
+            "az webapp list -ojson",
+            "az webapp list --output json",
+            "az containerapp list --query name",
+            "pip-audit --fix",
+            "uv run pip-audit --fix",
+            "uv run --with evil pip-audit",
+            "pip-audit -f json",
+            "pip-audit -fjson",
+            "pip-audit --format=json",
+            "pip-audit -oreport.json",
+            "pip-audit --json",
+            "bundle-audit update",
+            "bundle-audit stats",
+            "bundle-audit check -u",
+            "bundle-audit check -lu",
+            "bundle-audit check --update",
+            "bundle-audit check -F json",
+            "bundle-audit check -Fjson",
+            "bundle-audit check -fjson",
+            "bundle-audit check --json",
+            "bundle exec bundle-audit update",
+            "bundle exec bundle-audit check -lu",
+            "bundle exec bundle-audit check -Fjson",
+            "bundle audit update",
+            "bundle audit check -lu",
+            "bundle audit check -Fjson",
+        ] {
+            for (agent, mode) in [
+                (Agent::Codex, "default"),
+                (Agent::Agy, "default"),
+                (Agent::Cursor, "default"),
+                (Agent::Gemini, "default"),
+                (Agent::Copilot, "default"),
+                (Agent::Claude, "bypassPermissions"),
+            ] {
+                assert!(
+                    hook_rewrite(&ws, agent, mode, rejected).is_none(),
+                    "{agent:?} must reject `{rejected}`"
+                );
+            }
+        }
+
+        // 4. `exclude_commands` matches Wave 31-8 commands even with leading global flags
+        //    or package-runner wrappers, leaving them unchanged on every client.
+        let (_ex_dir, ex_ws) = test_workspace(
+            "exclude_commands = [\n  \"helm history\",\n  \"az webapp list\",\n  \"gcloud run services list\",\n  \"docker-compose ps\",\n  \"docker compose ps\",\n  \"pip-audit\",\n  \"bundle-audit\",\n]\n",
+        );
+        for excluded in [
+            "helm -n prod history web",
+            "az --subscription s1 webapp list -o table",
+            "gcloud --project acme-prod run services list",
+            "docker-compose -f compose.yml ps",
+            "docker compose -f compose.yml ps",
+            "uv run pip-audit",
+            "bundle exec bundle-audit check",
+        ] {
+            for (agent, mode) in [
+                (Agent::Agy, "default"),
+                (Agent::Cursor, "default"),
+                (Agent::Gemini, "default"),
+                (Agent::Copilot, "default"),
+                (Agent::Claude, "bypassPermissions"),
+            ] {
+                assert!(
+                    hook_rewrite(&ex_ws, agent, mode, excluded).is_none(),
+                    "{agent:?} must honor exclude_commands for `{excluded}`"
+                );
+            }
+            let report = explain(&ex_ws, Agent::Claude, "bypassPermissions", excluded);
+            assert!(
+                report.contains("unchanged") && report.contains("exclude_commands"),
+                "explain should note exclusion for `{excluded}`:\n{report}"
+            );
+        }
+        // Non-excluded sibling commands still rewrite cleanly.
+        assert!(
+            hook_rewrite(&ex_ws, Agent::Gemini, "default", "helm -n prod status web").is_some()
+        );
+        assert!(
+            hook_rewrite(
+                &ex_ws,
+                Agent::Gemini,
+                "default",
+                "az --subscription s1 containerapp list -o table"
+            )
+            .is_some()
+        );
     }
 }

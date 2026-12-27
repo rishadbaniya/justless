@@ -2273,4 +2273,114 @@ mod tests {
             assert_eq!(parsed_left, parsed_orig, "{agent:?}");
         }
     }
+
+    #[test]
+    fn ten_client_idempotent_reinstall_partial_removal_and_purge_roundtrip() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+
+        let original_gitignore = "node_modules/\n";
+        let original_agents_md = "# Project Guidelines\n\nWrite deterministic tests.\n";
+        let original_claude_md = "# Claude Notes\n\nFollow repo conventions.\n";
+        let original_gemini_md = "# Gemini Notes\n";
+        let original_claude_settings = "{\n  \"theme\": \"dark\",\n  \"hooks\": {\n    \"Stop\": [{\"command\": \"echo done\"}]\n  }\n}\n";
+        let original_cursor_hooks = "{\n  \"version\": 1,\n  \"hooks\": {\n    \"afterFileEdit\": [{\"command\": \"fmt\"}]\n  }\n}\n";
+
+        fs::write(root.join(".gitignore"), original_gitignore).unwrap();
+        fs::write(root.join("AGENTS.md"), original_agents_md).unwrap();
+        fs::write(root.join("CLAUDE.md"), original_claude_md).unwrap();
+        fs::write(root.join("GEMINI.md"), original_gemini_md).unwrap();
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        fs::write(root.join(".claude/settings.json"), original_claude_settings).unwrap();
+        fs::create_dir_all(root.join(".cursor")).unwrap();
+        fs::write(root.join(".cursor/hooks.json"), original_cursor_hooks).unwrap();
+
+        let ws = Workspace::discover_from(&root).unwrap();
+        let ten_clients = [
+            Agent::Claude,
+            Agent::Codex,
+            Agent::Agy,
+            Agent::Cursor,
+            Agent::Gemini,
+            Agent::Copilot,
+            Agent::Windsurf,
+            Agent::Kiro,
+            Agent::Cline,
+            Agent::Roo,
+        ];
+
+        // First install + idempotent second install must NOT overwrite `before` snapshots.
+        crate::agents::init(&ws, &ten_clients, true).unwrap();
+        crate::agents::init(&ws, &ten_clients, true).unwrap();
+
+        for expected in [
+            ".claude/settings.json",
+            ".codex/hooks.json",
+            ".agents/hooks.json",
+            ".cursor/hooks.json",
+            ".gemini/settings.json",
+            ".github/hooks/justless.json",
+            ".windsurf/hooks.json",
+            ".windsurf/rules/justless.md",
+            ".kiro/hooks/justless.json",
+            ".kiro/steering/justless.md",
+            ".clinerules/justless.md",
+            ".roo/rules/justless.md",
+        ] {
+            assert!(root.join(expected).is_file(), "expected `{expected}`");
+        }
+
+        // Partial removal of Codex alone removes `.codex/hooks.json` & `.codex/` while
+        // keeping the shared `AGENTS.md` Justless section for Agy/Cursor/Copilot.
+        remove(&ws, Some(&[Agent::Codex]), false, false).unwrap();
+        assert!(!root.join(".codex").exists());
+        assert!(
+            fs::read_to_string(root.join("AGENTS.md"))
+                .unwrap()
+                .contains(START),
+            "shared AGENTS.md section must stay while other readers remain"
+        );
+
+        // Full `init --remove --purge` restores every pre-existing file byte-for-byte
+        // and deletes every file/directory setup created, including `.justless/`.
+        remove(&ws, None, false, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join(".gitignore")).unwrap(),
+            original_gitignore
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("AGENTS.md")).unwrap(),
+            original_agents_md
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("CLAUDE.md")).unwrap(),
+            original_claude_md
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("GEMINI.md")).unwrap(),
+            original_gemini_md
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".claude/settings.json")).unwrap(),
+            original_claude_settings
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".cursor/hooks.json")).unwrap(),
+            original_cursor_hooks
+        );
+        for gone in [
+            ".codex",
+            ".agents",
+            ".gemini",
+            ".github",
+            ".windsurf",
+            ".kiro",
+            ".clinerules",
+            ".roo",
+            ".justless",
+        ] {
+            assert!(!root.join(gone).exists(), "`{gone}` should be deleted");
+        }
+    }
 }

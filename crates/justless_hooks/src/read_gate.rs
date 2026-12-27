@@ -310,16 +310,129 @@ fn has_secret_content(ws: &Workspace, text: &str) -> bool {
     redactor.is_some_and(|r| matches!(r.text(text), std::borrow::Cow::Owned(_)))
 }
 
+/// File extensions belonging to source code or public keys, which should not
+/// match generic filename-prefix credential guards such as `kubeconfig*` or
+/// `id_rsa*`.
+fn has_non_secret_code_ext(name: &str) -> bool {
+    matches!(
+        name.rsplit_once('.').map(|(_, ext)| ext),
+        Some(
+            "rs" | "go"
+                | "py"
+                | "pyi"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "java"
+                | "kt"
+                | "kts"
+                | "scala"
+                | "cs"
+                | "rb"
+                | "php"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "hpp"
+                | "swift"
+                | "dart"
+                | "zig"
+                | "ex"
+                | "exs"
+                | "lua"
+                | "md"
+                | "markdown"
+                | "pub"
+        )
+    )
+}
+
+/// Extract the normalized ASCII-lowercase final path component, handling both
+/// POSIX `/` and Windows `\` separators uniformly.
+fn normalized_file_name(path: &Path) -> Option<String> {
+    path.components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(seg) => Some(seg.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .flat_map(|seg| {
+            seg.split('\\')
+                .filter(|piece| !piece.is_empty() && *piece != ".")
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .next_back()
+}
+
+/// Whether `path` names a credential, private-key, Terraform state/variable-values,
+/// kubeconfig, or service-account file that native read hooks must never outline,
+/// cache in read-gate state, record in read history, or archive as an outside read.
+///
+/// Extends [`justless_core::text::secret_path`] with native-read-specific guards
+/// (`*.tfvars`, `*.auto.tfvars`, `*.tfvars.json`, `terraform.tfstate*`, `*.tfstate*`,
+/// `kubeconfig*`, `id_rsa*`/`id_ed25519*`/`id_ecdsa*`/`id_dsa*` variants excluding
+/// `.pub`, `credentials.json`, and `service-account*.json`) while leaving
+/// `justless_core` and `config_outline`'s explicit CLI key-only `.tfvars` outlines
+/// untouched.
+pub fn is_secret_read_path(path: &Path) -> bool {
+    if justless_core::text::secret_path(path) {
+        return true;
+    }
+    let Some(name) = normalized_file_name(path) else {
+        return false;
+    };
+    if name == ".tfvars" || name.ends_with(".tfvars") || name.ends_with(".tfvars.json") {
+        return true;
+    }
+    if name == "terraform.tfstate"
+        || name.starts_with("terraform.tfstate.")
+        || name.ends_with(".tfstate")
+        || name.contains(".tfstate.")
+    {
+        return true;
+    }
+    if name == "kubeconfig"
+        || name.ends_with(".kubeconfig")
+        || ((name.starts_with("kubeconfig.")
+            || name.starts_with("kubeconfig-")
+            || name.starts_with("kubeconfig_"))
+            && !has_non_secret_code_ext(&name))
+    {
+        return true;
+    }
+    if !has_non_secret_code_ext(&name)
+        && ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    {
+        return true;
+    }
+    name == "credentials.json"
+        || name.ends_with(".credentials.json")
+        || name.ends_with("-credentials.json")
+        || name.ends_with("_credentials.json")
+        || (name.ends_with(".json")
+            && (name.starts_with("service-account")
+                || name.starts_with("service_account")
+                || name.contains("-service-account")
+                || name.contains("_service_account")
+                || name.starts_with("client_secret")))
+}
+
 /// Fail-open secret-path & secret-redaction check and snapshot indexing:
-/// returns `None` if `file` matches `justless_core::text::secret_path`, if
-/// `for_run(ws)` fails, if any secret matches `text`, or if indexing fails,
-/// so credential files and secrets are never outlined or mishandled.
+/// returns `None` if `file` matches [`is_secret_read_path`], if `for_run(ws)`
+/// fails, if any secret matches `text`, or if indexing fails, so credential
+/// files and secrets are never outlined or mishandled.
 pub fn prepare_outline(
     ws: &Workspace,
     file: &str,
     text: &str,
 ) -> Option<justless_source::source::Snapshot> {
-    if justless_core::text::secret_path(Path::new(file)) {
+    if is_secret_read_path(Path::new(file)) {
         return None;
     }
     if has_secret_content(ws, text) {
@@ -346,7 +459,7 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
     if crate::global::outside(&req.base_ws.root) || crate::global::outside(&req.file_ws.root) {
         return None;
     }
-    if justless_core::text::secret_path(Path::new(req.file)) {
+    if is_secret_read_path(Path::new(req.file)) {
         return None;
     }
     let ws = req.file_ws;
@@ -357,7 +470,7 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
     let source_path = ws.source_path(req.file).ok()?;
     if source_path
         .strip_prefix(&req.base_ws.root)
-        .is_ok_and(justless_core::text::secret_path)
+        .is_ok_and(is_secret_read_path)
     {
         return None;
     }
@@ -653,7 +766,7 @@ fn evaluate_outside_inner(
     if crate::global::outside(&ws.root) {
         return None;
     }
-    if justless_core::text::secret_path(path) || justless_core::text::secret_path(resolved) {
+    if is_secret_read_path(path) || is_secret_read_path(resolved) {
         return None;
     }
     let settings = ws.settings().ok()?;
@@ -1439,6 +1552,322 @@ mod tests {
                 evaluate_workspace(&CURSOR, &retry),
                 Decision::Allow,
                 "1-shot retry must allow `{rel}`"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_secret_read_paths_fail_open_and_wave31_non_secret_configs_outline() {
+        let (_temp, ws) = temp_workspace();
+
+        // 1. Direct unit matrix for `is_secret_read_path`: all sensitive credential/state/tfvars
+        //    files match (including Windows paths & mixed case), while non-secret infra/API/code
+        //    files and public SSH keys stay allowed.
+        for secret in [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "certs/server.pem",
+            "tls/private.key",
+            "certs/client.p12",
+            "certs/bundle.pfx",
+            "keys/id_rsa",
+            "keys/id_rsa_prod",
+            "keys/id_rsa-deploy",
+            "keys/id_ed25519",
+            "keys/id_ed25519_work",
+            "keys/ID_ED25519-CI",
+            ".npmrc",
+            ".pypirc",
+            ".netrc",
+            "terraform.tfstate",
+            "infra/terraform.tfstate.backup",
+            "infra/prod.tfstate",
+            "infra/prod.tfstate.1700000000.backup",
+            "terraform.tfvars",
+            "env/prod.tfvars",
+            "env/prod.auto.tfvars",
+            "env/prod.tfvars.json",
+            "env/PROD.AUTO.TFVARS.JSON",
+            "kubeconfig",
+            "k8s/kubeconfig.yaml",
+            "k8s/kubeconfig-prod.yml",
+            "k8s/cluster.kubeconfig",
+            ".kube/config",
+            "credentials.json",
+            "gcp/credentials.json",
+            "gcp/application_default_credentials.json",
+            "gcp/service-account.json",
+            "gcp/service-account-prod.json",
+            "gcp/billing-service-account.json",
+            "gcp/service_account_key.json",
+            ".aws/credentials",
+            ".docker/config.json",
+            r"C:\infra\prod.auto.tfvars",
+            r"C:\infra\terraform.tfstate.backup",
+            r"C:\Users\dev\.docker\config.json",
+        ] {
+            assert!(
+                is_secret_read_path(Path::new(secret)),
+                "must guard secret read path `{secret}`"
+            );
+        }
+        for allowed in [
+            "main.tf",
+            "infra/variables.tf",
+            "infra/outputs.tf",
+            "infra/providers.tofu",
+            "infra/terragrunt.hcl",
+            "asyncapi.yaml",
+            "events/asyncapi.json",
+            "docker-compose.yml",
+            "compose.prod.yaml",
+            "openapi.yaml",
+            "Dockerfile",
+            "package.json",
+            "src/kubeconfig.go",
+            "src/kubeconfig.rs",
+            "src/credentials.rs",
+            "keys/id_rsa.pub",
+            "keys/id_ed25519.pub",
+        ] {
+            assert!(
+                !is_secret_read_path(Path::new(allowed)),
+                "must NOT falsely guard `{allowed}`"
+            );
+        }
+
+        // 2. End-to-end native read gating on large plain-value secret files (no vendor token
+        //    prefixes) fails open across all 5 profiles and outside-workspace reads, creating
+        //    zero `.justless/` state.
+        let mut big_tfvars = String::new();
+        let mut big_json = String::from("{\n");
+        for i in 0..700 {
+            big_tfvars.push_str(&format!("setting_{i:04} = \"plain-val-{i:04}\"\n"));
+            let comma = if i + 1 == 700 { "" } else { "," };
+            big_json.push_str(&format!(
+                "  \"entry_{i:04}\": \"plain-val-{i:04}\"{comma}\n"
+            ));
+        }
+        big_json.push_str("}\n");
+        assert!(big_tfvars.len() > 16_000 && big_json.len() > 16_000);
+
+        for (rel, body) in [
+            ("infra/prod.tfvars", big_tfvars.as_str()),
+            ("infra/prod.auto.tfvars", big_tfvars.as_str()),
+            ("infra/prod.tfvars.json", big_json.as_str()),
+            ("infra/terraform.tfstate", big_json.as_str()),
+            ("infra/terraform.tfstate.backup", big_json.as_str()),
+            ("k8s/kubeconfig", big_tfvars.as_str()),
+            ("k8s/kubeconfig.yaml", big_tfvars.as_str()),
+            ("gcp/credentials.json", big_json.as_str()),
+            ("gcp/service-account-prod.json", big_json.as_str()),
+            ("keys/id_rsa_deploy", big_tfvars.as_str()),
+            ("keys/id_ed25519-ci", big_tfvars.as_str()),
+            (".pypirc", big_tfvars.as_str()),
+            (".docker/config.json", big_json.as_str()),
+            ("certs/client.p12", big_tfvars.as_str()),
+            ("certs/bundle.pfx", big_tfvars.as_str()),
+        ] {
+            let full = ws.root.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, body).unwrap();
+            assert!(
+                prepare_outline(&ws, rel, body).is_none(),
+                "prepare_outline must refuse `{rel}`"
+            );
+            for profile in [&AGY, &CURSOR, &GEMINI, &WINDSURF, &KIRO] {
+                let req = WorkspaceRead {
+                    base_ws: &ws,
+                    file_ws: &ws,
+                    file: rel,
+                    start_line: None,
+                    end_line: None,
+                    conv_id: Some("conv-w33-secrets"),
+                    step_idx: Some(1),
+                };
+                assert_eq!(
+                    evaluate_workspace(profile, &req),
+                    Decision::Allow,
+                    "{} must fail open on `{rel}`",
+                    profile.state_dir
+                );
+            }
+        }
+        assert!(
+            !ws.state.exists(),
+            "secret-path native reads must never create .justless/"
+        );
+
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_base = outside_dir.path().canonicalize().unwrap();
+        for (rel, body) in [
+            ("prod.auto.tfvars", big_tfvars.as_str()),
+            ("prod.tfvars.json", big_json.as_str()),
+            ("terraform.tfstate", big_json.as_str()),
+            ("kubeconfig", big_tfvars.as_str()),
+            ("service-account-prod.json", big_json.as_str()),
+        ] {
+            let full = outside_base.join(rel);
+            fs::write(&full, body).unwrap();
+            assert_eq!(
+                evaluate_outside(&AGY, &ws, &full, &full, Some("conv-outside-w33")),
+                Decision::Allow,
+                "evaluate_outside must fail open on `{rel}`"
+            );
+        }
+        assert!(!ws.state.exists());
+
+        // 3. Wave 31-4 non-secret infra/API configs (`asyncapi.yaml`, `docker-compose.yml`,
+        //    `main.tf`) outline cleanly across all 5 read-gate profiles with 1-shot retry bypass.
+        let mut asyncapi = String::from(
+            "asyncapi: 2.6.0\ninfo:\n  title: Order Events\n  version: 1.0.0\nchannels:\n",
+        );
+        for i in 0..45 {
+            asyncapi.push_str(&format!(
+                "  orders/v1/topic_{i:02}:\n\
+                 \x20   description: Order lifecycle stream {i:02}\n\
+                 \x20   publish:\n\
+                 \x20     operationId: publishOrder{i:02}\n\
+                 \x20     summary: Emit order event {i:02}\n\
+                 \x20     message:\n\
+                 \x20       name: OrderEvent{i:02}\n\
+                 \x20       contentType: application/json\n\
+                 \x20       payload:\n\
+                 \x20         type: object\n\
+                 \x20         properties:\n\
+                 \x20           orderId:\n\
+                 \x20             type: string\n\
+                 \x20           amountCents:\n\
+                 \x20             type: integer\n"
+            ));
+        }
+
+        let mut compose = String::from("services:\n");
+        for i in 0..45 {
+            compose.push_str(&format!(
+                "  worker_{i:02}:\n\
+                 \x20   image: ghcr.io/acme/worker:{i}.0.0\n\
+                 \x20   restart: unless-stopped\n\
+                 \x20   ports:\n\
+                 \x20     - \"{}:8080\"\n\
+                 \x20   environment:\n\
+                 \x20     APP_ENV: production\n\
+                 \x20     LOG_LEVEL: info\n\
+                 \x20     WORKER_POOL: pool_{i:02}\n\
+                 \x20   healthcheck:\n\
+                 \x20     test: [\"CMD\", \"curl\", \"-f\", \"http://localhost:8080/health\"]\n\
+                 \x20     interval: 30s\n\
+                 \x20     timeout: 5s\n\
+                 \x20     retries: 3\n\
+                 \x20   networks:\n\
+                 \x20     - backend\n",
+                8100 + i
+            ));
+        }
+        compose.push_str("networks:\n  backend:\n    driver: bridge\n");
+
+        let mut main_tf = String::from(
+            "terraform {\n  required_version = \">= 1.6.0\"\n}\n\nprovider \"aws\" {\n  region = \"us-east-1\"\n}\n\n",
+        );
+        for i in 0..45 {
+            main_tf.push_str(&format!(
+                "resource \"aws_s3_bucket\" \"archive_{i:02}\" {{\n\
+                 \x20 bucket        = \"acme-archive-bucket-{i:02}\"\n\
+                 \x20 force_destroy = false\n\
+                 \x20 tags = {{\n\
+                 \x20   Environment = \"production\"\n\
+                 \x20   Service     = \"ledger\"\n\
+                 \x20   Shard       = \"shard-{i:02}\"\n\
+                 \x20   Owner       = \"platform\"\n\
+                 \x20   ManagedBy   = \"terraform\"\n\
+                 \x20   CostCenter  = \"eng-{i:02}\"\n\
+                 \x20   Tier        = \"standard\"\n\
+                 \x20   Retention   = \"365d\"\n\
+                 \x20 }}\n\
+                 }}\n\n"
+            ));
+        }
+
+        for (rel, content, expected_symbol) in [
+            (
+                "asyncapi.yaml",
+                asyncapi,
+                "operation publish orders/v1/topic_00",
+            ),
+            ("docker-compose.yml", compose, "service.worker_00"),
+            ("main.tf", main_tf, "aws_s3_bucket.archive_00"),
+        ] {
+            assert!(
+                content.lines().count() > 600 && content.len() > 8_192,
+                "{rel} fixture too small ({} lines, {} bytes)",
+                content.lines().count(),
+                content.len()
+            );
+            fs::write(ws.root.join(rel), &content).unwrap();
+
+            for profile in [&AGY, &CURSOR, &GEMINI, &WINDSURF, &KIRO] {
+                let conv = format!("conv-w31-{}", profile.state_dir);
+                let req = WorkspaceRead {
+                    base_ws: &ws,
+                    file_ws: &ws,
+                    file: rel,
+                    start_line: None,
+                    end_line: None,
+                    conv_id: Some(&conv),
+                    step_idx: Some(1),
+                };
+                match evaluate_workspace(profile, &req) {
+                    Decision::Deny { reason } => {
+                        assert!(
+                            reason.contains(&format!("Justless outline of {rel}")),
+                            "{} {rel}: {reason}",
+                            profile.state_dir
+                        );
+                        assert!(
+                            reason.contains(expected_symbol),
+                            "{} {rel} missing `{expected_symbol}`:\n{reason}",
+                            profile.state_dir
+                        );
+                        assert!(reason.len() < content.len(), "{rel}: {reason}");
+                    }
+                    Decision::Allow => {
+                        panic!(
+                            "{} expected read_gate outline for `{rel}`",
+                            profile.state_dir
+                        )
+                    }
+                }
+                let retry = WorkspaceRead {
+                    step_idx: Some(2),
+                    ..req
+                };
+                assert_eq!(
+                    evaluate_workspace(profile, &retry),
+                    Decision::Allow,
+                    "{} 1-shot retry must allow `{rel}`",
+                    profile.state_dir
+                );
+            }
+
+            // Outside-workspace large non-secret Wave 31-4 configs also outline cleanly.
+            let outside_file = outside_base.join(rel);
+            fs::write(&outside_file, &content).unwrap();
+            match evaluate_outside(&CURSOR, &ws, &outside_file, &outside_file, Some("conv-o")) {
+                Decision::Deny { reason } => {
+                    assert!(
+                        reason.contains(expected_symbol),
+                        "outside {rel} missing `{expected_symbol}`:\n{reason}"
+                    );
+                }
+                Decision::Allow => panic!("expected outside outline for `{rel}`"),
+            }
+            assert_eq!(
+                evaluate_outside(&CURSOR, &ws, &outside_file, &outside_file, Some("conv-o")),
+                Decision::Allow,
+                "outside 1-shot retry must allow `{rel}`"
             );
         }
     }

@@ -454,8 +454,9 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         || text.starts_with("[TSV ");
     let was_clipped = text.contains("[output clipped. Full log retained.]");
     let cmd_refs: Vec<&str> = plan.source_words().iter().map(String::as_str).collect();
+    let single_cmd = !plan.mixed_loose;
     let is_log_cmd = is_log_command(&cmd_refs);
-    let lint_kind = lint_target(&cmd_refs);
+    let lint_kind = single_cmd.then(|| lint_target(&cmd_refs)).flatten();
     let lossless_only = ws.settings().is_ok_and(|s| s.lossless_only)
         || run_ws.settings().is_ok_and(|s| s.lossless_only);
     let mut replaced = false;
@@ -501,7 +502,8 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         //    `helm list|ls`, `docker|podman images|network ls|volume ls`) when
         //    capture did not match them directly (e.g. flags before subcommands,
         //    aliases, or pipes).
-        if let Some(kind) = extra_inventory_kind(&cmd_refs)
+        if single_cmd
+            && let Some(kind) = extra_inventory_kind(&cmd_refs)
             && let Some(view) = format_extra_inventory(kind, &redacted_text, budget)
             && view.len() <= budget
             && view.len() < output.len()
@@ -510,10 +512,12 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             replacement = Some((view, ReplacementKind::Other, None));
         }
         // 2. High-frequency CLI raw-dump compactors (`kubectl`/`oc describe|top`,
-        //    `docker`/`podman stats --no-stream`, `gh`/`glab` views & lists,
-        //    security audits including `pip-audit`/`bundle-audit`, `outdated`/
-        //    `pip list|freeze`, and `terraform`/`tofu state list`).
-        if replacement.is_none()
+        //    `docker`/`podman stats --no-stream`, `docker compose ps`/`podman compose ps`/
+        //    `docker-compose ps`/`podman-compose ps`, `gh`/`glab` views & lists,
+        //    security audits including `pip-audit`/`bundle-audit`/`bundler-audit`/`bundle audit`,
+        //    `outdated`/`pip list|freeze`, and `terraform`/`tofu state list`).
+        if single_cmd
+            && replacement.is_none()
             && let Some(view) = justless_views::cli_views::format(&cmd_refs, &redacted_text, budget)
             && view.len() <= budget
             && view.len() < output.len()
@@ -523,9 +527,12 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         }
         // 2a. Cloud & Kubernetes diff/rollout/validate/manifest/listing compactors
         //     (`kubectl`/`oc diff|rollout history`, `terraform`/`tofu validate`,
-        //     `helm template`/`get manifest`, `aws s3 ls`/`ec2 describe-instances`,
-        //     `gcloud`/`az`/`aws` display lists).
-        if replacement.is_none()
+        //     `helm template`/`get manifest`/`history`/`status`, `aws s3 ls`/
+        //     `ec2 describe-instances`/`cloudformation describe-stack-events`,
+        //     `gcloud run services list`/`container clusters list`, and
+        //     `az webapp list`/`containerapp list`).
+        if single_cmd
+            && replacement.is_none()
             && let Some(view) =
                 justless_views::cloud_views::format(&cmd_refs, &redacted_text, budget)
             && view.len() <= budget
@@ -535,7 +542,8 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             replacement = Some((view, ReplacementKind::Other, None));
         }
         // 2b. BuildKit / Docker / Buildx / Compose / Podman build logs.
-        if replacement.is_none()
+        if single_cmd
+            && replacement.is_none()
             && justless_views::buildkit::is_build_command(&cmd_refs)
             && let Some(view) = justless_views::buildkit::format_for_command(
                 &cmd_refs,
@@ -555,7 +563,8 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         //     `poetry show --tree`, `composer show --tree`, `mix deps.tree`,
         //     `swift package show-dependencies`, `dotnet list package`,
         //     `go mod graph`, `mvn`, `gradle`, `dart`/`flutter pub deps`).
-        if replacement.is_none()
+        if single_cmd
+            && replacement.is_none()
             && let Some(view) = format_deptree(&cmd_refs, &redacted_text, budget)
             && view.len() <= budget
             && view.len() < output.len()
@@ -567,7 +576,8 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         //      `gitleaks`, `checkov`, `detekt`, `oxlint`, `tflint`, `bandit`,
         //      `semgrep`, `helm lint`, `cargo deny check`, `dart`/`flutter analyze`,
         //      and all Wave-6 & Profile::Lint tools).
-        if replacement.is_none()
+        if single_cmd
+            && replacement.is_none()
             && let Some(target) = lint_kind
             && let Some((view, summary)) = format_lint(
                 &run_ws.root,
@@ -587,7 +597,8 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         //     (`bazel test`, `rails`/`rake`/`ruby -Itest` Minitest, `zig test`,
         //     `mocha`, `pytest`, `unittest`, `go test`, `dotnet`, `mvn`, `gradle`,
         //     `swift`, `ctest`, `mix`, `deno`, `dart test`, `flutter test`).
-        if replacement.is_none()
+        if single_cmd
+            && replacement.is_none()
             && let Some(runner) = polyglot_test_runner(&cmd_refs)
             && let Some(poly) = justless_reports::polyglot_tests::format(
                 runner,
@@ -1191,6 +1202,9 @@ struct Plan {
     later: Vec<Vec<(Filter, String)>>,
     /// The display profile that compacts its output.
     profile: Option<justless_shell::filters::Profile>,
+    /// Whether this plan came from [`loose`] for a compound/piped line, where
+    /// single-command parsers must not claim the combined output.
+    mixed_loose: bool,
 }
 
 impl Plan {
@@ -1474,6 +1488,7 @@ fn plan(command: &str) -> Option<Plan> {
                     filters: kept,
                     later: Vec::new(),
                     profile,
+                    mixed_loose: false,
                 };
                 found = Some((plan, kind));
             }
@@ -1533,6 +1548,7 @@ fn lone(command: &str) -> Option<Plan> {
         filters: Vec::new(),
         later: Vec::new(),
         profile: None,
+        mixed_loose: false,
     })
 }
 
@@ -1583,13 +1599,18 @@ fn loose(commands: &Commands, alone: bool) -> Option<Plan> {
     let recorded = if reported { "sh" } else { program.as_str() };
     Some(Plan {
         words: vec![recorded.to_owned()],
-        command_words: words.to_vec(),
+        command_words: if commands.len() == 1 {
+            words.to_vec()
+        } else {
+            Vec::new()
+        },
         program,
         label,
         cd: PathBuf::new(),
         filters: Vec::new(),
         later: Vec::new(),
         profile: None,
+        mixed_loose: !alone,
     })
 }
 
@@ -3128,6 +3149,7 @@ mod tests {
                     .collect(),
                 later: Vec::new(),
                 profile: None,
+                mixed_loose: false,
             };
             assert_eq!(
                 plan.cut(lines),
@@ -5422,5 +5444,355 @@ Vulnerabilities found!
             lossless_shown.starts_with("[JSON array as a table:"),
             "{lossless_shown}"
         );
+    }
+
+    #[test]
+    fn post_run_wave31_8_helm_compose_cloud_and_audit_parity_and_negative_gating() {
+        let (_dir, ws) = test_workspace("");
+
+        // 1. `helm history` / `helm -n prod history` / `helm hist` and `helm status`.
+        let mut helm_hist = String::from(
+            "REVISION\tUPDATED                 \tSTATUS    \tCHART       \tAPP VERSION\tDESCRIPTION\n",
+        );
+        for rev in 1..=65 {
+            helm_hist.push_str(&format!(
+                "{rev}\tMon Jan 15 10:{:02}:00 2026\tsuperseded\twebapp-1.0.{rev}\t1.0.{rev}      \tUpgrade complete\n",
+                rev % 60
+            ));
+        }
+        helm_hist.push_str(
+            "66\tMon Jan 15 11:05:00 2026\tfailed    \twebapp-1.1.0\t1.1.0      \tUpgrade failed: pre-upgrade hook timed out\n\
+             67\tMon Jan 15 11:10:00 2026\tdeployed  \twebapp-1.1.1\t1.1.1      \tUpgrade complete\n",
+        );
+        assert!(helm_hist.len() > 4_096);
+        for cmd in [
+            "helm history web",
+            "helm -n prod history web",
+            "helm hist web | head -n 500",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept `{cmd}`");
+            let shown = post_bash(&ws, cmd, &helm_hist)
+                .unwrap_or_else(|| panic!("`{cmd}` should compact via cloud_views"));
+            assert!(
+                shown.contains("helm history: 67 revisions"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.contains("superseded ×65"), "{cmd}: {shown}");
+            assert!(shown.contains("#66  failed"), "{cmd}: {shown}");
+            assert!(shown.contains("#67  deployed"), "{cmd}: {shown}");
+            assert!(shown.len() * 4 < helm_hist.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &helm_hist);
+        }
+
+        let mut helm_status = String::from(
+            "\
+NAME: web
+LAST DEPLOYED: Mon Jan 15 11:10:00 2026
+NAMESPACE: prod
+STATUS: deployed
+REVISION: 67
+TEST SUITE: None
+RESOURCES:
+==> v1/Pod(related)
+NAME                     READY  STATUS             RESTARTS  AGE
+",
+        );
+        for i in 1..=70 {
+            helm_status.push_str(&format!(
+                "web-7f9b8c-{i:04}          1/1    Running            0         4d\n"
+            ));
+        }
+        helm_status.push_str(
+            "web-7f9b8c-crash         0/1    CrashLoopBackOff   5         12m\n\
+             NOTES:\n\
+             1. Get the application URL by running these commands:\n\
+               export POD_NAME=$(kubectl get pods --namespace prod -l app=web -o name)\n\
+               kubectl --namespace prod port-forward $POD_NAME 8080:80\n",
+        );
+        assert!(helm_status.len() > 4_096);
+        for cmd in [
+            "helm status web",
+            "helm -n prod status web --show-resources",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept `{cmd}`");
+            let shown = post_bash(&ws, cmd, &helm_status)
+                .unwrap_or_else(|| panic!("`{cmd}` should compact via cloud_views"));
+            assert!(
+                shown.contains("helm status: web (ns=prod, status=deployed, rev=67"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.contains("CrashLoopBackOff"), "{cmd}: {shown}");
+            assert!(shown.len() * 3 < helm_status.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &helm_status);
+        }
+
+        // 2. `docker compose ps`, `podman compose ps`, `docker-compose ps`, `podman-compose ps`
+        //    (covering both Compose v2 table and Compose v1 fallback through `cli_views`).
+        let mut compose_v2 = String::from(
+            "NAME                 IMAGE                       COMMAND         SERVICE   CREATED      STATUS                    PORTS\n",
+        );
+        for i in 1..=45 {
+            compose_v2.push_str(&format!(
+                "shop-worker-{i:<2}       ghcr.io/acme/worker:2.1.0   \"worker run\"    worker    2 hours ago  Up 2 hours (healthy)      8080/tcp\n"
+            ));
+        }
+        compose_v2.push_str(
+            "shop-billing-1       ghcr.io/acme/billing:2.1.0  \"billing run\"   billing   5 mins ago   Exited (137) 2 mins ago   \n",
+        );
+        assert!(compose_v2.len() > 4_096);
+        for cmd in [
+            "docker compose ps",
+            "docker compose -f compose.yml ps",
+            "podman compose ps",
+            "docker-compose ps",
+            "docker-compose -f compose.yml ps",
+            "podman-compose ps",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept `{cmd}`");
+            let shown = post_bash(&ws, cmd, &compose_v2)
+                .unwrap_or_else(|| panic!("`{cmd}` should compact"));
+            assert!(shown.contains("shop-billing-1"), "{cmd}: {shown}");
+            assert!(shown.contains("Exited (137)"), "{cmd}: {shown}");
+            assert!(shown.len() * 3 < compose_v2.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &compose_v2);
+        }
+
+        // Compose v1 output (`Name / Command / State / Ports`, no `SERVICE` col) falls through
+        // `Inventory` on `docker compose ps` and compacts via `cli_views::format_compose_ps`!
+        let mut compose_v1 = String::from(
+            "Name                      Command              State            Ports\n\
+             ---------------------------------------------------------------------------------\n",
+        );
+        for i in 1..=55 {
+            compose_v1.push_str(&format!(
+                "app_worker_{i:<2}             worker --queue main  Up (healthy)     0.0.0.0:{}->8080/tcp\n",
+                9000 + i
+            ));
+        }
+        compose_v1.push_str("app_payments_1            payments --serve     Exit 1           \n");
+        assert!(compose_v1.len() > 4_096);
+        let shown = post_bash(&ws, "docker compose ps", &compose_v1)
+            .expect("Compose v1 output on docker compose ps should compact via cli_views");
+        assert!(
+            shown.contains("docker compose ps: 56 containers (1 need attention, 55 healthy)"),
+            "{shown}"
+        );
+        assert!(shown.contains("app_payments_1"), "{shown}");
+        assert!(shown.len() * 4 < compose_v1.len(), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &compose_v1);
+
+        // 3. `gcloud run services list`, `gcloud container clusters list`,
+        //    `az webapp list`, `az containerapp list`.
+        let mut gcloud_run = String::from(
+            "   SERVICE           REGION       URL                                        LAST DEPLOYED BY       LAST DEPLOYED AT\n",
+        );
+        for i in 1..=45 {
+            gcloud_run.push_str(&format!(
+                "✔  api-svc-{i:02}        us-central1  https://api-svc-{i:02}-abc.a.run.app       ci@acme.iam.gservice   2026-01-15T10:00:00Z\n"
+            ));
+        }
+        gcloud_run.push_str(
+            "X  checkout-svc      us-central1  https://checkout-svc-abc.a.run.app         ci@acme.iam.gservice   2026-01-15T10:05:00Z\n",
+        );
+        assert!(gcloud_run.len() > 4_096);
+        for cmd in [
+            "gcloud run services list",
+            "gcloud --project acme-prod --region us-central1 run services list",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept `{cmd}`");
+            let shown = post_bash(&ws, cmd, &gcloud_run)
+                .unwrap_or_else(|| panic!("`{cmd}` should compact"));
+            assert!(shown.contains("checkout-svc"), "{cmd}: {shown}");
+            assert!(shown.len() * 3 < gcloud_run.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &gcloud_run);
+        }
+
+        let mut gke = String::from(
+            "NAME                LOCATION     MASTER_VERSION   MASTER_IP       MACHINE_TYPE   NODE_VERSION     NUM_NODES  STATUS\n",
+        );
+        for i in 1..=45 {
+            gke.push_str(&format!(
+                "prod-cluster-{i:02}     us-central1  1.30.5-gke.1000  34.120.0.{i:<3}    e2-standard-4  1.30.5-gke.1000  3          RUNNING\n"
+            ));
+        }
+        gke.push_str(
+            "canary-cluster      us-central1  1.30.5-gke.1000  34.120.1.99     e2-standard-4  1.30.5-gke.1000  3          DEGRADED\n",
+        );
+        assert!(gke.len() > 4_096);
+        let shown = post_bash(
+            &ws,
+            "gcloud --project acme-prod container clusters list",
+            &gke,
+        )
+        .expect("gcloud container clusters list should compact");
+        assert!(shown.contains("canary-cluster"), "{shown}");
+        assert!(shown.contains("DEGRADED"), "{shown}");
+        assert!(shown.len() * 4 < gke.len(), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &gke);
+
+        let mut az_web = String::from(
+            "Name               Location    State    DefaultHostName                        AppServicePlan\n\
+             -----------------  ----------  -------  -------------------------------------  --------------\n",
+        );
+        for i in 1..=45 {
+            az_web.push_str(&format!(
+                "web-prod-{i:02}        eastus      Running  web-prod-{i:02}.azurewebsites.net      plan-prod-01\n"
+            ));
+        }
+        az_web.push_str(
+            "web-billing        eastus      Stopped  web-billing.azurewebsites.net          plan-prod-01\n",
+        );
+        assert!(az_web.len() > 4_096);
+        for cmd in [
+            "az webapp list -o table",
+            "az --subscription s1 webapp list -o table",
+            "az --subscription s1 containerapp list -o table",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept `{cmd}`");
+            let shown =
+                post_bash(&ws, cmd, &az_web).unwrap_or_else(|| panic!("`{cmd}` should compact"));
+            assert!(shown.contains("web-billing"), "{cmd}: {shown}");
+            assert!(shown.contains("Stopped"), "{cmd}: {shown}");
+            assert!(shown.len() * 3 < az_web.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &az_web);
+        }
+
+        // 4. Wrapper forms of `pip-audit` & `bundle-audit` (`uv run pip-audit`,
+        //    `bundle exec bundle-audit`, `bundle audit`).
+        let mut pip_audit = String::from(
+            "\
+Found 40 known vulnerabilities in 40 packages
+Name           Version  ID                  Fix Versions  Aliases         Description
+-------------- -------- ------------------- ------------- --------------- --------------------------------------------------------------------
+",
+        );
+        for i in 1..=40 {
+            pip_audit.push_str(&format!(
+                "pkg-{i:02}         1.0.{i:<2}   PYSEC-2024-{i:04}     1.0.99        CVE-2024-{:05}  Detailed vulnerability explanation for package pkg-{i:02} across request parsing\n\
+                                                                                          spanning multiple lines of verbose remediation details\n",
+                20000 + i
+            ));
+        }
+        assert!(pip_audit.len() > 6_000);
+        for cmd in [
+            "uv run pip-audit",
+            "uv run --frozen pip-audit -r requirements.txt",
+            "poetry run pip-audit",
+            "uvx pip-audit",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept `{cmd}`");
+            let shown = post_bash_status(&ws, cmd, &pip_audit, 1)
+                .unwrap_or_else(|| panic!("`{cmd}` should compact"));
+            assert!(shown.contains("pip-audit:"), "{cmd}: {shown}");
+            assert!(shown.len() * 2 < pip_audit.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &pip_audit);
+        }
+
+        let mut bundle_audit = String::new();
+        for i in 0..45 {
+            bundle_audit.push_str(&format!(
+                "Name: gem-{i:02}\nVersion: 1.0.{i}\nAdvisory: CVE-2024-{:05}\nCriticality: Low\nURL: https://example.test/adv/{i}\nTitle: Minor issue in gem-{i:02} requiring attention\nSolution: upgrade to >= 1.0.99\n\n",
+                30000 + i
+            ));
+        }
+        bundle_audit.push_str(
+            "Name: puma\nVersion: 6.4.0\nCVE: CVE-2024-88888\nCriticality: High\nURL: https://example.test/puma\nTitle: Request smuggling in Puma\nSolution: upgrade to >= 6.4.3\n\nVulnerabilities found!\n",
+        );
+        assert!(bundle_audit.len() > 8_000);
+        for cmd in [
+            "bundle exec bundle-audit",
+            "bundle exec bundle-audit check",
+            "bundle exec bundler-audit check",
+            "bundle audit",
+            "bundle audit check",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept `{cmd}`");
+            let shown = post_bash_status(&ws, cmd, &bundle_audit, 1)
+                .unwrap_or_else(|| panic!("`{cmd}` should compact"));
+            assert!(
+                shown.contains("[high] puma 6.4.0 (CVE-2024-88888)"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.len() * 2 < bundle_audit.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &bundle_audit);
+        }
+
+        // 5. Negative gating for all Wave 31-8 machine-format/mutating/quiet flags.
+        for rejected in [
+            "helm history web -o json",
+            "helm history web --output yaml",
+            "helm history web -ojson",
+            "helm history web --json",
+            "helm history web --yaml",
+            "helm status web --debug",
+            "helm -n prod status web -o yaml",
+            "docker compose ps --format json",
+            "docker compose ps -q",
+            "docker compose ps --quiet",
+            "docker compose ps --services",
+            "docker compose ps --json",
+            "podman compose ps --format json",
+            "docker-compose ps --format json",
+            "docker-compose ps -q",
+            "docker-compose ps --services",
+            "podman-compose ps -aq",
+            "gcloud run services list --format json",
+            "gcloud container clusters list --format=yaml",
+            "gcloud run services list --uri",
+            "az webapp list -o json",
+            "az webapp list -o yaml",
+            "az webapp list -o tsv",
+            "az webapp list --query name",
+            "az containerapp list --output json",
+            "az containerapp list -o tsv",
+            "pip-audit --fix",
+            "uv run pip-audit --fix",
+            "pip-audit -fjson",
+            "pip-audit --json",
+            "bundle-audit update",
+            "bundle-audit check -lu",
+            "bundle-audit check -Fjson",
+            "bundle-audit check --json",
+            "bundle exec bundle-audit update",
+            "bundle exec bundle-audit check -lu",
+            "bundle exec bundle-audit check -Fjson",
+            "bundle audit update",
+            "bundle audit check -lu",
+        ] {
+            assert!(
+                plan(rejected).is_none(),
+                "plan() must reject Wave 31-8 negative command: `{rejected}`"
+            );
+            let words: Vec<&str> = rejected.split_whitespace().collect();
+            assert!(
+                justless_views::cloud_views::kind_tag(&words).is_none(),
+                "cloud_views must reject `{rejected}`"
+            );
+            assert!(
+                justless_views::cli_views::kind_tag(&words).is_none(),
+                "cli_views must reject `{rejected}`"
+            );
+        }
+
+        // 6. Compound/piped loose commands (`helm history web && echo DONE`,
+        //    `pip-audit | python3 custom.py`) must NEVER mis-apply single-command views.
+        let hist_with_done = format!("{helm_hist}DONE\n");
+        if let Some(shown) = post_bash(&ws, "helm history web && echo DONE", &hist_with_done) {
+            assert!(
+                !shown.contains("helm history: 67 revisions"),
+                "loose compound command must not apply helm history view and drop trailing echo:\n{shown}"
+            );
+        }
+        if let Some(shown) = post_bash(&ws, "pip-audit | python3 custom.py", &pip_audit) {
+            assert!(
+                !shown.contains("pip-audit:"),
+                "piped-to-script command must not mis-apply pip-audit view:\n{shown}"
+            );
+        }
+
+        // 7. Byte-saving guard: small outputs under context_budget stay untouched.
+        let tiny_hist = "REVISION\tUPDATED\tSTATUS\tCHART\tAPP VERSION\tDESCRIPTION\n\
+                         1\tMon Jan 15 10:00:00 2026\tdeployed\tweb-1.0.0\t1.0.0\tInstall complete\n";
+        assert_eq!(post_bash(&ws, "helm history web", tiny_hist), None);
     }
 }

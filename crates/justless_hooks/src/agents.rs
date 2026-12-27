@@ -1384,7 +1384,7 @@ fn windsurf_after_read(workspace: &Workspace, input: &Value) -> Option<()> {
     let raw = windsurf_file_path(input)?;
     let (path, resolved) = resolve_read_target(&workspace.cwd, raw)?;
     let (ws, file) = read_file(workspace, &path).or_else(|| read_file(workspace, &resolved))?;
-    if justless_core::text::secret_path(Path::new(&file)) || !ws.state.is_dir() {
+    if crate::read_gate::is_secret_read_path(Path::new(&file)) || !ws.state.is_dir() {
         return None;
     }
     let source_path = ws.source_path(&file).ok()?;
@@ -1801,7 +1801,7 @@ pub(crate) fn claude_read(ws: &Workspace, input: &Value) -> Option<Value> {
     }
     let result = &mut response["file"];
     let path = Path::new(args["file_path"].as_str()?);
-    if justless_core::text::secret_path(path) {
+    if crate::read_gate::is_secret_read_path(path) {
         return None;
     }
     if path != Path::new(result["filePath"].as_str()?)
@@ -1817,7 +1817,7 @@ pub(crate) fn claude_read(ws: &Workspace, input: &Value) -> Option<Value> {
         }
         return outside_read(ws, path, response);
     };
-    if justless_core::text::secret_path(Path::new(&file)) {
+    if crate::read_gate::is_secret_read_path(Path::new(&file)) {
         return None;
     }
     let ws = &ws;
@@ -1905,7 +1905,7 @@ fn read_file(ws: &Workspace, path: &Path) -> Option<(Workspace, String)> {
 /// ways back, which pass through here: any ranged Read first, then `allow_large`
 /// and `recall`, which both cost the whole result, priced in the hint.
 fn outside_read(ws: &Workspace, path: &Path, mut response: Value) -> Option<Value> {
-    if justless_core::text::secret_path(path) || !outside_file(&ws.root, path) {
+    if crate::read_gate::is_secret_read_path(path) || !outside_file(&ws.root, path) {
         return None;
     }
     let result = &mut response["file"];
@@ -2057,12 +2057,14 @@ fn claude_read_window(ws: &Workspace, args: &Value, response: &Value) -> Option<
         return None;
     }
     let path = Path::new(args["file_path"].as_str()?);
-    if justless_core::text::secret_path(path) || path != Path::new(result["filePath"].as_str()?) {
+    if crate::read_gate::is_secret_read_path(path)
+        || path != Path::new(result["filePath"].as_str()?)
+    {
         return None;
     }
     let native = result["content"].as_str()?;
     let (ws, file) = read_file(ws, path)?;
-    if justless_core::text::secret_path(Path::new(&file)) {
+    if crate::read_gate::is_secret_read_path(Path::new(&file)) {
         return None;
     }
     let ws = &ws;
@@ -2150,7 +2152,7 @@ pub(crate) fn saw_claude_read(ws: &Workspace, input: &Value, outlined: bool) -> 
     }
     let result = &input["tool_response"]["file"];
     let (ws, file) = read_file(ws, Path::new(result["filePath"].as_str()?))?;
-    if justless_core::text::secret_path(Path::new(&file)) {
+    if crate::read_gate::is_secret_read_path(Path::new(&file)) {
         return None;
     }
     let ws = &ws;
@@ -2899,13 +2901,13 @@ fn agy_read(roots: impl Iterator<Item = PathBuf>, paths: &[Value], input: &Value
     let root = agy_project_root(&root, resolved.parent()?)?;
     let base_ws = Workspace::for_hook(Some(&root), None).ok()?;
     let (ws, file) = read_file(&base_ws, &path).or_else(|| read_file(&base_ws, &resolved))?;
-    if justless_core::text::secret_path(Path::new(&file)) || !ws.state.is_dir() {
+    if crate::read_gate::is_secret_read_path(Path::new(&file)) || !ws.state.is_dir() {
         return None;
     }
     let source_path = ws.source_path(&file).ok()?;
     if source_path
         .strip_prefix(&base_ws.root)
-        .is_ok_and(justless_core::text::secret_path)
+        .is_ok_and(crate::read_gate::is_secret_read_path)
     {
         return None;
     }
@@ -3563,8 +3565,8 @@ fn vouches_for_session(command: &str) -> bool {
             .flatten()
             .any(|text| {
                 let path = text.split_once(':').map_or(text, |(path, _)| path);
-                crate::shellread::secret_path(Path::new(text))
-                    || crate::shellread::secret_path(Path::new(path))
+                crate::read_gate::is_secret_read_path(Path::new(text))
+                    || crate::read_gate::is_secret_read_path(Path::new(path))
             })
     };
     words.first().is_some_and(|program| program == "justless")
@@ -3890,6 +3892,9 @@ pub fn read_instead(workspace: &Workspace, cwd: &Path, file: &str) -> Option<Str
     }
     let file: PathBuf = path.components().collect();
     let file = file.to_str()?;
+    if crate::read_gate::is_secret_read_path(Path::new(file)) {
+        return None;
+    }
     let mut snapshot = justless_source::source::Snapshot::open(workspace, file).ok()?;
     let settings = workspace.settings().ok()?;
     if settings.lossless_only || snapshot.text.len() <= settings.context_budget {
@@ -7853,5 +7858,304 @@ mod tests {
             !ws.state.join(crate::read_gate::AGY.state_dir).exists(),
             "agy after-read must never cache secret paths in agy-reads"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_read_hooks_guard_tfvars_tfstate_kubeconfig_creds_and_outline_wave31_configs() {
+        use super::{
+            Agent, Workspace, agy_hook, claude_read, client_answer, fs, json, run_exit_hook_on,
+            saw_claude_read, windsurf_after_read,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"w33\"\n").unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+
+        // 1. Secret/credential files (tfvars, tfstate, kubeconfig, credentials.json,
+        //    service-account*.json, id_rsa_*, id_ed25519-*) fail open across Claude,
+        //    Agy, Cursor, Gemini, Windsurf, and Kiro without archiving or caching state.
+        let mut big_tfvars = String::new();
+        let mut big_json = String::from("{\n");
+        for i in 0..700 {
+            big_tfvars.push_str(&format!("var_{i:04} = \"value-{i:04}\"\n"));
+            let comma = if i + 1 == 700 { "" } else { "," };
+            big_json.push_str(&format!("  \"k_{i:04}\": \"v-{i:04}\"{comma}\n"));
+        }
+        big_json.push_str("}\n");
+
+        for (rel, body) in [
+            ("infra/prod.tfvars", big_tfvars.as_str()),
+            ("infra/prod.auto.tfvars", big_tfvars.as_str()),
+            ("infra/prod.tfvars.json", big_json.as_str()),
+            ("infra/terraform.tfstate", big_json.as_str()),
+            ("k8s/kubeconfig", big_tfvars.as_str()),
+            ("gcp/credentials.json", big_json.as_str()),
+            ("gcp/service-account-prod.json", big_json.as_str()),
+            ("keys/id_rsa_deploy", big_tfvars.as_str()),
+            ("keys/id_ed25519-ci", big_tfvars.as_str()),
+        ] {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, body).unwrap();
+            let total = body.lines().count() as u64;
+
+            let claude_in = json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "cwd": root,
+                "tool_input": {"file_path": full},
+                "tool_response": {
+                    "type": "text",
+                    "file": {
+                        "filePath": full,
+                        "content": body,
+                        "startLine": 1,
+                        "numLines": total,
+                        "totalLines": total,
+                    }
+                }
+            });
+            assert_eq!(claude_read(&ws, &claude_in), None, "claude_read `{rel}`");
+            assert_eq!(
+                saw_claude_read(&ws, &claude_in, false),
+                None,
+                "saw_claude_read `{rel}`"
+            );
+
+            assert_eq!(
+                agy_hook(
+                    &ws,
+                    "before-read",
+                    &json!({
+                        "conversationId": "c-w33",
+                        "stepIdx": 1,
+                        "workspacePaths": [root],
+                        "toolCall": {"name": "read_file", "args": {"Path": full}}
+                    }),
+                ),
+                None,
+                "agy before-read `{rel}`"
+            );
+            assert_eq!(
+                client_answer(
+                    &ws,
+                    Agent::Cursor,
+                    "before-read",
+                    &json!({"cwd": root, "conversation_id": "c-w33", "file_path": full}),
+                ),
+                Some(json!({"permission": "allow"})),
+                "cursor before-read `{rel}`"
+            );
+            assert_eq!(
+                client_answer(
+                    &ws,
+                    Agent::Gemini,
+                    "before-read",
+                    &json!({
+                        "hook_event_name": "BeforeTool",
+                        "tool_name": "read_file",
+                        "cwd": root,
+                        "session_id": "c-w33",
+                        "tool_input": {"file_path": full}
+                    }),
+                ),
+                None,
+                "gemini before-read `{rel}`"
+            );
+            assert_eq!(
+                run_exit_hook_on(
+                    &ws,
+                    Agent::Windsurf,
+                    "before-read",
+                    &json!({"tool_info": {"file_path": full}}),
+                ),
+                0,
+                "windsurf before-read `{rel}`"
+            );
+            assert_eq!(
+                windsurf_after_read(&ws, &json!({"tool_info": {"file_path": full}})),
+                None,
+                "windsurf after-read `{rel}`"
+            );
+            assert_eq!(
+                run_exit_hook_on(
+                    &ws,
+                    Agent::Kiro,
+                    "before-read",
+                    &json!({"tool_name": "read", "tool_input": {"path": full}}),
+                ),
+                0,
+                "kiro before-read `{rel}`"
+            );
+        }
+        assert!(
+            !ws.state.exists(),
+            "secret native reads must never create .justless/"
+        );
+
+        // 2. Large non-secret Wave 31-4 configs (`asyncapi.yaml`, `docker-compose.yml`, `main.tf`)
+        //    outline cleanly in Claude Code PostToolUse `Read` as well as PreToolUse read hooks.
+        let mut asyncapi =
+            String::from("asyncapi: 2.6.0\ninfo:\n  title: Events\n  version: 1.0.0\nchannels:\n");
+        for i in 0..45 {
+            asyncapi.push_str(&format!(
+                "  orders/v1/ch_{i:02}:\n\
+                 \x20   description: Channel {i:02}\n\
+                 \x20   publish:\n\
+                 \x20     operationId: pub{i:02}\n\
+                 \x20     message:\n\
+                 \x20       name: Msg{i:02}\n\
+                 \x20       contentType: application/json\n\
+                 \x20       payload:\n\
+                 \x20         type: object\n\
+                 \x20         properties:\n\
+                 \x20           id:\n\
+                 \x20             type: string\n\
+                 \x20           seq:\n\
+                 \x20             type: integer\n\
+                 \x20           ts:\n\
+                 \x20             type: string\n"
+            ));
+        }
+        let mut compose = String::from("services:\n");
+        for i in 0..45 {
+            compose.push_str(&format!(
+                "  svc_{i:02}:\n\
+                 \x20   image: ghcr.io/acme/svc:{i}.0\n\
+                 \x20   restart: unless-stopped\n\
+                 \x20   ports:\n\
+                 \x20     - \"{}:8080\"\n\
+                 \x20   environment:\n\
+                 \x20     APP_ENV: production\n\
+                 \x20     LOG_LEVEL: info\n\
+                 \x20     SVC_GROUP: grp_{i:02}\n\
+                 \x20   healthcheck:\n\
+                 \x20     test: [\"CMD\", \"curl\", \"-f\", \"http://localhost:8080/health\"]\n\
+                 \x20     interval: 30s\n\
+                 \x20     timeout: 5s\n\
+                 \x20     retries: 3\n\
+                 \x20   networks:\n\
+                 \x20     - app\n",
+                8200 + i
+            ));
+        }
+        let mut main_tf = String::from("terraform {\n  required_version = \">= 1.6.0\"\n}\n\n");
+        for i in 0..45 {
+            main_tf.push_str(&format!(
+                "resource \"aws_sqs_queue\" \"jobs_{i:02}\" {{\n\
+                 \x20 name                       = \"acme-jobs-{i:02}\"\n\
+                 \x20 delay_seconds              = 0\n\
+                 \x20 max_message_size           = 262144\n\
+                 \x20 message_retention_seconds  = 86400\n\
+                 \x20 visibility_timeout_seconds = 30\n\
+                 \x20 tags = {{\n\
+                 \x20   Environment = \"production\"\n\
+                 \x20   Service     = \"jobs\"\n\
+                 \x20   Shard       = \"shard-{i:02}\"\n\
+                 \x20   Owner       = \"platform\"\n\
+                 \x20   ManagedBy   = \"terraform\"\n\
+                 \x20   Tier        = \"standard\"\n\
+                 \x20 }}\n\
+                 }}\n\n"
+            ));
+        }
+
+        for (rel, body, expected) in [
+            (
+                "asyncapi.yaml",
+                asyncapi,
+                "operation publish orders/v1/ch_00",
+            ),
+            ("docker-compose.yml", compose, "service.svc_00"),
+            ("main.tf", main_tf, "aws_sqs_queue.jobs_00"),
+        ] {
+            let full = root.join(rel);
+            fs::write(&full, &body).unwrap();
+            let total = body.lines().count() as u64;
+            let claude_in = json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "cwd": root,
+                "tool_input": {"file_path": full},
+                "tool_response": {
+                    "type": "text",
+                    "file": {
+                        "filePath": full,
+                        "content": body,
+                        "startLine": 1,
+                        "numLines": total,
+                        "totalLines": total,
+                    }
+                }
+            });
+            let reply = claude_read(&ws, &claude_in)
+                .unwrap_or_else(|| panic!("claude_read should outline `{rel}`"));
+            let shown = reply["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                shown.contains(expected),
+                "{rel} missing `{expected}`:\n{shown}"
+            );
+            assert!(shown.len() < body.len(), "{rel}");
+        }
+    }
+
+    #[test]
+    fn ten_client_setup_is_idempotent_and_preserves_existing_settings() {
+        use super::{Agent, Workspace, fs, init, pending_hooks, planned_files};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+        fs::write(
+            root.join("AGENTS.md"),
+            "# Team Rules\n\nKeep commits small.\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        fs::write(
+            root.join(".claude/settings.json"),
+            "{\n  \"theme\": \"dark\"\n}\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::discover_from(&root).unwrap();
+        let ten_clients = [
+            Agent::Claude,
+            Agent::Codex,
+            Agent::Agy,
+            Agent::Cursor,
+            Agent::Gemini,
+            Agent::Copilot,
+            Agent::Windsurf,
+            Agent::Kiro,
+            Agent::Cline,
+            Agent::Roo,
+        ];
+        init(&ws, &ten_clients, true).unwrap();
+
+        // Pre-existing instructions and settings are preserved.
+        let agents_md = fs::read_to_string(root.join("AGENTS.md")).unwrap();
+        assert!(agents_md.contains("# Team Rules") && agents_md.contains(super::START));
+        let claude_cfg: super::Value =
+            serde_json::from_str(&fs::read_to_string(root.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(claude_cfg["theme"], "dark");
+
+        // Second `init --hooks` across all 10 clients is a complete no-op.
+        assert!(
+            planned_files(&ws, &ten_clients, true).unwrap().is_empty(),
+            "repeated 10-client init must be idempotent"
+        );
+        for agent in ten_clients {
+            if agent.has_hooks() {
+                assert_eq!(
+                    pending_hooks(&ws, agent).unwrap(),
+                    None,
+                    "pending_hooks must be None after init for {agent:?}"
+                );
+            }
+        }
     }
 }
