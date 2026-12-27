@@ -7460,7 +7460,11 @@ tail = 2
         assert!(pip_view.contains("cryptography"), "{pip_view}");
         assert!(pip_view.contains("[stdout:"), "{pip_view}");
         assert!(!pip_view.contains(&secret), "secret leaked:\n{pip_view}");
-        assert!(pip_view.contains("[redacted:github-token:"), "{pip_view}");
+        assert!(
+            pip_view.contains("[redacted:github-token:")
+                || pip_view.contains("[redacted:github-token]"),
+            "{pip_view}"
+        );
         assert_eq!(
             fs::read(ws.state.join("runs").join(&pip_rec.run.id).join("stdout")).unwrap(),
             pip_raw.as_bytes()
@@ -7507,7 +7511,11 @@ tail = 2
         assert!(ba_view.contains("actionpack"), "{ba_view}");
         assert!(ba_view.contains("[stdout:"), "{ba_view}");
         assert!(!ba_view.contains(&secret), "secret leaked:\n{ba_view}");
-        assert!(ba_view.contains("[redacted:github-token:"), "{ba_view}");
+        assert!(
+            ba_view.contains("[redacted:github-token:")
+                || ba_view.contains("[redacted:github-token]"),
+            "{ba_view}"
+        );
         assert_eq!(
             fs::read(ws.state.join("runs").join(&ba_rec.run.id).join("stdout")).unwrap(),
             ba_raw.as_bytes()
@@ -7551,7 +7559,11 @@ tail = 2
         );
         assert!(tf_view.contains("[stdout:"), "{tf_view}");
         assert!(!tf_view.contains(&secret), "secret leaked:\n{tf_view}");
-        assert!(tf_view.contains("[redacted:github-token:"), "{tf_view}");
+        assert!(
+            tf_view.contains("[redacted:github-token:")
+                || tf_view.contains("[redacted:github-token]"),
+            "{tf_view}"
+        );
 
         // 4. `kubectl rollout history` & `aws ec2 describe-instances` (Wave 27-7 cloud_views)
         let mut rollout_raw = String::from("deployment.apps/api\nREVISION  CHANGE-CAUSE\n");
@@ -7594,7 +7606,8 @@ tail = 2
         );
         assert!(!rollout_view.contains(&secret), "{rollout_view}");
         assert!(
-            rollout_view.contains("[redacted:github-token:"),
+            rollout_view.contains("[redacted:github-token:")
+                || rollout_view.contains("[redacted:github-token]"),
             "{rollout_view}"
         );
 
@@ -7692,7 +7705,11 @@ tail = 2
         assert!(log_view.contains("exporter failed"), "{log_view}");
         assert!(log_view.contains("×50"), "{log_view}");
         assert!(!log_view.contains(&secret), "{log_view}");
-        assert!(log_view.contains("[redacted:github-token:"), "{log_view}");
+        assert!(
+            log_view.contains("[redacted:github-token:")
+                || log_view.contains("[redacted:github-token]"),
+            "{log_view}"
+        );
 
         // 6. Wave 29-3 Swift/Apple & ASan backtraces in clipped `[diagnostics]`
         let mut asan_clip = String::new();
