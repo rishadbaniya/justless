@@ -117,6 +117,11 @@ const GENERIC_NAMES: &[&str] = &[
     "phpunit.xml",
     "mix.exs",
     "Package.swift",
+    "BUILD",
+    "BUILD.bazel",
+    "WORKSPACE",
+    "WORKSPACE.bazel",
+    "MODULE.bazel",
 ];
 
 const LOCKFILES: &[&str] = &[
@@ -138,6 +143,7 @@ const LOCKFILES: &[&str] = &[
     "Package.resolved",
     "packages.lock.json",
     "gradle.lockfile",
+    "MODULE.bazel.lock",
 ];
 
 pub use justless_core::workspace::TestSettings;
@@ -1249,6 +1255,7 @@ fn concerns(kind: Kind, name: &str, file: &str) -> bool {
         }
         _ if name.starts_with("playwright.config.") => kind == Kind::Playwright,
         _ if name.starts_with(".mocharc.") => kind == Kind::Mocha,
+        _ if is_bazel_config_or_build(name) => kind == Kind::BazelTest,
         _ if ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
             && name.ends_with(".json"))
             || name.starts_with("babel.config.")
@@ -1259,6 +1266,25 @@ fn concerns(kind: Kind, name: &str, file: &str) -> bool {
         }
         _ => true,
     }
+}
+
+fn is_bazel_config_or_build(name: &str) -> bool {
+    matches!(
+        name,
+        "WORKSPACE"
+            | "WORKSPACE.bazel"
+            | "WORKSPACE.bzlmod"
+            | "MODULE.bazel"
+            | "MODULE.bazel.lock"
+            | "REPO.bazel"
+            | ".bazelrc"
+            | ".bazelversion"
+            | ".bazelignore"
+            | "BUILD"
+            | "BUILD.bazel"
+    ) || name.ends_with(".bzl")
+        || name.starts_with(".bazelrc.")
+        || name.ends_with(".bazelrc")
 }
 
 /// How a changed file can change what every test sees, before any symbol is looked at.
@@ -1309,6 +1335,7 @@ fn file_trigger(
         | "Rakefile" => at_root,
         _ => {
             has_dir_segment(file, ".cargo/config")
+                || (runner.kind == Kind::BazelTest && is_bazel_config_or_build(name))
                 || (name.starts_with("build.") && name.ends_with(".yaml"))
                 || name.ends_with(".gemspec")
                 || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
@@ -4406,6 +4433,9 @@ fn plan_runner(
         plan.steps.clear();
         return plan;
     }
+    if runner.kind == Kind::BazelTest {
+        return plan_bazel_runner(workspace, index, runner, analysis, no_fallback);
+    }
     // A change with no line range can reach tests anywhere, whatever their root.
     let mut reasons: Vec<Reason> = analysis.file_level.values().cloned().collect();
     let mut package_scope = BTreeMap::<String, Reason>::new();
@@ -5295,6 +5325,7 @@ fn plan_runner(
                 }
             }
         }
+        Kind::BazelTest => full_plan(runner, Vec::new()),
         Kind::Command => full_plan(runner, Vec::new()),
     };
     // Preserve runner-limit/glob-path fallback reasons from `file_plan` if
@@ -5344,7 +5375,7 @@ fn in_scope_language(runner: &Runner, file: &str) -> bool {
         Kind::Phpunit => Family::of(file) == Some(Family::Php),
         Kind::Mix => Family::of(file) == Some(Family::Elixir),
         Kind::Swift => Family::of(file) == Some(Family::Swift),
-        Kind::Command => false,
+        Kind::BazelTest | Kind::Command => false,
     }
 }
 
@@ -7472,6 +7503,7 @@ fn collects(index: &Index, runner: &Runner, file: &str) -> bool {
                 polyglot_collects(index, runner, file)
             }
             Kind::Cargo | Kind::Nextest | Kind::Command => true,
+            Kind::BazelTest => false,
         }
 }
 
@@ -9062,6 +9094,1718 @@ fn zig_plan(
     plan.steps.push(step);
     plan.tests = chosen.into_values().collect();
     Ok(plan)
+}
+
+// ---------------------------------------------------------------------------
+// Bazel (`bazel test` / `bazelisk test`) Zero-Dependency BUILD Graph & Planner
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StarTok {
+    Ident(String),
+    Str(String),
+    Number,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Equal,
+    Colon,
+    Plus,
+    Other(char),
+}
+
+fn tokenize_starlark(src: &str) -> Result<Vec<StarTok>, String> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                i += 1;
+            }
+            b'\\' => {
+                // Line continuation `\` followed by newline.
+                if i + 1 < len && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else if i + 2 < len && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+                    i += 3;
+                } else {
+                    out.push(StarTok::Other('\\'));
+                    i += 1;
+                }
+            }
+            b'#' => {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                out.push(StarTok::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(StarTok::RParen);
+                i += 1;
+            }
+            b'[' => {
+                out.push(StarTok::LBracket);
+                i += 1;
+            }
+            b']' => {
+                out.push(StarTok::RBracket);
+                i += 1;
+            }
+            b'{' => {
+                out.push(StarTok::LBrace);
+                i += 1;
+            }
+            b'}' => {
+                out.push(StarTok::RBrace);
+                i += 1;
+            }
+            b',' => {
+                out.push(StarTok::Comma);
+                i += 1;
+            }
+            b'=' => {
+                if i + 1 < len && bytes[i + 1] == b'=' {
+                    out.push(StarTok::Other('='));
+                    i += 2;
+                } else {
+                    out.push(StarTok::Equal);
+                    i += 1;
+                }
+            }
+            b':' => {
+                out.push(StarTok::Colon);
+                i += 1;
+            }
+            b'+' => {
+                out.push(StarTok::Plus);
+                i += 1;
+            }
+            b'"' | b'\'' => {
+                let s = lex_star_string(src, &mut i, false)?;
+                out.push(StarTok::Str(s));
+            }
+            b'r' | b'R' if i + 1 < len && matches!(bytes[i + 1], b'"' | b'\'') => {
+                i += 1;
+                let s = lex_star_string(src, &mut i, true)?;
+                out.push(StarTok::Str(s));
+            }
+            b'b' | b'B' if i + 1 < len && matches!(bytes[i + 1], b'"' | b'\'') => {
+                return Err("byte string literal in BUILD file".into());
+            }
+            b'0'..=b'9' => {
+                i += 1;
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
+                {
+                    i += 1;
+                }
+                out.push(StarTok::Number);
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
+                let start = i;
+                i += 1;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(StarTok::Ident(src[start..i].to_owned()));
+            }
+            _ => {
+                let ch = src[i..].chars().next().unwrap_or('?');
+                out.push(StarTok::Other(ch));
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn lex_star_string(src: &str, pos: &mut usize, raw: bool) -> Result<String, String> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let quote = bytes[*pos];
+    let triple = *pos + 2 < len && bytes[*pos + 1] == quote && bytes[*pos + 2] == quote;
+    *pos += if triple { 3 } else { 1 };
+    let mut buf = String::new();
+    while *pos < len {
+        if triple {
+            if *pos + 2 < len
+                && bytes[*pos] == quote
+                && bytes[*pos + 1] == quote
+                && bytes[*pos + 2] == quote
+            {
+                *pos += 3;
+                return Ok(buf);
+            }
+        } else if bytes[*pos] == quote {
+            *pos += 1;
+            return Ok(buf);
+        } else if bytes[*pos] == b'\n' {
+            return Err("unterminated single-line string literal".into());
+        }
+        if bytes[*pos] == b'\\' {
+            if raw {
+                buf.push('\\');
+                *pos += 1;
+                if *pos < len {
+                    let ch = src[*pos..].chars().next().unwrap();
+                    buf.push(ch);
+                    *pos += ch.len_utf8();
+                }
+                continue;
+            }
+            *pos += 1;
+            if *pos >= len {
+                return Err("unterminated string escape".into());
+            }
+            match bytes[*pos] {
+                b'\n' => *pos += 1,
+                b'\r' if *pos + 1 < len && bytes[*pos + 1] == b'\n' => *pos += 2,
+                b'n' => {
+                    buf.push('\n');
+                    *pos += 1;
+                }
+                b't' => {
+                    buf.push('\t');
+                    *pos += 1;
+                }
+                b'r' => {
+                    buf.push('\r');
+                    *pos += 1;
+                }
+                b'\\' => {
+                    buf.push('\\');
+                    *pos += 1;
+                }
+                b'"' => {
+                    buf.push('"');
+                    *pos += 1;
+                }
+                b'\'' => {
+                    buf.push('\'');
+                    *pos += 1;
+                }
+                _ => {
+                    let ch = src[*pos..].chars().next().unwrap();
+                    buf.push(ch);
+                    *pos += ch.len_utf8();
+                }
+            }
+            continue;
+        }
+        let ch = src[*pos..].chars().next().unwrap();
+        buf.push(ch);
+        *pos += ch.len_utf8();
+    }
+    Err("unterminated string literal".into())
+}
+
+fn is_standard_bazel_ruleset(bzl_label: &str) -> bool {
+    let trimmed = bzl_label
+        .strip_prefix("@@")
+        .or_else(|| bzl_label.strip_prefix('@'))
+        .unwrap_or("");
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return false;
+    }
+    let repo = trimmed.split("//").next().unwrap_or("");
+    repo.starts_with("rules_")
+        || repo.starts_with("io_bazel_rules_")
+        || repo.starts_with("aspect_rules_")
+        || matches!(repo, "bazel_tools" | "protobuf" | "com_google_protobuf")
+}
+
+fn is_bazel_test_rule(kind: &str) -> bool {
+    matches!(
+        kind,
+        "cc_test"
+            | "py_test"
+            | "sh_test"
+            | "java_test"
+            | "go_test"
+            | "rust_test"
+            | "rust_doc_test"
+            | "kt_jvm_test"
+            | "swift_test"
+            | "objc_test"
+            | "js_test"
+            | "ts_test"
+    )
+}
+
+fn is_standard_bazel_rule(kind: &str) -> bool {
+    is_bazel_test_rule(kind)
+        || matches!(
+            kind,
+            "cc_library"
+                | "cc_binary"
+                | "cc_shared_library"
+                | "cc_import"
+                | "cc_proto_library"
+                | "py_library"
+                | "py_binary"
+                | "py_proto_library"
+                | "sh_library"
+                | "sh_binary"
+                | "java_library"
+                | "java_binary"
+                | "java_import"
+                | "java_plugin"
+                | "java_proto_library"
+                | "java_lite_proto_library"
+                | "go_library"
+                | "go_binary"
+                | "go_proto_library"
+                | "rust_library"
+                | "rust_binary"
+                | "rust_proc_macro"
+                | "rust_shared_library"
+                | "rust_static_library"
+                | "rust_proto_library"
+                | "kt_jvm_library"
+                | "kt_jvm_binary"
+                | "kt_jvm_import"
+                | "swift_library"
+                | "swift_binary"
+                | "swift_proto_library"
+                | "objc_library"
+                | "js_library"
+                | "js_binary"
+                | "ts_project"
+                | "ts_config"
+                | "proto_library"
+                | "filegroup"
+                | "alias"
+                | "genrule"
+                | "config_setting"
+                | "constraint_setting"
+                | "constraint_value"
+                | "platform"
+                | "toolchain"
+                | "toolchain_type"
+        )
+}
+
+#[derive(Debug, Clone)]
+enum BazelBuildIssue {
+    Parse(String),
+    Macro(String),
+    Dynamic(String),
+}
+
+#[derive(Debug, Clone)]
+struct ParsedBazelTarget {
+    pkg: String,
+    name: String,
+    label: String,
+    kind: String,
+    is_test: bool,
+    manual: bool,
+    /// Raw file-or-target entries from `srcs`, `hdrs`, `data`, etc.
+    file_entries: Vec<String>,
+    /// Raw target dependency entries from `deps`, `crate`, `embed`, `actual`, etc.
+    dep_entries: Vec<String>,
+    /// Raw `outs` output filenames (e.g. `genrule`).
+    outs: Vec<String>,
+    /// Resolved `actual` target label for `alias(...)`.
+    alias_actual: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct ParsedBazelPackage {
+    pkg: String,
+    build_file: String,
+    targets: Vec<ParsedBazelTarget>,
+    has_glob: bool,
+    has_test_suite: bool,
+    issues: Vec<BazelBuildIssue>,
+}
+
+enum AttrList {
+    Static(Vec<String>),
+    Glob,
+    Dynamic(String),
+}
+
+enum AttrStr {
+    Static(Option<String>),
+    Dynamic(String),
+}
+
+struct StarParser<'a> {
+    toks: &'a [StarTok],
+    pos: usize,
+    build_file: &'a str,
+    pkg: &'a str,
+}
+
+impl<'a> StarParser<'a> {
+    fn peek(&self) -> Option<&'a StarTok> {
+        self.toks.get(self.pos)
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<&'a StarTok> {
+        self.toks.get(self.pos + offset)
+    }
+
+    fn next(&mut self) -> Option<&'a StarTok> {
+        let tok = self.toks.get(self.pos)?;
+        self.pos += 1;
+        Some(tok)
+    }
+
+    fn expect(&mut self, expected: &StarTok) -> Result<(), String> {
+        match self.next() {
+            Some(tok) if tok == expected => Ok(()),
+            Some(other) => Err(format!("unexpected token {other:?}")),
+            None => Err("unexpected end of file".into()),
+        }
+    }
+
+    fn parse_concat_string(&mut self) -> Option<String> {
+        let StarTok::Str(first) = self.peek()? else {
+            return None;
+        };
+        let mut s = first.clone();
+        self.pos += 1;
+        while let Some(StarTok::Str(more)) = self.peek() {
+            s.push_str(more);
+            self.pos += 1;
+        }
+        Some(s)
+    }
+
+    /// Skips balanced expression until `,` or `)` at depth 0 (without consuming
+    /// the delimiter), noting if `glob(` is seen inside.
+    fn skip_expr(&mut self, saw_glob: &mut bool) -> Result<(), String> {
+        let mut depth = 0usize;
+        let mut consumed = false;
+        while let Some(tok) = self.peek() {
+            if depth == 0 && matches!(tok, StarTok::Comma | StarTok::RParen) {
+                if !consumed {
+                    return Err("empty expression".into());
+                }
+                return Ok(());
+            }
+            if let StarTok::Ident(id) = tok
+                && id == "glob"
+                && self.peek_at(1) == Some(&StarTok::LParen)
+            {
+                *saw_glob = true;
+            }
+            match tok {
+                StarTok::LParen | StarTok::LBracket | StarTok::LBrace => {
+                    depth += 1;
+                    if depth > 64 {
+                        return Err("expression nesting limit exceeded".into());
+                    }
+                }
+                StarTok::RParen | StarTok::RBracket | StarTok::RBrace => {
+                    if depth == 0 {
+                        return Err("unmatched closing delimiter".into());
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            self.pos += 1;
+            consumed = true;
+        }
+        if depth == 0 && consumed {
+            Ok(())
+        } else {
+            Err("unclosed expression".into())
+        }
+    }
+
+    /// Skips balanced `(...)` starting AT `StarTok::LParen`.
+    fn skip_parens(&mut self, saw_glob: &mut bool) -> Result<(), String> {
+        self.expect(&StarTok::LParen)?;
+        let mut depth = 1usize;
+        while let Some(tok) = self.peek() {
+            if let StarTok::Ident(id) = tok
+                && id == "glob"
+                && self.peek_at(1) == Some(&StarTok::LParen)
+            {
+                *saw_glob = true;
+            }
+            match tok {
+                StarTok::LParen | StarTok::LBracket | StarTok::LBrace => {
+                    depth += 1;
+                    if depth > 64 {
+                        return Err("expression nesting limit exceeded".into());
+                    }
+                }
+                StarTok::RParen | StarTok::RBracket | StarTok::RBrace => {
+                    depth -= 1;
+                    self.pos += 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        Err("unclosed parentheses".into())
+    }
+
+    fn parse_attr_str(&mut self, attr: &str, saw_glob: &mut bool) -> Result<AttrStr, String> {
+        if let Some(s) = self.parse_concat_string() {
+            if matches!(self.peek(), Some(StarTok::Comma | StarTok::RParen)) {
+                return Ok(AttrStr::Static(Some(s)));
+            }
+            self.skip_expr(saw_glob)?;
+            return Ok(AttrStr::Dynamic(format!(
+                "{} uses dynamic expression in `{attr}`",
+                self.build_file
+            )));
+        }
+        if matches!(self.peek(), Some(StarTok::Ident(id)) if id == "None")
+            && matches!(self.peek_at(1), Some(StarTok::Comma | StarTok::RParen))
+        {
+            self.pos += 1;
+            return Ok(AttrStr::Static(None));
+        }
+        let hint = self.dynamic_hint();
+        self.skip_expr(saw_glob)?;
+        Ok(AttrStr::Dynamic(format!(
+            "{} uses dynamic `{attr}` ({hint})",
+            self.build_file
+        )))
+    }
+
+    fn parse_attr_list(
+        &mut self,
+        attr: &str,
+        allow_glob: bool,
+        saw_glob: &mut bool,
+    ) -> Result<AttrList, String> {
+        if matches!(self.peek(), Some(StarTok::Ident(id)) if id == "None")
+            && matches!(self.peek_at(1), Some(StarTok::Comma | StarTok::RParen))
+        {
+            self.pos += 1;
+            return Ok(AttrList::Static(Vec::new()));
+        }
+        if matches!(self.peek(), Some(StarTok::Ident(id)) if id == "glob")
+            && self.peek_at(1) == Some(&StarTok::LParen)
+        {
+            self.pos += 1;
+            self.skip_parens(saw_glob)?;
+            *saw_glob = true;
+            if matches!(self.peek(), Some(StarTok::Comma | StarTok::RParen)) {
+                return if allow_glob {
+                    Ok(AttrList::Glob)
+                } else {
+                    Ok(AttrList::Dynamic(format!(
+                        "{} uses glob(...) in `{attr}`",
+                        self.build_file
+                    )))
+                };
+            }
+            self.skip_expr(saw_glob)?;
+            return Ok(AttrList::Dynamic(format!(
+                "{} uses dynamic `{attr}` (combined with glob(...))",
+                self.build_file
+            )));
+        }
+        if self.peek() == Some(&StarTok::LBracket) {
+            let start = self.pos;
+            self.pos += 1;
+            let mut items = Vec::new();
+            let mut ok = true;
+            while let Some(tok) = self.peek() {
+                if tok == &StarTok::RBracket {
+                    self.pos += 1;
+                    break;
+                }
+                if let Some(s) = self.parse_concat_string() {
+                    items.push(s);
+                    match self.peek() {
+                        Some(StarTok::Comma) => self.pos += 1,
+                        Some(StarTok::RBracket) => {}
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && matches!(self.peek(), Some(StarTok::Comma | StarTok::RParen)) {
+                return Ok(AttrList::Static(items));
+            }
+            // Rewind and skip entire dynamic expression cleanly.
+            self.pos = start;
+            let hint = self.dynamic_hint();
+            self.skip_expr(saw_glob)?;
+            return Ok(AttrList::Dynamic(format!(
+                "{} uses dynamic `{attr}` ({hint})",
+                self.build_file
+            )));
+        }
+        let hint = self.dynamic_hint();
+        self.skip_expr(saw_glob)?;
+        Ok(AttrList::Dynamic(format!(
+            "{} uses dynamic `{attr}` ({hint})",
+            self.build_file
+        )))
+    }
+
+    fn dynamic_hint(&self) -> String {
+        match (self.peek(), self.peek_at(1)) {
+            (Some(StarTok::Ident(id)), Some(StarTok::LParen)) => format!("{id}(...)"),
+            (Some(StarTok::Ident(id)), _) => format!("variable `{id}`"),
+            (Some(StarTok::LBracket), _) => "computed list expression".into(),
+            _ => "computed expression".into(),
+        }
+    }
+
+    fn parse_package(mut self) -> ParsedBazelPackage {
+        let mut parsed = ParsedBazelPackage {
+            pkg: self.pkg.to_owned(),
+            build_file: self.build_file.to_owned(),
+            ..ParsedBazelPackage::default()
+        };
+        let mut std_loads = BTreeMap::<String, String>::new();
+        let mut custom_loads = BTreeMap::<String, String>::new();
+        let mut seen_names = BTreeSet::<String>::new();
+
+        while let Some(tok) = self.peek() {
+            let StarTok::Ident(ident) = tok else {
+                parsed.issues.push(BazelBuildIssue::Dynamic(format!(
+                    "{} has top-level Starlark syntax that cannot be verified statically",
+                    self.build_file
+                )));
+                return parsed;
+            };
+            let ident = ident.clone();
+            if matches!(
+                ident.as_str(),
+                "if" | "for" | "def" | "elif" | "else" | "return"
+            ) {
+                parsed.issues.push(BazelBuildIssue::Dynamic(format!(
+                    "{} uses top-level `{ident}` control flow",
+                    self.build_file
+                )));
+                return parsed;
+            }
+            // Top-level assignment `VAR = expr`.
+            if self.peek_at(1) == Some(&StarTok::Equal) {
+                self.pos += 2;
+                if let Err(err) = self.skip_top_level_assignment(&mut parsed.has_glob) {
+                    parsed.issues.push(BazelBuildIssue::Parse(format!(
+                        "{}: {err}",
+                        self.build_file
+                    )));
+                    return parsed;
+                }
+                continue;
+            }
+            if self.peek_at(1) != Some(&StarTok::LParen) {
+                parsed.issues.push(BazelBuildIssue::Dynamic(format!(
+                    "{} has top-level statement starting with `{ident}`",
+                    self.build_file
+                )));
+                return parsed;
+            }
+            self.pos += 1; // consume ident; next is LParen
+
+            if ident == "load" {
+                if let Err(err) = self.parse_load(&mut std_loads, &mut custom_loads) {
+                    parsed.issues.push(BazelBuildIssue::Dynamic(format!(
+                        "{}: {err}",
+                        self.build_file
+                    )));
+                    return parsed;
+                }
+                continue;
+            }
+            if matches!(ident.as_str(), "package" | "licenses") {
+                if let Err(err) = self.skip_parens(&mut parsed.has_glob) {
+                    parsed.issues.push(BazelBuildIssue::Parse(format!(
+                        "{}: {err}",
+                        self.build_file
+                    )));
+                    return parsed;
+                }
+                continue;
+            }
+            if ident == "exports_files" {
+                if let Err(err) = self.parse_exports_files(&mut parsed) {
+                    parsed.issues.push(BazelBuildIssue::Parse(format!(
+                        "{}: {err}",
+                        self.build_file
+                    )));
+                    return parsed;
+                }
+                continue;
+            }
+
+            if let Some(bzl) = custom_loads.get(&ident) {
+                parsed.issues.push(BazelBuildIssue::Macro(format!(
+                    "{} calls custom Starlark macro `{ident}` loaded from {bzl}",
+                    self.build_file
+                )));
+                if let Err(err) = self.skip_parens(&mut parsed.has_glob) {
+                    parsed.issues.push(BazelBuildIssue::Parse(format!(
+                        "{}: {err}",
+                        self.build_file
+                    )));
+                    return parsed;
+                }
+                continue;
+            }
+
+            let canonical = std_loads
+                .get(&ident)
+                .map(String::as_str)
+                .unwrap_or(ident.as_str())
+                .to_owned();
+
+            if canonical == "test_suite" {
+                parsed.has_test_suite = true;
+                if let Err(err) = self.skip_parens(&mut parsed.has_glob) {
+                    parsed.issues.push(BazelBuildIssue::Parse(format!(
+                        "{}: {err}",
+                        self.build_file
+                    )));
+                    return parsed;
+                }
+                continue;
+            }
+
+            if !is_standard_bazel_rule(&canonical) {
+                parsed.issues.push(BazelBuildIssue::Macro(format!(
+                    "{} calls non-standard rule or macro `{ident}`",
+                    self.build_file
+                )));
+                if let Err(err) = self.skip_parens(&mut parsed.has_glob) {
+                    parsed.issues.push(BazelBuildIssue::Parse(format!(
+                        "{}: {err}",
+                        self.build_file
+                    )));
+                    return parsed;
+                }
+                continue;
+            }
+
+            match self.parse_rule_call(&canonical, &mut parsed) {
+                Ok(Some(target)) => {
+                    if !seen_names.insert(target.name.clone()) {
+                        parsed.issues.push(BazelBuildIssue::Dynamic(format!(
+                            "{} defines duplicate target name `{}`",
+                            self.build_file, target.name
+                        )));
+                    } else {
+                        parsed.targets.push(target);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    parsed.issues.push(BazelBuildIssue::Parse(format!(
+                        "{}: {err}",
+                        self.build_file
+                    )));
+                    return parsed;
+                }
+            }
+        }
+        parsed
+    }
+
+    fn skip_top_level_assignment(&mut self, saw_glob: &mut bool) -> Result<(), String> {
+        let mut depth = 0usize;
+        let mut consumed = false;
+        let mut after_op = false;
+        while let Some(tok) = self.peek() {
+            if depth == 0 && consumed && !after_op {
+                // Stop when the next top-level statement starts:
+                // `ident (` or `ident =` or control-flow keyword.
+                if let StarTok::Ident(id) = tok
+                    && (matches!(self.peek_at(1), Some(StarTok::LParen | StarTok::Equal))
+                        || matches!(
+                            id.as_str(),
+                            "if" | "for" | "def" | "elif" | "else" | "return"
+                        ))
+                {
+                    return Ok(());
+                }
+            }
+            if let StarTok::Ident(id) = tok
+                && id == "glob"
+                && self.peek_at(1) == Some(&StarTok::LParen)
+            {
+                *saw_glob = true;
+            }
+            let is_op = matches!(
+                tok,
+                StarTok::Plus | StarTok::Comma | StarTok::Colon | StarTok::Other(_)
+            );
+            match tok {
+                StarTok::LParen | StarTok::LBracket | StarTok::LBrace => {
+                    depth += 1;
+                    if depth > 64 {
+                        return Err("expression nesting limit exceeded".into());
+                    }
+                }
+                StarTok::RParen | StarTok::RBracket | StarTok::RBrace => {
+                    if depth == 0 {
+                        return Err("unmatched closing delimiter".into());
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            after_op = depth == 0 && is_op;
+            self.pos += 1;
+            consumed = true;
+        }
+        if depth == 0 && consumed {
+            Ok(())
+        } else {
+            Err("unclosed top-level assignment".into())
+        }
+    }
+
+    fn parse_load(
+        &mut self,
+        std_loads: &mut BTreeMap<String, String>,
+        custom_loads: &mut BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.expect(&StarTok::LParen)?;
+        let Some(bzl_label) = self.parse_concat_string() else {
+            return Err("load(...) has non-literal module path".into());
+        };
+        let is_std = is_standard_bazel_ruleset(&bzl_label);
+        while let Some(tok) = self.peek() {
+            if tok == &StarTok::RParen {
+                self.pos += 1;
+                return Ok(());
+            }
+            if tok == &StarTok::Comma {
+                self.pos += 1;
+                continue;
+            }
+            if let Some(sym) = self.parse_concat_string() {
+                if is_std && is_standard_bazel_rule(&sym) {
+                    std_loads.insert(sym.clone(), sym);
+                } else {
+                    custom_loads.insert(sym, bzl_label.clone());
+                }
+            } else if let StarTok::Ident(alias) = tok
+                && self.peek_at(1) == Some(&StarTok::Equal)
+            {
+                let alias = alias.clone();
+                self.pos += 2;
+                let Some(sym) = self.parse_concat_string() else {
+                    return Err("load(...) alias has non-literal symbol name".into());
+                };
+                if is_std && is_standard_bazel_rule(&sym) {
+                    std_loads.insert(alias, sym);
+                } else {
+                    custom_loads.insert(alias, bzl_label.clone());
+                }
+            } else {
+                return Err("load(...) has non-literal symbol argument".into());
+            }
+        }
+        Err("unclosed load(...)".into())
+    }
+
+    fn parse_exports_files(&mut self, parsed: &mut ParsedBazelPackage) -> Result<(), String> {
+        self.expect(&StarTok::LParen)?;
+        let mut first_arg = true;
+        while let Some(tok) = self.peek() {
+            if tok == &StarTok::RParen {
+                self.pos += 1;
+                return Ok(());
+            }
+            if tok == &StarTok::Comma {
+                self.pos += 1;
+                continue;
+            }
+            if let StarTok::Ident(kw) = tok
+                && self.peek_at(1) == Some(&StarTok::Equal)
+            {
+                let kw = kw.clone();
+                self.pos += 2;
+                if kw == "srcs" {
+                    match self.parse_attr_list("srcs", true, &mut parsed.has_glob)? {
+                        AttrList::Static(_) | AttrList::Glob => {}
+                        AttrList::Dynamic(msg) => parsed.issues.push(BazelBuildIssue::Dynamic(msg)),
+                    }
+                } else {
+                    self.skip_expr(&mut parsed.has_glob)?;
+                }
+            } else if first_arg {
+                match self.parse_attr_list("exports_files", true, &mut parsed.has_glob)? {
+                    AttrList::Static(_) | AttrList::Glob => {}
+                    AttrList::Dynamic(msg) => parsed.issues.push(BazelBuildIssue::Dynamic(msg)),
+                }
+            } else {
+                self.skip_expr(&mut parsed.has_glob)?;
+            }
+            first_arg = false;
+        }
+        Err("unclosed exports_files(...)".into())
+    }
+
+    fn parse_rule_call(
+        &mut self,
+        kind: &str,
+        parsed: &mut ParsedBazelPackage,
+    ) -> Result<Option<ParsedBazelTarget>, String> {
+        self.expect(&StarTok::LParen)?;
+        let mut name: Option<String> = None;
+        let mut manual = false;
+        let mut file_entries = Vec::<String>::new();
+        let mut dep_entries = Vec::<String>::new();
+        let mut outs = Vec::<String>::new();
+        let mut alias_actual: Option<String> = None;
+        let mut closed = false;
+
+        while let Some(tok) = self.peek() {
+            if tok == &StarTok::RParen {
+                self.pos += 1;
+                closed = true;
+                break;
+            }
+            if tok == &StarTok::Comma {
+                self.pos += 1;
+                continue;
+            }
+            let StarTok::Ident(attr) = tok else {
+                parsed.issues.push(BazelBuildIssue::Dynamic(format!(
+                    "{} passes positional or unpacked arguments to `{kind}`",
+                    self.build_file
+                )));
+                self.skip_expr(&mut parsed.has_glob)?;
+                continue;
+            };
+            if self.peek_at(1) != Some(&StarTok::Equal) {
+                parsed.issues.push(BazelBuildIssue::Dynamic(format!(
+                    "{} passes positional argument to `{kind}`",
+                    self.build_file
+                )));
+                self.skip_expr(&mut parsed.has_glob)?;
+                continue;
+            }
+            let attr = attr.clone();
+            self.pos += 2;
+            match attr.as_str() {
+                "name" => match self.parse_attr_str("name", &mut parsed.has_glob)? {
+                    AttrStr::Static(Some(v)) => name = Some(v),
+                    AttrStr::Static(None) => parsed.issues.push(BazelBuildIssue::Dynamic(format!(
+                        "{} has empty `name` in `{kind}`",
+                        self.build_file
+                    ))),
+                    AttrStr::Dynamic(msg) => parsed.issues.push(BazelBuildIssue::Dynamic(msg)),
+                },
+                "srcs"
+                | "hdrs"
+                | "textual_hdrs"
+                | "data"
+                | "compile_data"
+                | "resources"
+                | "additional_linker_inputs" => {
+                    match self.parse_attr_list(&attr, true, &mut parsed.has_glob)? {
+                        AttrList::Static(list) => file_entries.extend(list),
+                        AttrList::Glob => {}
+                        AttrList::Dynamic(msg) => parsed.issues.push(BazelBuildIssue::Dynamic(msg)),
+                    }
+                }
+                "main" | "crate_root" => match self.parse_attr_str(&attr, &mut parsed.has_glob)? {
+                    AttrStr::Static(Some(v)) => file_entries.push(v),
+                    AttrStr::Static(None) => {}
+                    AttrStr::Dynamic(msg) => parsed.issues.push(BazelBuildIssue::Dynamic(msg)),
+                },
+                "deps"
+                | "implementation_deps"
+                | "runtime_deps"
+                | "exports"
+                | "proc_macro_deps"
+                | "embed"
+                | "tools"
+                | "exec_tools"
+                | "plugins"
+                | "exported_plugins"
+                | "toolchains" => {
+                    match self.parse_attr_list(&attr, false, &mut parsed.has_glob)? {
+                        AttrList::Static(list) => dep_entries.extend(list),
+                        AttrList::Glob => unreachable!(),
+                        AttrList::Dynamic(msg) => parsed.issues.push(BazelBuildIssue::Dynamic(msg)),
+                    }
+                }
+                "crate" => match self.parse_attr_str("crate", &mut parsed.has_glob)? {
+                    AttrStr::Static(Some(v)) => dep_entries.push(v),
+                    AttrStr::Static(None) => {}
+                    AttrStr::Dynamic(msg) => parsed.issues.push(BazelBuildIssue::Dynamic(msg)),
+                },
+                "actual" => match self.parse_attr_str("actual", &mut parsed.has_glob)? {
+                    AttrStr::Static(Some(v)) => {
+                        dep_entries.push(v.clone());
+                        if kind == "alias" {
+                            alias_actual = Some(v);
+                        }
+                    }
+                    AttrStr::Static(None) => {}
+                    AttrStr::Dynamic(msg) => parsed.issues.push(BazelBuildIssue::Dynamic(msg)),
+                },
+                "outs" => match self.parse_attr_list("outs", false, &mut parsed.has_glob)? {
+                    AttrList::Static(list) => outs.extend(list),
+                    AttrList::Glob => unreachable!(),
+                    AttrList::Dynamic(msg) => parsed.issues.push(BazelBuildIssue::Dynamic(msg)),
+                },
+                "tags" => match self.parse_attr_list("tags", false, &mut parsed.has_glob)? {
+                    AttrList::Static(list) => {
+                        if list.iter().any(|t| t == "manual") {
+                            manual = true;
+                        }
+                    }
+                    AttrList::Glob => unreachable!(),
+                    AttrList::Dynamic(msg) => parsed.issues.push(BazelBuildIssue::Dynamic(msg)),
+                },
+                _ => {
+                    self.skip_expr(&mut parsed.has_glob)?;
+                }
+            }
+        }
+        if !closed {
+            return Err(format!("unclosed `{kind}(...)` call"));
+        }
+
+        let Some(name) = name else {
+            if parsed.issues.is_empty() {
+                parsed.issues.push(BazelBuildIssue::Dynamic(format!(
+                    "{} defines `{kind}` without a static `name`",
+                    self.build_file
+                )));
+            }
+            return Ok(None);
+        };
+        let label = format!("//{}:{name}", self.pkg);
+        Ok(Some(ParsedBazelTarget {
+            pkg: self.pkg.to_owned(),
+            name,
+            label,
+            kind: kind.to_owned(),
+            is_test: is_bazel_test_rule(kind),
+            manual,
+            file_entries,
+            dep_entries,
+            outs,
+            alias_actual,
+        }))
+    }
+}
+
+fn parse_bazel_build_file(pkg: &str, build_file: &str, src: &str) -> ParsedBazelPackage {
+    let toks = match tokenize_starlark(src) {
+        Ok(toks) => toks,
+        Err(err) => {
+            return ParsedBazelPackage {
+                pkg: pkg.to_owned(),
+                build_file: build_file.to_owned(),
+                issues: vec![BazelBuildIssue::Parse(format!("{build_file}: {err}"))],
+                ..ParsedBazelPackage::default()
+            };
+        }
+    };
+    StarParser {
+        toks: &toks,
+        pos: 0,
+        build_file,
+        pkg,
+    }
+    .parse_package()
+}
+
+enum BazelLabel {
+    External,
+    Local { pkg: String, name: String },
+}
+
+fn bazel_clean_segments(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.contains(':')
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn resolve_bazel_label(current_pkg: &str, raw: &str) -> Result<BazelLabel, String> {
+    let normalized = raw
+        .strip_prefix("@@//")
+        .or_else(|| raw.strip_prefix("@//"))
+        .map(|rest| format!("//{rest}"));
+    let raw = normalized.as_deref().unwrap_or(raw);
+    if raw.starts_with('@') {
+        return Ok(BazelLabel::External);
+    }
+    if let Some(rest) = raw.strip_prefix("//") {
+        if let Some((pkg, name)) = rest.split_once(':') {
+            if !(pkg.is_empty() || bazel_clean_segments(pkg)) || !bazel_clean_segments(name) {
+                return Err(format!("invalid Bazel label `{raw}`"));
+            }
+            return Ok(BazelLabel::Local {
+                pkg: pkg.to_owned(),
+                name: name.to_owned(),
+            });
+        }
+        if !bazel_clean_segments(rest) {
+            return Err(format!("invalid Bazel label `{raw}`"));
+        }
+        let name = rest.rsplit('/').next().unwrap_or(rest);
+        return Ok(BazelLabel::Local {
+            pkg: rest.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+    if let Some(name) = raw.strip_prefix(':') {
+        if !bazel_clean_segments(name) {
+            return Err(format!("invalid Bazel label `{raw}`"));
+        }
+        return Ok(BazelLabel::Local {
+            pkg: current_pkg.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+    let name = raw.strip_prefix("./").unwrap_or(raw);
+    if !bazel_clean_segments(name) {
+        return Err(format!("invalid Bazel path `{raw}`"));
+    }
+    Ok(BazelLabel::Local {
+        pkg: current_pkg.to_owned(),
+        name: name.to_owned(),
+    })
+}
+
+fn has_bazel_output_prefix(rel_to_root: &str) -> bool {
+    rel_to_root.split('/').any(|seg| seg.starts_with("bazel-"))
+}
+
+struct BazelTargetNode {
+    pkg: String,
+    label: String,
+    is_test: bool,
+    is_alias: bool,
+    manual: bool,
+    deps: BTreeSet<String>,
+}
+
+struct BazelWorkspaceGraph {
+    /// `pkg` (relative to `runner.root`, `""` for root) -> parsed package metadata.
+    packages: BTreeMap<String, ParsedBazelPackage>,
+    /// Canonical `//pkg:target` -> node.
+    targets: BTreeMap<String, BazelTargetNode>,
+    /// Workspace-relative file path -> set of target labels that directly list it.
+    file_owners: BTreeMap<String, BTreeSet<String>>,
+    /// Nested Bazel sub-workspace dirs (workspace-relative) under `runner.root`.
+    sub_workspaces: Vec<String>,
+    /// Workspace-wide soundness issues discovered while building the graph.
+    issues: Vec<Reason>,
+}
+
+impl BazelWorkspaceGraph {
+    fn build(workspace: &Workspace, index: &Index, runner: &Runner) -> Self {
+        let mut graph = Self {
+            packages: BTreeMap::new(),
+            targets: BTreeMap::new(),
+            file_owners: BTreeMap::new(),
+            sub_workspaces: Vec::new(),
+            issues: Vec::new(),
+        };
+
+        // 1. Discover nested Bazel sub-workspaces under `runner.root`.
+        let mut sub_set = BTreeSet::new();
+        for file in index.files.keys() {
+            if !runner.contains(file) {
+                continue;
+            }
+            let name = file_name(file);
+            if matches!(
+                name,
+                "MODULE.bazel" | "WORKSPACE.bazel" | "WORKSPACE" | "REPO.bazel"
+            ) {
+                let dir = file_dir(file);
+                if dir != runner.root {
+                    sub_set.insert(dir.to_owned());
+                }
+            }
+        }
+        graph.sub_workspaces = sub_set.into_iter().collect();
+
+        // 2. Read `.bazelignore` directories (if present at `runner.root`).
+        let mut bazel_ignores = Vec::<String>::new();
+        let ignore_rel = join_rel(&runner.root, ".bazelignore");
+        match crate::runners::read_config(workspace, &ignore_rel) {
+            Ok(Some(text)) => {
+                for line in text.lines() {
+                    let entry = line
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_start_matches("./")
+                        .trim_end_matches('/');
+                    if !entry.is_empty() {
+                        bazel_ignores.push(join_rel(&runner.root, entry));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(why) => {
+                graph.issues.push(Reason::new("workspace-config", why));
+            }
+        }
+
+        // Check if any BUILD/BUILD.bazel/*.bzl file under `runner.root` was skipped by the index.
+        for (skipped_path, why) in &index.refresh.skipped {
+            let name = file_name(skipped_path);
+            if runner.contains(skipped_path)
+                && (matches!(name, "BUILD" | "BUILD.bazel") || name.ends_with(".bzl"))
+            {
+                graph.issues.push(Reason::new(
+                    "bazel-parse",
+                    format!("{skipped_path} was skipped by the index ({why})"),
+                ));
+            }
+        }
+
+        // 3. Collect BUILD / BUILD.bazel files per package (`BUILD.bazel` wins over `BUILD`).
+        let mut build_files = BTreeMap::<String, String>::new();
+        for file in index.files.keys() {
+            if !runner.contains(file) {
+                continue;
+            }
+            let name = file_name(file);
+            if !matches!(name, "BUILD" | "BUILD.bazel") {
+                continue;
+            }
+            let rel_root = runner.relative(file);
+            if has_bazel_output_prefix(rel_root) {
+                continue;
+            }
+            if graph.sub_workspaces.iter().any(|sub| under(file, sub)) {
+                continue;
+            }
+            if bazel_ignores.iter().any(|ign| under(file, ign)) {
+                continue;
+            }
+            let pkg_ws_dir = file_dir(file);
+            let pkg = if runner.root.is_empty() {
+                pkg_ws_dir.to_owned()
+            } else if pkg_ws_dir == runner.root {
+                String::new()
+            } else {
+                pkg_ws_dir
+                    .strip_prefix(&runner.root)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .unwrap_or(pkg_ws_dir)
+                    .to_owned()
+            };
+            let entry = build_files.entry(pkg).or_insert_with(|| file.clone());
+            if name == "BUILD.bazel" {
+                *entry = file.clone();
+            }
+        }
+
+        // 4. Parse every BUILD file.
+        let mut raw_targets = Vec::<ParsedBazelTarget>::new();
+        let mut output_producers = BTreeMap::<String, String>::new();
+        for (pkg, build_file) in build_files {
+            let text = match workspace
+                .source_path(&build_file)
+                .ok()
+                .and_then(|p| justless_core::text::read_regular_to_string(&p).ok())
+            {
+                Some(text) => text,
+                None => {
+                    graph.issues.push(Reason::new(
+                        "bazel-parse",
+                        format!("{build_file} could not be read"),
+                    ));
+                    continue;
+                }
+            };
+            let parsed = parse_bazel_build_file(&pkg, &build_file, &text);
+            for issue in &parsed.issues {
+                match issue {
+                    BazelBuildIssue::Parse(msg) => {
+                        graph.issues.push(Reason::new("bazel-parse", msg.clone()));
+                    }
+                    BazelBuildIssue::Macro(msg) => {
+                        graph.issues.push(Reason::new("bazel-macro", msg.clone()));
+                    }
+                    BazelBuildIssue::Dynamic(msg) => {
+                        graph.issues.push(Reason::new("bazel-dynamic", msg.clone()));
+                    }
+                }
+            }
+            for target in &parsed.targets {
+                for out in &target.outs {
+                    if let Ok(BazelLabel::Local { pkg: op, name: on }) =
+                        resolve_bazel_label(&target.pkg, out)
+                    {
+                        output_producers.insert(format!("//{op}:{on}"), target.label.clone());
+                    }
+                }
+            }
+            raw_targets.extend(parsed.targets.clone());
+            graph.packages.insert(pkg, parsed);
+        }
+
+        // 5. Register all declared rule targets first.
+        let mut alias_targets = BTreeMap::<String, String>::new();
+        for t in &raw_targets {
+            if t.kind == "alias"
+                && let Some(actual) = &t.alias_actual
+                && let Ok(BazelLabel::Local { pkg, name }) = resolve_bazel_label(&t.pkg, actual)
+            {
+                alias_targets.insert(t.label.clone(), format!("//{pkg}:{name}"));
+            }
+            graph.targets.insert(
+                t.label.clone(),
+                BazelTargetNode {
+                    pkg: t.pkg.clone(),
+                    label: t.label.clone(),
+                    is_test: t.is_test,
+                    is_alias: t.kind == "alias",
+                    manual: t.manual,
+                    deps: BTreeSet::new(),
+                },
+            );
+        }
+
+        // Resolve aliases that point (transitively) to a test target.
+        for (alias_label, initial_actual) in &alias_targets {
+            let mut cur = initial_actual.as_str();
+            let mut visited = BTreeSet::from([alias_label.as_str()]);
+            let mut points_to_test = false;
+            while visited.insert(cur) {
+                if let Some(node) = graph.targets.get(cur)
+                    && node.is_test
+                {
+                    points_to_test = true;
+                    break;
+                }
+                if let Some(next) = alias_targets.get(cur) {
+                    cur = next.as_str();
+                } else {
+                    break;
+                }
+            }
+            if points_to_test && let Some(node) = graph.targets.get_mut(alias_label) {
+                node.is_test = true;
+            }
+        }
+
+        // 6. Wire dependency edges and file ownership across packages.
+        let declared_labels: BTreeSet<String> = graph.targets.keys().cloned().collect();
+        for t in &raw_targets {
+            for raw_dep in &t.dep_entries {
+                match resolve_bazel_label(&t.pkg, raw_dep) {
+                    Ok(BazelLabel::External) => {}
+                    Ok(BazelLabel::Local { pkg, name }) => {
+                        let dep_label = format!("//{pkg}:{name}");
+                        if declared_labels.contains(&dep_label) {
+                            if let Some(node) = graph.targets.get_mut(&t.label) {
+                                node.deps.insert(dep_label);
+                            }
+                        } else if let Some(producer) = output_producers.get(&dep_label) {
+                            if let Some(node) = graph.targets.get_mut(&t.label) {
+                                node.deps.insert(producer.clone());
+                            }
+                        } else {
+                            graph.issues.push(Reason::new(
+                                "bazel-unresolved-dep",
+                                format!(
+                                    "{} depends on {dep_label}, which was not found as a static Bazel target",
+                                    t.label
+                                ),
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        graph.issues.push(Reason::new(
+                            "bazel-dynamic",
+                            format!("{} has {err}", t.label),
+                        ));
+                    }
+                }
+            }
+            for raw_file in &t.file_entries {
+                match resolve_bazel_label(&t.pkg, raw_file) {
+                    Ok(BazelLabel::External) => {}
+                    Ok(BazelLabel::Local { pkg, name }) => {
+                        let candidate_label = format!("//{pkg}:{name}");
+                        if declared_labels.contains(&candidate_label) {
+                            if let Some(node) = graph.targets.get_mut(&t.label) {
+                                node.deps.insert(candidate_label);
+                            }
+                        } else if let Some(producer) = output_producers.get(&candidate_label) {
+                            if let Some(node) = graph.targets.get_mut(&t.label) {
+                                node.deps.insert(producer.clone());
+                            }
+                        } else {
+                            let ws_file = join_rel(&runner.root, &join_rel(&pkg, &name));
+                            graph
+                                .file_owners
+                                .entry(ws_file)
+                                .or_default()
+                                .insert(t.label.clone());
+                        }
+                    }
+                    Err(err) => {
+                        graph.issues.push(Reason::new(
+                            "bazel-dynamic",
+                            format!("{} has {err}", t.label),
+                        ));
+                    }
+                }
+            }
+        }
+
+        graph
+    }
+
+    /// Deepest Bazel package owning `ws_file` (under `runner.root`).
+    fn owning_package<'a>(
+        &'a self,
+        runner: &Runner,
+        ws_file: &str,
+    ) -> Option<&'a ParsedBazelPackage> {
+        let rel = runner.relative(ws_file);
+        let mut dir = file_dir(rel).to_owned();
+        loop {
+            if let Some(pkg) = self.packages.get(&dir) {
+                return Some(pkg);
+            }
+            if dir.is_empty() {
+                return None;
+            }
+            dir = file_dir(&dir).to_owned();
+        }
+    }
+}
+
+fn plan_bazel_runner(
+    workspace: &Workspace,
+    index: &Index,
+    runner: &Runner,
+    analysis: &Analysis,
+    no_fallback: bool,
+) -> RunnerPlan {
+    let mut reasons: Vec<Reason> = analysis.file_level.values().cloned().collect();
+    if let Some(why) = &runner.unreadable {
+        reasons.push(Reason::new("test-config", why.clone()));
+    }
+    if let Some(why) = &runner.discovery.custom {
+        reasons.push(Reason::new("test-config", why.clone()));
+    }
+    let Some(bazel_cfg) = &runner.bazel else {
+        reasons.push(Reason::new(
+            "runner-facts",
+            "missing Bazel target scope configuration",
+        ));
+        return escalate(runner, full_plan(runner, Vec::new()), reasons, no_fallback);
+    };
+
+    let explicit_ignored: HashSet<&str> = analysis
+        .ignored
+        .iter()
+        .filter(|note| note.detail == "no test impact (test.ignore)")
+        .map(|note| note.subject.as_str())
+        .collect();
+
+    let mut triggered_files = BTreeSet::<&str>::new();
+    for (file, _) in &analysis.files {
+        if !runner.contains(file) && file.contains('/') {
+            continue;
+        }
+        if explicit_ignored.contains(file.as_str()) {
+            continue;
+        }
+        if let Some(reason) = file_trigger(workspace, index, runner, file) {
+            triggered_files.insert(file.as_str());
+            reasons.push(reason);
+        }
+    }
+
+    let graph = BazelWorkspaceGraph::build(workspace, index, runner);
+    reasons.extend(graph.issues.iter().cloned());
+
+    let in_scope_pkg = |pkg: &str| bazel_cfg.scopes.iter().any(|scope| scope.contains_pkg(pkg));
+    for pkg in graph.packages.values() {
+        if pkg.has_test_suite && in_scope_pkg(&pkg.pkg) {
+            reasons.push(Reason::new(
+                "bazel-dynamic",
+                format!(
+                    "{} defines test_suite(...), which can include manual or tag-filtered tests",
+                    pkg.build_file
+                ),
+            ));
+        }
+    }
+
+    // Map each changed file under `runner.root` to its owning static Bazel target(s).
+    let mut direct_seeds = BTreeMap::<String, String>::new();
+    for (file, _) in &analysis.files {
+        if !runner.contains(file) {
+            continue;
+        }
+        if explicit_ignored.contains(file.as_str()) || triggered_files.contains(file.as_str()) {
+            continue;
+        }
+        if let Some(sub) = graph.sub_workspaces.iter().find(|sub| under(file, sub)) {
+            reasons.push(Reason::new(
+                "bazel-unowned",
+                format!(
+                    "{file} changed inside nested Bazel workspace {sub}; local override impact cannot be proven"
+                ),
+            ));
+            continue;
+        }
+        let owner_pkg = graph.owning_package(runner, file);
+        if let Some(pkg) = owner_pkg
+            && pkg.has_glob
+        {
+            reasons.push(Reason::new(
+                "bazel-dynamic",
+                format!(
+                    "{} uses glob(...), so affected targets for {file} cannot be determined statically",
+                    pkg.build_file
+                ),
+            ));
+            continue;
+        }
+        let owners = graph.file_owners.get(file);
+        if analysis.deleted.contains(file) {
+            if owners.is_none() && inert(file) {
+                continue;
+            }
+            reasons.push(Reason::new(
+                "deleted-module",
+                format!("{file} was deleted; Bazel target impact cannot be verified statically"),
+            ));
+            continue;
+        }
+        match owners {
+            Some(labels) if !labels.is_empty() => {
+                for label in labels {
+                    direct_seeds
+                        .entry(label.clone())
+                        .or_insert_with(|| file.clone());
+                }
+            }
+            _ => {
+                if inert(file) {
+                    continue;
+                }
+                let where_desc = owner_pkg
+                    .map(|pkg| pkg.build_file.as_str())
+                    .unwrap_or("any Bazel BUILD file");
+                reasons.push(Reason::new(
+                    "bazel-unowned",
+                    format!(
+                        "{file} does not map to any static srcs/hdrs/data entry in {where_desc}"
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Build reverse dependency adjacency list across workspace targets.
+    let mut rev_deps = HashMap::<&str, Vec<&str>>::new();
+    for node in graph.targets.values() {
+        for dep in &node.deps {
+            rev_deps
+                .entry(dep.as_str())
+                .or_default()
+                .push(node.label.as_str());
+        }
+    }
+    for list in rev_deps.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
+
+    // BFS over reverse deps from every directly modified target, keeping shortest chain.
+    let mut reached = BTreeMap::<String, (String, Vec<String>)>::new();
+    let mut queue = VecDeque::<String>::new();
+    for (seed_label, file) in &direct_seeds {
+        if graph.targets.contains_key(seed_label) {
+            reached.insert(seed_label.clone(), (file.clone(), vec![seed_label.clone()]));
+            queue.push_back(seed_label.clone());
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        let (file, chain) = reached[&cur].clone();
+        if let Some(parents) = rev_deps.get(cur.as_str()) {
+            for &parent in parents {
+                if !reached.contains_key(parent) {
+                    let mut next_chain = Vec::with_capacity(chain.len() + 1);
+                    next_chain.push(parent.to_owned());
+                    next_chain.extend(chain.iter().cloned());
+                    reached.insert(parent.to_owned(), (file.clone(), next_chain));
+                    queue.push_back(parent.to_owned());
+                }
+            }
+        }
+    }
+
+    let indexed = graph
+        .targets
+        .values()
+        .filter(|node| node.is_test && !node.manual && in_scope_pkg(&node.pkg))
+        .count();
+
+    let mut selected_tests = Vec::<Selected>::new();
+    let mut selected_labels = Vec::<String>::new();
+    let mut in_scope_non_tests = Vec::<String>::new();
+
+    for (label, (file, chain)) in &reached {
+        let Some(node) = graph.targets.get(label) else {
+            continue;
+        };
+        if node.manual || !in_scope_pkg(&node.pkg) {
+            continue;
+        }
+        if node.is_test {
+            let why = if chain.len() == 1 {
+                format!("changed source {file} in {label}")
+            } else {
+                format!("{} (changed {file})", chain.join(" -> "))
+            };
+            let target_pkg = if node.pkg.is_empty() {
+                "//".to_owned()
+            } else {
+                format!("//{}", node.pkg)
+            };
+            selected_labels.push(label.clone());
+            selected_tests.push(Selected {
+                id: label.clone(),
+                target: target_pkg,
+                confidence: "exact",
+                why,
+            });
+        } else {
+            in_scope_non_tests.push(label.clone());
+        }
+    }
+
+    // Ensure every affected non-test target inside scope is built by at least one
+    // selected in-scope test target (unless `--build_tests_only`, wait: checking
+    // unconditionally guarantees compile errors in untested in-scope targets are
+    // never silently skipped).
+    if !in_scope_non_tests.is_empty() {
+        let mut covered = BTreeSet::<&str>::new();
+        let mut fwd_q = VecDeque::<&str>::new();
+        for label in &selected_labels {
+            if covered.insert(label.as_str()) {
+                fwd_q.push_back(label.as_str());
+            }
+        }
+        while let Some(cur) = fwd_q.pop_front() {
+            if let Some(node) = graph.targets.get(cur) {
+                for dep in &node.deps {
+                    if covered.insert(dep.as_str()) {
+                        fwd_q.push_back(dep.as_str());
+                    }
+                }
+            }
+        }
+        for target in &in_scope_non_tests {
+            if covered.contains(target.as_str()) {
+                continue;
+            }
+            // An `alias` builds only its resolved `actual` target; if following
+            // alias links reaches a target already built by a selected test, it
+            // is covered.
+            if let Some(node) = graph.targets.get(target)
+                && node.is_alias
+            {
+                let mut seen = BTreeSet::from([target.as_str()]);
+                let mut cur = node;
+                let mut alias_covered = false;
+                while cur.is_alias && cur.deps.len() == 1 {
+                    let next = cur.deps.iter().next().unwrap().as_str();
+                    if covered.contains(next) {
+                        alias_covered = true;
+                        break;
+                    }
+                    if !seen.insert(next) {
+                        break;
+                    }
+                    match graph.targets.get(next) {
+                        Some(next_node) => cur = next_node,
+                        None => break,
+                    }
+                }
+                if alias_covered {
+                    continue;
+                }
+            }
+            reasons.push(Reason::new(
+                "no-tests",
+                format!(
+                    "{target} changed and is in scope, but no in-scope test target depends on it"
+                ),
+            ));
+        }
+    }
+
+    let mut plan = full_plan(runner, Vec::new());
+    plan.indexed = indexed;
+    plan.steps.clear();
+    if selected_labels.is_empty() {
+        plan.mode = Mode::Nothing;
+    } else {
+        let mut argv = bazel_cfg.prefix.clone();
+        argv.extend(selected_labels.iter().cloned());
+        let argv_bytes: usize = argv.iter().map(|w| w.len() + 1).sum();
+        if argv_bytes > MAX_ARGV_BYTES {
+            reasons.push(Reason::new(
+                "too-broad",
+                "the selected Bazel target list exceeds the command-line budget",
+            ));
+        }
+        plan.mode = Mode::Subset;
+        plan.selected = selected_labels.len();
+        plan.tests = selected_tests;
+        plan.steps.push(Step::new(StepKind::Filtered, argv));
+    }
+
+    if plan.indexed > 0 && plan.mode == Mode::Subset {
+        let share = plan.selected * 100 / plan.indexed;
+        if share >= TOO_BROAD_PERCENT {
+            reasons.push(Reason::new(
+                "too-broad",
+                format!(
+                    "the subset reaches {share}% of indexed {}",
+                    plural_noun(runner.kind.unit())
+                ),
+            ));
+        }
+    }
+    reasons.sort_by(|a, b| (a.code, &a.message).cmp(&(b.code, &b.message)));
+    reasons.dedup_by(|a, b| a.code == b.code && a.message == b.message);
+    escalate(runner, plan, reasons, no_fallback)
 }
 
 /// Every runner's full suite, for plain `justless test`.
@@ -12595,5 +14339,442 @@ mod tests {
             fs::write(&billing, billing_src).unwrap();
             commit_all(dir.path(), "reset zig billing");
         }
+    }
+
+    #[test]
+    fn bazel_transitive_multi_package_selection_scopes_and_soundness_fallbacks() {
+        let lib_build = concat!(
+            "load(\"@rules_cc//cc:defs.bzl\", \"cc_library\", \"cc_test\")\n",
+            "package(default_visibility = [\"//visibility:public\"])\n",
+            "# Comment with glob([\"*.cc\"]) and select({}) must not trigger fallback.\n",
+            "cc_library(\n",
+            "    name = \"math\",\n",
+            "    srcs = [\"math.cc\"],\n",
+            "    hdrs = [\"math.h\"],\n",
+            ")\n",
+            "cc_test(\n",
+            "    name = \"math_test\",\n",
+            "    srcs = [\"math_test.cc\"],\n",
+            "    deps = [\":math\"],\n",
+            ")\n",
+            "cc_test(\n",
+            "    name = \"manual_stress_test\",\n",
+            "    srcs = [\"stress_test.cc\"],\n",
+            "    deps = [\":math\"],\n",
+            "    tags = [\"manual\"],\n",
+            ")\n",
+        );
+        let app_build = concat!(
+            "load(\"@rules_cc//cc:defs.bzl\", \"cc_library\", \"cc_test\")\n",
+            "cc_library(\n",
+            "    name = \"app\",\n",
+            "    srcs = [\"app.cc\"],\n",
+            "    deps = [\"//lib:math\"],\n",
+            "    data = [\"//testdata:fixtures\"],\n",
+            ")\n",
+            "cc_test(\n",
+            "    name = \"app_test\",\n",
+            "    srcs = [\"app_test.cc\"],\n",
+            "    deps = [\":app\"],\n",
+            ")\n",
+            "cc_test(\n",
+            "    name = \"app_cli_test\",\n",
+            "    srcs = [\"cli_test.cc\"],\n",
+            ")\n",
+        );
+        let app_sub_build = concat!(
+            "load(\"@rules_cc//cc:defs.bzl\", \"cc_test\")\n",
+            "cc_test(\n",
+            "    name = \"sub_test\",\n",
+            "    srcs = [\"sub_test.cc\"],\n",
+            "    deps = [\"//lib:math\"],\n",
+            ")\n",
+        );
+        let docs_build = concat!(
+            "sh_test(\n",
+            "    name = \"lint_test\",\n",
+            "    srcs = [\"lint_test.sh\"],\n",
+            ")\n",
+            "sh_test(\n",
+            "    name = \"links_test\",\n",
+            "    srcs = [\"links_test.sh\"],\n",
+            ")\n",
+            "sh_test(\n",
+            "    name = \"spell_test\",\n",
+            "    srcs = [\"spell_test.sh\"],\n",
+            ")\n",
+        );
+        let testdata_build = concat!(
+            "package(default_visibility = [\"//visibility:public\"])\n",
+            "filegroup(\n",
+            "    name = \"fixtures\",\n",
+            "    srcs = [\"rates.json\"],\n",
+            ")\n",
+        );
+        let tool_build = concat!(
+            "cc_binary(\n",
+            "    name = \"cli_bin\",\n",
+            "    srcs = [\"cli_bin.cc\"],\n",
+            ")\n",
+        );
+
+        let (dir, workspace) = git_repo(&[
+            (
+                "MODULE.bazel",
+                "module(name = \"demo\", version = \"0.1.0\")\n",
+            ),
+            ("MODULE.bazel.lock", "{}\n"),
+            ("WORKSPACE.bazel", "workspace(name = \"demo\")\n"),
+            (".bazelrc", "test --test_output=errors\n"),
+            (".bazelversion", "7.4.0\n"),
+            ("README.md", "# Demo\n"),
+            ("tools/helpers.bzl", "def helper(): pass\n"),
+            ("lib/BUILD.bazel", lib_build),
+            ("lib/math.h", "int add(int a, int b);\n"),
+            ("lib/math.cc", "int add(int a, int b) { return a + b; }\n"),
+            ("lib/math_test.cc", "int main() { return 0; }\n"),
+            ("lib/stress_test.cc", "int main() { return 0; }\n"),
+            ("app/BUILD.bazel", app_build),
+            ("app/app.cc", "int run() { return 1; }\n"),
+            ("app/app_test.cc", "int main() { return 0; }\n"),
+            ("app/cli_test.cc", "int main() { return 0; }\n"),
+            ("app/sub/BUILD.bazel", app_sub_build),
+            ("app/sub/sub_test.cc", "int main() { return 0; }\n"),
+            ("docs/BUILD.bazel", docs_build),
+            ("docs/lint_test.sh", "#!/bin/sh\nexit 0\n"),
+            ("docs/links_test.sh", "#!/bin/sh\nexit 0\n"),
+            ("docs/spell_test.sh", "#!/bin/sh\nexit 0\n"),
+            ("testdata/BUILD.bazel", testdata_build),
+            ("testdata/rates.json", "{\"vat\": 20}\n"),
+            ("tool/BUILD.bazel", tool_build),
+            ("tool/cli_bin.cc", "int main() { return 0; }\n"),
+        ]);
+
+        // 1. Edit `lib/math.cc`: selects `//lib:math_test`, `//app:app_test`,
+        //    `//app/sub:sub_test` (3 of 7 = 42%), skips `//docs:*`, `//app:app_cli_test`,
+        //    AND strictly excludes `//lib:manual_stress_test` (`tags = ["manual"]`)!
+        let math_cc = dir.path().join("lib/math.cc");
+        let orig_math = fs::read_to_string(&math_cc).unwrap();
+        fs::write(&math_cc, "int add(int a, int b) { return a + b + 1; }\n").unwrap();
+
+        let full_scope = plan_for(
+            &workspace,
+            Some(&["bazel", "test", "--test_output=errors", "//..."]),
+            false,
+        );
+        let r = &full_scope.runners[0];
+        assert_eq!(r.runner, Kind::BazelTest);
+        assert_eq!(r.mode, Mode::Subset, "{:?}", reason_lines(r));
+        assert_eq!(r.indexed, 7);
+        assert_eq!(r.selected, 3);
+        assert_eq!(
+            r.steps[0].argv,
+            [
+                "bazel",
+                "test",
+                "--test_output=errors",
+                "//app/sub:sub_test",
+                "//app:app_test",
+                "//lib:math_test",
+            ]
+        );
+
+        // Auto-detect (no explicit command) also picks BazelTest cleanly.
+        let auto = plan_for(&workspace, None, false);
+        assert_eq!(auto.runners.len(), 1);
+        assert_eq!(auto.runners[0].runner, Kind::BazelTest);
+        assert_eq!(auto.runners[0].mode, Mode::Subset);
+
+        // 2. Scope `bazelisk test //app/...`: strictly excludes `//lib:math_test`!
+        //    (2 of 3 = 66% -> add `--no-fallback` or check `//app:all` for 1 of 2 = 50%!)
+        let app_all = plan_for(&workspace, Some(&["bazel", "test", "//app:all"]), false);
+        assert_eq!(app_all.runners[0].mode, Mode::Subset);
+        assert_eq!(app_all.runners[0].indexed, 2);
+        assert_eq!(app_all.runners[0].selected, 1);
+        assert_eq!(
+            app_all.runners[0].steps[0].argv,
+            ["bazel", "test", "//app:app_test"]
+        );
+
+        let app_rec_nf = plan_for(&workspace, Some(&["bazelisk", "test", "//app/..."]), true);
+        assert_eq!(app_rec_nf.runners[0].mode, Mode::LowConfidence);
+        assert_eq!(
+            app_rec_nf.runners[0].steps[0].argv,
+            ["bazelisk", "test", "//app/sub:sub_test", "//app:app_test"]
+        );
+        assert!(
+            !app_rec_nf.runners[0].steps[0]
+                .argv
+                .iter()
+                .any(|a| a.contains("//lib:")),
+            "scope //app/... must never include //lib:math_test"
+        );
+
+        // 3. Scope `bazel test //docs/...` when `lib/math.cc` changed -> Mode::Nothing!
+        let docs_only = plan_for(&workspace, Some(&["bazel", "test", "//docs/..."]), false);
+        assert_eq!(docs_only.runners[0].mode, Mode::Nothing);
+        assert!(docs_only.runners[0].steps.is_empty());
+
+        // 4. Existing narrowing flags / concrete target / negative exclusion -> Mode::Command.
+        for cmd in [
+            &["bazel", "test", "//lib:math_test"][..],
+            &["bazel", "test", "--test_filter=Add", "//..."][..],
+            &["bazel", "test", "//...", "-//docs/..."][..],
+        ] {
+            let p = plan_for(&workspace, Some(cmd), false);
+            assert_eq!(p.runners[0].mode, Mode::Command, "{cmd:?}");
+        }
+
+        // 5. Data filegroup dependency (`testdata/rates.json` -> `//testdata:fixtures` -> `//app:app` -> `//app:app_test`).
+        fs::write(&math_cc, &orig_math).unwrap();
+        let rates = dir.path().join("testdata/rates.json");
+        let orig_rates = fs::read_to_string(&rates).unwrap();
+        fs::write(&rates, "{\"vat\": 25}\n").unwrap();
+        let data_plan = plan_for(&workspace, Some(&["bazel", "test", "//..."]), false);
+        assert_eq!(
+            data_plan.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&data_plan.runners[0])
+        );
+        assert_eq!(
+            data_plan.runners[0].steps[0].argv,
+            ["bazel", "test", "//app:app_test"]
+        );
+        fs::write(&rates, &orig_rates).unwrap();
+
+        // 6. Uncovered in-scope non-test target (`tool/cli_bin.cc`) must fall back (`no-tests`).
+        let cli_bin = dir.path().join("tool/cli_bin.cc");
+        let orig_cli = fs::read_to_string(&cli_bin).unwrap();
+        fs::write(&cli_bin, "int main() { return 1; }\n").unwrap();
+        let untested = plan_for(&workspace, Some(&["bazel", "test", "//..."]), false);
+        assert_eq!(untested.runners[0].mode, Mode::Full);
+        assert!(
+            untested.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "no-tests"),
+            "{:?}",
+            reason_lines(&untested.runners[0])
+        );
+        fs::write(&cli_bin, &orig_cli).unwrap();
+
+        // 7. Unowned inert `README.md` does NOT force fallback -> Mode::Nothing.
+        let readme = dir.path().join("README.md");
+        let orig_readme = fs::read_to_string(&readme).unwrap();
+        fs::write(&readme, "# Demo updated\n").unwrap();
+        let doc_plan = plan_for(&workspace, Some(&["bazel", "test", "//..."]), false);
+        assert_eq!(doc_plan.runners[0].mode, Mode::Nothing);
+        fs::write(&readme, &orig_readme).unwrap();
+
+        // 8. ALL Bazel workspace/build/Starlark file edits force full-suite fallback.
+        for (rel, expected_code) in [
+            ("MODULE.bazel", "workspace-config"),
+            ("MODULE.bazel.lock", "lockfile"),
+            ("WORKSPACE.bazel", "workspace-config"),
+            (".bazelrc", "workspace-config"),
+            (".bazelversion", "workspace-config"),
+            ("tools/helpers.bzl", "workspace-config"),
+            ("lib/BUILD.bazel", "workspace-config"),
+        ] {
+            let path = dir.path().join(rel);
+            let orig = fs::read_to_string(&path).unwrap();
+            fs::write(&path, format!("{orig}\n")).unwrap();
+            let p = plan_for(&workspace, Some(&["bazel", "test", "//..."]), false);
+            assert_eq!(p.runners[0].mode, Mode::Full, "{rel} must fall back");
+            assert!(
+                p.runners[0].reasons.iter().any(|r| r.code == expected_code),
+                "{rel} expected {expected_code}, got {:?}",
+                reason_lines(&p.runners[0])
+            );
+            fs::write(&path, orig).unwrap();
+        }
+
+        // 9. Unowned modified file (`lib/orphan.cc`) falls back (`bazel-unowned`).
+        fs::write(
+            dir.path().join("lib/orphan.cc"),
+            "int orphan() { return 1; }\n",
+        )
+        .unwrap();
+        let orphan_p = plan_for(&workspace, Some(&["bazel", "test", "//..."]), false);
+        assert_eq!(orphan_p.runners[0].mode, Mode::Full);
+        assert!(
+            orphan_p.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "bazel-unowned"),
+            "{:?}",
+            reason_lines(&orphan_p.runners[0])
+        );
+        fs::remove_file(dir.path().join("lib/orphan.cc")).unwrap();
+
+        // 10. Dynamic BUILD constructs: `glob(...)` on modified dir, `select(...)`,
+        //     `+` concatenation, unresolved variable, list comprehension, custom macro,
+        //     and `test_suite(...)` ALL force conservative full-suite fallback.
+        let lib_build_path = dir.path().join("lib/BUILD.bazel");
+        let app_build_path = dir.path().join("app/BUILD.bazel");
+        for (target_build, content, expected_code) in [
+            (
+                &lib_build_path,
+                "cc_library(name = \"math\", srcs = glob([\"*.cc\"]), hdrs = [\"math.h\"])\n\
+                 cc_test(name = \"math_test\", srcs = [\"math_test.cc\"], deps = [\":math\"])\n",
+                "bazel-dynamic",
+            ),
+            (
+                &app_build_path,
+                "cc_library(name = \"app\", srcs = [\"app.cc\"], deps = select({\"//conditions:default\": [\"//lib:math\"]}))\n\
+                 cc_test(name = \"app_test\", srcs = [\"app_test.cc\"], deps = [\":app\"])\n",
+                "bazel-dynamic",
+            ),
+            (
+                &app_build_path,
+                "EXTRA = [\"//lib:math\"]\n\
+                 cc_library(name = \"app\", srcs = [\"app.cc\"], deps = EXTRA)\n\
+                 cc_test(name = \"app_test\", srcs = [\"app_test.cc\"], deps = [\":app\"])\n",
+                "bazel-dynamic",
+            ),
+            (
+                &app_build_path,
+                "cc_library(name = \"app\", srcs = [\"app.cc\"] + [\"other.cc\"], deps = [\"//lib:math\"])\n\
+                 cc_test(name = \"app_test\", srcs = [\"app_test.cc\"], deps = [\":app\"])\n",
+                "bazel-dynamic",
+            ),
+            (
+                &app_build_path,
+                "cc_library(name = \"app\", srcs = [f for f in [\"app.cc\"]], deps = [\"//lib:math\"])\n\
+                 cc_test(name = \"app_test\", srcs = [\"app_test.cc\"], deps = [\":app\"])\n",
+                "bazel-dynamic",
+            ),
+            (
+                &app_build_path,
+                "load(\"//tools:helpers.bzl\", \"service_test\")\n\
+                 service_test(name = \"app_test\", srcs = [\"app_test.cc\"])\n",
+                "bazel-macro",
+            ),
+            (
+                &app_build_path,
+                "cc_library(name = \"app\", srcs = [\"app.cc\"], deps = [\"//lib:math\"])\n\
+                 cc_test(name = \"app_test\", srcs = [\"app_test.cc\"], deps = [\":app\"])\n\
+                 test_suite(name = \"all_app_tests\", tags = [\"fast\"])\n",
+                "bazel-dynamic",
+            ),
+        ] {
+            let orig_build = fs::read_to_string(target_build).unwrap();
+            fs::write(target_build, content).unwrap();
+            commit_all(dir.path(), "inject bazel hazard");
+            fs::write(&math_cc, "int add(int a, int b) { return a + b + 9; }\n").unwrap();
+
+            let p = plan_for(&workspace, Some(&["bazel", "test", "//..."]), false);
+            assert_eq!(p.runners[0].mode, Mode::Full, "{content} must fall back");
+            assert!(
+                p.runners[0].reasons.iter().any(|r| r.code == expected_code),
+                "{content} expected {expected_code}, got {:?}",
+                reason_lines(&p.runners[0])
+            );
+
+            fs::write(&math_cc, &orig_math).unwrap();
+            fs::write(target_build, orig_build).unwrap();
+            commit_all(dir.path(), "restore bazel build");
+        }
+    }
+
+    #[test]
+    fn bazel_shorthand_label_alias_genrule_and_rust_crate_resolution() {
+        let (dir, workspace) = git_repo(&[
+            ("MODULE.bazel", "module(name = \"poly\")\n"),
+            (
+                "core/BUILD.bazel",
+                "cc_library(name = \"core\", srcs = [\"core.cc\"])\n\
+                 cc_library(name = \"util\", srcs = [\"util.cc\"])\n\
+                 genrule(name = \"gen\", srcs = [\"tmpl.in\"], outs = [\"gen.cc\"], cmd = \"cp $< $@\")\n\
+                 cc_library(name = \"generated\", srcs = [\":gen.cc\"])\n\
+                 alias(name = \"core_alias\", actual = \":core\")\n\
+                 alias(name = \"util_alias\", actual = \":util\")\n",
+            ),
+            ("core/core.cc", "int c() { return 1; }\n"),
+            ("core/util.cc", "int u() { return 1; }\n"),
+            ("core/tmpl.in", "int g() { return 2; }\n"),
+            (
+                "svc/BUILD.bazel",
+                "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\", \"rust_test\")\n\
+                 cc_test(name = \"svc_test\", srcs = [\"svc_test.cc\"], deps = [\"//core\"])\n\
+                 cc_test(name = \"util_test\", srcs = [\"util_test.cc\"], deps = [\"//core:util_alias\"])\n\
+                 cc_test(name = \"gen_test\", srcs = [\"gen_test.cc\"], deps = [\"//core:generated\"])\n\
+                 rust_library(name = \"calc\", srcs = [\"calc.rs\"])\n\
+                 rust_test(name = \"calc_test\", crate = \":calc\")\n\
+                 sh_test(name = \"other_test\", srcs = [\"other.sh\"])\n",
+            ),
+            ("svc/svc_test.cc", "int main() { return 0; }\n"),
+            ("svc/util_test.cc", "int main() { return 0; }\n"),
+            ("svc/gen_test.cc", "int main() { return 0; }\n"),
+            ("svc/calc.rs", "pub fn f() -> i32 { 1 }\n"),
+            ("svc/other.sh", "#!/bin/sh\nexit 0\n"),
+        ]);
+
+        // Shorthand `//core` resolves to `//core:core` (and unused `core_alias` to covered target does not false-fallback).
+        let core_cc = dir.path().join("core/core.cc");
+        let orig_core = fs::read_to_string(&core_cc).unwrap();
+        fs::write(&core_cc, "int c() { return 2; }\n").unwrap();
+        let p1 = plan_for(&workspace, Some(&["bazel", "test", "//..."]), false);
+        assert_eq!(
+            p1.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&p1.runners[0])
+        );
+        assert_eq!(
+            p1.runners[0].steps[0].argv,
+            ["bazel", "test", "//svc:svc_test"]
+        );
+        fs::write(&core_cc, orig_core).unwrap();
+
+        // Reverse deps traverse through `alias(name = "util_alias", actual = ":util")`.
+        let util_cc = dir.path().join("core/util.cc");
+        let orig_util = fs::read_to_string(&util_cc).unwrap();
+        fs::write(&util_cc, "int u() { return 2; }\n").unwrap();
+        let p_alias = plan_for(&workspace, Some(&["bazel", "test", "//..."]), false);
+        assert_eq!(
+            p_alias.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&p_alias.runners[0])
+        );
+        assert_eq!(
+            p_alias.runners[0].steps[0].argv,
+            ["bazel", "test", "//svc:util_test"]
+        );
+        fs::write(&util_cc, orig_util).unwrap();
+
+        // `genrule` output chain: `core/tmpl.in` -> `//core:gen` -> `:gen.cc` -> `//core:generated` -> `//svc:gen_test`.
+        let tmpl = dir.path().join("core/tmpl.in");
+        let orig_tmpl = fs::read_to_string(&tmpl).unwrap();
+        fs::write(&tmpl, "int g() { return 3; }\n").unwrap();
+        let p2 = plan_for(&workspace, Some(&["bazel", "test", "//..."]), false);
+        assert_eq!(
+            p2.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&p2.runners[0])
+        );
+        assert_eq!(
+            p2.runners[0].steps[0].argv,
+            ["bazel", "test", "//svc:gen_test"]
+        );
+        fs::write(&tmpl, orig_tmpl).unwrap();
+
+        // `rust_test(crate = ":calc")` traces `svc/calc.rs` -> `//svc:calc` -> `//svc:calc_test`.
+        let calc = dir.path().join("svc/calc.rs");
+        fs::write(&calc, "pub fn f() -> i32 { 2 }\n").unwrap();
+        let p3 = plan_for(&workspace, Some(&["bazel", "test", "//..."]), false);
+        assert_eq!(
+            p3.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&p3.runners[0])
+        );
+        assert_eq!(
+            p3.runners[0].steps[0].argv,
+            ["bazel", "test", "//svc:calc_test"]
+        );
     }
 }

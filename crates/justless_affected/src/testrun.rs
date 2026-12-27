@@ -829,9 +829,9 @@ fn widening(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> Option<(usiz
     Some((count, selection::cargo_argv(&runner.base, &flags, &[])))
 }
 
-/// Whether a filtered JS/TS, Mocha, Deno, Dart/Flutter, RSpec, Minitest, or Zig
-/// step matched zero tests (and had no failures or suite load errors), requiring
-/// a conservative fallback to the full suite.
+/// Whether a filtered JS/TS, Mocha, Deno, Dart/Flutter, RSpec, Minitest, Zig,
+/// or Bazel step matched zero tests (and had no failures or suite/build errors),
+/// requiring a conservative fallback to the full suite.
 fn file_runner_ran_zero(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> bool {
     if step.kind != StepKind::Filtered || outcome.unavailable.is_some() {
         return false;
@@ -849,6 +849,7 @@ fn file_runner_ran_zero(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> 
             | Kind::DenoTest
             | Kind::DartTest
             | Kind::ZigTest
+            | Kind::BazelTest
     ) {
         return false;
     }
@@ -925,9 +926,9 @@ fn ran_as(kind: Kind, reported: &str, selected: &str) -> bool {
         || (kind == Kind::Swift && selected.rsplit('.').next() == Some(reported))
 }
 
-/// A passing filtered Jest, Vitest or Bun step that reported running fewer test
-/// files than it was given, as `(ran, selected)`: a selected file did not run,
-/// so the step's pass says nothing about it.
+/// A passing filtered Jest, Vitest, Bun, or Bazel step that reported running
+/// fewer test files/targets than it was given, as `(ran, selected)`: a selected
+/// file or target did not run, so the step's pass says nothing about it.
 fn file_runner_missed(
     runner: &RunnerPlan,
     step: &Step,
@@ -936,13 +937,22 @@ fn file_runner_missed(
     if step.kind != StepKind::Filtered
         || outcome.unavailable.is_some()
         || outcome.status != 0
-        || !matches!(runner.runner, Kind::Jest | Kind::Vitest | Kind::Bun)
+        || outcome.tally.errors > 0
+        || !outcome.tally.failed.is_empty()
+        || !matches!(
+            runner.runner,
+            Kind::Jest | Kind::Vitest | Kind::Bun | Kind::BazelTest
+        )
     {
         return None;
     }
-    let selected = step.argv.len().saturating_sub(runner.base.len());
+    let selected = if runner.runner == Kind::BazelTest {
+        runner.selected
+    } else {
+        step.argv.len().saturating_sub(runner.base.len())
+    };
     let ran = outcome.tally.files?;
-    (ran < selected).then_some((ran, selected))
+    (selected > 0 && ran < selected).then_some((ran, selected))
 }
 
 /// Filters of a passing doctest step that matched no doctest it reported.
@@ -1112,11 +1122,16 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
             }
             if file_zero_ran || file_missed.is_some() {
                 let label = runner.runner.label();
+                let unit = if runner.runner == Kind::BazelTest {
+                    "targets"
+                } else {
+                    "files"
+                };
                 let message = match file_missed {
                     Some((ran, selected)) => {
-                        format!("{label} ran {ran} of {selected} selected test files")
+                        format!("{label} ran {ran} of {selected} selected test {unit}")
                     }
-                    None => format!("{label} ran no tests for the selected files"),
+                    None => format!("{label} ran no tests for the selected {unit}"),
                 };
                 result.note(format!(
                     "runner-mismatch: {message}; running the full suite"
@@ -1126,6 +1141,11 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                     code: "runner-mismatch",
                     message,
                 });
+                result.status = 0;
+                result.ran = 0;
+                result.known = false;
+                result.failed.clear();
+                result.failures.clear();
                 run_and_record(
                     &mut result,
                     workspace,
@@ -1135,6 +1155,7 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                     "full",
                     options,
                 )?;
+                break;
             }
             if !missed.is_empty()
                 && let Some(flags) = step.widen.get("--doc")
@@ -2270,5 +2291,122 @@ mod tests {
             "",
             "src/billing.zig:4:5: error: syntax error\n"
         ));
+    }
+
+    #[test]
+    fn bazel_zero_ran_and_missed_targets_widen_unless_failed_errored_or_skipped() {
+        let make = |selected: usize, status: i32, out: &str, err: &str| {
+            let mut plan = runner_plan(Kind::BazelTest, &["bazel", "test", "//..."]);
+            plan.selected = selected;
+            let step = filtered(&[], &["bazel", "test", "//lib:math_test"]);
+            let outcome = Outcome {
+                status,
+                run: None,
+                tally: runners::tally(Kind::BazelTest, out, err),
+                elapsed_ms: 0,
+                shown: 0,
+                raw: 0,
+                unavailable: None,
+            };
+            (
+                file_runner_ran_zero(&plan, &step, &outcome),
+                file_runner_missed(&plan, &step, &outcome),
+            )
+        };
+
+        // Zero tests found (Bazel exit 4 or `Executed 0 out of 0`) -> MUST widen!
+        assert_eq!(
+            make(
+                1,
+                4,
+                "",
+                "INFO: No test targets were found, yet testing was requested\n"
+            ),
+            (true, None)
+        );
+        assert_eq!(
+            make(1, 0, "Executed 0 out of 0 tests: 0 tests pass.\n", ""),
+            (true, Some((0, 1)))
+        );
+
+        // Passing with fewer targets reported than selected -> MUST widen via `file_runner_missed`!
+        assert_eq!(
+            make(
+                2,
+                0,
+                "//lib:math_test PASSED in 0.1s\nExecuted 1 out of 1 test: 1 test passes.\n",
+                ""
+            ),
+            (false, Some((1, 2)))
+        );
+
+        // Passing (fresh or all cached) or flaky with all selected targets -> MUST NOT widen!
+        assert_eq!(
+            make(
+                2,
+                0,
+                "//lib:math_test (cached) PASSED in 0.1s\n//app:app_test (cached) PASSED in 0.1s\nExecuted 0 out of 2 tests: 2 tests pass.\n",
+                ""
+            ),
+            (false, None)
+        );
+        assert_eq!(
+            make(
+                2,
+                0,
+                "//lib:math_test PASSED in 0.1s\n//app:net_test FLAKY, failed in 1 out of 3 in 0.4s\nExecuted 2 out of 2 tests: 1 test passes and 1 was flaky.\n",
+                ""
+            ),
+            (false, None)
+        );
+
+        // Skipped target -> target WAS matched, MUST NOT widen!
+        assert_eq!(
+            make(
+                1,
+                0,
+                "//app:linux_test SKIPPED\nExecuted 0 out of 1 test: 1 was skipped.\n",
+                ""
+            ),
+            (false, None)
+        );
+
+        // `FAILED TO BUILD`, compile error, test failure, or TIMEOUT -> NEVER widen!
+        assert_eq!(
+            make(
+                1,
+                1,
+                "//lib:math_test FAILED TO BUILD\nExecuted 0 out of 1 test: 1 fails to build.\n",
+                ""
+            ),
+            (false, None)
+        );
+        assert_eq!(
+            make(
+                1,
+                1,
+                "",
+                "ERROR: /ws/lib/BUILD.bazel:3:11: Compiling lib/math.cc failed: (Exit 1)\nERROR: Build did NOT complete successfully\n"
+            ),
+            (false, None)
+        );
+        assert_eq!(
+            make(
+                1,
+                3,
+                "//app:app_test FAILED in 0.4s\nExecuted 1 out of 1 test: 1 fails locally.\n",
+                ""
+            ),
+            (false, None)
+        );
+        assert_eq!(
+            make(
+                1,
+                3,
+                "//app:slow_test TIMEOUT in 60.0s\nExecuted 1 out of 1 test: 1 fails locally.\n",
+                ""
+            ),
+            (false, None)
+        );
     }
 }

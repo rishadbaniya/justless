@@ -42,11 +42,13 @@ pub enum Kind {
     Swift,
     #[serde(rename = "zig-test")]
     ZigTest,
+    #[serde(rename = "bazel-test")]
+    BazelTest,
     Command,
 }
 
 impl Kind {
-    const META: [(Self, &'static str, &'static str); 22] = [
+    const META: [(Self, &'static str, &'static str); 23] = [
         (Self::Cargo, "cargo", "cargo test"),
         (Self::Nextest, "cargo nextest", "cargo nextest"),
         (Self::Pytest, "pytest", "pytest"),
@@ -68,6 +70,7 @@ impl Kind {
         (Self::Mix, "mix test", "mix test"),
         (Self::Swift, "swift test", "swift test"),
         (Self::ZigTest, "zig test", "zig test"),
+        (Self::BazelTest, "bazel test", "bazel test"),
         (Self::Command, "command", ""),
     ];
 
@@ -93,6 +96,8 @@ impl Kind {
             "spec file"
         } else if self.selects_classes() {
             "test class"
+        } else if self == Self::BazelTest {
+            "test target"
         } else {
             "test"
         }
@@ -164,6 +169,36 @@ pub struct ZigConfig {
     pub is_build: bool,
 }
 
+/// Wildcard target scope from a `bazel test` / `bazelisk test` invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BazelScope {
+    /// Recursive scope: `//...` (`""`) or `//pkg/...` (`"pkg"`).
+    Recursive(String),
+    /// Single-package wildcard: `//:all`/`//:*` (`""`) or `//pkg:all`/`//pkg:*` (`"pkg"`).
+    PackageAll(String),
+}
+
+impl BazelScope {
+    pub fn contains_pkg(&self, pkg: &str) -> bool {
+        match self {
+            Self::Recursive(root) => under(pkg, root),
+            Self::PackageAll(target) => pkg == target,
+        }
+    }
+}
+
+/// Target-scope and command-prefix facts for `bazel test` / `bazelisk test`.
+#[derive(Clone, Debug, Default)]
+pub struct BazelConfig {
+    /// Base command with target patterns removed, ready to append concrete
+    /// `//pkg:target` labels.
+    pub prefix: Vec<String>,
+    /// Wildcard target scopes from the base command.
+    pub scopes: Vec<BazelScope>,
+    /// True when `--noworkspace_rc` or `--ignore_all_rc_files` was passed.
+    pub ignore_workspace_rc: bool,
+}
+
 /// One runner and the directory it starts in.
 pub struct Runner {
     pub kind: Kind,
@@ -195,6 +230,8 @@ pub struct Runner {
     pub minitest_rake: bool,
     /// Zig test target / build-step facts.
     pub zig: Option<ZigConfig>,
+    /// Bazel target scope and command-prefix facts.
+    pub bazel: Option<BazelConfig>,
 }
 
 /// What a runner's project files say about where its full suite finds tests,
@@ -237,6 +274,7 @@ impl Runner {
             mocha: MochaConfig::default(),
             minitest_rake: false,
             zig: None,
+            bazel: None,
         }
     }
 
@@ -1084,10 +1122,25 @@ pub fn detect(
             pytest_roots.insert(parent(file).to_owned());
         }
     }
+    // Bazel workspaces (`MODULE.bazel`, `WORKSPACE.bazel`, `WORKSPACE`) that
+    // hold at least one `BUILD` / `BUILD.bazel` file.
+    let bazel_roots: Vec<String> = top_dirs(index, |name| {
+        matches!(name, "MODULE.bazel" | "WORKSPACE.bazel" | "WORKSPACE")
+    })
+    .into_iter()
+    .filter(|root| {
+        index
+            .files
+            .keys()
+            .any(|file| under(file, root) && matches!(basename(file), "BUILD" | "BUILD.bazel"))
+    })
+    .collect();
     // Without configuration, only test files where pytest's own discovery from
     // the root would start count: at the root or in a top-level tests directory.
     // A stray script elsewhere, such as scripts/test_tool.py, is not a suite.
+    // Skip the unconfigured pytest fallback when the root is a Bazel workspace.
     if pytest_roots.is_empty()
+        && !bazel_roots.iter().any(|root| root.is_empty())
         && index.files.keys().any(|file| {
             let name = basename(file);
             let place =
@@ -1364,6 +1417,20 @@ pub fn detect(
     }
     // A Go module directory may hold no indexed go.mod if it is ignored; nothing to do.
     detect_polyglot(workspace, index, &mut runners)?;
+    // Bazel: auto-detect only at roots not already claimed by another runner.
+    for root in bazel_roots {
+        if runners.iter().any(|existing| existing.root == root) {
+            continue;
+        }
+        let mut runner = Runner::new(Kind::BazelTest, root, words(&["bazel", "test", "//..."]));
+        runner.bazel = Some(BazelConfig {
+            prefix: words(&["bazel", "test"]),
+            scopes: vec![BazelScope::Recursive(String::new())],
+            ignore_workspace_rc: false,
+        });
+        bazel_facts(workspace, &mut runner);
+        runners.push(runner);
+    }
     if runners.is_empty() {
         bail!(
             "no test runner detected; pass one after --, e.g. {} test --affected -- cargo test",
@@ -4334,6 +4401,488 @@ fn zig_test_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &
     runner
 }
 
+const BAZEL_SAFE_STARTUP_PLAIN: &[&str] = &[
+    "--batch",
+    "--nobatch",
+    "--nosystem_rc",
+    "--nohome_rc",
+    "--noworkspace_rc",
+    "--ignore_all_rc_files",
+    "--client_debug",
+    "--noclient_debug",
+    "--fatal_event_bus_exceptions",
+    "--nofatal_event_bus_exceptions",
+    "--watchfs",
+    "--nowatchfs",
+    "--quiet",
+    "--noquiet",
+    "--block_for_lock",
+    "--noblock_for_lock",
+    "--write_command_log",
+    "--nowrite_command_log",
+    "--host_jvm_debug",
+    "--autodetect_server_javabase",
+    "--noautodetect_server_javabase",
+    "--expand_configs_in_place",
+    "--noexpand_configs_in_place",
+];
+
+const BAZEL_SAFE_STARTUP_VALUES: &[&str] = &[
+    "--output_base",
+    "--output_user_root",
+    "--max_idle_secs",
+    "--connect_timeout_secs",
+    "--local_startup_timeout_secs",
+    "--host_jvm_args",
+    "--server_javabase",
+    "--install_base",
+    "--failure_detail_out",
+];
+
+const BAZEL_TEST_PLAIN: &[&str] = &[
+    "--build_tests_only",
+    "--nobuild_tests_only",
+    "--cache_test_results",
+    "--nocache_test_results",
+    "--keep_going",
+    "--nokeep_going",
+    "-k",
+    "--test_keep_going",
+    "--notest_keep_going",
+    "--verbose_failures",
+    "--noverbose_failures",
+    "--show_timestamps",
+    "--noshow_timestamps",
+    "--subcommands",
+    "--nosubcommands",
+    "-s",
+    "--sandbox_debug",
+    "--nosandbox_debug",
+    "--test_verbose_timeout_warnings",
+    "--notest_verbose_timeout_warnings",
+    "--announce_rc",
+    "--noannounce_rc",
+    "--stamp",
+    "--nostamp",
+    "--check_visibility",
+    "--nocheck_visibility",
+    "--remote_upload_local_results",
+    "--noremote_upload_local_results",
+    "--remote_download_minimal",
+    "--remote_download_toplevel",
+    "--enable_bzlmod",
+    "--noenable_bzlmod",
+    "--enable_workspace",
+    "--noenable_workspace",
+    "--show_progress",
+    "--noshow_progress",
+    "--show_loading_progress",
+    "--noshow_loading_progress",
+    "--nocolor",
+    "--nocurses",
+];
+
+const BAZEL_TEST_VALUES: &[&str] = &[
+    "--test_output",
+    "--test_summary",
+    "--jobs",
+    "-j",
+    "--local_test_jobs",
+    "--compilation_mode",
+    "-c",
+    "--color",
+    "--curses",
+    "--test_timeout",
+    "--test_env",
+    "--test_arg",
+    "--action_env",
+    "--repo_env",
+    "--copt",
+    "--cxxopt",
+    "--conlyopt",
+    "--linkopt",
+    "--host_copt",
+    "--host_cxxopt",
+    "--define",
+    "--features",
+    "--flaky_test_attempts",
+    "--runs_per_test",
+    "--test_sharding_strategy",
+    "--test_tmpdir",
+    "--disk_cache",
+    "--repository_cache",
+    "--remote_cache",
+    "--remote_executor",
+    "--build_event_json_file",
+    "--build_event_text_file",
+    "--build_event_binary_file",
+    "--profile",
+    "--ui_event_filters",
+    "--lockfile_mode",
+    "--javabase",
+    "--java_runtime_version",
+    "--tool_java_runtime_version",
+    "--cpu",
+    "--platforms",
+    "--extra_toolchains",
+    "--extra_execution_platforms",
+    "--symlink_prefix",
+    "--strategy",
+    "--spawn_strategy",
+    "--sandbox_base",
+    "--strip",
+    "--combined_report",
+];
+
+const BAZEL_TEST_SELECT_VALUES: &[&str] = &[
+    "--test_filter",
+    "--test_tag_filters",
+    "--test_size_filters",
+    "--test_lang_filters",
+    "--build_tag_filters",
+    "--target_pattern_file",
+    "--deleted_packages",
+    "--config",
+];
+
+const BAZEL_TEST_SELECT_PLAIN: &[&str] = &["--build_manual_tests"];
+
+const BAZEL_TEST_UNKNOWN: &[&str] = &["--watch", "-w", "--help", "-h", "--version", "--nobuild"];
+
+fn bazel_valid_pkg_path(pkg: &str) -> bool {
+    !pkg.starts_with('/')
+        && !pkg.ends_with('/')
+        && !pkg.contains(':')
+        && pkg
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Parses a Bazel wildcard target scope pattern relative to `rel_cwd` (the
+/// command's directory relative to the Bazel workspace root). Concrete targets,
+/// negative exclusions (`-//...`), and external repo targets (`@repo//...`)
+/// return `None` so they stay in `Mode::Command`.
+fn parse_bazel_wildcard_scope(rel_cwd: &str, pattern: &str) -> Option<BazelScope> {
+    if pattern.is_empty() || pattern.starts_with('-') || pattern.starts_with('@') {
+        return None;
+    }
+    if pattern == "//..." {
+        return Some(BazelScope::Recursive(String::new()));
+    }
+    if pattern == "//:all" || pattern == "//:*" {
+        return Some(BazelScope::PackageAll(String::new()));
+    }
+    if let Some(rest) = pattern.strip_prefix("//") {
+        if let Some(pkg) = rest.strip_suffix("/...") {
+            return (!pkg.is_empty() && bazel_valid_pkg_path(pkg))
+                .then(|| BazelScope::Recursive(pkg.to_owned()));
+        }
+        if let Some((pkg, suffix)) = rest.split_once(':')
+            && matches!(suffix, "all" | "*")
+            && !pkg.is_empty()
+            && bazel_valid_pkg_path(pkg)
+        {
+            return Some(BazelScope::PackageAll(pkg.to_owned()));
+        }
+        return None;
+    }
+    if pattern == ":all" || pattern == ":*" {
+        return Some(BazelScope::PackageAll(rel_cwd.to_owned()));
+    }
+    if pattern == "..." || pattern == "./..." {
+        return Some(BazelScope::Recursive(rel_cwd.to_owned()));
+    }
+    let rel = pattern.strip_prefix("./").unwrap_or(pattern);
+    if let Some(pkg) = rel.strip_suffix("/...") {
+        return (!pkg.is_empty() && bazel_valid_pkg_path(pkg))
+            .then(|| BazelScope::Recursive(join_rel(rel_cwd, pkg)));
+    }
+    if let Some((pkg, suffix)) = rel.split_once(':')
+        && matches!(suffix, "all" | "*")
+        && !pkg.is_empty()
+        && bazel_valid_pkg_path(pkg)
+    {
+        return Some(BazelScope::PackageAll(join_rel(rel_cwd, pkg)));
+    }
+    None
+}
+
+/// Finds the nearest Bazel workspace root at or above `cwd` inside `workspace`.
+fn bazel_workspace_root(workspace: &Workspace, index: &Index, cwd: &str) -> String {
+    let markers = ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE", "REPO.bazel"];
+    let mut dir = cwd.to_owned();
+    loop {
+        if markers.iter().any(|name| {
+            let rel = join_rel(&dir, name);
+            index.files.contains_key(&rel) || workspace.root.join(&rel).is_file()
+        }) {
+            return dir;
+        }
+        if dir.is_empty() {
+            break;
+        }
+        dir = parent(&dir).to_owned();
+    }
+    if cwd.is_empty()
+        || index.files.contains_key("BUILD")
+        || index.files.contains_key("BUILD.bazel")
+        || workspace.root.join("BUILD").is_file()
+        || workspace.root.join("BUILD.bazel").is_file()
+    {
+        String::new()
+    } else {
+        cwd.to_owned()
+    }
+}
+
+/// Checks `.bazelrc` at `runner.root` (when workspace rc files are enabled) for
+/// default `common`/`build`/`test` flags that filter targets or suppress output.
+fn bazel_facts(workspace: &Workspace, runner: &mut Runner) {
+    let ignore_rc = runner
+        .bazel
+        .as_ref()
+        .is_some_and(|cfg| cfg.ignore_workspace_rc);
+    if ignore_rc {
+        return;
+    }
+    let rc_rel = join_rel(&runner.root, ".bazelrc");
+    match read_config(workspace, &rc_rel) {
+        Ok(Some(text)) => {
+            for raw in text.lines() {
+                let line = raw.split('#').next().unwrap_or("").trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let mut words = line.split_whitespace();
+                let Some(cmd) = words.next() else {
+                    continue;
+                };
+                if cmd == "import" {
+                    runner.discovery.custom = Some(format!(
+                        "{rc_rel} imports another bazelrc file whose test rules cannot be verified statically"
+                    ));
+                    return;
+                }
+                if !matches!(cmd, "common" | "build" | "test" | "always") {
+                    continue;
+                }
+                for token in words {
+                    let (flag, val) = token
+                        .split_once('=')
+                        .map_or((token, None), |(f, v)| (f, Some(v)));
+                    if BAZEL_TEST_SELECT_VALUES.contains(&flag)
+                        || BAZEL_TEST_SELECT_PLAIN.contains(&flag)
+                        || flag == "--nobuild"
+                        || (flag == "--test_summary" && val == Some("none"))
+                    {
+                        runner.discovery.custom = Some(format!(
+                            "{rc_rel} configures default Bazel flag {token}, which can alter test selection or summary output"
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(why) => {
+            runner.unreadable = Some(why);
+        }
+    }
+}
+
+/// `bazel [startup_options] test [test_options] [--] <targets...>` and `bazelisk`.
+fn bazel_command(
+    workspace: &Workspace,
+    index: &Index,
+    cwd: &str,
+    command: &[String],
+    offset: usize,
+    program: &str,
+    rest: &[&str],
+) -> Runner {
+    let base = command.to_vec();
+    let mut prefix: Vec<String> = command[..=offset].to_vec();
+    let mut ignore_workspace_rc = false;
+    let mut i = 0;
+    let mut saw_test = false;
+
+    while i < rest.len() {
+        let word = rest[i];
+        if word == "test" {
+            prefix.push(word.to_owned());
+            saw_test = true;
+            i += 1;
+            break;
+        }
+        let (flag, inline_val) = word
+            .split_once('=')
+            .map_or((word, None), |(f, v)| (f, Some(v)));
+        if matches!(flag, "-h" | "--help" | "--version") {
+            return Runner::unknown(cwd, base, format!("{program} {flag}"));
+        }
+        if !word.starts_with('-') {
+            return Runner::unknown(cwd, base, format!("{program} {word}"));
+        }
+        if matches!(flag, "--bazelrc" | "--blazerc") {
+            let val = if let Some(v) = inline_val {
+                v
+            } else if i + 1 < rest.len() && rest[i + 1] != "test" {
+                i += 1;
+                rest[i]
+            } else {
+                return Runner::unknown(cwd, base, format!("{program} {flag}"));
+            };
+            if val != "/dev/null" {
+                return Runner::unknown(
+                    cwd,
+                    base,
+                    format!("{program} {flag}={val} (custom bazelrc)"),
+                );
+            }
+            if inline_val.is_some() {
+                prefix.push(word.to_owned());
+            } else {
+                prefix.push(flag.to_owned());
+                prefix.push(val.to_owned());
+            }
+            i += 1;
+            continue;
+        }
+        if BAZEL_SAFE_STARTUP_PLAIN.contains(&flag) {
+            if matches!(flag, "--noworkspace_rc" | "--ignore_all_rc_files") {
+                ignore_workspace_rc = true;
+            }
+            prefix.push(word.to_owned());
+            i += 1;
+            continue;
+        }
+        if BAZEL_SAFE_STARTUP_VALUES.contains(&flag) {
+            prefix.push(word.to_owned());
+            if inline_val.is_none() {
+                if i + 1 >= rest.len() || rest[i + 1] == "test" {
+                    return Runner::unknown(cwd, base, format!("{program} {flag}"));
+                }
+                i += 1;
+                prefix.push(rest[i].to_owned());
+            }
+            i += 1;
+            continue;
+        }
+        // Conservative: reject unknown startup options.
+        return Runner::unknown(cwd, base, format!("{program} {flag}"));
+    }
+    if !saw_test {
+        return Runner::unknown(cwd, base, format!("{program} (not bazel test)"));
+    }
+
+    let bazel_root = bazel_workspace_root(workspace, index, cwd);
+    let rel_cwd = rel_to(cwd, &bazel_root);
+    let mut selects: Option<String> = None;
+    let mut scopes = Vec::<BazelScope>::new();
+    let mut target_count = 0usize;
+    let mut after_double_dash = false;
+
+    while i < rest.len() {
+        let word = rest[i];
+        if !after_double_dash && word == "--" {
+            after_double_dash = true;
+            prefix.push(word.to_owned());
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && word.starts_with('-') {
+            // Negative exclusion target patterns like `-//pkg/...` or `-//pkg:t`.
+            if word.starts_with("-//") || word.starts_with("-:") || word.starts_with("-@") {
+                target_count += 1;
+                selects.get_or_insert_with(|| word.to_owned());
+                i += 1;
+                continue;
+            }
+            let (flag, inline_val) = word
+                .split_once('=')
+                .map_or((word, None), |(f, v)| (f, Some(v)));
+            if BAZEL_TEST_UNKNOWN.contains(&flag) {
+                return Runner::unknown(cwd, base, format!("{program} test {flag}"));
+            }
+            if flag == "--test_summary" {
+                let val = if let Some(v) = inline_val {
+                    Some(v)
+                } else {
+                    rest.get(i + 1).copied()
+                };
+                if val == Some("none") {
+                    return Runner::unknown(
+                        cwd,
+                        base,
+                        format!("{program} test --test_summary=none"),
+                    );
+                }
+            }
+            if BAZEL_TEST_SELECT_PLAIN.contains(&flag) {
+                selects.get_or_insert_with(|| word.to_owned());
+                i += 1;
+                continue;
+            }
+            if BAZEL_TEST_SELECT_VALUES.contains(&flag) {
+                selects.get_or_insert_with(|| word.to_owned());
+                if inline_val.is_none() && i + 1 < rest.len() {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if BAZEL_TEST_PLAIN.contains(&flag) {
+                prefix.push(word.to_owned());
+                i += 1;
+                continue;
+            }
+            if BAZEL_TEST_VALUES.contains(&flag) {
+                if inline_val.is_some() {
+                    prefix.push(word.to_owned());
+                    i += 1;
+                } else if i + 1 < rest.len() {
+                    prefix.push(word.to_owned());
+                    i += 1;
+                    prefix.push(rest[i].to_owned());
+                    i += 1;
+                } else {
+                    selects.get_or_insert_with(|| word.to_owned());
+                    i += 1;
+                }
+                continue;
+            }
+            // Unknown test option: treat conservatively as selecting.
+            selects.get_or_insert_with(|| word.to_owned());
+            i += 1;
+            continue;
+        }
+        // Target pattern (or negative exclusion target after `--`).
+        target_count += 1;
+        if let Some(scope) = parse_bazel_wildcard_scope(rel_cwd, word) {
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        } else {
+            selects.get_or_insert_with(|| word.to_owned());
+        }
+        i += 1;
+    }
+
+    if target_count == 0 && selects.is_none() {
+        return Runner::unknown(cwd, base, format!("{program} test (no target pattern)"));
+    }
+    let mut runner = Runner::with_selects(Kind::BazelTest, &bazel_root, base, selects);
+    if runner.selects.is_none() {
+        runner.bazel = Some(BazelConfig {
+            prefix,
+            scopes,
+            ignore_workspace_rc,
+        });
+        bazel_facts(workspace, &mut runner);
+    }
+    runner
+}
+
 /// The runner behind a command the user gave after `--`.
 fn classify(workspace: &Workspace, index: &Index, cwd: &str, command: &[String]) -> Runner {
     let all: Vec<&str> = command.iter().map(String::as_str).collect();
@@ -4502,6 +5051,9 @@ fn classify(workspace: &Workspace, index: &Index, cwd: &str, command: &[String])
         }
         ("mix", ["test", tail @ ..]) => mix_command(workspace, cwd, base, tail),
         ("swift", ["test", tail @ ..]) => swift_command(workspace, cwd, base, tail),
+        ("bazel" | "bazelisk", rest) => {
+            bazel_command(workspace, index, cwd, command, offset, program, rest)
+        }
         ("npm" | "pnpm" | "yarn", ["test"] | ["run", "test"] | ["t"])
         | ("bun", ["run", "test"] | ["t"]) => script_runner(workspace, cwd, program, base),
         _ => {
@@ -5442,9 +5994,10 @@ pub fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
         Kind::Mix => mix_tally(&combined()),
         Kind::Swift => swift_tally(&combined()),
         Kind::ZigTest => zig_tally(&combined()),
+        Kind::BazelTest => bazel_tally(&combined()),
         Kind::Command => {
             let both = combined();
-            let parsers: [&dyn Fn() -> Tally; 20] = [
+            let parsers: [&dyn Fn() -> Tally; 21] = [
                 &|| cargo_tally(stdout, stderr),
                 &|| nextest_tally(stdout, stderr),
                 &|| pytest_tally(stdout),
@@ -5464,6 +6017,7 @@ pub fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
                 &|| mix_tally(&both),
                 &|| swift_tally(&both),
                 &|| zig_tally(&both),
+                &|| bazel_tally(&both),
                 &|| go_tally(stdout),
             ];
             let mut last = Tally::default();
@@ -7015,6 +7569,283 @@ fn zig_tally(text: &str) -> Tally {
         tally.errors += 1;
     }
     count_failures(&mut tally, failed_count);
+    tally.mark_empty_if_zero();
+    tally
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BazelOutcome {
+    Passed { cached: bool },
+    Flaky,
+    Skipped,
+    Failed,
+    Timeout,
+    Incomplete,
+    BuildFailed,
+    NoStatus,
+}
+
+impl BazelOutcome {
+    fn rank(self) -> u8 {
+        match self {
+            Self::BuildFailed => 5,
+            Self::NoStatus => 4,
+            Self::Failed | Self::Timeout | Self::Incomplete => 3,
+            Self::Flaky => 2,
+            Self::Passed { .. } => 1,
+            Self::Skipped => 0,
+        }
+    }
+}
+
+fn bazel_status_boundary(rest: &str, keyword: &str) -> bool {
+    rest.strip_prefix(keyword).is_some_and(|after| {
+        after.is_empty()
+            || after.starts_with(char::is_whitespace)
+            || after.starts_with([',', '(', ':'])
+    })
+}
+
+fn parse_bazel_target_line(trimmed: &str) -> Option<(&str, BazelOutcome)> {
+    if !(trimmed.starts_with("//") || trimmed.starts_with('@')) {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let target = parts.next()?;
+    if !target.contains("//") {
+        return None;
+    }
+    let mut rest = parts.next()?.trim_start();
+    if let Some(after_shard) = rest.strip_prefix("(shard ") {
+        let close = after_shard.find(')')?;
+        rest = after_shard[close + 1..].trim_start();
+    }
+    let cached = if let Some(after_cached) = rest.strip_prefix("(cached)")
+        && (after_cached.is_empty() || after_cached.starts_with(char::is_whitespace))
+    {
+        rest = after_cached.trim_start();
+        true
+    } else {
+        false
+    };
+    let outcome = if bazel_status_boundary(rest, "FAILED TO BUILD") {
+        BazelOutcome::BuildFailed
+    } else if bazel_status_boundary(rest, "NO STATUS") {
+        BazelOutcome::NoStatus
+    } else if bazel_status_boundary(rest, "PASSED") {
+        BazelOutcome::Passed { cached }
+    } else if bazel_status_boundary(rest, "FAILED") {
+        BazelOutcome::Failed
+    } else if bazel_status_boundary(rest, "TIMEOUT") {
+        BazelOutcome::Timeout
+    } else if bazel_status_boundary(rest, "FLAKY") {
+        BazelOutcome::Flaky
+    } else if bazel_status_boundary(rest, "INCOMPLETE") {
+        BazelOutcome::Incomplete
+    } else if bazel_status_boundary(rest, "SKIPPED") {
+        BazelOutcome::Skipped
+    } else {
+        return None;
+    };
+    Some((target, outcome))
+}
+
+fn parse_bazel_stream_line(trimmed: &str) -> Option<(&str, BazelOutcome)> {
+    let (rest, outcome) = if let Some(r) = trimmed.strip_prefix("FAIL:") {
+        (r, BazelOutcome::Failed)
+    } else if let Some(r) = trimmed.strip_prefix("TIMEOUT:") {
+        (r, BazelOutcome::Timeout)
+    } else if let Some(r) = trimmed.strip_prefix("FLAKY:") {
+        (r, BazelOutcome::Flaky)
+    } else if let Some(r) = trimmed.strip_prefix("PASS:") {
+        (r, BazelOutcome::Passed { cached: false })
+    } else {
+        return None;
+    };
+    let target = rest.split_whitespace().next()?;
+    ((target.starts_with("//") || target.starts_with('@')) && target.contains("//"))
+        .then_some((target, outcome))
+}
+
+/// Parses `bazel test` / `bazelisk test` output:
+/// - Summary table lines (`//pkg:target [(cached)] PASSED|FAILED|TIMEOUT|FLAKY|FAILED TO BUILD|SKIPPED|INCOMPLETE|NO STATUS`),
+/// - Streaming lines (`FAIL: //pkg:target ...`, `TIMEOUT: ...`, `FLAKY: ...`, `PASS: ...`),
+/// - Final summary line (`Executed N out of M tests: ...`),
+/// - Build error and zero-test-target diagnostics.
+fn bazel_tally(text: &str) -> Tally {
+    let mut tally = Tally::default();
+    let mut summary_targets = BTreeMap::<String, BazelOutcome>::new();
+    let mut stream_targets = BTreeMap::<String, BazelOutcome>::new();
+    let mut saw_executed = false;
+    let mut executed_out_of = 0usize;
+    let (mut exec_passed, mut exec_failed, mut exec_flaky, mut exec_skipped, mut exec_build_failed) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut build_completed_failed = 0usize;
+    let mut saw_no_targets = false;
+    let mut saw_build_error = false;
+
+    for raw in text.lines() {
+        let line = justless_core::view_util::strip_ansi_cow(raw);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("No test targets were found") {
+            saw_no_targets = true;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("INFO: Build completed, ")
+            && rest.contains("FAILED")
+            && let Some(count) = count_before_any(rest, &["tests", "test"])
+        {
+            tally.known = true;
+            build_completed_failed = build_completed_failed.max(count);
+            continue;
+        }
+        if trimmed.starts_with("ERROR: Build did NOT complete successfully")
+            || trimmed.starts_with("FAILED: Build did NOT complete successfully")
+            || trimmed.starts_with("ERROR: Analysis of target ")
+            || (trimmed.starts_with("ERROR: ") && trimmed.contains(" failed: (Exit "))
+        {
+            saw_build_error = true;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Executed ")
+            && let Some((left, detail)) = rest.split_once(" out of ")
+            && left.trim().parse::<usize>().is_ok()
+            && let Some((out_of_part, clauses)) = detail.split_once(':')
+            && let Some(out_of) = out_of_part
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+            && (out_of_part.contains(" test") || out_of_part.contains(" tests"))
+        {
+            saw_executed = true;
+            executed_out_of = out_of;
+            for part in clauses.split([',', ';', '.']) {
+                for clause in part.split(" and ") {
+                    let clause = clause.trim();
+                    let mut words = clause.split_whitespace();
+                    let Some(num) = words.next().and_then(|w| w.parse::<usize>().ok()) else {
+                        continue;
+                    };
+                    let tail = words.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+                    if tail.contains("to build") || tail.contains("not build") {
+                        exec_build_failed += num;
+                    } else if tail.contains("flaky") {
+                        exec_flaky += num;
+                    } else if tail.contains("skipped") {
+                        exec_skipped += num;
+                    } else if tail.contains("pass") {
+                        exec_passed += num;
+                    } else if tail.contains("fail")
+                        || tail.contains("incomplete")
+                        || tail.contains("timeout")
+                        || tail.contains("timed out")
+                    {
+                        exec_failed += num;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some((target, outcome)) = parse_bazel_target_line(trimmed) {
+            summary_targets
+                .entry(target.to_owned())
+                .and_modify(|existing| {
+                    if outcome.rank() > existing.rank() {
+                        *existing = outcome;
+                    }
+                })
+                .or_insert(outcome);
+            continue;
+        }
+        if let Some((target, outcome)) = parse_bazel_stream_line(trimmed) {
+            stream_targets
+                .entry(target.to_owned())
+                .and_modify(|existing| {
+                    if outcome.rank() > existing.rank() {
+                        *existing = outcome;
+                    }
+                })
+                .or_insert(outcome);
+        }
+    }
+
+    for (target, outcome) in stream_targets {
+        summary_targets.entry(target).or_insert(outcome);
+    }
+
+    let (mut t_passed, mut t_cached, mut t_flaky, mut t_failed, mut t_build_failed, mut t_skipped) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    for (target, outcome) in &summary_targets {
+        match *outcome {
+            BazelOutcome::Passed { cached } => {
+                t_passed += 1;
+                if cached {
+                    t_cached += 1;
+                }
+                tally
+                    .names
+                    .entry("*".into())
+                    .or_default()
+                    .insert(target.clone());
+            }
+            BazelOutcome::Flaky => {
+                t_flaky += 1;
+                tally
+                    .names
+                    .entry("*".into())
+                    .or_default()
+                    .insert(target.clone());
+            }
+            BazelOutcome::Skipped => {
+                t_skipped += 1;
+            }
+            BazelOutcome::Failed | BazelOutcome::Timeout | BazelOutcome::Incomplete => {
+                t_failed += 1;
+                tally.push_failed(target);
+                tally
+                    .names
+                    .entry("*".into())
+                    .or_default()
+                    .insert(target.clone());
+            }
+            BazelOutcome::BuildFailed | BazelOutcome::NoStatus => {
+                t_build_failed += 1;
+                tally.push_failed(target);
+            }
+        }
+    }
+
+    let build_failures = t_build_failed.max(exec_build_failed);
+    let test_failures = t_failed.max(exec_failed).max(build_completed_failed);
+    tally.cached = t_cached;
+    tally.errors = build_failures;
+    if saw_build_error && tally.errors == 0 && tally.failed.is_empty() {
+        tally.errors += 1;
+    }
+    tally.ignored = t_skipped.max(exec_skipped);
+    tally.ran = (t_passed + t_flaky + t_failed).max(exec_passed + exec_flaky + exec_failed);
+    tally.known |= saw_executed || !summary_targets.is_empty() || saw_no_targets;
+    count_failures(&mut tally, test_failures + build_failures);
+    tally.files = if saw_executed {
+        Some(executed_out_of.max(summary_targets.len()))
+    } else if !summary_targets.is_empty() {
+        Some(summary_targets.len())
+    } else if saw_no_targets {
+        Some(0)
+    } else {
+        None
+    };
+    if (saw_no_targets || (saw_executed && executed_out_of == 0))
+        && tally.ran == 0
+        && tally.ignored == 0
+        && tally.errors == 0
+        && tally.failed.is_empty()
+    {
+        tally.no_tests_matched = true;
+    }
     tally.mark_empty_if_zero();
     tally
 }
@@ -8773,5 +9604,263 @@ error: test run failed
         );
         assert_eq!(zig_err.errors, 1);
         assert!(!zig_err.no_tests_matched);
+    }
+
+    #[test]
+    fn bazel_command_recognition_flags_auto_detect_and_tallies() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("MODULE.bazel"), "module(name = \"demo\")\n").unwrap();
+        fs::create_dir_all(dir.path().join("services/orders")).unwrap();
+        fs::write(
+            dir.path().join("services/orders/BUILD.bazel"),
+            "cc_test(name = \"orders_test\", srcs = [\"orders_test.cc\"])\n",
+        )
+        .unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let index = Index::open(&ws).unwrap();
+
+        // Auto-detects Bazel workspace with MODULE.bazel + BUILD.bazel.
+        let detected = detect(&ws, &index, None).unwrap();
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].kind, Kind::BazelTest);
+        assert_eq!(detected[0].base, ["bazel", "test", "//..."]);
+
+        // Wildcard scopes + safe startup/test flags + wrappers (`bazel`, `bazelisk`).
+        for (cwd, cmd, expected_scopes, expected_prefix) in [
+            (
+                "",
+                &["bazel", "test", "//..."][..],
+                vec![BazelScope::Recursive(String::new())],
+                &["bazel", "test"][..],
+            ),
+            (
+                "",
+                &["bazelisk", "test", "//services/..."][..],
+                vec![BazelScope::Recursive("services".into())],
+                &["bazelisk", "test"][..],
+            ),
+            (
+                "",
+                &[
+                    "bazel",
+                    "test",
+                    "--test_output=errors",
+                    "--jobs=4",
+                    "--build_tests_only",
+                    "//services/orders:all",
+                ][..],
+                vec![BazelScope::PackageAll("services/orders".into())],
+                &[
+                    "bazel",
+                    "test",
+                    "--test_output=errors",
+                    "--jobs=4",
+                    "--build_tests_only",
+                ][..],
+            ),
+            (
+                "",
+                &["bazel", "test", "//services/orders:*"][..],
+                vec![BazelScope::PackageAll("services/orders".into())],
+                &["bazel", "test"][..],
+            ),
+            (
+                "services/orders",
+                &["bazel", "test", ":all"][..],
+                vec![BazelScope::PackageAll("services/orders".into())],
+                &["bazel", "test"][..],
+            ),
+            (
+                "services/orders",
+                &["bazel", "test", ":*"][..],
+                vec![BazelScope::PackageAll("services/orders".into())],
+                &["bazel", "test"][..],
+            ),
+            (
+                "",
+                &[
+                    "bazel",
+                    "--output_base=/tmp/b",
+                    "--noworkspace_rc",
+                    "--bazelrc=/dev/null",
+                    "test",
+                    "--",
+                    "//...",
+                ][..],
+                vec![BazelScope::Recursive(String::new())],
+                &[
+                    "bazel",
+                    "--output_base=/tmp/b",
+                    "--noworkspace_rc",
+                    "--bazelrc=/dev/null",
+                    "test",
+                    "--",
+                ][..],
+            ),
+        ] {
+            let r = classify(&ws, &index, cwd, &words(cmd));
+            assert_eq!(r.kind, Kind::BazelTest, "{cmd:?}");
+            assert_eq!(r.selects, None, "{cmd:?}");
+            assert_eq!(r.unknown, None, "{cmd:?}");
+            let cfg = r.bazel.as_ref().expect("bazel config");
+            assert_eq!(cfg.scopes, expected_scopes, "{cmd:?}");
+            assert_eq!(cfg.prefix, expected_prefix, "{cmd:?}");
+        }
+
+        // Narrowing flags, concrete targets, negative exclusions -> Mode::Command (`selects`).
+        for cmd in [
+            &["bazel", "test", "//services/orders:orders_test"][..],
+            &["bazel", "test", "//services/orders"][..],
+            &["bazel", "test", "--test_filter=Tax", "//..."][..],
+            &["bazel", "test", "--test_filter", "Tax", "//..."][..],
+            &["bazel", "test", "--test_tag_filters=-slow", "//..."][..],
+            &["bazel", "test", "--test_size_filters=small", "//..."][..],
+            &["bazel", "test", "--test_lang_filters=cc", "//..."][..],
+            &["bazel", "test", "--build_tag_filters=-manual", "//..."][..],
+            &["bazel", "test", "--config=ci", "//..."][..],
+            &["bazel", "test", "--build_manual_tests", "//..."][..],
+            &["bazel", "test", "//...", "-//docs/..."][..],
+            &["bazel", "test", "--", "//...", "-//docs/..."][..],
+            &["bazel", "test", "@other//..."][..],
+            &["bazel", "test", "--unknown_flag", "//..."][..],
+        ] {
+            let r = classify(&ws, &index, "", &words(cmd));
+            assert_eq!(r.kind, Kind::BazelTest, "{cmd:?}");
+            assert!(r.selects.is_some(), "{cmd:?} must keep Mode::Command");
+        }
+
+        // Watch / help / version / nobuild / custom bazelrc / unknown startup / non-test -> unknown.
+        for cmd in [
+            &["bazel", "test", "--watch", "//..."][..],
+            &["bazel", "test", "--help"][..],
+            &["bazel", "test", "-h"][..],
+            &["bazel", "test", "--version"][..],
+            &["bazel", "test", "--nobuild", "//..."][..],
+            &["bazel", "test", "--test_summary=none", "//..."][..],
+            &["bazel", "test"][..],
+            &["bazel", "build", "//..."][..],
+            &["bazel", "--bazelrc=custom.bazelrc", "test", "//..."][..],
+            &["bazel", "--unknown_startup_flag", "test", "//..."][..],
+        ] {
+            let r = classify(&ws, &index, "", &words(cmd));
+            assert!(r.unknown.is_some(), "{cmd:?} must be rejected as unknown");
+        }
+
+        // `.bazelrc` with default test filter flags sets `discovery.custom` unless `--noworkspace_rc`.
+        fs::write(root.join(".bazelrc"), "test:ci --test_tag_filters=-slow\n").unwrap();
+        let scoped_rc = classify(&ws, &index, "", &words(&["bazel", "test", "//..."]));
+        assert_eq!(scoped_rc.discovery.custom, None);
+
+        fs::write(root.join(".bazelrc"), "test --test_tag_filters=-slow\n").unwrap();
+        let filtered_rc = classify(&ws, &index, "", &words(&["bazel", "test", "//..."]));
+        assert!(filtered_rc.discovery.custom.is_some());
+        let ignored_rc = classify(
+            &ws,
+            &index,
+            "",
+            &words(&["bazel", "--noworkspace_rc", "test", "//..."]),
+        );
+        assert_eq!(ignored_rc.discovery.custom, None);
+
+        // Bazel tallies: pass, cached pass, failures/timeout/flaky, build failure, skipped, zero.
+        let passed = tally(
+            Kind::BazelTest,
+            "//lib:math_test                                                 PASSED in 0.1s\n\
+             //app:app_test                                         (cached) PASSED in 0.2s\n\
+             Executed 1 out of 2 tests: 2 tests pass.\n",
+            "",
+        );
+        assert!(passed.known);
+        assert_eq!(passed.ran, 2);
+        assert_eq!(passed.cached, 1);
+        assert_eq!(passed.files, Some(2));
+        assert!(passed.failed.is_empty());
+        assert!(!passed.no_tests_matched);
+
+        // All cached: `Executed 0 out of 2 tests: 2 tests pass.` is NOT zero-ran!
+        let all_cached = tally(
+            Kind::BazelTest,
+            "//lib:math_test                                        (cached) PASSED in 0.1s\n\
+             //app:app_test                                         (cached) PASSED in 0.1s\n\
+             Executed 0 out of 2 tests: 2 tests pass.\n",
+            "",
+        );
+        assert!(all_cached.known);
+        assert_eq!(all_cached.ran, 2);
+        assert_eq!(all_cached.cached, 2);
+        assert!(!all_cached.no_tests_matched);
+
+        // Failure + Timeout + Flaky + deduplicated FAIL stream line.
+        let mixed = tally(
+            Kind::BazelTest,
+            "FAIL: //app:app_test (see /tmp/test.log)\n\
+             //lib:math_test                                                 PASSED in 0.1s\n\
+             //app:app_test                                                  FAILED in 0.3s\n\
+             //app:slow_test                                                TIMEOUT in 60.0s\n\
+             //app:net_test                                                   FLAKY, failed in 1 out of 3 in 0.5s\n\
+             Executed 4 out of 4 tests: 1 test passes, 1 was flaky and 2 fail locally.\n",
+            "",
+        );
+        assert!(mixed.known);
+        assert_eq!(mixed.ran, 4);
+        assert_eq!(mixed.failed, ["//app:app_test", "//app:slow_test"]);
+        assert_eq!(mixed.errors, 0);
+        assert!(!mixed.no_tests_matched);
+
+        // FAILED TO BUILD must record error and NEVER set `no_tests_matched`.
+        let build_fail = tally(
+            Kind::BazelTest,
+            "ERROR: /ws/lib/BUILD.bazel:3:11: Compiling lib/math.cc failed: (Exit 1)\n\
+             //lib:math_test                                        FAILED TO BUILD\n\
+             Executed 0 out of 1 test: 1 fails to build.\n",
+            "",
+        );
+        assert!(build_fail.known);
+        assert!(build_fail.errors >= 1);
+        assert_eq!(build_fail.failed, ["//lib:math_test"]);
+        assert!(!build_fail.no_tests_matched);
+
+        // Skipped test is ignored, NOT zero-ran.
+        let skipped = tally(
+            Kind::BazelTest,
+            "//app:linux_test                                                SKIPPED\n\
+             Executed 0 out of 1 test: 1 was skipped.\n",
+            "",
+        );
+        assert!(skipped.known);
+        assert_eq!(skipped.ignored, 1);
+        assert!(!skipped.no_tests_matched);
+
+        // Zero tests found -> `no_tests_matched`.
+        let zero_info = tally(
+            Kind::BazelTest,
+            "",
+            "INFO: No test targets were found, yet testing was requested\n",
+        );
+        assert!(zero_info.known);
+        assert!(zero_info.no_tests_matched);
+
+        let zero_exec = tally(
+            Kind::BazelTest,
+            "Executed 0 out of 0 tests: 0 tests pass.\n",
+            "",
+        );
+        assert!(zero_exec.known);
+        assert!(zero_exec.no_tests_matched);
+
+        // Unknown command fallback also recognizes Bazel output.
+        let cmd_tally = tally(
+            Kind::Command,
+            "//lib:math_test PASSED in 0.1s\nExecuted 1 out of 1 test: 1 test passes.\n",
+            "",
+        );
+        assert!(cmd_tally.known);
+        assert_eq!(cmd_tally.ran, 1);
     }
 }
