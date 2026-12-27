@@ -15,6 +15,27 @@ use std::path::Path;
 /// Options that follow a stream until interrupted.
 const FOLLOW: &[&str] = &["-f", "--follow"];
 
+/// Options that keep `mocha` / `yarn mocha` as written (watch, help, version,
+/// list/dry-run, and debugger flags; non-display `-R`/`--reporter` values are
+/// also filtered by [`is_mocha_display_args`]).
+const MOCHA_EXCEPT: &[&str] = &[
+    "-w",
+    "--watch",
+    "--watch-files",
+    "--watch-ignore",
+    "-h",
+    "--help",
+    "-V",
+    "--version",
+    "--list-interfaces",
+    "--list-reporters",
+    "--inspect",
+    "--inspect-brk",
+    "--debug",
+    "--debug-brk",
+    "--dry-run",
+];
+
 /// The words each routed command starts with, after any package runner, and the
 /// options that keep it as written.
 pub const ROUTED: &[(&[&str], &[&str])] = &[
@@ -57,6 +78,8 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["yarn", "build"], &[]),
     (&["yarn", "lint"], &[]),
     (&["yarn", "typecheck"], &[]),
+    (&["yarn", "mocha"], MOCHA_EXCEPT),
+    (&["mocha"], MOCHA_EXCEPT),
     (&["bun", "install"], &[]),
     (&["bun", "add"], &[]),
     (&["bun", "remove"], &[]),
@@ -132,8 +155,29 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     // Ruby
     (&["bundle", "install"], &[]),
     (&["bundle", "update"], &[]),
-    (&["rake", "test"], &[]),
-    (&["rails", "test"], &[]),
+    (
+        &["rake", "test"],
+        &[
+            "-h",
+            "--help",
+            "-V",
+            "--version",
+            "-T",
+            "--tasks",
+            "-D",
+            "--describe",
+            "-P",
+            "--prereqs",
+            "-n",
+            "--dry-run",
+            "--json",
+            "--junit",
+        ],
+    ),
+    (
+        &["rails", "test"],
+        &["-h", "--help", "--version", "--json", "--junit"],
+    ),
     (&["rspec"], &[]),
     // PHP
     (&["php", "artisan", "test"], &[]),
@@ -184,9 +228,15 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     ),
     (&["ctest"], &[]),
     (&["bazel", "build"], &[]),
-    (&["bazel", "test"], &[]),
-    (&["zig", "build"], &[]),
-    (&["zig", "test"], &[]),
+    (
+        &["bazel", "test"],
+        &["-h", "--help", "--version", "--nobuild"],
+    ),
+    (&["zig", "build"], &["-h", "--help", "--watch"]),
+    (
+        &["zig", "test"],
+        &["-h", "--help", "--watch", "--listen", "--test-no-exec"],
+    ),
     // Dart and Flutter
     (
         &["dart", "analyze"],
@@ -1647,6 +1697,444 @@ fn is_pub_deps_profile(mut args: &[&str]) -> bool {
     true
 }
 
+/// Whether `args` (after `bazel` / `bazelisk`) invoke `bazel test` in a
+/// display-oriented mode, bypassing `--help`/`-h`, `--version`, `--nobuild`,
+/// `--test_output=streamed`, and `--test_summary=none`.
+pub fn is_bazel_test_args(args: &[&str]) -> bool {
+    let mut i = 0;
+    let mut saw_test = false;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "test" {
+            saw_test = true;
+            i += 1;
+            break;
+        }
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if matches!(flag, "-h" | "--help" | "--version") {
+            return false;
+        }
+        if arg.starts_with("--") && arg.contains('=') {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "--batch"
+                | "--nobatch"
+                | "--nosystem_rc"
+                | "--nohome_rc"
+                | "--noworkspace_rc"
+                | "--ignore_all_rc_files"
+                | "--client_debug"
+                | "--noclient_debug"
+                | "--fatal_event_bus_exceptions"
+                | "--watchfs"
+                | "--nowatchfs"
+                | "--quiet"
+        ) {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "--bazelrc"
+                | "--blazerc"
+                | "--output_base"
+                | "--output_user_root"
+                | "--max_idle_secs"
+                | "--host_jvm_args"
+                | "--startup_args"
+                | "--connect_timeout_secs"
+                | "--local_startup_timeout_secs"
+        ) {
+            if i + 1 >= args.len() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        return false;
+    }
+    if !saw_test {
+        return false;
+    }
+    let tail = &args[i..];
+    let mut j = 0;
+    while j < tail.len() {
+        let arg = tail[j];
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if matches!(flag, "-h" | "--help" | "--version" | "--nobuild") {
+            return false;
+        }
+        if flag == "--test_output" {
+            let val = match inline {
+                Some(v) => Some(v),
+                None => {
+                    j += 1;
+                    tail.get(j).copied()
+                }
+            };
+            if val.is_none_or(|v| v.eq_ignore_ascii_case("streamed")) {
+                return false;
+            }
+        } else if flag == "--test_summary" {
+            let val = match inline {
+                Some(v) => Some(v),
+                None => {
+                    j += 1;
+                    tail.get(j).copied()
+                }
+            };
+            if val.is_none_or(|v| v.eq_ignore_ascii_case("none")) {
+                return false;
+            }
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Whether `args` (after `rails` / `bin/rails`) invoke `rails test` (including
+/// `rails test:models`, `rails test:system`, etc.) in display mode. Note `-v`
+/// is verbose mode and `-f` is `--fail-fast` in Rails Minitest, so both stay
+/// allowed.
+pub fn is_rails_test_args(args: &[&str]) -> bool {
+    let Some((&sub, tail)) = args.split_first() else {
+        return false;
+    };
+    if sub != "test" && !sub.starts_with("test:") {
+        return false;
+    }
+    for &arg in tail.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if matches!(
+            flag,
+            "-h" | "--help" | "--version" | "--json" | "--junit" | "--junit-jenkins"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `args` (after `rake` / `bin/rake`) invoke a `test` / `test:*` Rake
+/// task in display mode, bypassing listing/dry-run/help/machine flags.
+pub fn is_rake_test_args(args: &[&str]) -> bool {
+    let mut saw_test = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if matches!(
+            flag,
+            "-h" | "--help"
+                | "-V"
+                | "--version"
+                | "-T"
+                | "--tasks"
+                | "-D"
+                | "--describe"
+                | "-P"
+                | "--prereqs"
+                | "-n"
+                | "--dry-run"
+                | "-W"
+                | "--where"
+                | "--json"
+                | "--junit"
+        ) {
+            return false;
+        }
+        if inline.is_none()
+            && matches!(
+                arg,
+                "-f" | "--rakefile"
+                    | "-R"
+                    | "--rakelibdir"
+                    | "-I"
+                    | "--libdir"
+                    | "-r"
+                    | "--require"
+                    | "-C"
+                    | "--directory"
+                    | "-j"
+                    | "--jobs"
+                    | "-E"
+                    | "--execute-continue"
+                    | "-e"
+                    | "--execute"
+            )
+        {
+            i += 2;
+            continue;
+        }
+        if !arg.starts_with('-')
+            && !arg.contains('=')
+            && (arg == "test" || arg.starts_with("test:") || arg.ends_with(":test"))
+        {
+            saw_test = true;
+        }
+        i += 1;
+    }
+    saw_test
+}
+
+fn include_path_has_test(val: &str) -> bool {
+    val.split([':', ';'])
+        .any(|part| matches!(part.trim_end_matches(['/', '\\']), "test" | "./test"))
+}
+
+/// Whether `args` (after `ruby`) run Minitest via `-Itest` (or `-I test`,
+/// `-Ilib:test`, `-Itest:lib`), bypassing syntax-check/help/version/machine
+/// flags.
+pub fn is_ruby_minitest_args(args: &[&str]) -> bool {
+    let mut has_itest = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
+        }
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if matches!(
+            flag,
+            "-h" | "--help" | "--version" | "-c" | "--dump" | "--json" | "--junit"
+        ) {
+            return false;
+        }
+        if arg == "-I" {
+            let Some(&val) = args.get(i + 1) else {
+                return false;
+            };
+            if include_path_has_test(val) {
+                has_itest = true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-I")
+            && !val.is_empty()
+        {
+            if include_path_has_test(val) {
+                has_itest = true;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    has_itest
+}
+
+/// Whether `args` (after `zig`) invoke `zig test` or `zig build ... test ...`
+/// in display mode, bypassing `--help`/`-h`, `--watch`, `--listen`,
+/// `--list-steps`, and `--test-no-exec`.
+pub fn is_zig_test_args(args: &[&str]) -> bool {
+    match args {
+        ["test", tail @ ..] => {
+            for &arg in tail.iter().take_while(|&&a| a != "--") {
+                let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+                if matches!(
+                    flag,
+                    "-h" | "--help" | "--watch" | "--listen" | "--test-no-exec" | "-fno-emit-bin"
+                ) {
+                    return false;
+                }
+            }
+            true
+        }
+        ["build", tail @ ..] => {
+            let mut saw_test = false;
+            let mut i = 0;
+            while i < tail.len() {
+                let arg = tail[i];
+                if arg == "--" {
+                    break;
+                }
+                let (flag, inline) = arg
+                    .split_once('=')
+                    .map_or((arg, None), |(f, v)| (f, Some(v)));
+                if matches!(
+                    flag,
+                    "-h" | "--help" | "--watch" | "--list-steps" | "-l" | "--listen"
+                ) {
+                    return false;
+                }
+                if inline.is_none()
+                    && matches!(
+                        arg,
+                        "--summary"
+                            | "--color"
+                            | "-p"
+                            | "--prefix"
+                            | "--prefix-lib-dir"
+                            | "--prefix-exe-dir"
+                            | "--prefix-include-dir"
+                            | "--sysroot"
+                            | "--search-prefix"
+                            | "--cache-dir"
+                            | "--global-cache-dir"
+                            | "--zig-lib-dir"
+                            | "--build-file"
+                            | "-j"
+                            | "--maxrss"
+                            | "--debounce"
+                            | "--libc"
+                    )
+                {
+                    i += 2;
+                    continue;
+                }
+                if !arg.starts_with('-') && arg == "test" {
+                    saw_test = true;
+                }
+                i += 1;
+            }
+            saw_test
+        }
+        _ => false,
+    }
+}
+
+fn is_mocha_display_reporter(val: &str) -> bool {
+    matches!(
+        val.to_ascii_lowercase().as_str(),
+        "spec" | "dot" | "nyan" | "min" | "list"
+    )
+}
+
+/// Whether `args` (after `mocha`) use a human-readable display reporter
+/// (`spec`, `dot`, `nyan`, `min`, `list`, or default), strictly bypassing
+/// machine reporters (`json`, `json-stream`, `xunit`, `tap`, `markdown`,
+/// `landing`, etc.), watch mode, help/version, list/dry-run, and debugger
+/// options.
+pub fn is_mocha_display_args(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "inspect" {
+            return false;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if MOCHA_EXCEPT.contains(&flag) {
+            return false;
+        }
+        if matches!(flag, "-R" | "--reporter") {
+            let val = match inline {
+                Some(v) => Some(v),
+                None => {
+                    i += 1;
+                    args.get(i).copied()
+                }
+            };
+            if !val.is_some_and(is_mocha_display_reporter) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-R")
+            && !val.is_empty()
+        {
+            if !is_mocha_display_reporter(val) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if inline.is_none()
+            && matches!(
+                arg,
+                "-g" | "--grep"
+                    | "-f"
+                    | "--fgrep"
+                    | "-t"
+                    | "--timeout"
+                    | "-s"
+                    | "--slow"
+                    | "-r"
+                    | "--require"
+                    | "-u"
+                    | "--ui"
+                    | "-O"
+                    | "--reporter-option"
+                    | "--reporter-options"
+                    | "-n"
+                    | "--node-option"
+                    | "-j"
+                    | "--jobs"
+                    | "--config"
+                    | "--spec"
+                    | "--file"
+                    | "--extension"
+                    | "--exclude"
+                    | "--retries"
+                    | "--package"
+            )
+        {
+            i += 2;
+            continue;
+        }
+        if let Some(cluster) = arg
+            .strip_prefix('-')
+            .filter(|s| s.len() > 1 && !s.starts_with('-'))
+        {
+            for (idx, ch) in cluster.char_indices() {
+                match ch {
+                    'w' | 'h' | 'V' => return false,
+                    'R' => {
+                        let rest = &cluster[idx + 1..];
+                        let val = if !rest.is_empty() {
+                            Some(rest)
+                        } else {
+                            i += 1;
+                            args.get(i).copied()
+                        };
+                        if !val.is_some_and(is_mocha_display_reporter) {
+                            return false;
+                        }
+                        break;
+                    }
+                    'g' | 'f' | 't' | 's' | 'r' | 'u' | 'O' | 'n' | 'j' => {
+                        if cluster[idx + 1..].is_empty() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `args` (after `yarn`, optionally with workspace/cwd flags) invoke
+/// `yarn mocha` in display mode.
+pub fn is_yarn_mocha_args(args: &[&str]) -> bool {
+    matches!(
+        crate::filters::js_workspace_args("yarn", args),
+        Some(["mocha", tail @ ..]) if is_mocha_display_args(tail)
+    )
+}
+
 /// Whether the hooks route this command for its preview alone.
 pub fn listed(words: &[&str]) -> bool {
     longest(ROUTED, words).is_some() || container_stats_oneshot(words) || deptree_conditional(words)
@@ -1663,10 +2151,22 @@ pub fn routes(words: &[&str]) -> bool {
     if container_stats_oneshot(tool) || deptree_conditional(tool) {
         return true;
     }
-    longest(ROUTED, tool).is_some_and(|except| {
-        !tool
+    longest_entry(ROUTED, tool).is_some_and(|(command, except)| {
+        if tool
             .iter()
             .any(|word| except.contains(&word.split_once('=').map_or(*word, |(flag, _)| flag)))
+        {
+            return false;
+        }
+        match *command {
+            ["bazel", "test"] => is_bazel_test_args(&tool[1..]),
+            ["rails", "test"] => is_rails_test_args(&tool[1..]),
+            ["rake", "test"] => is_rake_test_args(&tool[1..]),
+            ["zig", "test"] => is_zig_test_args(&tool[1..]),
+            ["mocha"] => is_mocha_display_args(&tool[1..]),
+            ["yarn", "mocha"] => is_yarn_mocha_args(&tool[1..]),
+            _ => true,
+        }
     })
 }
 
@@ -2778,5 +3278,114 @@ mod tests {
                 "expected deptree_profile for existing tool: {existing}"
             );
         }
+    }
+
+    #[test]
+    fn bazel_minitest_zig_and_mocha_routing_and_display_guards() {
+        for allowed in [
+            "bazel test //...",
+            "bazel test --test_output=errors //services/orders:checkout_test",
+            "bazel test --build_event_json_file=bep.json //...",
+            "rails test",
+            "bin/rails test -v test/models/order_test.rb",
+            "bundle exec rails test -f",
+            "rake test",
+            "bundle exec rake test",
+            "zig test src/tax.zig",
+            "zig build test",
+            "zig build test --summary all",
+            "mocha",
+            "mocha test/orders.test.js",
+            "mocha -R spec test/",
+            "mocha --reporter=dot test/",
+            "mocha --reporter list",
+            "mocha -Rnyan",
+            "mocha -R min",
+            "npx mocha test/",
+            "pnpm exec mocha test/",
+            "yarn exec mocha test/",
+            "yarn mocha test/",
+            "yarn workspace web mocha -R spec",
+            "./node_modules/.bin/mocha test/",
+        ] {
+            let words: Vec<&str> = allowed.split(' ').collect();
+            assert!(routes(&words), "expected routed: {allowed}");
+            assert!(!approvable(&words), "must never auto-approve: {allowed}");
+            assert!(
+                !legacy_hook(&words) && profile(&words).is_none(),
+                "must stay in known::ROUTED, not legacy_hook/profile: {allowed}"
+            );
+        }
+
+        for rejected in [
+            "bazel test --help",
+            "bazel test -h",
+            "bazel test --nobuild //...",
+            "bazel test --test_output=streamed //...",
+            "bazel test --test_output streamed //...",
+            "bazel test --test_summary=none //...",
+            "rails test --help",
+            "rails test -h",
+            "rails test --json",
+            "rake test --help",
+            "rake test --dry-run",
+            "rake test -T",
+            "zig test --help",
+            "zig test -h",
+            "zig test --watch src/tax.zig",
+            "zig test --listen=- src/tax.zig",
+            "zig test --test-no-exec src/tax.zig",
+            "zig build --watch test",
+            "mocha -w",
+            "mocha --watch",
+            "mocha -bw test/",
+            "mocha -h",
+            "mocha --help",
+            "mocha -V",
+            "mocha --version",
+            "mocha -R json",
+            "mocha -Rjson",
+            "mocha --reporter=json",
+            "mocha --reporter json-stream",
+            "mocha --reporter=xunit",
+            "mocha -R tap",
+            "mocha --reporter markdown",
+            "mocha -R landing",
+            "mocha -R",
+            "mocha --list-reporters",
+            "mocha --inspect",
+            "yarn mocha -R json",
+            "npx mocha --reporter=xunit",
+            "pnpm exec mocha --watch",
+            "./node_modules/.bin/mocha -R tap",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert!(!routes(&words), "must stay unrouted: {rejected}");
+        }
+
+        // Direct `is_*` checks for variants not in `ROUTED` (e.g. `ruby -Itest`,
+        // `bazel --batch test`, `zig build test` vs plain `zig build`).
+        assert!(is_bazel_test_args(&["--batch", "test", "//..."]));
+        assert!(!is_bazel_test_args(&["build", "//..."]));
+        assert!(is_rails_test_args(&["test:models", "-v"]));
+        assert!(is_rake_test_args(&["test:units"]));
+        assert!(is_ruby_minitest_args(&["-Itest", "test/order_test.rb"]));
+        assert!(is_ruby_minitest_args(&["-Ilib:test", "test/order_test.rb"]));
+        assert!(is_ruby_minitest_args(&["-I", "test", "test/order_test.rb"]));
+        assert!(!is_ruby_minitest_args(&["script.rb"]));
+        assert!(!is_ruby_minitest_args(&[
+            "-Itest",
+            "-c",
+            "test/order_test.rb"
+        ]));
+        assert!(is_zig_test_args(&[
+            "build",
+            "-Doptimize=ReleaseSafe",
+            "test",
+            "--summary",
+            "all"
+        ]));
+        assert!(!is_zig_test_args(&["build"]));
+        assert!(!is_zig_test_args(&["build", "--list-steps"]));
     }
 }

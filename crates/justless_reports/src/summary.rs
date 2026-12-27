@@ -388,6 +388,15 @@ pub fn family(args: &[OsString]) -> String {
         ["ctest", ..] => "ctest",
         ["mix", "test", ..] => "mix test",
         ["deno", "test", ..] => "deno test",
+        ["bazel" | "bazelisk", ..] if justless_shell::known::is_bazel_test_args(&tool[1..]) => {
+            "bazel test"
+        }
+        ["rails", ..] if justless_shell::known::is_rails_test_args(&tool[1..]) => "minitest",
+        ["rake", ..] if justless_shell::known::is_rake_test_args(&tool[1..]) => "minitest",
+        ["ruby", ..] if justless_shell::known::is_ruby_minitest_args(&tool[1..]) => "minitest",
+        ["zig", ..] if justless_shell::known::is_zig_test_args(&tool[1..]) => "zig test",
+        ["mocha", ..] if justless_shell::known::is_mocha_display_args(&tool[1..]) => "mocha",
+        ["yarn", ..] if justless_shell::known::is_yarn_mocha_args(&tool[1..]) => "mocha",
         ["rspec", ..] if rspec_display() => "rspec",
         ["phpunit" | "paratest" | "pest", ..] if phpunit_display(1) => "phpunit",
         ["php", "artisan", "test", ..] if phpunit_display(3) => "phpunit",
@@ -409,6 +418,7 @@ pub struct Parser {
     inventory: Option<crate::inventory::Inventory>,
     cargo: Option<crate::cargo_tests::Scan>,
     js_tests: Option<crate::js_tests::Scan>,
+    polyglot: Option<crate::polyglot_tests::Scan>,
     rspec: Option<RspecScan>,
     phpunit: Option<PhpunitScan>,
     plan: Option<PlanScan>,
@@ -536,8 +546,19 @@ impl Parser {
             "terraform plan" | "pulumi preview" => "plan",
             "xcodebuild" => "xcodebuild",
             "pytest" | "cargo test" | "cargo nextest" | "go test" | "npm test" | "rspec"
-            | "phpunit" => "tests",
+            | "phpunit" | "bazel test" | "minitest" | "zig test" | "mocha" => "tests",
             _ => "",
+        };
+        let polyglot_runner = if profile.is_none() {
+            match family {
+                "bazel test" => Some(crate::polyglot_tests::Runner::Bazel),
+                "minitest" => Some(crate::polyglot_tests::Runner::Minitest),
+                "zig test" => Some(crate::polyglot_tests::Runner::Zig),
+                "mocha" => Some(crate::polyglot_tests::Runner::Mocha),
+                _ => None,
+            }
+        } else {
+            None
         };
         Self {
             inventory: profile
@@ -549,6 +570,7 @@ impl Parser {
                 _ => None,
             },
             js_tests: is_js_tests.then(crate::js_tests::Scan::default),
+            polyglot: polyglot_runner.map(crate::polyglot_tests::Scan::new),
             rspec: (family == "rspec" && profile.is_none()).then(RspecScan::default),
             phpunit: (family == "phpunit" && profile.is_none()).then(PhpunitScan::default),
             plan: if profile.is_none() {
@@ -687,6 +709,9 @@ impl Parser {
             xcodebuild.observe(line, number, justless_core::text::Stream::Stdout);
         } else if let Some(js) = &mut self.js_tests {
             js.observe(line, number, justless_core::text::Stream::Stdout);
+        } else if let Some(polyglot) = &mut self.polyglot {
+            let clean = strip_ansi_cow(line);
+            polyglot.observe(&clean, number, justless_core::text::Stream::Stdout);
         } else if let Some(rspec) = &mut self.rspec {
             rspec.observe(line, number);
         } else if let Some(phpunit) = &mut self.phpunit {
@@ -717,6 +742,16 @@ impl Parser {
                 number,
                 justless_core::text::Stream::Stderr,
             );
+        }
+        if let Some(polyglot) = &mut self.polyglot
+            && !self.discarded
+        {
+            if text.len() >= 256 * 1024 || text.contains('\0') {
+                self.discarded = true;
+                return;
+            }
+            let clean = strip_ansi_cow(text.trim_end_matches('\n'));
+            polyglot.observe(&clean, number, justless_core::text::Stream::Stderr);
         }
         if let Some(plan) = &mut self.plan
             && !self.discarded
@@ -1525,6 +1560,14 @@ impl Parser {
             self.summary.items = report.summary_items();
             self.summary.outcomes = report.totals.clone();
             self.summary.js = Some(report);
+            return self.summary;
+        }
+        if let Some(polyglot) = self.polyglot {
+            let Some((items, outcomes)) = polyglot.finish_summary() else {
+                return Summary::default();
+            };
+            self.summary.items = items;
+            self.summary.outcomes = outcomes;
             return self.summary;
         }
         if let Some(rspec) = self.rspec {
@@ -4178,7 +4221,7 @@ impl Summary {
     fn failing_outcome(&self) -> Option<&str> {
         static FAILED: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
-                r"\bFAILED\b|\bFAIL\b|\b(?:FAILURES|ERRORS)!|\b(?:Failures|Errors):\s*[1-9][0-9]*\b|(?:^|[^0-9])[1-9][0-9]* (?:failed|failing|failures?|errors?|timed out)\b",
+                r"\bFAILED\b|\bFAIL\b|\b(?:FAILURES|ERRORS)!|\b(?:Failures|Errors):\s*[1-9][0-9]*\b|(?:^|[^0-9])[1-9][0-9]* (?:fail(?:ed|ing|s)?|failures?|errors?|timed out)\b",
             )
             .expect("failing outcome pattern")
         });
@@ -7333,5 +7376,114 @@ Tests: 9, Assertions: 14, Failures: 1.
             wide.contains("+pub fn helper_84("),
             "8192 budget should keep compact diff inline:\n{wide}"
         );
+    }
+
+    #[test]
+    fn bazel_minitest_zig_and_mocha_families_parser_and_rerun_diffs() {
+        let args = |s: &str| -> Vec<OsString> { s.split(' ').map(OsString::from).collect() };
+
+        // 1. Family classification & machine-format bypasses.
+        assert_eq!(family(&args("bazel test //...")), "bazel test");
+        assert_eq!(
+            family(&args("bazel test --test_output=errors //pkg:all")),
+            "bazel test"
+        );
+        assert_eq!(family(&args("bazel --batch test //...")), "bazel test");
+        assert_eq!(
+            family(&args("bazel test --test_output=streamed //...")),
+            "other"
+        );
+        assert_eq!(family(&args("bazel build //...")), "other");
+
+        assert_eq!(family(&args("rails test")), "minitest");
+        assert_eq!(
+            family(&args("bin/rails test -v test/order_test.rb")),
+            "minitest"
+        );
+        assert_eq!(family(&args("bundle exec rails test")), "minitest");
+        assert_eq!(family(&args("rake test")), "minitest");
+        assert_eq!(family(&args("bundle exec rake test")), "minitest");
+        assert_eq!(family(&args("ruby -Itest test/order_test.rb")), "minitest");
+        assert_eq!(family(&args("rails test --help")), "other");
+
+        assert_eq!(family(&args("zig test src/tax.zig")), "zig test");
+        assert_eq!(family(&args("zig build test")), "zig test");
+        assert_eq!(family(&args("zig build test --summary all")), "zig test");
+        assert_eq!(family(&args("zig build")), "other");
+        assert_eq!(family(&args("zig test --listen=- src/tax.zig")), "other");
+
+        assert_eq!(family(&args("mocha")), "mocha");
+        assert_eq!(family(&args("npx mocha test/")), "mocha");
+        assert_eq!(family(&args("pnpm exec mocha -R spec test/")), "mocha");
+        assert_eq!(family(&args("yarn mocha --reporter=dot test/")), "mocha");
+        assert_eq!(family(&args("./node_modules/.bin/mocha test/")), "mocha");
+        assert_eq!(family(&args("mocha -R json")), "other");
+        assert_eq!(family(&args("mocha --reporter=xunit")), "other");
+        assert_eq!(family(&args("mocha --watch")), "other");
+
+        // 2. Parser + rerun diff across failing -> fixed runs for Mocha.
+        let mocha_fail = "\
+  OrderService
+    ✓ computes subtotal (4ms)
+    1) applies VAT to EU orders
+
+  1 passing (12ms)
+  1 failing
+
+  1) OrderService
+       applies VAT to EU orders:
+     AssertionError: expected 100 to equal 120
+      at Context.<anonymous> (test/orders.test.js:42:14)
+";
+        let mocha_pass = "\
+  OrderService
+    ✓ computes subtotal (4ms)
+    ✓ applies VAT to EU orders (2ms)
+
+  2 passing (10ms)
+";
+        let s1 = parse("mocha", mocha_fail);
+        assert_eq!(s1.kind, "tests");
+        assert_eq!(s1.items.len(), 1);
+        let r1 = s1.render(None, 1).expect("mocha failure summary");
+        assert!(
+            r1.contains("OrderService > applies VAT to EU orders"),
+            "{r1}"
+        );
+        assert!(r1.contains("test/orders.test.js:42:14"), "{r1}");
+
+        let s2 = parse("mocha", mocha_pass);
+        let r2 = s2
+            .render(Some(("run-prev", &s1)), 0)
+            .expect("mocha rerun diff");
+        assert!(r2.contains("Compared with run-prev:"), "{r2}");
+        assert!(
+            r2.contains("- OrderService > applies VAT to EU orders"),
+            "{r2}"
+        );
+        assert!(r2.contains("2 passing (10ms)"), "{r2}");
+
+        // 3. Stderr-driven Zig test through Parser (`observe_stderr`).
+        let mut zig_parser = Parser::new("zig test", None);
+        let zig_err = "\
+1/2 test.ok...OK
+2/2 test.calculate_vat...FAIL (TestExpectedEqual)
+/workspace/src/tax.zig:42:5: 0x104a2b3c in calculateVat (test)
+    return error.TestExpectedEqual;
+1 passed; 0 skipped; 1 failed.
+";
+        for (idx, line) in zig_err.lines().enumerate() {
+            zig_parser.observe_stderr(line, idx + 1);
+        }
+        let zig_summary = zig_parser.finish();
+        assert_eq!(zig_summary.kind, "tests");
+        assert_eq!(zig_summary.items.len(), 1);
+        assert!(zig_summary.items[0].stderr);
+        let zig_rendered = zig_summary.render(None, 1).expect("zig summary");
+        assert!(
+            zig_rendered.contains("test.calculate_vat"),
+            "{zig_rendered}"
+        );
+        assert!(zig_rendered.contains("[stderr:2-4]"), "{zig_rendered}");
     }
 }

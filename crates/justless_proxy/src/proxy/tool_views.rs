@@ -70,6 +70,40 @@ static MIX_TESTS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d+ tests?,\s+\d+ failures?\b").unwrap());
 static DART_TEST_LINE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{2}:\d{2}\s+\+\d+").unwrap());
+static BAZEL_EXECUTED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Executed \d+ out of \d+ tests?:").unwrap());
+static BAZEL_TARGET_STATUS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:@{1,2}[A-Za-z0-9_.+-]+)?//[^\s]+\s+(?:\(cached\)\s+)?(?:PASSED|FAILED TO BUILD|FAILED|TIMEOUT|FLAKY|INCOMPLETE|SKIPPED|NO STATUS)\b",
+    )
+    .unwrap()
+});
+static MINITEST_RUNS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\d+\s+runs?,\s+\d+\s+assertions?,\s+\d+\s+failures?,\s+\d+\s+errors?,\s+\d+\s+skips?\b",
+    )
+    .unwrap()
+});
+static MINITEST_FINISHED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^Finished in \d+(?:\.\d+)?s,\s+\d+(?:\.\d+)? runs/s,\s+\d+(?:\.\d+)? assertions/s\.",
+    )
+    .unwrap()
+});
+static ZIG_TEST_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+/\d+\s+\S+\.\.\.(?:OK|SKIP|FAIL\b)").unwrap());
+static ZIG_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\d+\s+passed;\s+\d+\s+skipped;\s+\d+\s+failed|All \d+ tests? passed\.)")
+        .unwrap()
+});
+static ZIG_BUILD_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Build Summary:\s+\d+/\d+\s+steps?\s+succeeded;.*\d+/\d+\s+tests?\s+passed")
+        .unwrap()
+});
+static MOCHA_PASSING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\d+\s+passing\s+\(\d+(?:\.\d+)?(?:ms|s|m|h)\)\s*$").unwrap());
+static MOCHA_FAILING_PENDING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\d+\s+(?:failing|pending)\s*$").unwrap());
 static NONZERO_FAILED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b([1-9]\d*)\s+failed\b").unwrap());
 
@@ -530,6 +564,17 @@ struct TestSignals {
     deno_summary: bool,
     dart_lines: usize,
     dart_done: bool,
+    bazel_executed: bool,
+    bazel_target_lines: usize,
+    bazel_info: bool,
+    minitest_runs: bool,
+    minitest_context: bool,
+    zig_test_lines: usize,
+    zig_summary: bool,
+    zig_build_summary: bool,
+    mocha_passing: bool,
+    mocha_checks: usize,
+    mocha_fail_or_pending: bool,
 }
 
 impl TestSignals {
@@ -578,6 +623,18 @@ impl TestSignals {
         }
         if self.dart_lines >= 4 && self.dart_done {
             return Some(PolyglotRunner::DartTest);
+        }
+        if self.bazel_executed && (self.bazel_target_lines >= 2 || self.bazel_info) {
+            return Some(PolyglotRunner::Bazel);
+        }
+        if self.minitest_runs && self.minitest_context {
+            return Some(PolyglotRunner::Minitest);
+        }
+        if (self.zig_test_lines >= 3 && self.zig_summary) || self.zig_build_summary {
+            return Some(PolyglotRunner::Zig);
+        }
+        if self.mocha_passing && (self.mocha_checks >= 3 || self.mocha_fail_or_pending) {
+            return Some(PolyglotRunner::Mocha);
         }
         None
     }
@@ -759,6 +816,40 @@ fn scan_test_signals(text: &str) -> TestSignals {
             if trimmed.contains("All tests passed!") || trimmed.contains("Some tests failed.") {
                 sig.dart_done = true;
             }
+        }
+        if BAZEL_EXECUTED_RE.is_match(trimmed) {
+            sig.bazel_executed = true;
+        } else if BAZEL_TARGET_STATUS_RE.is_match(trimmed) {
+            sig.bazel_target_lines += 1;
+        } else if trimmed.starts_with("INFO: Analyzed ")
+            || trimmed.starts_with("INFO: Found ") && trimmed.contains("test target")
+        {
+            sig.bazel_info = true;
+        }
+        if MINITEST_RUNS_RE.is_match(trimmed) {
+            sig.minitest_runs = true;
+        } else if MINITEST_FINISHED_RE.is_match(trimmed)
+            || trimmed == "# Running:"
+            || trimmed.starts_with("Run options: --seed ")
+        {
+            sig.minitest_context = true;
+        }
+        if ZIG_TEST_LINE_RE.is_match(trimmed) {
+            sig.zig_test_lines += 1;
+        } else if ZIG_SUMMARY_RE.is_match(trimmed) {
+            sig.zig_summary = true;
+        } else if ZIG_BUILD_SUMMARY_RE.is_match(trimmed) {
+            sig.zig_build_summary = true;
+        }
+        if MOCHA_PASSING_RE.is_match(line) {
+            sig.mocha_passing = true;
+        } else if MOCHA_FAILING_PENDING_RE.is_match(line) {
+            sig.mocha_fail_or_pending = true;
+        } else if trimmed.starts_with("✓ ")
+            || trimmed.starts_with("✔ ")
+            || trimmed.starts_with("√ ")
+        {
+            sig.mocha_checks += 1;
         }
     }
 
@@ -3318,5 +3409,127 @@ mod tests {
             "{deny_out}"
         );
         assert!(!deny_out.contains("[stdout:"), "{deny_out}");
+    }
+
+    #[test]
+    fn proxy_live_compacts_bazel_minitest_zig_and_mocha_tests() {
+        // 1. Bazel test
+        let mut bazel_raw = String::from(
+            "INFO: Analyzed 40 targets (12 packages loaded, 300 targets configured).\n\
+             INFO: Found 40 test targets...\n",
+        );
+        for i in 1..=39 {
+            bazel_raw.push_str(&format!(
+                "//services/auth:token_test_{i:02}                                  (cached) PASSED in 0.2s\n"
+            ));
+        }
+        bazel_raw.push_str(concat!(
+            "//services/orders:checkout_test                                          FAILED in 1.4s\n",
+            "  /private/var/tmp/_bazel_dev/testlogs/services/orders/checkout_test/test.log\n",
+            "Executed 39 out of 40 tests: 39 tests pass and 1 fails locally.\n",
+        ));
+        let bazel_out = compact_tests(&bazel_raw, 3900).expect("bazel compacted");
+        assert!(
+            bazel_out.contains("//services/orders:checkout_test"),
+            "{bazel_out}"
+        );
+        assert!(bazel_out.contains("[L42-L43]"), "{bazel_out}");
+        assert!(!bazel_out.contains("[stdout:"), "{bazel_out}");
+        assert!(bazel_out.len() * 4 < bazel_raw.len(), "{bazel_out}");
+
+        // 2. Minitest / Rails test
+        let mut minitest_raw = String::from(
+            "Running 60 tests in a single process (parallelization threshold is 50)\n\
+             Run options: --seed 42109\n\n\
+             # Running:\n\n",
+        );
+        for i in 1..=59 {
+            minitest_raw.push_str(&format!("OrderTest#test_ok_case_{i:02} = 0.01 s = .\n"));
+        }
+        minitest_raw.push_str(concat!(
+            "\nFinished in 1.123456s, 53.4066 runs/s, 120.1650 assertions/s.\n\n",
+            "  1) Failure:\n",
+            "OrderTest#test_applies_vat [test/models/order_test.rb:14]:\n",
+            "Expected: 120\n",
+            "  Actual: 100\n\n",
+            "60 runs, 135 assertions, 1 failures, 0 errors, 0 skips\n",
+        ));
+        let minitest_out = compact_tests(&minitest_raw, 3900).expect("minitest compacted");
+        assert!(
+            minitest_out.contains("OrderTest#test_applies_vat"),
+            "{minitest_out}"
+        );
+        assert!(
+            minitest_out.contains("Expected: 120, Actual: 100"),
+            "{minitest_out}"
+        );
+        assert!(minitest_out.contains("--seed 42109"), "{minitest_out}");
+        assert!(!minitest_out.contains("[stdout:"), "{minitest_out}");
+        assert!(
+            minitest_out.len() * 4 < minitest_raw.len(),
+            "{minitest_out}"
+        );
+
+        // 3. Zig test
+        let mut zig_raw = String::new();
+        for i in 1..=47 {
+            zig_raw.push_str(&format!("{i}/48 test.parse_case_{i:02}...OK\n"));
+        }
+        zig_raw.push_str(concat!(
+            "48/48 test.calculate_vat...FAIL (TestExpectedEqual)\n",
+            "/workspace/src/tax.zig:42:5: 0x104a2b3c in calculateVat (test)\n",
+            "    return error.TestExpectedEqual;\n",
+            "47 passed; 0 skipped; 1 failed.\n",
+        ));
+        let zig_out = compact_tests(&zig_raw, 3900).expect("zig compacted");
+        assert!(zig_out.contains("test.calculate_vat"), "{zig_out}");
+        assert!(zig_out.contains("/workspace/src/tax.zig:42:5"), "{zig_out}");
+        assert!(zig_out.contains("[L48-L50]"), "{zig_out}");
+        assert!(!zig_out.contains("[stdout:"), "{zig_out}");
+        assert!(zig_out.len() * 4 < zig_raw.len(), "{zig_out}");
+
+        // 4. Mocha
+        let mut mocha_raw = String::from("\n  OrderService\n");
+        for i in 1..=48 {
+            mocha_raw.push_str(&format!("    ✓ computes subtotal case #{i:02} (2ms)\n"));
+        }
+        mocha_raw.push_str(concat!(
+            "    1) applies VAT to EU orders\n",
+            "    - skips legacy tax\n\n",
+            "  48 passing (182ms)\n",
+            "  1 pending\n",
+            "  1 failing\n\n",
+            "  1) OrderService\n",
+            "       applies VAT to EU orders:\n",
+            "     AssertionError: expected 100 to equal 120\n",
+            "      + expected - actual\n",
+            "      -100\n",
+            "      +120\n",
+            "      at Context.<anonymous> (test/orders.test.js:42:14)\n",
+        ));
+        let mocha_out = compact_tests(&mocha_raw, 3900).expect("mocha compacted");
+        assert!(
+            mocha_out.contains("OrderService > applies VAT to EU orders"),
+            "{mocha_out}"
+        );
+        assert!(
+            mocha_out.contains("test/orders.test.js:42:14"),
+            "{mocha_out}"
+        );
+        assert!(
+            mocha_out.contains("48 passing (182ms), 1 pending, 1 failing"),
+            "{mocha_out}"
+        );
+        assert!(!mocha_out.contains("[stdout:"), "{mocha_out}");
+        assert!(mocha_out.len() * 4 < mocha_raw.len(), "{mocha_out}");
+
+        // 5. Fail-closed on prose mentioning test counts.
+        let prose = "We ran 48 passing checks in the staging environment.\n\
+                     Also executed 10 tests in docs and reviewed 1 failing metric.\n\
+                     Nothing here is structured test runner output.\n\
+                     Line four of plain prose.\n\
+                     Line five of plain prose.\n\
+                     Line six of plain prose.\n";
+        assert!(compact_tests(prose, 3900).is_none());
     }
 }
