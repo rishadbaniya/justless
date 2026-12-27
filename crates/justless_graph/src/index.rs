@@ -19,7 +19,7 @@ use justless_syntax::rust_syntax::{
 };
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 25;
+const FACTS_VERSION: u32 = 26;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -4006,6 +4006,7 @@ enum EvalType<'a> {
         def_id: usize,
         wrappers: Vec<Wrapper>,
         key: Option<Box<EvalType<'a>>>,
+        err: Option<Box<EvalType<'a>>>,
         is_async: bool,
     },
     External {
@@ -4014,6 +4015,7 @@ enum EvalType<'a> {
         path: Vec<&'a str>,
         wrappers: Vec<Wrapper>,
         key: Option<Box<EvalType<'a>>>,
+        err: Option<Box<EvalType<'a>>>,
         is_async: bool,
     },
     Pair {
@@ -4028,6 +4030,7 @@ impl<'a> EvalType<'a> {
             def_id,
             wrappers: Vec::new(),
             key: None,
+            err: None,
             is_async: false,
         }
     }
@@ -4056,11 +4059,13 @@ impl<'a> EvalType<'a> {
                 def_id,
                 wrappers,
                 key,
+                err,
                 ..
             } => Self::Workspace {
                 def_id,
                 wrappers,
                 key,
+                err,
                 is_async: new_async,
             },
             Self::External {
@@ -4069,6 +4074,7 @@ impl<'a> EvalType<'a> {
                 path,
                 wrappers,
                 key,
+                err,
                 ..
             } => Self::External {
                 namespace,
@@ -4076,6 +4082,7 @@ impl<'a> EvalType<'a> {
                 path,
                 wrappers,
                 key,
+                err,
                 is_async: new_async,
             },
             Self::Pair { .. } => self,
@@ -4139,9 +4146,24 @@ impl<'a> EvalType<'a> {
         }
     }
 
+    fn clear_err(mut self) -> Self {
+        match &mut self {
+            Self::Workspace { err, .. } | Self::External { err, .. } => *err = None,
+            Self::Pair { .. } => {}
+        }
+        self
+    }
+
+    fn take_err(&self) -> Option<EvalType<'a>> {
+        match self {
+            Self::Workspace { err, .. } | Self::External { err, .. } => err.as_deref().cloned(),
+            Self::Pair { .. } => None,
+        }
+    }
+
     fn into_pair_from_map(self) -> Option<Self> {
         let key = self.take_key();
-        let (_, val) = self.pop_wrapper()?;
+        let (_, val) = self.clear_err().pop_wrapper()?;
         let val = val.clear_key();
         let second = (!val.is_empty_external()).then(|| Box::new(val));
         Some(Self::Pair {
@@ -4504,6 +4526,7 @@ impl<'a> Resolver<'a> {
                     def_id: concrete,
                     wrappers: vec![Wrapper::Fallible],
                     key: None,
+                    err: None,
                     is_async: false,
                 }),
                 _ => None,
@@ -4580,8 +4603,12 @@ impl<'a> Resolver<'a> {
                     break;
                 }
                 if wrappers_compatible_for_param(expected, top) {
-                    let (_, rest) = arg.pop_wrapper()?;
-                    arg = rest;
+                    let (popped, rest) = arg.pop_wrapper()?;
+                    arg = if popped == Wrapper::Fallible {
+                        rest.clear_err()
+                    } else {
+                        rest
+                    };
                     matched = true;
                     break;
                 }
@@ -4640,7 +4667,10 @@ impl<'a> Resolver<'a> {
                     return None;
                 }
                 match cur.wrappers().first().copied() {
-                    Some(Wrapper::Fallible) => cur.pop_wrapper().map(|(_, rest)| rest),
+                    Some(Wrapper::Fallible) => {
+                        let (_, rest) = cur.clear_err().pop_wrapper()?;
+                        (!rest.is_empty_external()).then_some(rest)
+                    }
                     Some(Wrapper::LockPending) => cur.replace_top_wrapper(&[Wrapper::Guard]),
                     Some(w) if w.is_auto_deref() => {
                         let (_, rest) = cur.pop_wrapper()?;
@@ -4661,10 +4691,24 @@ impl<'a> Resolver<'a> {
                 if cur.is_async() {
                     return None;
                 }
-                if cur.wrappers().first() == Some(&Wrapper::LockPending) {
-                    cur.replace_top_wrapper(&[Wrapper::PoisonError, Wrapper::Guard])
-                } else {
-                    None
+                match cur.wrappers().first().copied() {
+                    Some(Wrapper::LockPending) => {
+                        cur.replace_top_wrapper(&[Wrapper::PoisonError, Wrapper::Guard])
+                    }
+                    Some(Wrapper::Fallible) => cur.take_err(),
+                    Some(w) if w.is_auto_deref() => {
+                        let (_, rest) = cur.pop_wrapper()?;
+                        self.apply_step(unit, module, from, rest, step, depth + 1)
+                    }
+                    None => {
+                        let peeled = self.peel_aliases(cur);
+                        if peeled.wrappers().is_empty() {
+                            None
+                        } else {
+                            self.apply_step(unit, module, from, peeled, step, depth + 1)
+                        }
+                    }
+                    _ => None,
                 }
             }
             ReceiverStep::Deref => {
@@ -4718,7 +4762,12 @@ impl<'a> Resolver<'a> {
                     Some(
                         Wrapper::Collection | Wrapper::Set | Wrapper::Iter | Wrapper::Fallible,
                     ) => {
-                        let (_, rest) = cur.pop_wrapper()?;
+                        let (top, rest) = cur.pop_wrapper()?;
+                        let rest = if top == Wrapper::Fallible {
+                            rest.clear_err()
+                        } else {
+                            rest
+                        };
                         (!rest.is_empty_external()).then_some(rest)
                     }
                     Some(Wrapper::Map | Wrapper::MapIter) => cur.into_pair_from_map(),
@@ -4758,10 +4807,10 @@ impl<'a> Resolver<'a> {
                         | Wrapper::MapEntry,
                     ) => {
                         let (top, rest) = cur.pop_wrapper()?;
-                        let rest = if top == Wrapper::MapEntry {
-                            rest.clear_key()
-                        } else {
-                            rest
+                        let rest = match top {
+                            Wrapper::MapEntry => rest.clear_key(),
+                            Wrapper::Fallible => rest.clear_err(),
+                            _ => rest,
                         };
                         (!rest.is_empty_external()).then_some(rest)
                     }
@@ -4837,25 +4886,81 @@ impl<'a> Resolver<'a> {
                     }
                     break;
                 }
-                let EvalType::Workspace {
-                    def_id,
-                    wrappers,
-                    is_async: false,
-                    ..
-                } = target
-                else {
-                    return None;
-                };
-                if !wrappers.is_empty() {
-                    return None;
+                match target {
+                    EvalType::Workspace {
+                        def_id,
+                        wrappers,
+                        is_async: false,
+                        ..
+                    } if wrappers.is_empty() => {
+                        let field_ty = if let Some((pat_name, member)) = name.split_once("::") {
+                            if self.definitions[def_id].kind == "enum" {
+                                self.struct_fields.get(&def_id)?.get(name.as_str())?
+                            } else if self.definitions[def_id].kind == "struct"
+                                && self
+                                    .pat_name_matches_struct(unit, module, from, pat_name, def_id)
+                            {
+                                self.struct_fields.get(&def_id)?.get(member)?
+                            } else {
+                                return None;
+                            }
+                        } else {
+                            self.struct_fields.get(&def_id)?.get(name.as_str())?
+                        };
+                        self.resolve_type_ref(
+                            self.def_namespace[def_id],
+                            self.def_module(def_id),
+                            None,
+                            field_ty,
+                        )
+                    }
+                    EvalType::External {
+                        namespace,
+                        module: ext_module,
+                        path,
+                        wrappers,
+                        is_async: false,
+                        ..
+                    } if wrappers.is_empty() && path.len() >= 2 && !name.contains("::") => {
+                        let (&variant, parent) = path.split_last()?;
+                        let local_from = ((namespace, ext_module.as_slice())
+                            == (unit.namespace(), module))
+                            .then_some(from)
+                            .flatten();
+                        let [parent_id] = self.resolve_path(
+                            namespace,
+                            &ext_module,
+                            local_from,
+                            parent,
+                            IMPORT_HOPS,
+                            0,
+                        )?
+                        else {
+                            return None;
+                        };
+                        let EvalType::Workspace {
+                            def_id,
+                            wrappers,
+                            is_async: false,
+                            ..
+                        } = self.peel_aliases(EvalType::workspace(*parent_id))
+                        else {
+                            return None;
+                        };
+                        if !wrappers.is_empty() || self.definitions[def_id].kind != "enum" {
+                            return None;
+                        }
+                        let key = format!("{variant}::{name}");
+                        let field_ty = self.struct_fields.get(&def_id)?.get(key.as_str())?;
+                        self.resolve_type_ref(
+                            self.def_namespace[def_id],
+                            self.def_module(def_id),
+                            None,
+                            field_ty,
+                        )
+                    }
+                    _ => None,
                 }
-                let field_ty = self.struct_fields.get(&def_id)?.get(name.as_str())?;
-                self.resolve_type_ref(
-                    self.def_namespace[def_id],
-                    self.def_module(def_id),
-                    None,
-                    field_ty,
-                )
             }
             ReceiverStep::Method(name) => {
                 if cur.is_async() || matches!(cur, EvalType::Pair { .. }) {
@@ -4942,6 +5047,11 @@ impl<'a> Resolver<'a> {
                                 cur.replace_top_wrapper(&[Wrapper::PoisonError, Wrapper::Guard])
                             }
                             "ok" => cur.replace_top_wrapper(&[Wrapper::Fallible, Wrapper::Guard]),
+                            "err" => cur.replace_top_wrapper(&[
+                                Wrapper::Fallible,
+                                Wrapper::PoisonError,
+                                Wrapper::Guard,
+                            ]),
                             "map_err" | "context" | "with_context" | "inspect" | "inspect_err"
                             | "as_ref" | "as_mut" => Some(cur),
                             _ => None,
@@ -5133,6 +5243,7 @@ impl<'a> Resolver<'a> {
                             path,
                             wrappers: Vec::new(),
                             key: None,
+                            err: None,
                             is_async: false,
                         })
                     }
@@ -5321,6 +5432,33 @@ impl<'a> Resolver<'a> {
             .collect()
     }
 
+    fn pat_name_matches_struct(
+        &self,
+        unit: &Unit,
+        module: &[&'a str],
+        from: Option<usize>,
+        pat_name: &'a str,
+        def_id: usize,
+    ) -> bool {
+        if self.def_path[def_id].last().copied() == Some(pat_name) {
+            return true;
+        }
+        let Some([id]) =
+            self.resolve_path(unit.namespace(), module, from, &[pat_name], IMPORT_HOPS, 0)
+        else {
+            return false;
+        };
+        matches!(
+            self.peel_aliases(EvalType::workspace(*id)),
+            EvalType::Workspace {
+                def_id: resolved,
+                wrappers,
+                is_async: false,
+                ..
+            } if resolved == def_id && wrappers.is_empty()
+        )
+    }
+
     fn resolve_type_ref(
         &self,
         namespace: usize,
@@ -5334,18 +5472,33 @@ impl<'a> Resolver<'a> {
             .as_deref()
             .and_then(|k| self.resolve_type_ref(namespace, module, from, k))
             .map(Box::new);
+        let err = ty
+            .err
+            .as_deref()
+            .and_then(|e| self.resolve_type_ref(namespace, module, from, e))
+            .map(Box::new);
         if ty.path.is_empty() {
-            return key.is_some().then(|| EvalType::External {
+            return (key.is_some() || err.is_some()).then(|| EvalType::External {
                 namespace,
                 module: module.to_vec(),
                 path: Vec::new(),
                 wrappers,
                 key,
+                err,
                 is_async: ty.is_async,
             });
         }
         let slices: Vec<&'a str> = ty.path.iter().map(String::as_str).collect();
-        self.resolve_type_slices(namespace, module, from, slices, wrappers, key, ty.is_async)
+        self.resolve_type_slices(
+            namespace,
+            module,
+            from,
+            slices,
+            wrappers,
+            key,
+            err,
+            ty.is_async,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5357,6 +5510,7 @@ impl<'a> Resolver<'a> {
         slices: Vec<&'a str>,
         wrappers: Vec<Wrapper>,
         key: Option<Box<EvalType<'a>>>,
+        err: Option<Box<EvalType<'a>>>,
         is_async: bool,
     ) -> Option<EvalType<'a>> {
         match self.resolve_path(namespace, module, from, &slices, IMPORT_HOPS, 0) {
@@ -5368,6 +5522,7 @@ impl<'a> Resolver<'a> {
                 def_id: *id,
                 wrappers,
                 key,
+                err,
                 is_async,
             }),
             Some(_) => None,
@@ -5377,6 +5532,7 @@ impl<'a> Resolver<'a> {
                 path: slices,
                 wrappers,
                 key,
+                err,
                 is_async,
             }),
         }
@@ -5404,6 +5560,7 @@ impl<'a> Resolver<'a> {
                 def_id,
                 wrappers,
                 key,
+                err,
                 is_async,
             } = ty
             else {
@@ -5414,6 +5571,7 @@ impl<'a> Resolver<'a> {
                     def_id,
                     wrappers,
                     key,
+                    err,
                     is_async,
                 };
                 break;
@@ -5424,6 +5582,7 @@ impl<'a> Resolver<'a> {
                     def_id: next_id,
                     wrappers: next_wrappers,
                     key: next_key,
+                    err: next_err,
                     ..
                 } => {
                     let mut combined = wrappers;
@@ -5436,6 +5595,7 @@ impl<'a> Resolver<'a> {
                         def_id: next_id,
                         wrappers: combined,
                         key: key.or(next_key),
+                        err: err.or(next_err),
                         is_async: combined_async,
                     };
                 }
@@ -5445,6 +5605,7 @@ impl<'a> Resolver<'a> {
                     path,
                     wrappers: next_wrappers,
                     key: next_key,
+                    err: next_err,
                     ..
                 } => {
                     let mut combined = wrappers;
@@ -5459,6 +5620,7 @@ impl<'a> Resolver<'a> {
                         path,
                         wrappers: combined,
                         key: key.or(next_key),
+                        err: err.or(next_err),
                         is_async: combined_async,
                     };
                 }
@@ -5818,7 +5980,16 @@ fn apply_fallible_method<'a>(cur: EvalType<'a>, method: &str) -> Option<EvalType
         | "get_or_insert"
         | "get_or_insert_with"
         | "get_or_insert_default"
-        | "insert" => cur.pop_wrapper().map(|(_, rest)| rest),
+        | "insert" => {
+            let (_, rest) = cur.clear_err().pop_wrapper()?;
+            (!rest.is_empty_external()).then_some(rest)
+        }
+        "unwrap_err" | "expect_err" => cur.take_err(),
+        "err" => cur.take_err()?.push_wrapper(Wrapper::Fallible),
+        "ok" | "context" | "with_context" | "map_err" => {
+            let next = cur.clear_err();
+            (!next.is_empty_external()).then_some(next)
+        }
         "as_deref" | "as_deref_mut" => {
             if cur.wrappers().get(1).is_some_and(|w| w.is_auto_deref()) {
                 let (_, rest) = cur.pop_wrapper()?;
@@ -5829,13 +6000,18 @@ fn apply_fallible_method<'a>(cur: EvalType<'a>, method: &str) -> Option<EvalType
             }
         }
         "flatten" if cur.wrappers().get(1) == Some(&Wrapper::Fallible) => {
-            cur.pop_wrapper().map(|(_, rest)| rest)
+            let (_, rest) = cur.clear_err().pop_wrapper()?;
+            (!rest.is_empty_external()).then_some(rest)
         }
-        "transpose" if cur.wrappers().get(1) == Some(&Wrapper::Fallible) => Some(cur),
-        "iter" | "iter_mut" | "into_iter" => cur.replace_top_wrapper(&[Wrapper::Iter]),
-        "ok" | "context" | "with_context" | "map_err" | "inspect" | "inspect_err" | "as_ref"
-        | "as_mut" | "cloned" | "copied" | "ok_or" | "ok_or_else" | "or" | "or_else" | "filter"
-        | "take" | "replace" | "clone" => Some(cur),
+        "transpose" if cur.wrappers().get(1) == Some(&Wrapper::Fallible) => Some(cur.clear_err()),
+        "iter" | "iter_mut" | "into_iter" => {
+            let next = cur.clear_err();
+            (!next.is_empty_external())
+                .then(|| next.replace_top_wrapper(&[Wrapper::Iter]))
+                .flatten()
+        }
+        "inspect" | "inspect_err" | "as_ref" | "as_mut" | "cloned" | "copied" | "ok_or"
+        | "ok_or_else" | "or" | "or_else" | "filter" | "take" | "replace" | "clone" => Some(cur),
         _ => None,
     }
 }
@@ -7619,12 +7795,17 @@ mod binary {
     }
 
     fn encode_type_ref<'a>(out: &mut Vec<u8>, interner: &mut Interner<'a>, ty: &'a TypeRef) {
-        let flags = (u8::from(ty.is_async) << 7) | (u8::from(ty.key.is_some()) << 6);
+        let flags = (u8::from(ty.is_async) << 7)
+            | (u8::from(ty.key.is_some()) << 6)
+            | (u8::from(ty.err.is_some()) << 5);
         out.push(flags);
         encode_wrappers(out, &ty.wrappers);
         write_interned_slice(out, interner, &ty.path);
         if let Some(key) = &ty.key {
             encode_type_ref(out, interner, key);
+        }
+        if let Some(err) = &ty.err {
+            encode_type_ref(out, interner, err);
         }
     }
 
@@ -7633,9 +7814,15 @@ mod binary {
         let flags = reader.read_u8()?;
         let is_async = flags & 0x80 != 0;
         let has_key = flags & 0x40 != 0;
+        let has_err = flags & 0x20 != 0;
         let wrappers = decode_wrappers(reader)?;
         let path = reader.read_interned_slice(strings)?;
         let key = if has_key {
+            Some(Box::new(decode_type_ref(reader, strings, depth + 1)?))
+        } else {
+            None
+        };
+        let err = if has_err {
             Some(Box::new(decode_type_ref(reader, strings, depth + 1)?))
         } else {
             None
@@ -7644,6 +7831,7 @@ mod binary {
             path,
             wrappers,
             key,
+            err,
             is_async,
         })
     }
@@ -8690,6 +8878,13 @@ mod tests {
                             path: vec!["alpha".into()],
                             wrappers: vec![Wrapper::Fallible],
                             key: None,
+                            err: Some(Box::new(TypeRef {
+                                path: vec!["err_ty".into()],
+                                wrappers: Vec::new(),
+                                key: None,
+                                err: None,
+                                is_async: false,
+                            })),
                             is_async: true,
                         },
                     }],
@@ -8700,6 +8895,7 @@ mod tests {
                             path: vec!["alpha".into()],
                             wrappers: Vec::new(),
                             key: None,
+                            err: None,
                             is_async: false,
                         },
                     }],
@@ -8712,6 +8908,7 @@ mod tests {
                                     path: vec!["alpha".into()],
                                     wrappers: vec![Wrapper::Mutex],
                                     key: None,
+                                    err: None,
                                     is_async: false,
                                 }),
                                 steps: Vec::new(),
@@ -10754,6 +10951,189 @@ mod rust_receiver_tests {
         assert!(
             bad.is_empty(),
             "unexpected false-positive method links: {bad:?} (all: {edges:?})"
+        );
+    }
+
+    #[test]
+    fn resolves_enum_variants_struct_patterns_result_err_and_pattern_scoping_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("types_pkg/src")).unwrap();
+        fs::create_dir_all(root.join("app_pkg/src")).unwrap();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"types_pkg\", \"app_pkg\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("types_pkg/Cargo.toml"),
+            "[package]\nname = \"types_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("types_pkg/src/lib.rs"),
+            concat!(
+                "pub struct BazelScan;\n",
+                "pub struct MinitestScan;\n",
+                "pub struct OrderClient;\n",
+                "pub struct Store;\n",
+                "pub struct Good;\n",
+                "pub struct MyErr;\n",
+                "impl BazelScan { pub fn observe(&mut self) {} }\n",
+                "impl MinitestScan { pub fn observe(&mut self) {} }\n",
+                "impl OrderClient { pub fn observe(&self) {} }\n",
+                "impl Store { pub fn observe(&self) {} }\n",
+                "impl Good { pub fn observe(&self) {} }\n",
+                "impl MyErr { pub fn observe(&self) {} }\n",
+                "pub struct Cfg { pub store: Store }\n",
+                "pub struct WrapStore(pub Store);\n",
+                "pub enum RemoteMsg {\n",
+                "    Bazel(Box<BazelScan>),\n",
+                "    Order { client: OrderClient },\n",
+                "}\n",
+                "pub fn try_unit() -> Result<(), MyErr> { Err(MyErr) }\n",
+                "pub fn try_good() -> Result<Good, MyErr> { Ok(Good) }\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("app_pkg/Cargo.toml"),
+            concat!(
+                "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                "[dependencies]\ntypes_pkg = { path = \"../types_pkg\" }\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("app_pkg/src/lib.rs"),
+            concat!(
+                "use types_pkg::{BazelScan, Cfg, Good, MinitestScan, MyErr, OrderClient, RemoteMsg, Store, WrapStore};\n",
+                "pub type RemoteAlias = RemoteMsg;\n",
+                "pub enum LocalScan { Bazel(Box<BazelScan>), Minitest(MinitestScan) }\n",
+                "pub struct Runner { inner: LocalScan }\n",
+                "impl Runner {\n",
+                "    pub fn dispatch(&mut self) {\n",
+                "        match &mut self.inner {\n",
+                "            LocalScan::Bazel(s) => s.observe(),\n",
+                "            LocalScan::Minitest(s) => s.observe(),\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+                "pub fn cross_crate_patterns(m: RemoteMsg, alias: RemoteAlias, cfg: Cfg, ws: WrapStore) {\n",
+                "    match m {\n",
+                "        RemoteMsg::Bazel(mut s) => s.observe(),\n",
+                "        RemoteMsg::Order { client } => client.observe(),\n",
+                "    }\n",
+                "    if let RemoteAlias::Bazel(mut s) = alias {\n",
+                "        s.observe();\n",
+                "    }\n",
+                "    let Cfg { store } = cfg;\n",
+                "    store.observe();\n",
+                "    let WrapStore(s) = ws;\n",
+                "    s.observe();\n",
+                "}\n",
+                "pub fn result_and_option_patterns(res: Result<Good, MyErr>, slice: &[Store]) {\n",
+                "    if let Ok(g) = res.as_ref() { g.observe(); }\n",
+                "    if let Err(e) = res.as_ref() { e.observe(); }\n",
+                "    if let Some(e) = res.err() { e.observe(); }\n",
+                "    if let Some(g) = res.ok() { g.observe(); }\n",
+                "    if let Err(e) = types_pkg::try_unit() { e.observe(); }\n",
+                "    let Some(e) = types_pkg::try_unit().err() else { return; };\n",
+                "    e.observe();\n",
+                "    let _ = types_pkg::try_good().map_err(|e| e.observe());\n",
+                "    if let [first, rest @ ..] = slice {\n",
+                "        first.observe();\n",
+                "        rest[0].observe();\n",
+                "    }\n",
+                "}\n",
+                "pub enum AmbA { Item(Good) }\n",
+                "pub enum AmbB { Item(MyErr) }\n",
+                "pub fn soundness<T>(u: T, opt: Option<Good>, r_unit: Result<Good, ()>) {\n",
+                "    match u {\n",
+                "        Item(x) => x.observe(),\n",
+                "        _ => {}\n",
+                "    }\n",
+                "    if let Err(e) = r_unit { e.observe(); }\n",
+                "    if let Some(e) = r_unit.err() { e.observe(); }\n",
+                "    if let Some(g) = opt {\n",
+                "        g.observe();\n",
+                "    }\n",
+                "    let _ = types_pkg::try_unit().ok().map(|v| v.observe());\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = canonical_workspace(root);
+        let index = Index::open(&ws).unwrap();
+
+        // Notice ALL 6 structs define the exact same method name `observe`!
+        // Every certain (`inferred == false`) link must hit its exact owner.
+        let dispatch_edges = method_edges_from(&index, "app_pkg::Runner::dispatch");
+        assert!(
+            dispatch_edges.contains(&("types_pkg::BazelScan::observe".into(), 8, false))
+                && dispatch_edges.contains(&("types_pkg::MinitestScan::observe".into(), 9, false)),
+            "expected certain BazelScan and MinitestScan calls: {dispatch_edges:?}"
+        );
+
+        let cross_edges = method_edges_from(&index, "app_pkg::cross_crate_patterns");
+        for expected in [
+            ("types_pkg::BazelScan::observe", 15, false),
+            ("types_pkg::OrderClient::observe", 16, false),
+            ("types_pkg::BazelScan::observe", 19, false),
+            ("types_pkg::Store::observe", 22, false),
+            ("types_pkg::Store::observe", 24, false),
+        ] {
+            assert!(
+                cross_edges.contains(&(expected.0.into(), expected.1, expected.2)),
+                "missing {expected:?} in {cross_edges:?}"
+            );
+        }
+
+        let res_edges = method_edges_from(&index, "app_pkg::result_and_option_patterns");
+        for expected in [
+            ("types_pkg::Good::observe", 27, false),
+            ("types_pkg::MyErr::observe", 28, false),
+            ("types_pkg::MyErr::observe", 29, false),
+            ("types_pkg::Good::observe", 30, false),
+            ("types_pkg::MyErr::observe", 31, false),
+            ("types_pkg::MyErr::observe", 33, false),
+            ("types_pkg::MyErr::observe", 34, false),
+            ("types_pkg::Store::observe", 36, false),
+            ("types_pkg::Store::observe", 37, false),
+        ] {
+            assert!(
+                res_edges.contains(&(expected.0.into(), expected.1, expected.2)),
+                "missing {expected:?} in {res_edges:?}"
+            );
+        }
+
+        // Soundness: only `opt` on line 50 produces a certain call (`Good::observe`);
+        // ambiguous `Item(x)`, `Result<Good, ()>` error, and `Result<(), MyErr>.ok()`
+        // must NEVER produce any certain call.
+        let sound_edges = method_edges_from(&index, "app_pkg::soundness");
+        let certain_sound: Vec<_> = sound_edges.iter().filter(|(_, _, inf)| !*inf).collect();
+        assert_eq!(
+            certain_sound,
+            vec![&("types_pkg::Good::observe".into(), 50, false)],
+            "unexpected certain links in soundness test: {sound_edges:?}"
+        );
+
+        // Warm binary cache reopen preserves every edge losslessly.
+        let warm = Index::open(&ws).unwrap();
+        assert_eq!(warm.refresh.parsed, 0);
+        assert_eq!(
+            method_edges_from(&warm, "app_pkg::Runner::dispatch"),
+            dispatch_edges
+        );
+        assert_eq!(
+            method_edges_from(&warm, "app_pkg::cross_crate_patterns"),
+            cross_edges
+        );
+        assert_eq!(
+            method_edges_from(&warm, "app_pkg::result_and_option_patterns"),
+            res_edges
         );
     }
 
