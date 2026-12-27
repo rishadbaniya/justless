@@ -150,6 +150,55 @@ const COMPOSE_PS_EXCEPT: &[&str] = &[
     "--version",
 ];
 
+/// Subcommands and options that keep `cargo audit` as written (mutating `fix`
+/// and `fetch`, binary audits `bin`, custom lockfile `-f`/`--file`, machine
+/// `--json`, and help/version).
+const CARGO_AUDIT_EXCEPT: &[&str] = &[
+    "fix",
+    "fetch",
+    "bin",
+    "--fix",
+    "--json",
+    "-f",
+    "--file",
+    "-h",
+    "--help",
+    "-V",
+    "--version",
+];
+
+/// Options that keep `kubectl events` / `kubectl get events` / `oc events` as
+/// written (watch streams, machine/custom formats `-o`/`--output`/`--raw`/
+/// `--json`/`--yaml`, headerless tables, and help).
+const KUBECTL_EVENTS_EXCEPT: &[&str] = &[
+    "-w",
+    "--watch",
+    "--watch-only",
+    "-o",
+    "--output",
+    "--raw",
+    "--json",
+    "--yaml",
+    "--no-headers",
+    "-h",
+    "--help",
+];
+
+/// Options that keep `gh pr list` / `gh issue list` / `gh run list` as written
+/// (machine/template output formats, browser open, and help; unpiped `--json`
+/// without `--jq`/`--template`/`--web` still routes through `filters::json_output`).
+const GH_LIST_EXCEPT: &[&str] = &[
+    "--json",
+    "--jq",
+    "-q",
+    "--template",
+    "-t",
+    "--web",
+    "-w",
+    "-h",
+    "--help",
+];
+
 /// Options that keep `az webapp list` / `az containerapp list` as written
 /// (JMESPath queries, debug/verbose logs, `--output`, and help; `-o` values
 /// other than `table` are also filtered by [`is_az_list_display_args`]).
@@ -167,7 +216,7 @@ const AZ_LIST_EXCEPT: &[&str] = &[
 /// options that keep it as written.
 pub const ROUTED: &[(&[&str], &[&str])] = &[
     // Rust
-    (&["cargo", "audit"], &["fix"]),
+    (&["cargo", "audit"], CARGO_AUDIT_EXCEPT),
     (&["cargo", "fmt"], &[]),
     (&["cargo", "install"], &[]),
     (&["cargo", "outdated"], &[]),
@@ -490,10 +539,10 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
         &["kubectl", "rollout", "history"],
         &["-o", "--output", "--revision", "-h", "--help"],
     ),
-    (
-        &["kubectl", "get", "events"],
-        &["-w", "--watch", "-o", "--output"],
-    ),
+    (&["kubectl", "events"], KUBECTL_EVENTS_EXCEPT),
+    (&["kubectl", "get", "ev"], KUBECTL_EVENTS_EXCEPT),
+    (&["kubectl", "get", "event"], KUBECTL_EVENTS_EXCEPT),
+    (&["kubectl", "get", "events"], KUBECTL_EVENTS_EXCEPT),
     (
         &["kubectl", "get", "svc"],
         &["-w", "--watch", "-o", "--output"],
@@ -526,7 +575,9 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
         &["kubectl", "get", "cronjobs"],
         &["-w", "--watch", "-o", "--output"],
     ),
+    (&["oc", "events"], KUBECTL_EVENTS_EXCEPT),
     (&["oc", "get"], &["-w", "--watch"]),
+    (&["oc", "get", "events"], KUBECTL_EVENTS_EXCEPT),
     (&["oc", "describe"], &[]),
     (&["oc", "diff"], &[]),
     (&["oc", "status"], &[]),
@@ -576,13 +627,16 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["systemctl", "status"], &[]),
     (&["journalctl"], FOLLOW),
     // GitHub and GitLab, lists and views
-    (&["gh", "pr", "list"], &[]),
+    (&["gh", "pr", "list"], GH_LIST_EXCEPT),
+    (&["gh", "pr", "ls"], GH_LIST_EXCEPT),
     (&["gh", "pr", "view"], &["-w", "--web"]),
     (&["gh", "pr", "checks"], &["--watch"]),
     (&["gh", "pr", "diff"], &[]),
-    (&["gh", "issue", "list"], &[]),
+    (&["gh", "issue", "list"], GH_LIST_EXCEPT),
+    (&["gh", "issue", "ls"], GH_LIST_EXCEPT),
     (&["gh", "issue", "view"], &["-w", "--web"]),
-    (&["gh", "run", "list"], &[]),
+    (&["gh", "run", "list"], GH_LIST_EXCEPT),
+    (&["gh", "run", "ls"], GH_LIST_EXCEPT),
     (&["gh", "run", "view"], &["-w", "--web"]),
     (&["gh", "repo", "view"], &["-w", "--web"]),
     (&["gh", "release", "list"], &[]),
@@ -904,6 +958,21 @@ fn longest_entry<'a, T>(
                 if arg == "--subscription" && tail.first().is_some_and(|v| !v.starts_with('-')) {
                     rest = &tail[1..];
                 } else if arg.starts_with("--subscription=") {
+                    rest = tail;
+                } else {
+                    break;
+                }
+            }
+            (&[], rest)
+        }
+        "gh" => {
+            let mut rest = args;
+            while let Some((&arg, tail)) = rest.split_first() {
+                if ["-R", "--repo", "--hostname"].contains(&arg)
+                    && tail.first().is_some_and(|v| !v.starts_with('-'))
+                {
+                    rest = &tail[1..];
+                } else if arg.starts_with("--repo=") || arg.starts_with("--hostname=") {
                     rest = tail;
                 } else {
                     break;
@@ -2618,6 +2687,132 @@ pub fn is_az_list_display_args(args: &[&str]) -> bool {
     true
 }
 
+/// Whether `args` (after `cargo`) invoke display-oriented `cargo audit`,
+/// rejecting `fix`/`fetch`/`bin`, `--fix`, `--json`, `-f`/`--file` (including
+/// attached `-fCargo.lock`), and help/version flags.
+pub fn is_cargo_audit_display_args(args: &[&str]) -> bool {
+    let ["audit", tail @ ..] = crate::filters::cargo_args(args) else {
+        return false;
+    };
+    for &arg in tail.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if CARGO_AUDIT_EXCEPT.contains(&flag) {
+            return false;
+        }
+        if let Some(short) = arg
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            for ch in short.chars() {
+                if matches!(ch, 'f' | 'h' | 'V') {
+                    return false;
+                }
+                if matches!(ch, 'd' | 'c' | 'i' | 't') {
+                    break;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether `args` (after `kubectl` / `oc`) invoke display-oriented `events` or
+/// `get ev|event|events`, rejecting `-o`/`--output` (including attached
+/// `-ojson`/`-oyaml`), `-w`/`--watch`/`--watch-only`, `--raw`, `--json`,
+/// `--yaml`, `--no-headers`, help, and short clusters containing `o`/`w`/`h`.
+pub fn is_kubectl_events_display_args(mut args: &[&str]) -> bool {
+    while let Some((&arg, tail)) = args.split_first() {
+        if ["--namespace", "-n", "--context"].contains(&arg)
+            && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            args = &tail[1..];
+        } else if arg.starts_with("--namespace=") || arg.starts_with("--context=") {
+            args = tail;
+        } else {
+            break;
+        }
+    }
+    let tail = match args {
+        ["events", rest @ ..] | ["get", "ev" | "event" | "events", rest @ ..] => rest,
+        _ => return false,
+    };
+    for &arg in tail.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if KUBECTL_EVENTS_EXCEPT.contains(&flag) {
+            return false;
+        }
+        if let Some(short) = arg
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            for ch in short.chars() {
+                if matches!(ch, 'o' | 'w' | 'h') {
+                    return false;
+                }
+                if matches!(ch, 'n' | 'l' | 'v' | 'f') {
+                    break;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether `args` (after `gh`) invoke display-oriented `pr|issue|run list|ls`,
+/// rejecting `--json`, `--jq`, `-q`, `--template`, `-t`, `--web`, `-w`, help,
+/// and attached/clustered forms (`-q.id`, `-t{{.}}`, `-Aw`).
+pub fn is_gh_list_display_args(mut args: &[&str]) -> bool {
+    while let Some((&arg, tail)) = args.split_first() {
+        if ["-R", "--repo", "--hostname"].contains(&arg)
+            && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            args = &tail[1..];
+        } else if arg.starts_with("--repo=") || arg.starts_with("--hostname=") {
+            args = tail;
+        } else {
+            break;
+        }
+    }
+    let ["pr" | "issue" | "run", "list" | "ls", tail @ ..] = args else {
+        return false;
+    };
+    for &arg in tail.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if GH_LIST_EXCEPT.contains(&flag) {
+            return false;
+        }
+        if let Some(short) = arg
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            for ch in short.chars() {
+                if matches!(ch, 'q' | 't' | 'w' | 'h') {
+                    return false;
+                }
+                if matches!(
+                    ch,
+                    'R' | 'L'
+                        | 'B'
+                        | 'H'
+                        | 'A'
+                        | 'a'
+                        | 'l'
+                        | 's'
+                        | 'S'
+                        | 'm'
+                        | 'b'
+                        | 'e'
+                        | 'u'
+                        | 'c'
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Whether the hooks route this command for its preview alone.
 pub fn listed(words: &[&str]) -> bool {
     longest(ROUTED, words).is_some() || container_stats_oneshot(words) || deptree_conditional(words)
@@ -2658,6 +2853,11 @@ pub fn routes(words: &[&str]) -> bool {
             ["helm", "history" | "status"] => is_helm_display_args(&tool[1..]),
             ["docker-compose" | "podman-compose", "ps"] => is_compose_ps_display_args(&tool[1..]),
             ["az", "webapp" | "containerapp", "list"] => is_az_list_display_args(&tool[1..]),
+            ["cargo", "audit"] => is_cargo_audit_display_args(&tool[1..]),
+            ["kubectl" | "oc", "events"] | ["kubectl" | "oc", "get", "ev" | "event" | "events"] => {
+                is_kubectl_events_display_args(&tool[1..])
+            }
+            ["gh", "pr" | "issue" | "run", "list" | "ls"] => is_gh_list_display_args(&tool[1..]),
             ["kubectl" | "oc", "rollout", "history"] => !tool[1..]
                 .iter()
                 .take_while(|&&a| a != "--")
@@ -4176,6 +4376,133 @@ mod tests {
             "az containerapp list --output=yaml",
             "az containerapp list --query [].name",
             "az containerapp list --debug",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert!(!routes(&words), "must stay unrouted: {rejected}");
+        }
+    }
+
+    #[test]
+    fn wave34_kubectl_events_cargo_audit_cargo_deny_and_gh_lists_route_and_gate_safely() {
+        for allowed in [
+            "kubectl events",
+            "kubectl events -A",
+            "kubectl -n prod events --types=Warning,Normal",
+            "kubectl events --for pod/api-0",
+            "kubectl get events",
+            "kubectl get events -A",
+            "kubectl -n prod get ev",
+            "kubectl get event --sort-by=.lastTimestamp",
+            "oc events",
+            "oc -n prod events -A",
+            "oc get events",
+            "cargo audit",
+            "cargo +nightly audit",
+            "cargo audit --deny warnings",
+            "gh run list",
+            "gh run list -L 50",
+            "gh run list --branch main",
+            "gh run ls -R acme/repo",
+            "gh pr list",
+            "gh pr list -L 50 --state all",
+            "gh pr ls -R acme/repo",
+            "gh issue list",
+            "gh issue list -l bug -L 50",
+            "gh issue ls -R acme/repo",
+            "mise exec -- cargo audit",
+            "asdf exec kubectl events -A",
+        ] {
+            let words: Vec<&str> = allowed.split(' ').collect();
+            assert!(routes(&words), "expected routed: {allowed}");
+            assert!(!approvable(&words), "must never auto-approve: {allowed}");
+            assert!(
+                !legacy_hook(&words) && profile(&words).is_none(),
+                "must stay in known::ROUTED, not legacy_hook/profile: {allowed}"
+            );
+        }
+
+        for rejected in [
+            // kubectl events / get events machine, watch, raw, headerless, and help bypasses.
+            "kubectl events -o json",
+            "kubectl events -o yaml",
+            "kubectl events -ojson",
+            "kubectl events -oyaml",
+            "kubectl events --output=wide",
+            "kubectl events -w",
+            "kubectl events --watch",
+            "kubectl events --watch-only",
+            "kubectl events -Aw",
+            "kubectl events --raw",
+            "kubectl events --json",
+            "kubectl events --yaml",
+            "kubectl events --no-headers",
+            "kubectl events -h",
+            "kubectl events --help",
+            "kubectl get events -ojson",
+            "kubectl get events -oyaml",
+            "kubectl get events --raw",
+            "kubectl get events --json",
+            "kubectl get events --yaml",
+            "kubectl get events --watch-only",
+            "kubectl get events --no-headers",
+            "kubectl get events -Aw",
+            "kubectl get events --help",
+            "kubectl get ev -o json",
+            "oc events -o json",
+            "oc events -w",
+            "oc get events -o yaml",
+            "oc get events --raw",
+            // cargo audit mutating, binary, custom lockfile, machine, and help bypasses.
+            "cargo audit --json",
+            "cargo audit --fix",
+            "cargo audit fix",
+            "cargo audit fetch",
+            "cargo audit bin /tmp/app",
+            "cargo audit -f Cargo.lock",
+            "cargo audit -fCargo.lock",
+            "cargo audit --file=Cargo.lock",
+            "cargo audit -h",
+            "cargo audit --help",
+            "cargo audit -V",
+            "cargo +nightly audit --json",
+            "cargo +nightly audit fetch",
+            "cargo +nightly audit -f other.lock",
+            // cargo-deny check machine/graph/help bypasses.
+            "cargo-deny check -f json",
+            "cargo-deny check -fjson",
+            "cargo-deny check --format json",
+            "cargo-deny check --format=json",
+            "cargo-deny check --format human",
+            "cargo-deny check --json",
+            "cargo-deny check -g graph.dot",
+            "cargo-deny check --help",
+            "cargo-deny fetch",
+            "cargo-deny init",
+            // gh run/pr/issue list machine, jq, template, web, and help bypasses.
+            "gh run list --json databaseId",
+            "gh run list --jq .[].id",
+            "gh run list -q .[].id",
+            "gh run list -q.[].id",
+            "gh run list --template {{.}}",
+            "gh run list -t {{.}}",
+            "gh run list --web",
+            "gh run list -w",
+            "gh run list -h",
+            "gh run list --help",
+            "gh pr list --json number,title",
+            "gh pr list --jq .[].number",
+            "gh pr list -q .[].number",
+            "gh pr list --template {{.}}",
+            "gh pr list --web",
+            "gh pr list -w",
+            "gh pr list --help",
+            "gh issue list --json number",
+            "gh issue list --jq .[].number",
+            "gh issue list -q .[].number",
+            "gh issue list --template {{.}}",
+            "gh issue list --web",
+            "gh issue list -w",
+            "gh issue list -h",
         ] {
             let words: Vec<&str> = rejected.split(' ').collect();
             assert!(!routes(&words), "must stay unrouted: {rejected}");

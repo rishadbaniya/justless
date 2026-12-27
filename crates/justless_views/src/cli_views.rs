@@ -1,5 +1,6 @@
 //! Compact, zero-semantic-loss views for high-frequency CLI raw dumps:
-//! - `kubectl describe` / `oc describe`, `kubectl top` / `oc top`
+//! - `kubectl describe` / `oc describe`, `kubectl top` / `oc top`,
+//!   `kubectl events` / `oc events`
 //! - `docker stats --no-stream` / `podman stats --no-stream`
 //! - `gh` / `glab` human views (`gh pr checks`, `gh run view`, `gh pr/issue view`,
 //!   `glab mr/issue view`, `pr`/`issue`/`run`/`mr`/`pipeline` lists)
@@ -34,6 +35,7 @@ const MAX_LINE_BYTES: usize = 256 * 1024;
 enum ViewKind {
     KubectlDescribe,
     KubeTop(&'static str),
+    KubeEvents(&'static str),
     ContainerStats(&'static str),
     ComposePs(&'static str),
     GhPrChecks,
@@ -52,6 +54,7 @@ impl ViewKind {
         match self {
             Self::KubectlDescribe => "kubectl_describe",
             Self::KubeTop(_) => "kube_top",
+            Self::KubeEvents(_) => "kube_events",
             Self::ContainerStats(_) => "container_stats",
             Self::ComposePs(_) => "compose_ps",
             Self::GhPrChecks => "gh_pr_checks",
@@ -85,6 +88,7 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
     let rendered = match kind {
         ViewKind::KubectlDescribe => format_kubectl_describe(&lines, max_bytes),
         ViewKind::KubeTop(label) => format_kube_top(&lines, label, max_bytes),
+        ViewKind::KubeEvents(label) => format_kube_events(&lines, label, max_bytes),
         ViewKind::ContainerStats(label) => {
             format_container_stats(&lines, text.len(), label, max_bytes)
         }
@@ -153,6 +157,14 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
                     };
                     Some(ViewKind::KubeTop(label))
                 }
+                // `get events` takes the inventory events view; the `events` verb
+                // shares the routing gate so machine formats and watches stay raw.
+                ["events", ..] => justless_shell::known::is_kubectl_events_display_args(args)
+                    .then_some(ViewKind::KubeEvents(if prog == "oc" {
+                        "oc events"
+                    } else {
+                        "kubectl events"
+                    })),
                 _ => None,
             }
         }
@@ -277,7 +289,9 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
                     if has_flag(
                         tail,
                         &["--json", "-q", "--jq", "-t", "--template", "-w", "--web"],
-                    ) {
+                    ) || (*sub != "release"
+                        && !justless_shell::known::is_gh_list_display_args(args))
+                    {
                         return None;
                     }
                     let label = match *sub {
@@ -372,12 +386,8 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
             }
         }
         "cargo" => match justless_shell::filters::cargo_args(args) {
-            ["audit", tail @ ..] => {
-                if tail.contains(&"fix") || has_flag(tail, &["--fix", "--json"]) {
-                    return None;
-                }
-                Some(ViewKind::SecurityAudit("cargo audit"))
-            }
+            ["audit", ..] => justless_shell::known::is_cargo_audit_display_args(args)
+                .then_some(ViewKind::SecurityAudit("cargo audit")),
             ["outdated", tail @ ..] => {
                 if has_flag(tail, &["--json"]) || has_flag_value(tail, &["--format"], &["json"]) {
                     return None;
@@ -5163,6 +5173,229 @@ fn dual_top_order(
     ordered
 }
 
+/// Byte offsets where the columns of a `kubectl events` / `oc events` header start.
+struct KubeEventColumns {
+    namespaced: bool,
+    kind: usize,
+    reason: usize,
+    object: usize,
+    message: usize,
+}
+
+/// One parsed `kubectl events` row; the key identifies repeats of one event.
+struct KubeEventRow<'a> {
+    namespace: &'a str,
+    kind: &'a str,
+    reason: &'a str,
+    object: &'a str,
+    message: &'a str,
+}
+
+fn kube_event_columns(header: &str) -> Option<KubeEventColumns> {
+    let col = |name: &str| {
+        header.match_indices(name).map(|(at, _)| at).find(|&at| {
+            (at == 0 || header[..at].ends_with(' '))
+                && header[at + name.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c == ' ')
+        })
+    };
+    let namespace = col("NAMESPACE");
+    let columns = KubeEventColumns {
+        namespaced: namespace.is_some(),
+        kind: col("TYPE")?,
+        reason: col("REASON")?,
+        object: col("OBJECT")?,
+        message: col("MESSAGE")?,
+    };
+    let last_seen = col("LAST SEEN")?;
+    (namespace.is_none_or(|at| at == 0)
+        && (last_seen == 0 || namespace.is_some())
+        && last_seen < columns.kind
+        && columns.kind < columns.reason
+        && columns.reason < columns.object
+        && columns.object < columns.message)
+        .then_some(columns)
+}
+
+/// Split a row at its header's columns. A cell must start exactly at its column,
+/// after padding, or the row is left unparsed (and is then pinned verbatim).
+fn parse_kube_event_row<'a>(row: &'a str, columns: &KubeEventColumns) -> Option<KubeEventRow<'a>> {
+    let bytes = row.as_bytes();
+    let starts_cell = |at: usize| {
+        bytes.get(at).is_some_and(|b| *b != b' ') && (at == 0 || bytes.get(at - 1) == Some(&b' '))
+    };
+    if !(starts_cell(columns.kind) && starts_cell(columns.reason) && starts_cell(columns.object)) {
+        return None;
+    }
+    let message = if row.len() > columns.message {
+        if !starts_cell(columns.message) {
+            return None;
+        }
+        row.get(columns.message..)?.trim()
+    } else {
+        ""
+    };
+    Some(KubeEventRow {
+        namespace: if columns.namespaced {
+            row.split_whitespace().next()?
+        } else {
+            ""
+        },
+        kind: row.get(columns.kind..columns.reason)?.trim(),
+        reason: row.get(columns.reason..columns.object)?.trim(),
+        object: row.get(columns.object..columns.message)?.trim(),
+        message,
+    })
+}
+
+/// `kubectl events` / `oc events`: every row that is not `Normal` (warnings, other
+/// types and rows that do not fit the header's columns) stays verbatim with its
+/// `[stdout:N]` line, repeats of one event keep their latest row plus a count and
+/// `[stdout:A-B]` span, and `Normal` rows fold by reason into `[stdout:A-B]` spans.
+fn format_kube_events(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Option<String> {
+    struct Pinned<'a> {
+        row: &'a str,
+        first: usize,
+        line: usize,
+        count: usize,
+    }
+    struct Fold<'a> {
+        reason: &'a str,
+        count: usize,
+        first: usize,
+        last: usize,
+    }
+
+    let (header_idx, header) = lines
+        .iter()
+        .enumerate()
+        .find(|(_, line)| !line.trim().is_empty())?;
+    let header = header.trim_end();
+    let columns = kube_event_columns(header)?;
+
+    type EventKey<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
+    let mut pinned: Vec<Pinned<'_>> = Vec::new();
+    let mut pin_index: BTreeMap<EventKey<'_>, usize> = BTreeMap::new();
+    let mut folds: Vec<Fold<'_>> = Vec::new();
+    let mut fold_index: BTreeMap<&str, usize> = BTreeMap::new();
+    let (mut rows, mut pinned_rows, mut normal) = (0usize, 0usize, 0usize);
+    let (mut normal_first, mut normal_last) = (0usize, 0usize);
+
+    for (idx, line) in lines.iter().enumerate().skip(header_idx + 1) {
+        let row = line.trim_end();
+        if row.trim().is_empty() {
+            continue;
+        }
+        let line_no = idx + 1;
+        rows += 1;
+        let parsed = parse_kube_event_row(row, &columns);
+        if let Some(event) = parsed.as_ref().filter(|event| event.kind == "Normal") {
+            normal += 1;
+            if normal_first == 0 {
+                normal_first = line_no;
+            }
+            normal_last = line_no;
+            if let Some(&at) = fold_index.get(event.reason) {
+                folds[at].count += 1;
+                folds[at].last = line_no;
+            } else {
+                fold_index.insert(event.reason, folds.len());
+                folds.push(Fold {
+                    reason: event.reason,
+                    count: 1,
+                    first: line_no,
+                    last: line_no,
+                });
+            }
+            continue;
+        }
+        pinned_rows += 1;
+        let key = parsed.map(|event| {
+            (
+                event.namespace,
+                event.kind,
+                event.reason,
+                event.object,
+                event.message,
+            )
+        });
+        if let Some(key) = key
+            && let Some(&at) = pin_index.get(&key)
+        {
+            let entry = &mut pinned[at];
+            entry.row = row;
+            entry.line = line_no;
+            entry.count += 1;
+            continue;
+        }
+        if let Some(key) = key {
+            pin_index.insert(key, pinned.len());
+        }
+        pinned.push(Pinned {
+            row,
+            first: line_no,
+            line: line_no,
+            count: 1,
+        });
+    }
+    if normal == 0 {
+        return None;
+    }
+
+    let mut head = String::new();
+    let _ = writeln!(
+        head,
+        "{label}: {rows} rows, {pinned_rows} not Normal kept verbatim ({} unique), {normal} Normal folded",
+        pinned.len()
+    );
+    let _ = writeln!(
+        head,
+        "{header} {}",
+        stdout_tag(header_idx + 1, header_idx + 1)
+    );
+    for entry in &pinned {
+        let _ = write!(head, "{} {}", entry.row, stdout_tag(entry.line, entry.line));
+        if entry.count > 1 {
+            let _ = write!(
+                head,
+                " (×{} rows of this event {})",
+                entry.count,
+                stdout_tag(entry.first, entry.line)
+            );
+        }
+        head.push('\n');
+    }
+
+    let mut full = head.clone();
+    let _ = writeln!(
+        full,
+        "Normal ×{normal} in {} reasons {}:",
+        folds.len(),
+        stdout_tag(normal_first, normal_last)
+    );
+    for fold in &folds {
+        let _ = writeln!(
+            full,
+            "  {} ×{} {}",
+            fold.reason,
+            fold.count,
+            stdout_tag(fold.first, fold.last)
+        );
+    }
+    if full.len() <= max_bytes {
+        return Some(full);
+    }
+    let _ = writeln!(
+        head,
+        "Normal ×{normal} in {} reasons folded {}",
+        folds.len(),
+        stdout_tag(normal_first, normal_last)
+    );
+    (head.len() <= max_bytes).then_some(head)
+}
+
 fn format_kube_top(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Option<String> {
     let mut header_idx = None;
     let mut headers: Vec<&str> = Vec::new();
@@ -7852,6 +8085,188 @@ node-small-oom      3800m        95%    7900Mi          97%
             ("bundle-audit check -lu", None),
             ("bundle-audit check -oreport.json", None),
             ("bundle exec bundle-audit update", None),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(kind_tag(&words), expected, "{cmd}");
+        }
+    }
+
+    fn kubectl_events_sample() -> String {
+        let mut raw = String::from(
+            "NAMESPACE   LAST SEEN              TYPE      REASON             OBJECT                         MESSAGE\n",
+        );
+        for i in 0..24 {
+            let pod = format!("Pod/api-7f9b8c-p{i:02}x9");
+            raw.push_str(&format!(
+                "prod        12m                    Normal    Scheduled          {pod:<30} Successfully assigned prod/api-7f9b8c-p{i:02}x9 to node-{}\n",
+                i % 4
+            ));
+            raw.push_str(&format!(
+                "prod        12m                    Normal    Pulled             {pod:<30} Container image \"registry.example.com/api:v1.4.2\" already present on machine\n"
+            ));
+            raw.push_str(&format!(
+                "prod        12m                    Normal    Created            {pod:<30} Created container: api\n"
+            ));
+            raw.push_str(&format!(
+                "prod        12m                    Normal    Started            {pod:<30} Started container api\n"
+            ));
+        }
+        // Line 98: a distinct warning; lines 99-101: one warning event seen three times.
+        raw.push_str("prod        6m                     Warning   FailedScheduling   Pod/ml-train-0                 0/5 nodes are available: 5 Insufficient nvidia.com/gpu.\n");
+        raw.push_str("prod        5m (x4 over 9m)        Warning   BackOff            Pod/worker-4a2e-bad01          Back-off restarting failed container worker in pod worker-4a2e-bad01\n");
+        raw.push_str("prod        3m (x9 over 11m)       Warning   BackOff            Pod/worker-4a2e-bad01          Back-off restarting failed container worker in pod worker-4a2e-bad01\n");
+        raw.push_str("prod        40s (x15 over 12m)     Warning   BackOff            Pod/worker-4a2e-bad01          Back-off restarting failed container worker in pod worker-4a2e-bad01\n");
+        // Line 102: a row that overflows its columns stays verbatim as unparsed.
+        raw.push_str("kube-system 20s Warning Unhealthy Pod/ingress-0 Readiness probe failed: HTTP probe failed with statuscode: 503\n");
+        raw
+    }
+
+    #[test]
+    fn kubectl_events_pins_warnings_verbatim_and_folds_normal_rows_by_reason() {
+        let raw = kubectl_events_sample();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 102);
+        let view = format(&["kubectl", "events", "-A"], &raw, 4096).expect("kubectl events view");
+        eprintln!(
+            "kubectl events -A: {} -> {} bytes ({:.1}% cut)",
+            raw.len(),
+            view.len(),
+            100.0 * (raw.len() - view.len()) as f64 / raw.len() as f64
+        );
+        assert!(view.len() * 4 < raw.len(), "{view}");
+        assert!(
+            view.starts_with(
+                "kubectl events: 101 rows, 5 not Normal kept verbatim (3 unique), 96 Normal folded\n"
+            ),
+            "{view}"
+        );
+        assert!(
+            view.contains(&format!("{} [stdout:1]\n", lines[0])),
+            "{view}"
+        );
+        // Every non-Normal row stays verbatim with its exact line.
+        assert!(
+            view.contains(&format!("{} [stdout:98]\n", lines[97])),
+            "{view}"
+        );
+        assert!(
+            view.contains(&format!(
+                "{} [stdout:101] (×3 rows of this event [stdout:99-101])\n",
+                lines[100]
+            )),
+            "{view}"
+        );
+        assert!(
+            view.contains(&format!("{} [stdout:102]\n", lines[101])),
+            "{view}"
+        );
+        // Normal rows fold by reason with exact first-last spans.
+        assert!(
+            view.contains("Normal ×96 in 4 reasons [stdout:2-97]:\n"),
+            "{view}"
+        );
+        assert!(view.contains("  Scheduled ×24 [stdout:2-94]\n"), "{view}");
+        assert!(view.contains("  Pulled ×24 [stdout:3-95]\n"), "{view}");
+        assert!(view.contains("  Created ×24 [stdout:4-96]\n"), "{view}");
+        assert!(view.contains("  Started ×24 [stdout:5-97]\n"), "{view}");
+        assert!(!view.contains("Successfully assigned"), "{view}");
+
+        // `oc events`, a namespace without `-A`, and wrappers share the view.
+        let local: String = raw
+            .lines()
+            .take(5)
+            .map(|line| format!("{}\n", &line[12..]))
+            .chain([
+                "6m                     Warning   FailedMount        Pod/db-0                       MountVolume.SetUp failed for volume \"data\"\n".to_owned(),
+            ])
+            .collect();
+        let local_view = format(&["oc", "-n", "prod", "events"], &local, 4096).unwrap();
+        assert!(
+            local_view.starts_with("oc events: 5 rows, 1 not Normal"),
+            "{local_view}"
+        );
+        assert!(local_view.contains("FailedMount"), "{local_view}");
+        for wrapped in [
+            "mise exec -- kubectl events -A",
+            "asdf exec kubectl events",
+            "kubectl --context prod events --for pod/api-0",
+        ] {
+            let words: Vec<&str> = wrapped.split(' ').collect();
+            assert_eq!(kind_tag(&words), Some("kube_events"), "{wrapped}");
+        }
+
+        // A tight budget keeps every pinned row and folds Normal rows into one span.
+        let short = format(&["kubectl", "events", "-A"], &raw, 800).expect("short view");
+        assert!(
+            short.contains("Normal ×96 in 4 reasons folded [stdout:2-97]\n"),
+            "{short}"
+        );
+        assert!(
+            short.contains(lines[97]) && short.contains(lines[101]),
+            "{short}"
+        );
+        assert!(!short.contains("Scheduled ×24"), "{short}");
+        // Below the pinned rows, the view declines rather than dropping a warning.
+        assert!(format(&["kubectl", "events", "-A"], &raw, 400).is_none());
+
+        // Machine formats, watches, `get events` (inventory view) and other output stay raw.
+        for declined in [
+            "kubectl events -o json",
+            "kubectl events -oyaml",
+            "kubectl events --output=wide",
+            "kubectl events -w",
+            "kubectl events --watch",
+            "kubectl events -Aw",
+            "kubectl events --no-headers",
+            "kubectl get events",
+            "mise exec python@3.12 -- kubectl events",
+        ] {
+            let words: Vec<&str> = declined.split(' ').collect();
+            assert_eq!(kind_tag(&words), None, "{declined}");
+        }
+        assert!(
+            format(
+                &["kubectl", "events"],
+                "No events found in prod namespace.\n",
+                4096
+            )
+            .is_none()
+        );
+        let only_warnings: String =
+            raw.lines()
+                .skip(97)
+                .fold(format!("{}\n", lines[0]), |mut acc, line| {
+                    acc.push_str(line);
+                    acc.push('\n');
+                    acc
+                });
+        assert!(format(&["kubectl", "events"], &only_warnings, 4096).is_none());
+    }
+
+    #[test]
+    fn cargo_audit_and_gh_list_views_share_the_routing_gates() {
+        for (cmd, expected) in [
+            ("cargo audit", Some("security_audit")),
+            (
+                "cargo +nightly audit --deny warnings",
+                Some("security_audit"),
+            ),
+            ("mise exec -- cargo audit", Some("security_audit")),
+            ("cargo audit -f other.lock", None),
+            ("cargo audit -fother.lock", None),
+            ("cargo audit --file=other.lock", None),
+            ("cargo audit bin target/release/app", None),
+            ("cargo audit fetch", None),
+            ("cargo audit --json", None),
+            ("gh pr list", Some("forge_list")),
+            ("gh -R acme/repo run list -L 50", Some("forge_list")),
+            ("volta run --node 20 gh issue list", Some("forge_list")),
+            ("gh run list -q.[].id", None),
+            ("gh pr list -t{{.}}", None),
+            ("gh issue list -w", None),
+            ("gh issue list -A octocat", Some("forge_list")),
+            ("gh run list --json databaseId", None),
+            ("gh release list", Some("forge_list")),
         ] {
             let words: Vec<&str> = cmd.split(' ').collect();
             assert_eq!(kind_tag(&words), expected, "{cmd}");

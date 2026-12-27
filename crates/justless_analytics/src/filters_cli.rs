@@ -1444,6 +1444,7 @@ fn structured_profile_label(words: &[&str], raw_words: &[&str], budget: usize) -
         let label = match tag {
             "kubectl_describe" => "kubectl describe",
             "kube_top" => "kubectl top",
+            "kube_events" => "kubectl events",
             "container_stats" => "docker stats",
             "compose_ps" => "docker compose ps",
             "gh_pr_checks" => "gh pr checks",
@@ -5076,6 +5077,98 @@ replace = []
                 text.contains("Match:           none (ordinary preview)"),
                 "{negative:?} => {text}"
             );
+        }
+
+        // Strictly read-only: zero files created or modified.
+        assert_eq!(snapshot_tree(&base), before);
+        assert!(!project.join(".justless").exists());
+    }
+
+    #[test]
+    fn show_reports_wave34_kubectl_events_cargo_audit_deny_gh_lists_and_dev_env_wrappers() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let missing_user = base.join("missing.toml");
+        let ws = test_workspace(&project);
+        let before = snapshot_tree(&base);
+
+        for (cmd, expected_profile) in [
+            (vec!["kubectl", "events"], "kubectl events"),
+            (
+                vec!["kubectl", "-n", "prod", "events", "-A"],
+                "kubectl events",
+            ),
+            (vec!["oc", "events"], "kubectl events"),
+            (vec!["kubectl", "get", "events", "-A"], "kubectl get events"),
+            (vec!["cargo", "audit"], "security audit"),
+            (vec!["cargo", "+nightly", "audit"], "security audit"),
+            (vec!["cargo-deny", "check"], "lint"),
+            (vec!["cargo-deny", "check", "advisories"], "lint"),
+            (vec!["gh", "run", "list"], "forge list"),
+            (vec!["gh", "pr", "list", "-L", "50"], "forge list"),
+            (vec!["gh", "issue", "ls", "-R", "acme/repo"], "forge list"),
+            (
+                vec!["mise", "exec", "--", "cargo", "audit"],
+                "security audit",
+            ),
+            (
+                vec!["mise", "x", "-q", "--", "kubectl", "events"],
+                "kubectl events",
+            ),
+            (vec!["asdf", "exec", "gh", "pr", "list"], "forge list"),
+            (
+                vec!["volta", "run", "--node", "20", "cargo-deny", "check"],
+                "lint",
+            ),
+        ] {
+            // Standalone `cargo-deny check` routes through the lint profile, like
+            // `cargo deny check`, rather than the preview-only list.
+            let listed = !cmd.contains(&"cargo-deny");
+            let mut json_argv = vec!["show", "--json", "--"];
+            json_argv.extend_from_slice(&cmd);
+            let raw = exec_cli(&ws, Some(&missing_user), &json_argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                parsed["match_kind"], "builtin_profile",
+                "{cmd:?} => {parsed}"
+            );
+            assert_eq!(parsed["profile"], expected_profile, "{cmd:?} => {parsed}");
+            assert_eq!(parsed["routed_by_hooks"], true, "{cmd:?} => {parsed}");
+            assert_eq!(parsed["known_routes"], listed, "{cmd:?} => {parsed}");
+        }
+
+        // Machine formats, watches, mutating subcommands and wrappers that may install
+        // a runtime keep the ordinary preview.
+        for negative in [
+            vec!["kubectl", "events", "-o", "json"],
+            vec!["kubectl", "events", "-oyaml"],
+            vec!["kubectl", "events", "-w"],
+            vec!["kubectl", "events", "--watch-only"],
+            vec!["oc", "events", "--output=wide"],
+            vec!["cargo", "audit", "fix"],
+            vec!["cargo", "audit", "fetch"],
+            vec!["cargo", "audit", "-f", "other.lock"],
+            vec!["cargo", "audit", "bin", "target/release/app"],
+            vec!["cargo-deny", "check", "--format", "json"],
+            vec!["cargo-deny", "check", "-g", "graph.dot"],
+            vec!["cargo-deny", "fetch"],
+            vec!["gh", "run", "list", "--web"],
+            vec!["gh", "pr", "list", "--template", "{{.}}"],
+            vec!["mise", "exec", "python@3.12", "--", "cargo", "audit"],
+            vec!["mise", "exec", "--", "cargo", "audit", "fix"],
+            vec!["asdf", "exec", "kubectl", "events", "-w"],
+            vec!["volta", "run", "--env", "A=1", "gh", "pr", "list"],
+        ] {
+            let mut json_argv = vec!["show", "--json", "--"];
+            json_argv.extend_from_slice(&negative);
+            let raw = exec_cli(&ws, Some(&missing_user), &json_argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["match_kind"], "none", "{negative:?} => {parsed}");
+            assert!(parsed["profile"].is_null(), "{negative:?} => {parsed}");
+            assert_eq!(parsed["routed_by_hooks"], false, "{negative:?} => {parsed}");
+            assert_eq!(parsed["known_routes"], false, "{negative:?} => {parsed}");
         }
 
         // Strictly read-only: zero files created or modified.

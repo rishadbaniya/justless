@@ -333,6 +333,7 @@ fn runners<'a, 'b>(mut words: &'a [&'b str]) -> (&'a [&'b str], bool) {
                 Some(crate::wrappers::corepack_rest(words))
             }
             ["volta", "run", rest @ ..] => Some(crate::wrappers::volta_run_rest(rest)),
+            ["mise", "exec" | "x", rest @ ..] => Some(crate::wrappers::mise_exec_rest(rest)),
             ["fnm", "exec", rest @ ..] => Some(crate::wrappers::fnm_exec_rest(rest)),
             ["asdf" | "pyenv" | "rbenv", "exec", rest @ ..] => {
                 Some(crate::wrappers::shim_exec_rest(rest))
@@ -373,7 +374,6 @@ fn runners<'a, 'b>(mut words: &'a [&'b str]) -> (&'a [&'b str], bool) {
                 true,
             ),
             ["hatch" | "rye", "run", rest @ ..] => (strip_runner_flags(rest, &[]), true),
-            ["mise", "exec" | "x", "--", rest @ ..] => (rest, true),
             ["direnv", "exec", dir, rest @ ..] if is_local_dir(dir) => (rest, true),
             // These run a tool the project already installed; only `--` separates
             // runner options from the command.
@@ -917,6 +917,9 @@ fn lint_profile(program: &str, args: &[&str]) -> bool {
         "cargo" if cargo_args(args).first() == Some(&"deny") => {
             cargo_deny_check_display(&cargo_args(args)[1..])
         }
+        // The standalone `cargo-deny` binary takes the same arguments as `cargo deny`
+        // and prints the same diagnostics, so it shares the lint report.
+        "cargo-deny" => cargo_deny_check_display(args),
         _ => lint_tool(program, args) && lint_display(args),
     }
 }
@@ -2769,6 +2772,9 @@ pub fn approvable(words: &[&str]) -> bool {
                 |project| !project.starts_with('-'),
             )
         }),
+        // Standalone `cargo-deny check` fetches advisory databases and git sources
+        // into the user's cache, so it runs only when the client asks.
+        "cargo-deny" => false,
         // `--install-types` installs packages without asking.
         "mypy" | "dmypy" => !args.iter().any(|arg| flag_name(arg) == "--install-types"),
         // Biome check/lint/ci and oxlint auto-approve only in read-only mode.
@@ -5644,5 +5650,95 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("FIRST_LINE"), "{text}");
         assert!(!text.contains("SECOND_LINE"), "{text}");
+    }
+
+    #[test]
+    fn wave34_wrappers_and_display_routes_never_auto_approve_and_preserve_json_reads() {
+        // `mise exec -q --` / `mise x -C <local> --` unwrap through `unwrap_tool` and
+        // route via profile/legacy_hook while staying strictly non-approvable.
+        for (cmd, expected_profile, expected_legacy) in [
+            ("mise exec -q -- cargo clippy", Some(Profile::Lint), true),
+            (
+                "mise x -C packages/api -- cargo deny check",
+                Some(Profile::Lint),
+                false,
+            ),
+            (
+                "mise x --cd=apps/web -- vitest run",
+                Some(Profile::JsTests),
+                false,
+            ),
+            ("asdf exec cargo clippy", Some(Profile::Lint), true),
+            ("volta run --node 20 jest", Some(Profile::JsTests), false),
+            ("cargo-deny check", Some(Profile::Lint), false),
+            ("mise exec -- cargo-deny check", Some(Profile::Lint), false),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(profile(&words), expected_profile, "profile: {cmd}");
+            assert_eq!(legacy_hook(&words), expected_legacy, "legacy: {cmd}");
+            assert!(!approvable(&words), "must never auto-approve: {cmd}");
+        }
+
+        // New display-only DevOps/security routes never auto-approve and never leak into
+        // `profile` or `legacy_hook`.
+        for cmd in [
+            "kubectl events",
+            "kubectl events -A",
+            "kubectl get events",
+            "kubectl get ev -n prod",
+            "oc events",
+            "cargo audit",
+            "cargo +nightly audit",
+            "gh run list",
+            "gh pr list",
+            "gh issue list",
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert!(!approvable(&words), "must never auto-approve: {cmd}");
+            assert_eq!(profile(&words), None, "must not select profile: {cmd}");
+            assert!(!legacy_hook(&words), "must not select legacy_hook: {cmd}");
+        }
+
+        // JSON read routes remain intact for `kubectl get events -o json` and `gh ... list --json`
+        // while `kubectl events -o json` and `gh ... list --json --jq ...` stay gated.
+        assert!(json_output(&["kubectl", "get", "events", "-o", "json"]));
+        assert!(json_output(&["gh", "run", "list", "--json", "databaseId"]));
+        assert!(json_output(&["gh", "pr", "list", "--json", "number,title"]));
+        assert!(json_output(&["gh", "issue", "list", "--json", "number"]));
+        assert!(!json_output(&["kubectl", "events", "-o", "json"]));
+        assert!(!json_output(&[
+            "gh",
+            "run",
+            "list",
+            "--json",
+            "databaseId",
+            "--jq",
+            ".[].databaseId"
+        ]));
+        assert!(!json_output(&[
+            "gh", "pr", "list", "--json", "number", "--web"
+        ]));
+
+        // Standalone `cargo-deny check` shares `cargo deny check`'s lint gate, so machine
+        // formats, graphs and help keep the ordinary preview, and never runs unasked.
+        for cmd in [
+            "cargo-deny check --format json",
+            "cargo-deny check -fjson",
+            "cargo-deny check --json",
+            "cargo-deny check -g graph.dot",
+            "cargo-deny check --help",
+            "cargo-deny fetch",
+            "cargo-deny init",
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(profile(&words), None, "must not select profile: {cmd}");
+            assert!(!legacy_hook(&words), "must not select legacy_hook: {cmd}");
+            assert!(!crate::known::routes(&words), "must not route: {cmd}");
+        }
+        for cmd in ["cargo-deny check", "cargo-deny -L warn check bans"] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(profile(&words), Some(Profile::Lint), "{cmd}");
+            assert!(!approvable(&words), "must never auto-approve: {cmd}");
+        }
     }
 }

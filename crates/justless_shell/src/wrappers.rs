@@ -467,6 +467,42 @@ pub fn corepack_rest<'a, 'b>(words: &'a [&'b str]) -> Option<&'a [&'b str]> {
     }
 }
 
+/// Remaining command words after `mise exec` / `mise x` and validated
+/// read-only/local-directory flags (`-q`/`--quiet`, local `-C`/`--cd`),
+/// requiring `--` before the command. Rejects `tool@version` specs (which
+/// may download/install runtimes), non-local `-C`/`--cd` paths, `-E`/`--env`,
+/// help, unknown flags, and empty/flag inner commands.
+pub fn mise_exec_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    let mut saw_sep = false;
+    while let Some((&word, rest)) = args.split_first() {
+        match word {
+            "--" => {
+                args = rest;
+                saw_sep = true;
+                break;
+            }
+            "-q" | "--quiet" => args = rest,
+            "-C" | "--cd" => {
+                let (&value, tail) = rest.split_first()?;
+                if !crate::filters::is_local_dir(value) {
+                    return None;
+                }
+                args = tail;
+            }
+            _ if word.starts_with("--cd=") => {
+                let (_, value) = word.split_once('=')?;
+                if !crate::filters::is_local_dir(value) {
+                    return None;
+                }
+                args = rest;
+            }
+            _ => return None,
+        }
+    }
+    (saw_sep && !args.is_empty() && !args[0].is_empty() && !args[0].starts_with('-'))
+        .then_some(args)
+}
+
 /// Remaining command words after `volta run` and safe toolchain version selectors
 /// (`--node`, `--npm`, `--yarn`, `--pnpm`, `--bundled-npm`, `--no-yarn`, `--quiet`,
 /// `--verbose`). Rejects `--env`, `--help`/`-h`, and unknown flags.
@@ -972,17 +1008,8 @@ fn unwrap_hook_slice<'a, 'b>(
                 uv_run_rest(&refs[2..])?
             }
             "mise" if matches!(refs.get(1), Some(&"exec" | &"x")) => {
-                // Only `mise exec -- <cmd>` / `mise x -- <cmd>` without tool@version
-                // installs or directory-changing flags before `--`.
-                if refs.get(2) != Some(&"--")
-                    || refs
-                        .get(3)
-                        .is_none_or(|w| w.is_empty() || w.starts_with('-'))
-                {
-                    return None;
-                }
                 runner_unapprovable = true;
-                slice_tail(refs, 3)?
+                mise_exec_rest(&refs[2..])?
             }
             "asdf" | "pyenv" | "rbenv" if refs.get(1) == Some(&"exec") => {
                 runner_unapprovable = true;
@@ -1198,16 +1225,7 @@ pub fn effective_words<'a, 'b>(mut refs: &'a [&'b str]) -> Option<EffectiveWords
                 return Some(EffectiveWords::Owned(out));
             }
             "uv" if refs.get(1) == Some(&"run") => uv_run_rest(&refs[2..])?,
-            "mise" if matches!(refs.get(1), Some(&"exec" | &"x")) => {
-                if refs.get(2) != Some(&"--")
-                    || refs
-                        .get(3)
-                        .is_none_or(|w| w.is_empty() || w.starts_with('-'))
-                {
-                    return None;
-                }
-                slice_tail(refs, 3)?
-            }
+            "mise" if matches!(refs.get(1), Some(&"exec" | &"x")) => mise_exec_rest(&refs[2..])?,
             "asdf" | "pyenv" | "rbenv" if refs.get(1) == Some(&"exec") => {
                 shim_exec_rest(&refs[2..])?
             }
@@ -2103,6 +2121,166 @@ mod tests {
         ] {
             let words = shlex::split(untouched).unwrap();
             assert_eq!(hook_effective_words(untouched), Some(words), "{untouched}");
+        }
+    }
+
+    #[test]
+    fn mise_asdf_and_volta_wrappers_route_safe_commands_reject_mutations_and_never_auto_approve() {
+        // 1. Validated `mise exec`/`mise x` flags (`-q`/`--quiet`, local `-C`/`--cd`),
+        //    `asdf exec`, and `volta run` unwrap identically in `hook_effective` and `effective`,
+        //    always mark `runner_unapprovable`, and never pass `filters::approvable`.
+        for (command, expected, expected_label) in [
+            (
+                "mise exec -- cargo test",
+                &["cargo", "test"][..],
+                "cargo test",
+            ),
+            (
+                "mise exec -q -- cargo audit",
+                &["cargo", "audit"][..],
+                "cargo audit",
+            ),
+            (
+                "mise exec --quiet -C packages/api -- pytest -q",
+                &["pytest", "-q"][..],
+                "pytest",
+            ),
+            ("mise x --cd=apps/web -- jest", &["jest"][..], "jest"),
+            (
+                "mise x --cd packages/core -- cargo deny check",
+                &["cargo", "deny", "check"][..],
+                "cargo deny",
+            ),
+            (
+                "timeout 60 mise exec -q -- cargo test",
+                &["cargo", "test"][..],
+                "cargo test",
+            ),
+            (
+                "env NO_COLOR=1 asdf exec pytest -q",
+                &["pytest", "-q"][..],
+                "pytest",
+            ),
+            (
+                "asdf exec cargo audit",
+                &["cargo", "audit"][..],
+                "cargo audit",
+            ),
+            (
+                "asdf exec kubectl get events",
+                &["kubectl", "get", "events"][..],
+                "kubectl get",
+            ),
+            (
+                "volta run --node 20 --quiet -- vitest run",
+                &["vitest", "run"][..],
+                "vitest run",
+            ),
+            (
+                "volta run --node=20.18.0 --npm=10 --bundled-npm -- npm audit",
+                &["npm", "audit"][..],
+                "npm audit",
+            ),
+            (
+                "timeout 30 volta run --node 20 --no-yarn jest",
+                &["jest"][..],
+                "jest",
+            ),
+        ] {
+            let words = shlex::split(command).unwrap();
+            let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+            let detail = super::hook_effective_detail(&refs).expect(command);
+            assert_eq!(detail.words, expected, "{command}");
+            assert!(detail.runner_unapprovable, "{command}");
+            assert!(
+                !crate::filters::approvable(&refs),
+                "never auto-approve: {command}"
+            );
+            assert_eq!(effective_words(command).unwrap(), expected, "{command}");
+            assert_eq!(
+                crate::filters::tool_label_words(&refs),
+                expected_label,
+                "{command}"
+            );
+            assert!(
+                crate::known::routes(&refs)
+                    || crate::filters::legacy_hook(&refs)
+                    || crate::filters::profile(&refs).is_some(),
+                "expected wrapped command to route: {command}"
+            );
+        }
+
+        // 2. Unsafe `mise` / `asdf` / `volta` wrapper options fail closed in BOTH
+        //    `hook_effective` and `effective`.
+        for rejected in [
+            "mise exec python@3.12 -- pytest",
+            "mise x node@20 -- npm test",
+            "mise exec -q python@3.12 -- pytest",
+            "mise exec -C /tmp -- pytest",
+            "mise exec -C ../outside -- pytest",
+            "mise x --cd /etc -- cargo test",
+            "mise x --cd=../outside -- cargo test",
+            "mise x --cd ~/project -- cargo test",
+            "mise exec -E prod -- cargo test",
+            "mise exec --env prod -- cargo test",
+            "mise exec --help -- cargo test",
+            "mise exec cargo test",
+            "mise x pytest",
+            "mise exec -q --",
+            "mise exec -- -v cargo test",
+            "asdf exec",
+            "asdf exec -- cargo test",
+            "asdf exec --help",
+            "asdf exec ./local-script.sh",
+            "asdf exec /usr/bin/cargo test",
+            "volta run",
+            "volta run --env NODE_OPTIONS=--require=x.js jest",
+            "volta run --env=PATH=/tmp jest",
+            "volta run --node ../20 jest",
+            "volta run --node /tmp/node jest",
+            "volta run --unknown jest",
+            "volta run --help",
+            "volta run -- -v",
+        ] {
+            assert_eq!(hook_effective_words(rejected), None, "hook: {rejected}");
+            assert_eq!(effective_words(rejected), None, "effective: {rejected}");
+        }
+
+        // 3. Mutating, remote, or arbitrary commands behind `mise exec --`, `mise x --`,
+        //    `asdf exec`, or `volta run` MUST NEVER route and MUST NEVER auto-approve.
+        for blocked in [
+            "mise exec -- terraform apply",
+            "mise exec -- kubectl delete pod web",
+            "mise exec -- git push origin main",
+            "mise exec -- cargo audit fix",
+            "mise exec -- cargo audit fetch",
+            "mise x -- npm publish",
+            "mise x -q -- rm -rf /tmp/x",
+            "asdf exec terraform apply",
+            "asdf exec kubectl delete pod web",
+            "asdf exec cargo audit fix",
+            "asdf exec git push",
+            "asdf exec rm -rf /tmp/x",
+            "volta run --node 20 npm publish",
+            "volta run --node 20 npm audit fix",
+            "volta run --node 20 rm -rf dist",
+        ] {
+            let words = shlex::split(blocked).unwrap();
+            let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+            assert!(!crate::known::routes(&refs), "must not route: {blocked}");
+            assert!(
+                !crate::filters::legacy_hook(&refs),
+                "must not legacy_hook: {blocked}"
+            );
+            assert_eq!(
+                crate::filters::profile(&refs),
+                None,
+                "must not profile: {blocked}"
+            );
+            assert!(
+                !crate::filters::approvable(&refs),
+                "must not approve: {blocked}"
+            );
         }
     }
 }
