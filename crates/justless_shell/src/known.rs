@@ -135,6 +135,27 @@ const HELM_DISPLAY_EXCEPT: &[&str] = &[
     "-o", "--output", "--json", "--yaml", "--debug", "-h", "--help",
 ];
 
+/// Options that keep `helm diff upgrade|release|revision|rollback` as written
+/// (machine/custom output formats, debug dumps, secret-revealing modes, and
+/// help/version).
+const HELM_DIFF_EXCEPT: &[&str] = &[
+    "-o",
+    "--output",
+    "--output-template",
+    "--json",
+    "--debug",
+    "--show-secrets",
+    "--suppress-secrets=false",
+    "-h",
+    "--help",
+    "--version",
+];
+
+/// Options that keep display-oriented `kubectl get` / `oc get` resource
+/// tables as written (watch streams and machine/custom `-o`/`--output`
+/// formats).
+const KUBECTL_GET_DISPLAY_EXCEPT: &[&str] = &["-w", "--watch", "-o", "--output"];
+
 /// Options that keep standalone `docker-compose ps` / `podman-compose ps` as
 /// written (custom/machine formats, quiet IDs, service-name lists, and
 /// help/version).
@@ -238,6 +259,10 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["pnpm", "add"], &[]),
     (&["pnpm", "list"], &[]),
     (&["pnpm", "ls"], &[]),
+    (
+        &["pnpm", "why"],
+        &["--json", "-j", "--parseable", "-p", "--long", "-l"],
+    ),
     (&["pnpm", "outdated"], &[]),
     (&["pnpm", "build"], &[]),
     (&["pnpm", "lint"], &[]),
@@ -260,6 +285,10 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["bun", "add"], &[]),
     (&["bun", "remove"], &[]),
     (&["bun", "build"], &[]),
+    (
+        &["bun", "pm", "ls"],
+        &["--json", "-j", "-h", "--help", "-V", "--version"],
+    ),
     (&["bun", "run", "build"], &[]),
     (&["bun", "run", "lint"], &[]),
     (&["bun", "run", "typecheck"], &[]),
@@ -543,41 +572,46 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["kubectl", "get", "ev"], KUBECTL_EVENTS_EXCEPT),
     (&["kubectl", "get", "event"], KUBECTL_EVENTS_EXCEPT),
     (&["kubectl", "get", "events"], KUBECTL_EVENTS_EXCEPT),
-    (
-        &["kubectl", "get", "svc"],
-        &["-w", "--watch", "-o", "--output"],
-    ),
-    (
-        &["kubectl", "get", "services"],
-        &["-w", "--watch", "-o", "--output"],
-    ),
-    (
-        &["kubectl", "get", "ing"],
-        &["-w", "--watch", "-o", "--output"],
-    ),
-    (
-        &["kubectl", "get", "ingresses"],
-        &["-w", "--watch", "-o", "--output"],
-    ),
-    (
-        &["kubectl", "get", "pvc"],
-        &["-w", "--watch", "-o", "--output"],
-    ),
-    (
-        &["kubectl", "get", "pvcs"],
-        &["-w", "--watch", "-o", "--output"],
-    ),
-    (
-        &["kubectl", "get", "cj"],
-        &["-w", "--watch", "-o", "--output"],
-    ),
-    (
-        &["kubectl", "get", "cronjobs"],
-        &["-w", "--watch", "-o", "--output"],
-    ),
+    (&["kubectl", "get", "svc"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["kubectl", "get", "services"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["kubectl", "get", "ing"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["kubectl", "get", "ingresses"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["kubectl", "get", "pvc"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["kubectl", "get", "pvcs"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["kubectl", "get", "cj"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["kubectl", "get", "cronjobs"], KUBECTL_GET_DISPLAY_EXCEPT),
     (&["oc", "events"], KUBECTL_EVENTS_EXCEPT),
-    (&["oc", "get"], &["-w", "--watch"]),
+    (&["oc", "get", "ev"], KUBECTL_EVENTS_EXCEPT),
+    (&["oc", "get", "event"], KUBECTL_EVENTS_EXCEPT),
     (&["oc", "get", "events"], KUBECTL_EVENTS_EXCEPT),
+    (&["oc", "get", "po"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "pod"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "pods"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "deploy"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "deployment"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "deployments"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "sts"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "statefulset"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "statefulsets"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "ds"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "daemonset"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "daemonsets"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "rs"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "replicaset"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "replicasets"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "job"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "jobs"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "no"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "node"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "nodes"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "svc"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "services"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "ing"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "ingresses"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "pvc"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "pvcs"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "cj"], KUBECTL_GET_DISPLAY_EXCEPT),
+    (&["oc", "get", "cronjobs"], KUBECTL_GET_DISPLAY_EXCEPT),
     (&["oc", "describe"], &[]),
     (&["oc", "diff"], &[]),
     (&["oc", "status"], &[]),
@@ -585,6 +619,10 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
         &["oc", "rollout", "history"],
         &["-o", "--output", "--revision", "-h", "--help"],
     ),
+    (&["helm", "diff", "upgrade"], HELM_DIFF_EXCEPT),
+    (&["helm", "diff", "release"], HELM_DIFF_EXCEPT),
+    (&["helm", "diff", "revision"], HELM_DIFF_EXCEPT),
+    (&["helm", "diff", "rollback"], HELM_DIFF_EXCEPT),
     (&["helm", "list"], &[]),
     (&["helm", "status"], HELM_DISPLAY_EXCEPT),
     (&["helm", "history"], HELM_DISPLAY_EXCEPT),
@@ -1595,12 +1633,46 @@ fn normalized_program(raw: &str) -> Option<String> {
     (!stripped.is_empty()).then(|| stripped.to_owned())
 }
 
+/// Whether `args` (after `bun`) invoke `bun [--cwd <DIR>] pm ls` in display
+/// mode, rejecting `--json`, `-j`, help, version, and unsafe `--cwd` paths.
+pub fn is_bun_pm_ls_args(mut args: &[&str], require_local_dir: bool) -> bool {
+    while let Some((&arg, tail)) = args.split_first() {
+        if arg == "pm" {
+            break;
+        }
+        if arg == "--cwd" {
+            let Some((&dir, after)) = tail.split_first() else {
+                return false;
+            };
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            args = after;
+        } else if let Some(dir) = arg.strip_prefix("--cwd=") {
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            args = tail;
+        } else {
+            return false;
+        }
+    }
+    let ["pm", "ls", tail @ ..] = args else {
+        return false;
+    };
+    !tail.iter().take_while(|&&a| a != "--").any(|&a| {
+        let flag = a.split_once('=').map_or(a, |(f, _)| f);
+        matches!(flag, "-h" | "--help" | "-V" | "--version" | "--json" | "-j")
+    })
+}
+
 /// Conditional read-only dependency-tree invocations that cannot be represented
 /// as an unconditional command prefix in [`ROUTED`]:
 /// - `poetry show --tree` / `-t` (plain `poetry show` stays unrouted)
 /// - `composer show --tree` / `-t` (plain `composer show` stays unrouted)
 /// - `dotnet list <LOCAL_PROJ> package` (bare `dotnet list package` is in `ROUTED`)
 /// - `swift package --package-path <LOCAL_DIR> show-dependencies`
+/// - `bun --cwd <LOCAL_DIR> pm ls` (bare `bun pm ls` is in `ROUTED`)
 fn deptree_conditional(words: &[&str]) -> bool {
     let words = crate::filters::unwrap_tool(words);
     let Some((&program, args)) = words.split_first() else {
@@ -1621,6 +1693,7 @@ fn deptree_conditional(words: &[&str]) -> bool {
                 && args.get(1) != Some(&"show-dependencies")
                 && is_swift_show_dependencies_args(args, true, false)
         }
+        "bun" => args.first() != Some(&"pm") && is_bun_pm_ls_args(args, true),
         _ => false,
     }
 }
@@ -1654,23 +1727,29 @@ pub fn deptree_profile(words: &[&str]) -> Option<&'static str> {
         "cargo" => is_cargo_tree_profile(rest),
         "npm" | "pnpm" => {
             crate::filters::js_workspace_args(prog.as_str(), rest).is_some_and(|args| {
-                matches!(args, ["ls" | "list", tail @ ..] if !tail.iter().any(|&a| {
-                    matches!(
-                        a,
-                        "--json"
-                            | "-j"
-                            | "--parseable"
-                            | "-p"
-                            | "--long"
-                            | "-l"
-                            | "--ndjson"
-                            | "--yaml"
-                    ) || a.starts_with("--json=")
-                        || a.starts_with("--parseable=")
-                        || a.starts_with("--long=")
-                }))
+                let valid_sub = matches!(
+                    (prog.as_str(), args.first().copied()),
+                    (_, Some("ls" | "list")) | ("pnpm", Some("why"))
+                );
+                valid_sub
+                    && !args[1..].iter().any(|&a| {
+                        matches!(
+                            a,
+                            "--json"
+                                | "-j"
+                                | "--parseable"
+                                | "-p"
+                                | "--long"
+                                | "-l"
+                                | "--ndjson"
+                                | "--yaml"
+                        ) || a.starts_with("--json=")
+                            || a.starts_with("--parseable=")
+                            || a.starts_with("--long=")
+                    })
             })
         }
+        "bun" => is_bun_pm_ls_args(rest, true),
         "yarn" => crate::filters::js_workspace_args("yarn", rest).is_some_and(|args| {
             matches!(args, ["list" | "ls", tail @ ..] if !tail.iter().any(|&a| {
                 matches!(a, "--json" | "-j" | "--ndjson") || a.starts_with("--json=")
@@ -2618,6 +2697,56 @@ pub fn is_helm_display_args(args: &[&str]) -> bool {
     true
 }
 
+/// Whether `args` (after `helm`) run display-oriented `helm diff
+/// upgrade|release|revision|rollback`, strictly gating out `-o`/`--output`
+/// (including attached `-ojson`/`-osimple`), `--output-template`, `--json`,
+/// `--debug`, `--show-secrets`, `--suppress-secrets=false`, help, and version.
+pub fn is_helm_diff_display_args(mut args: &[&str]) -> bool {
+    while let Some((&arg, tail)) = args.split_first() {
+        if ["--namespace", "-n", "--kube-context"].contains(&arg)
+            && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            args = &tail[1..];
+        } else if arg.starts_with("--namespace=") || arg.starts_with("--kube-context=") {
+            args = tail;
+        } else {
+            break;
+        }
+    }
+    let [
+        "diff",
+        "upgrade" | "release" | "revision" | "rollback",
+        tail @ ..,
+    ] = args
+    else {
+        return false;
+    };
+    for &arg in tail.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if HELM_DIFF_EXCEPT.contains(&flag)
+            || arg.eq_ignore_ascii_case("--suppress-secrets=false")
+            || arg.eq_ignore_ascii_case("--suppress-secrets=0")
+            || (arg.starts_with("-o") && arg.len() > 2 && !arg.starts_with("--"))
+        {
+            return false;
+        }
+        if let Some(short) = arg
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            for ch in short.chars() {
+                if matches!(ch, 'o' | 'h') {
+                    return false;
+                }
+                if matches!(ch, 'C' | 'f' | 'n') {
+                    break;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Whether `args` (after `docker-compose` / `podman-compose`) invoke `ps` in
 /// display mode without `--format`, `-q`/`--quiet`, `--services`, `--json`,
 /// or help/version flags.
@@ -2851,12 +2980,21 @@ pub fn routes(words: &[&str]) -> bool {
             ["bundle-audit" | "bundler-audit"] => is_bundle_audit_display_args(&tool[1..]),
             ["bundle" | "bundler", "audit"] => is_bundle_audit_display_args(&tool[2..]),
             ["helm", "history" | "status"] => is_helm_display_args(&tool[1..]),
+            [
+                "helm",
+                "diff",
+                "upgrade" | "release" | "revision" | "rollback",
+            ] => is_helm_diff_display_args(&tool[1..]),
             ["docker-compose" | "podman-compose", "ps"] => is_compose_ps_display_args(&tool[1..]),
             ["az", "webapp" | "containerapp", "list"] => is_az_list_display_args(&tool[1..]),
             ["cargo", "audit"] => is_cargo_audit_display_args(&tool[1..]),
             ["kubectl" | "oc", "events"] | ["kubectl" | "oc", "get", "ev" | "event" | "events"] => {
                 is_kubectl_events_display_args(&tool[1..])
             }
+            ["kubectl" | "oc", "get", ..] => !tool[1..]
+                .iter()
+                .take_while(|&&a| a != "--")
+                .any(|a| a.starts_with("-o") && a.len() > 2 && !a.starts_with("--")),
             ["gh", "pr" | "issue" | "run", "list" | "ls"] => is_gh_list_display_args(&tool[1..]),
             ["kubectl" | "oc", "rollout", "history"] => !tool[1..]
                 .iter()
@@ -4506,6 +4644,140 @@ mod tests {
         ] {
             let words: Vec<&str> = rejected.split(' ').collect();
             assert!(!routes(&words), "must stay unrouted: {rejected}");
+        }
+    }
+
+    #[test]
+    fn p0_oc_get_pnpm_why_bun_pm_ls_and_helm_diff_routing_and_gates() {
+        // 1. `oc get` allows explicit non-secret resources and rejects secrets/configmaps/machine flags.
+        for allowed in [
+            "oc get pods",
+            "oc -n prod get pod",
+            "oc get deploy",
+            "oc get deployments",
+            "oc get sts",
+            "oc get ds",
+            "oc get rs",
+            "oc get jobs",
+            "oc get nodes",
+            "oc get svc",
+            "oc get services",
+            "oc get ing",
+            "oc get pvc",
+            "oc get cj",
+            "oc get ev",
+            "oc get event",
+            "oc get events",
+        ] {
+            let words: Vec<&str> = allowed.split(' ').collect();
+            assert!(routes(&words), "expected routed: {allowed}");
+            assert!(!approvable(&words), "must never auto-approve: {allowed}");
+        }
+        for rejected in [
+            "oc get",
+            "oc get secret",
+            "oc get secret db-creds",
+            "oc get secrets",
+            "oc get configmap",
+            "oc get cm",
+            "oc get all",
+            "oc get pods -o json",
+            "oc get pods -o yaml",
+            "oc get pods --output=yaml",
+            "oc get pods -oyaml",
+            "oc get pods -ojson",
+            "oc get pods -w",
+            "oc get pods --watch",
+            "oc get svc -oyaml",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert!(!routes(&words), "must stay unrouted: {rejected}");
+            assert!(!approvable(&words), "must never auto-approve: {rejected}");
+        }
+
+        // 2. `pnpm why` and `bun pm ls` (including `bun --cwd <local> pm ls`).
+        for allowed in [
+            "pnpm why debug",
+            "pnpm -r why semver",
+            "pnpm -F @acme/web why --dev chalk",
+            "pnpm -C packages/web why debug",
+            "bun pm ls",
+            "bun pm ls --all",
+            "bun --cwd apps/web pm ls -a",
+            "bun --cwd=apps/web pm ls",
+        ] {
+            let words: Vec<&str> = allowed.split(' ').collect();
+            assert!(routes(&words), "expected routed: {allowed}");
+            assert_eq!(
+                deptree_profile(&words),
+                Some("deptree"),
+                "expected deptree_profile: {allowed}"
+            );
+            assert!(!approvable(&words), "must never auto-approve: {allowed}");
+        }
+        for rejected in [
+            "pnpm why debug --json",
+            "pnpm why debug -j",
+            "pnpm why debug --parseable",
+            "pnpm why debug -p",
+            "pnpm why debug --long",
+            "pnpm why debug -l",
+            "pnpm -C /tmp why debug",
+            "bun pm ls --json",
+            "bun pm ls -j",
+            "bun pm ls -h",
+            "bun pm ls --help",
+            "bun pm ls -V",
+            "bun pm ls --version",
+            "bun --cwd /tmp pm ls",
+            "bun --cwd ../outside pm ls",
+            "bun --cwd apps/web pm ls --json",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert!(!routes(&words), "must stay unrouted: {rejected}");
+            assert_eq!(
+                deptree_profile(&words),
+                None,
+                "must stay excluded from deptree_profile: {rejected}"
+            );
+            assert!(!approvable(&words), "must never auto-approve: {rejected}");
+        }
+
+        // 3. `helm diff` display-only subcommands.
+        for allowed in [
+            "helm diff upgrade web ./chart",
+            "helm -n prod diff upgrade web ./chart -C 3 --suppress-secrets",
+            "helm diff upgrade web ./chart --context 3 --suppress-secrets=true",
+            "helm diff release web-a web-b",
+            "helm diff revision web 1 2",
+            "helm diff rollback web 1",
+        ] {
+            let words: Vec<&str> = allowed.split(' ').collect();
+            assert!(routes(&words), "expected routed: {allowed}");
+            assert!(!approvable(&words), "must never auto-approve: {allowed}");
+        }
+        for rejected in [
+            "helm diff",
+            "helm diff upgrade web ./chart --json",
+            "helm diff upgrade web ./chart -o json",
+            "helm diff upgrade web ./chart -ojson",
+            "helm diff upgrade web ./chart --output simple",
+            "helm diff upgrade web ./chart --output=dyff",
+            "helm diff upgrade web ./chart --output-template tpl",
+            "helm diff upgrade web ./chart --debug",
+            "helm diff upgrade web ./chart --show-secrets",
+            "helm diff upgrade web ./chart --suppress-secrets=false",
+            "helm diff upgrade web ./chart --suppress-secrets=0",
+            "helm diff upgrade web ./chart -h",
+            "helm diff upgrade web ./chart --help",
+            "helm diff upgrade web ./chart --version",
+            "helm diff release web-a web-b -o json",
+            "helm diff revision web 1 2 --show-secrets",
+            "helm diff rollback web 1 --suppress-secrets=false",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert!(!routes(&words), "must stay unrouted: {rejected}");
+            assert!(!approvable(&words), "must never auto-approve: {rejected}");
         }
     }
 }

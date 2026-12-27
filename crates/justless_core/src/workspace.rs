@@ -606,8 +606,8 @@ fn is_windows_reserved_name(component: &str) -> bool {
             || stem.eq_ignore_ascii_case("AUX")
             || stem.eq_ignore_ascii_case("NUL")
             || (stem.len() == 4
-                && (stem[..3].eq_ignore_ascii_case("COM")
-                    || stem[..3].eq_ignore_ascii_case("LPT"))
+                && (stem.as_bytes()[..3].eq_ignore_ascii_case(b"COM")
+                    || stem.as_bytes()[..3].eq_ignore_ascii_case(b"LPT"))
                 && matches!(stem.as_bytes()[3], b'1'..=b'9')))
 }
 
@@ -630,7 +630,7 @@ pub fn normalize_windows_verbatim_str(path: &str) -> Cow<'_, str> {
         return Cow::Borrowed(path);
     };
     if rest.len() >= 4
-        && rest[..3].eq_ignore_ascii_case("UNC")
+        && rest.as_bytes()[..3].eq_ignore_ascii_case(b"UNC")
         && matches!(rest.as_bytes()[3], b'\\' | b'/')
     {
         let unc = &rest[4..];
@@ -671,7 +671,7 @@ fn strip_windows_verbatim_path(path: PathBuf) -> PathBuf {
     }
 }
 
-fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
+pub fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
     let canonical = path.canonicalize()?;
     #[cfg(windows)]
     {
@@ -2137,6 +2137,22 @@ on_empty = "failed cleanly"
                 "must preserve verbatim prefix for {keep:?}"
             );
         }
+        // Multibyte UTF-8 components and verbatim paths never panic on byte-boundary checks.
+        assert!(!is_windows_reserved_name("🦀"));
+        assert!(!is_windows_reserved_name("éé"));
+        assert_eq!(normalize_windows_verbatim_str(r"\\?\🦀"), r"\\?\🦀");
+        assert_eq!(
+            normalize_windows_verbatim_str(r"\\?\éé\file.rs"),
+            r"\\?\éé\file.rs"
+        );
+        assert_eq!(
+            normalize_windows_verbatim_str(r"\\?\C:\🦀\file.rs"),
+            r"C:\🦀\file.rs"
+        );
+        assert_eq!(
+            normalize_windows_verbatim_str(r"\\?\UNC\server\🦀\file.rs"),
+            r"\\server\🦀\file.rs"
+        );
     }
 
     #[test]

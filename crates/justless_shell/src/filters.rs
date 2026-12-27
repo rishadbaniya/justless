@@ -385,11 +385,28 @@ fn runners<'a, 'b>(mut words: &'a [&'b str]) -> (&'a [&'b str], bool) {
                 _ => return (words, fetches),
             },
             ["python" | "python3", "-m", tool, ..]
-                if !tool.is_empty()
-                    && !tool.starts_with('-')
-                    && !matches!(*tool, "pytest" | "unittest") =>
+                if matches!(
+                    *tool,
+                    "ruff"
+                        | "mypy"
+                        | "flake8"
+                        | "pylint"
+                        | "pyright"
+                        | "basedpyright"
+                        | "black"
+                        | "bandit"
+                        | "semgrep"
+                        | "checkov"
+                        | "pip"
+                        | "pipdeptree"
+                        | "pip_audit"
+                        | "sqlfluff"
+                        | "pre_commit"
+                        | "yamllint"
+                        | "ansiblelint"
+                ) =>
             {
-                (&words[2..], false)
+                (&words[2..], true)
             }
             _ => return (words, fetches),
         };
@@ -478,8 +495,16 @@ fn lint_display(args: &[&str]) -> bool {
                 }
             }
             "-f" | "--format" | "--output-format" | "--formatter" | "--reporter" | "--out"
-            | "--output" | "-o" | "--json" | "-json" | "--watch" | "-w" | "--serve"
-            | "--statistics" | "--show-source" | "--pretty" | "-h" | "--help" | "--version" => {
+            | "--output" | "--output-file" | "-o" | "--json" | "-json" | "--watch" | "-w"
+            | "--serve" | "--statistics" | "--show-source" | "--pretty" | "-h" | "--help"
+            | "--version" => {
+                return false;
+            }
+            _ if flag.eq_ignore_ascii_case("--outfile")
+                || flag.eq_ignore_ascii_case("--outdir")
+                || flag.eq_ignore_ascii_case("--tsbuildinfofile")
+                || flag.eq_ignore_ascii_case("--declarationdir") =>
+            {
                 return false;
             }
             _ => {}
@@ -1539,7 +1564,7 @@ pub fn json_output(words: &[&str]) -> bool {
             "gh",
             [
                 "pr" | "issue" | "repo" | "run" | "release" | "workflow" | "label" | "cache"
-                | "secret" | "variable" | "codespace",
+                | "codespace",
                 "list" | "ls" | "view" | "status" | "checks",
                 rest @ ..,
             ],
@@ -1635,7 +1660,6 @@ fn gh_api(args: &[&str]) -> bool {
         "--header",
         "-X",
         "--method",
-        "--hostname",
         "--cache",
         "-p",
         "--preview",
@@ -1672,8 +1696,74 @@ fn gh_json(args: &[&str]) -> bool {
         })
 }
 
-/// `kubectl get` with JSON output and only display options, after any namespace
-/// or context given before the verb.
+fn is_safe_kubectl_json_resource(kind: &str) -> bool {
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "po" | "pod"
+            | "pods"
+            | "deploy"
+            | "deployment"
+            | "deployments"
+            | "deployments.apps"
+            | "sts"
+            | "statefulset"
+            | "statefulsets"
+            | "statefulsets.apps"
+            | "ds"
+            | "daemonset"
+            | "daemonsets"
+            | "daemonsets.apps"
+            | "rs"
+            | "replicaset"
+            | "replicasets"
+            | "replicasets.apps"
+            | "job"
+            | "jobs"
+            | "jobs.batch"
+            | "no"
+            | "node"
+            | "nodes"
+            | "svc"
+            | "service"
+            | "services"
+            | "ing"
+            | "ingress"
+            | "ingresses"
+            | "pvc"
+            | "pvcs"
+            | "cj"
+            | "cronjob"
+            | "cronjobs"
+            | "cronjobs.batch"
+            | "ev"
+            | "event"
+            | "events"
+    )
+}
+
+fn kubectl_json_operands_safe(ops: &[&str]) -> bool {
+    let Some((&first, rest)) = ops.split_first() else {
+        return false;
+    };
+    if first.contains('/') {
+        ops.iter().all(|op| {
+            op.split_once('/').is_some_and(|(kind, name)| {
+                !name.is_empty()
+                    && !name.contains('/')
+                    && !kind.contains(',')
+                    && is_safe_kubectl_json_resource(kind)
+            })
+        })
+    } else {
+        first
+            .split(',')
+            .all(|part| !part.is_empty() && is_safe_kubectl_json_resource(part))
+            && rest.iter().all(|op| !op.contains('/') && !op.contains(','))
+    }
+}
+
+/// `kubectl get` with JSON output, an explicit non-secret resource allowlist,
+/// and only display options, after any namespace or context given before the verb.
 fn kubectl_json(args: &[&str]) -> bool {
     let ["get", rest @ ..] = kubectl_subcommand(args) else {
         return false;
@@ -1695,7 +1785,8 @@ fn kubectl_json(args: &[&str]) -> bool {
             None => others.push(arg),
         }
     }
-    json && !operands(&others, KUBECTL_GET_VALUED).is_empty()
+    let ops = operands(&others, KUBECTL_GET_VALUED);
+    json && kubectl_json_operands_safe(&ops)
         && display_options(
             &others,
             &["-A", "--all-namespaces", "--ignore-not-found"],
@@ -2514,10 +2605,22 @@ pub fn approvable(words: &[&str]) -> bool {
     if let Some(read_only) = crate::search_cli::read_only(tool) {
         return read_only;
     }
-    // Git display commands and JSON reads only read, and their options are
-    // checked when they are routed.
+    // Only strictly local workspace JSON reads (`cargo metadata` and local
+    // `npm ls --json` without `--global`) may auto-approve. Remote-cluster,
+    // remote-API, and container JSON reads (`kubectl`, `oc`, `gh`, `docker`)
+    // always ask.
     if json_output(tool) {
-        return true;
+        return match (program, args) {
+            ("cargo", _) => args.iter().all(|arg| local_argument(arg)),
+            ("npm", _) => {
+                args.iter().all(|arg| local_argument(arg))
+                    && !runs_code(program, args)
+                    && !args
+                        .iter()
+                        .any(|arg| matches!(flag_name(arg), "-g" | "--global"))
+            }
+            _ => false,
+        };
     }
     // `git diff --no-index` reads any two files on disk, and like every other
     // argument, a Git path or revision path stays inside the working tree.
@@ -2710,8 +2813,7 @@ pub fn approvable(words: &[&str]) -> bool {
                                 | "--target-runner"
                         ))
             }) && (cargo_rest.first() != Some(&"nextest") || cargo_rest.get(1) == Some(&"run"))
-                && (cargo_rest.first() != Some(&"deny")
-                    || cargo_deny_check_display(&cargo_rest[1..]))
+                && cargo_rest.first() != Some(&"deny")
                 && clippy_lint_levels(cargo_rest)
         }
         "tflint" => {
@@ -2742,11 +2844,19 @@ pub fn approvable(words: &[&str]) -> bool {
         ),
         // `-vettool` and `-toolexec` run the program they name, `-gccgoflags` and
         // an `-extld` or `-extldflags` in `-ldflags` choose the compiler's or
-        // linker's helper programs.
+        // linker's helper programs, and `-o`, `-c`, profiling, trace and outputdir
+        // flags write artifacts to disk.
         "go" => !args.iter().enumerate().any(|(index, arg)| {
+            if !arg.starts_with('-') {
+                return false;
+            }
             let (flag, value) = split_flag(arg);
-            match flag.trim_start_matches('-') {
-                "exec" | "toolexec" | "overlay" | "vettool" | "gccgoflags" => true,
+            let name = flag.trim_start_matches('-');
+            let name = name.strip_prefix("test.").unwrap_or(name);
+            match name {
+                "exec" | "toolexec" | "overlay" | "vettool" | "gccgoflags" | "o" | "c"
+                | "cpuprofile" | "memprofile" | "blockprofile" | "mutexprofile"
+                | "coverprofile" | "trace" | "outputdir" => true,
                 "ldflags" => value
                     .or_else(|| args.get(index + 1).copied())
                     .is_some_and(|value| value.contains("extld")),
@@ -2799,12 +2909,82 @@ pub fn approvable(words: &[&str]) -> bool {
         ),
         "bun" => matches!(args, ["test", ..] | ["run", "test", ..]),
         "docker" | "podman" => match args {
-            ["stats", ..] | ["container", "stats", ..] => false,
-            ["compose", rest @ ..] => compose_subcommand(rest).is_some(),
-            _ => true,
+            ["ps", ..] | ["container", "ls" | "list" | "ps" | "logs", ..] | ["logs", ..] => true,
+            ["compose", rest @ ..] => {
+                matches!(compose_subcommand(rest), Some(["ps" | "logs", ..]))
+            }
+            _ => false,
         },
-        _ => true,
+        "kubectl" | "oc" => false,
+        "python" | "python3" => matches!(args, ["-m", "pytest", ..]),
+        "eslint" | "flake8" | "ruff" => !args.iter().take_while(|arg| **arg != "--").any(|arg| {
+            let flag = flag_name(arg);
+            matches!(flag, "-o" | "--output" | "--output-file")
+                || (arg.starts_with("-o") && !arg.starts_with("--"))
+        }),
+        "tsc" | "vue-tsc" => tsc_read_only(args),
+        "swift" => matches!(args, ["build" | "test", ..]),
+        "pytest" | "py.test" => true,
+        "ty" => matches!(args, ["check", ..]),
+        "golangci-lint" => matches!(args, ["run", ..]),
+        "pylint" | "pyright" | "basedpyright" | "shellcheck" | "rubocop" | "staticcheck"
+        | "swiftlint" | "hadolint" | "jest" => true,
+        "vitest" => {
+            matches!(args, ["run", ..])
+                || (!matches!(
+                    args.first().copied(),
+                    Some("watch" | "dev" | "bench" | "init" | "list")
+                ) && args
+                    .iter()
+                    .take_while(|a| **a != "--")
+                    .any(|a| *a == "--run"))
+        }
+        "node" => matches!(args, ["--test", ..]),
+        _ => false,
     }
+}
+
+/// Whether `tsc` / `vue-tsc` runs strictly in typecheck-only `--noEmit` mode
+/// without emitting files, declarations, build info, or traces.
+fn tsc_read_only(args: &[&str]) -> bool {
+    let mut has_no_emit = false;
+    let mut iter = args.iter().copied().peekable();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag(arg);
+        if flag.eq_ignore_ascii_case("--noemit") {
+            if let Some(val) = inline {
+                if !val.eq_ignore_ascii_case("true") {
+                    return false;
+                }
+            } else if let Some(&next) = iter.peek() {
+                if next.eq_ignore_ascii_case("false") {
+                    return false;
+                }
+                if next.eq_ignore_ascii_case("true") {
+                    iter.next();
+                }
+            }
+            has_no_emit = true;
+            continue;
+        }
+        if matches!(flag, "-b" | "-d" | "-i" | "-w")
+            || flag.eq_ignore_ascii_case("--build")
+            || flag.eq_ignore_ascii_case("--init")
+            || flag.eq_ignore_ascii_case("--watch")
+            || flag.eq_ignore_ascii_case("--outfile")
+            || flag.eq_ignore_ascii_case("--outdir")
+            || flag.eq_ignore_ascii_case("--tsbuildinfofile")
+            || flag.eq_ignore_ascii_case("--declaration")
+            || flag.eq_ignore_ascii_case("--declarationdir")
+            || flag.eq_ignore_ascii_case("--declarationmap")
+            || flag.eq_ignore_ascii_case("--emitdeclarationonly")
+            || flag.eq_ignore_ascii_case("--incremental")
+            || flag.eq_ignore_ascii_case("--generatetrace")
+        {
+            return false;
+        }
+    }
+    has_no_emit
 }
 
 /// Whether a tool's arguments run another program or code given on the command
@@ -4154,7 +4334,7 @@ mod tests {
             ("black --check .", true),
             ("black --diff src", true),
             ("black --check --line-length 100 src", true),
-            ("python3 -m black --check .", true),
+            ("python3 -m black --check .", false),
             ("black", false),
             ("black src", false),
             ("black --check --config pyproject.toml .", false),
@@ -5146,8 +5326,8 @@ mod tests {
             ("bandit -ll -ii -r src", true),
             ("bandit -f txt -r src", true),
             ("bandit --format screen -r src", true),
-            ("python -m bandit -r src", true),
-            ("python3 -m bandit -r src", true),
+            ("python -m bandit -r src", false),
+            ("python3 -m bandit -r src", false),
             ("uv run bandit -r src", false),
             ("semgrep", true),
             ("semgrep scan", true),
@@ -5157,16 +5337,16 @@ mod tests {
             ("helm lint", true),
             ("helm lint ./chart", true),
             ("helm lint -f values.yaml --strict ./charts/api", true),
-            ("cargo deny check", true),
-            ("cargo +nightly deny check", true),
+            ("cargo deny check", false),
+            ("cargo +nightly deny check", false),
             (
                 "cargo deny --offline --locked check advisories licenses",
-                true,
+                false,
             ),
-            ("cargo deny -f human check", true),
+            ("cargo deny -f human check", false),
             (
                 "cargo deny check --format human --hide-inclusion-graph",
-                true,
+                false,
             ),
         ] {
             let words: Vec<&str> = cmd.split(' ').collect();
@@ -5458,7 +5638,7 @@ mod tests {
             ("bundle exec -- rails test", "rails test", false),
             ("npx mocha test/", "mocha", false),
             ("cargo +nightly clippy", "cargo clippy", true),
-            ("cargo +nightly deny check", "cargo deny", true),
+            ("cargo +nightly deny check", "cargo deny", false),
             ("dotenvx run -- pytest", "pytest", false),
             ("doppler run -p api -c dev -- pytest", "pytest", false),
         ] {
@@ -5739,6 +5919,226 @@ mod tests {
             let words: Vec<&str> = cmd.split(' ').collect();
             assert_eq!(profile(&words), Some(Profile::Lint), "{cmd}");
             assert!(!approvable(&words), "must never auto-approve: {cmd}");
+        }
+    }
+
+    #[test]
+    fn p0_security_hardening_python_m_kubectl_gh_docker_go_lint_tsc_and_cargo_deny() {
+        // 1. `python`/`python3 -m` unwraps only real Python CLI modules and NEVER auto-approves.
+        for cmd in [
+            "python3 -m git status",
+            "python -m git diff",
+            "python3 -m cargo test",
+            "python3 -m rg foo",
+            "python3 -m evil_module",
+            "python3 -c print(1)",
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(profile(&words), None, "must not unwrap: {cmd}");
+            assert!(!legacy_hook(&words), "must not legacy-route: {cmd}");
+            assert!(!approvable(&words), "must never auto-approve: {cmd}");
+        }
+        for (cmd, expected_profile) in [
+            ("python3 -m ruff check .", Some(Profile::Lint)),
+            ("python3 -m mypy app", Some(Profile::Lint)),
+            ("python3 -m flake8 src", Some(Profile::Lint)),
+            ("python3 -m pylint src", Some(Profile::Lint)),
+            ("python3 -m pyright src", Some(Profile::Lint)),
+            ("python3 -m basedpyright src", Some(Profile::Lint)),
+            ("python3 -m bandit -r src", Some(Profile::Lint)),
+            ("python3 -m semgrep scan src", Some(Profile::Lint)),
+            ("python3 -m black --check .", None),
+            ("python3 -m checkov -d .", None),
+            ("python3 -m pip install -r req.txt", None),
+            ("python3 -m pipdeptree", None),
+            ("python3 -m sqlfluff lint .", None),
+            ("python3 -m yamllint .", None),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(profile(&words), expected_profile, "profile: {cmd}");
+            assert!(
+                !approvable(&words),
+                "python -m resolves from CWD and must never auto-approve: {cmd}"
+            );
+        }
+
+        // 2. `kubectl_json` enforces explicit non-secret resource allowlist and never auto-approves.
+        for allowed_json in [
+            "kubectl get pods -o json",
+            "kubectl -n prod get deploy api -ojson",
+            "kubectl get pod/api-0 -o json",
+            "kubectl get pods,deploy -o json",
+            "kubectl get sts -o json",
+            "kubectl get ds -o json",
+            "kubectl get rs -o json",
+            "kubectl get jobs -o json",
+            "kubectl get nodes -o json",
+            "kubectl get svc -o json",
+            "kubectl get ing -o json",
+            "kubectl get pvc -o json",
+            "kubectl get cj -o json",
+            "kubectl get events -o json",
+        ] {
+            let words: Vec<&str> = allowed_json.split(' ').collect();
+            assert!(json_output(&words), "expected json_output: {allowed_json}");
+            assert!(
+                !approvable(&words),
+                "cluster JSON read must never auto-approve: {allowed_json}"
+            );
+        }
+        for rejected_json in [
+            "kubectl get secret -o json",
+            "kubectl get secrets -o json",
+            "kubectl get Secret db -o json",
+            "kubectl get secret/db -o json",
+            "kubectl get pods,secrets -o json",
+            "kubectl get pod/api-0 secret/db -o json",
+            "kubectl get pods secret/db -o json",
+            "kubectl get externalsecret -o json",
+            "kubectl get externalsecrets -o json",
+            "kubectl get sealedsecret -o json",
+            "kubectl get sealedsecrets -o json",
+            "kubectl get configmap -o json",
+            "kubectl get configmaps -o json",
+            "kubectl get cm -o json",
+            "kubectl get all -o json",
+            "kubectl get serviceaccounts -o json",
+        ] {
+            let words: Vec<&str> = rejected_json.split(' ').collect();
+            assert!(
+                !json_output(&words),
+                "secret/unlisted resource must be rejected: {rejected_json}"
+            );
+            assert!(
+                !approvable(&words),
+                "must never auto-approve: {rejected_json}"
+            );
+        }
+
+        // 3. `gh` secret/variable and `--hostname` are rejected; remote `gh`/`docker inspect` never auto-approve.
+        for rejected_gh in [
+            "gh secret list --json name",
+            "gh variable list --json name,value",
+            "gh api --hostname evil.example.com repos/acme/ledger",
+            "gh api --hostname=evil.example.com repos/acme/ledger",
+        ] {
+            let words: Vec<&str> = rejected_gh.split(' ').collect();
+            assert!(!json_output(&words), "must reject: {rejected_gh}");
+            assert!(
+                !approvable(&words),
+                "must never auto-approve: {rejected_gh}"
+            );
+        }
+        for non_approvable_json in [
+            "gh pr list --json number,title",
+            "gh api repos/acme/ledger/issues",
+            "docker inspect api-1",
+            "docker container inspect --size api-1",
+            "docker ps -a --format json",
+            "npm ls --json --global",
+            "npm ls --json -g",
+        ] {
+            let words: Vec<&str> = non_approvable_json.split(' ').collect();
+            assert!(
+                json_output(&words),
+                "expected json_output: {non_approvable_json}"
+            );
+            assert!(
+                !approvable(&words),
+                "must never auto-approve: {non_approvable_json}"
+            );
+        }
+        for local_approvable_json in [
+            "cargo metadata --format-version 1 --no-deps",
+            "npm ls --json --all",
+            "npm -w web ls --json",
+        ] {
+            let words: Vec<&str> = local_approvable_json.split(' ').collect();
+            assert!(
+                json_output(&words),
+                "expected json_output: {local_approvable_json}"
+            );
+            assert!(
+                approvable(&words),
+                "local workspace JSON read should stay approvable: {local_approvable_json}"
+            );
+        }
+
+        // 4. Cluster reads/logs, `cargo deny`, `go` file-writing flags, lint `--output-file`, and emitting `tsc`.
+        for non_approvable in [
+            "kubectl get pods",
+            "kubectl logs api-0",
+            "oc logs api-0",
+            "cargo deny check",
+            "cargo +nightly deny check",
+            "cargo-deny check",
+            "go build -o app ./...",
+            "go build -o=app ./...",
+            "go test -c ./...",
+            "go test -cpuprofile=cpu.out ./...",
+            "go test -memprofile mem.out ./...",
+            "go test -blockprofile b.out ./...",
+            "go test -mutexprofile m.out ./...",
+            "go test -coverprofile=cov.out ./...",
+            "go test -trace t.out ./...",
+            "go test -outputdir out ./...",
+            "go test -test.coverprofile=cov.out ./...",
+            "eslint --output-file report.txt src",
+            "eslint --output-file=report.txt src",
+            "eslint -o report.txt src",
+            "flake8 --output-file report.txt",
+            "ruff check --output-file report.txt .",
+            "tsc",
+            "vue-tsc",
+            "tsc -p tsconfig.json",
+            "tsc --noEmit false",
+            "tsc --noEmit=false",
+            "tsc --noEmit --outDir dist",
+            "tsc --noEmit --outFile bundle.js",
+            "tsc --noEmit --tsBuildInfoFile a.tsbuildinfo",
+            "tsc --noEmit --declarationDir types",
+            "tsc --noEmit --emitDeclarationOnly",
+            "tsc --noEmit --incremental",
+            "tsc -b",
+        ] {
+            let words: Vec<&str> = non_approvable.split(' ').collect();
+            assert!(
+                !approvable(&words),
+                "must never auto-approve: {non_approvable}"
+            );
+        }
+        for rejected_lint_display in [
+            "eslint --output-file report.txt src",
+            "flake8 --output-file=report.txt",
+            "ruff check --output-file report.txt .",
+            "tsc --noEmit --outFile bundle.js",
+            "tsc --noEmit --outDir dist",
+            "tsc --noEmit --tsBuildInfoFile a.tsbuildinfo",
+            "tsc --noEmit --declarationDir types",
+        ] {
+            let words: Vec<&str> = rejected_lint_display.split(' ').collect();
+            assert_eq!(
+                profile(&words),
+                None,
+                "lint_display must reject: {rejected_lint_display}"
+            );
+        }
+        for still_approvable in [
+            "go build ./...",
+            "go test ./...",
+            "go test -v -run TestFoo ./...",
+            "tsc --noEmit",
+            "tsc --noEmit -p tsconfig.json",
+            "vue-tsc --noEmit",
+            "eslint src",
+            "flake8 src",
+            "ruff check .",
+        ] {
+            let words: Vec<&str> = still_approvable.split(' ').collect();
+            assert!(
+                approvable(&words),
+                "safe read-only invocation should stay approvable: {still_approvable}"
+            );
         }
     }
 }

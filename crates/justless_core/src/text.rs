@@ -138,7 +138,8 @@ impl Shebang {
         let mut words = line.trim_end_matches('\r').split_whitespace();
         let basename = |word: &str| {
             let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
-            let stripped = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe")
+            let stripped = if base.len() > 4
+                && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".exe")
             {
                 &base[..base.len() - 4]
             } else {
@@ -171,12 +172,63 @@ impl Shebang {
     }
 }
 
-/// Whether a path names a file that commonly holds credentials (`.env`, `.env.*`,
-/// `.env-*`, `.env_*`, `*.env`, private keys, `.npmrc`, `.netrc`, `.git-credentials`),
-/// or `.ssh/`, `.gnupg/`, `.aws/`, `.docker/`, `.kube/` or `.git/` (or anything under them).
+/// File extensions belonging to source code, documentation, or public keys,
+/// which should not match generic filename-prefix credential guards such as
+/// `kubeconfig*` or `id_rsa*`.
+fn has_non_secret_code_ext(name: &str) -> bool {
+    matches!(
+        name.rsplit_once('.').map(|(_, ext)| ext),
+        Some(
+            "rs" | "go"
+                | "py"
+                | "pyi"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "java"
+                | "kt"
+                | "kts"
+                | "scala"
+                | "cs"
+                | "rb"
+                | "php"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "hpp"
+                | "swift"
+                | "dart"
+                | "zig"
+                | "ex"
+                | "exs"
+                | "lua"
+                | "md"
+                | "markdown"
+                | "pub"
+        )
+    )
+}
+
+/// Whether a path names a file that commonly holds credentials, private keys,
+/// Terraform vars/state, kubeconfigs, service-account JSONs, config files with
+/// `secret` in their name, or sensitive directories (`.ssh/`, `.gnupg/`,
+/// `.aws/`, `.docker/`, `.kube/`, `.git/`, `.justless/`, `terraform.tfstate.d/`).
 pub fn secret_path(path: &Path) -> bool {
-    const FOLDERS: [&str; 6] = [".ssh", ".gnupg", ".aws", ".docker", ".kube", ".git"];
-    const NAMES: [&str; 14] = [
+    const FOLDERS: [&str; 8] = [
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".docker",
+        ".kube",
+        ".git",
+        ".justless",
+        "terraform.tfstate.d",
+    ];
+    const NAMES: [&str; 19] = [
         ".envrc",
         ".netrc",
         "_netrc",
@@ -191,8 +243,26 @@ pub fn secret_path(path: &Path) -> bool {
         "id_ecdsa_sk",
         "id_ed25519",
         "id_ed25519_sk",
+        ".tfvars",
+        ".tfstate",
+        "terraform.tfstate",
+        "kubeconfig",
+        "credentials.json",
     ];
-    const EXTENSIONS: [&str; 7] = ["pem", "key", "p12", "pfx", "jks", "keystore", "ppk"];
+    const EXTENSIONS: [&str; 10] = [
+        "pem",
+        "key",
+        "p12",
+        "pfx",
+        "jks",
+        "keystore",
+        "ppk",
+        "tfvars",
+        "tfstate",
+        "kubeconfig",
+    ];
+    const SECRET_NAME_EXTS: [&str; 8] =
+        ["yaml", "yml", "json", "toml", "env", "ini", "cfg", "conf"];
     let parts: Vec<String> = path
         .components()
         .filter_map(|part| match part {
@@ -220,6 +290,26 @@ pub fn secret_path(path: &Path) -> bool {
         || name
             .rsplit_once('.')
             .is_some_and(|(_, extension)| EXTENSIONS.contains(&extension))
+        || name.contains(".tfvars.")
+        || name.contains(".tfstate.")
+        || (name.contains("secret")
+            && name
+                .rsplit_once('.')
+                .is_some_and(|(_, extension)| SECRET_NAME_EXTS.contains(&extension)))
+        || (!has_non_secret_code_ext(name)
+            && (name.starts_with("kubeconfig")
+                || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))))
+        || name.ends_with(".credentials.json")
+        || name.ends_with("-credentials.json")
+        || name.ends_with("_credentials.json")
+        || (name.ends_with(".json")
+            && (name.starts_with("service-account")
+                || name.starts_with("service_account")
+                || name.contains("-service-account")
+                || name.contains("_service_account")
+                || name.starts_with("client_secret")))
 }
 
 /// Open a regular file without blocking on a named pipe.
@@ -662,5 +752,97 @@ mod tests {
         );
         // Bare `.exe` stays non-empty.
         assert_eq!(Shebang::parse(b"#!.exe\n").unwrap().program, ".exe");
+        // Multibyte UTF-8 interpreters never panic on char boundaries when checking `.exe`.
+        assert_eq!(
+            Shebang::parse(b"#!\xc3\xa9\xc3\xa9a\n").unwrap().program,
+            "ééa"
+        );
+        assert_eq!(
+            Shebang::parse(b"#!\xf0\x9f\xa6\x80\n").unwrap().program,
+            "🦀"
+        );
+        assert_eq!(
+            Shebang::parse(b"#!\xc3\xa9\xc3\xa9.EXE\n").unwrap().program,
+            "éé"
+        );
+    }
+
+    #[test]
+    fn secret_path_guards_infra_state_kubeconfig_service_accounts_and_justless_without_matching_code()
+     {
+        for secret in [
+            "terraform.tfvars",
+            "infra/prod.tfvars",
+            "infra/prod.auto.tfvars",
+            "infra/prod.tfvars.json",
+            "infra/PROD.AUTO.TFVARS.JSON",
+            "infra/prod.tfvars.bak",
+            "terraform.tfstate",
+            "infra/terraform.tfstate.backup",
+            "infra/prod.tfstate",
+            "infra/prod.tfstate.1700000000.backup",
+            "infra/terraform.tfstate.d/prod/state",
+            "kubeconfig",
+            "k8s/kubeconfig.yaml",
+            "k8s/kubeconfig-prod.yml",
+            "k8s/kubeconfig_staging",
+            "k8s/cluster.kubeconfig",
+            "k8s/db-secret.yaml",
+            "deploy/app_secrets.yml",
+            "config/secrets.json",
+            "config/secrets.toml",
+            "config/my_secret.env",
+            "config/app_secret.ini",
+            "config/secret.cfg",
+            "config/secrets.conf",
+            "credentials.json",
+            "gcp/application_default_credentials.json",
+            "gcp/prod-credentials.json",
+            "gcp/prod.credentials.json",
+            "gcp/service-account.json",
+            "gcp/service-account-prod.json",
+            "gcp/billing-service-account.json",
+            "gcp/service_account_key.json",
+            "oauth/client_secret_12345.json",
+            "keys/id_rsa_prod",
+            "keys/id_rsa-deploy",
+            "keys/id_ed25519_work",
+            "keys/ID_ED25519-CI",
+            "keys/id_ecdsa_corp",
+            "keys/id_dsa_legacy",
+            ".justless",
+            ".justless/runs/r1/stdout",
+            "sub/.JUSTLESS/state.json",
+            r"C:\repo\.justless\index.bin",
+            r"C:\infra\prod.auto.tfvars",
+            r"C:\k8s\prod-secrets.yaml",
+        ] {
+            assert!(secret_path(Path::new(secret)), "must be secret: {secret}");
+        }
+        for safe in [
+            "secret_path.rs",
+            "src/secret.ts",
+            "src/secret_manager.py",
+            "pkg/secret.go",
+            "docs/secrets.md",
+            "foo.rs",
+            "src/kubeconfig.go",
+            "src/kubeconfig.rs",
+            "docs/kubeconfig.md",
+            "keys/id_rsa.pub",
+            "keys/id_ed25519.pub",
+            "keys/id_ecdsa.pub",
+            "keys/id_dsa.pub",
+            "src/id_rsa_parser.rs",
+            ".justless.toml",
+            "infra/main.tf",
+            "infra/variables.tf",
+            "package.json",
+            "openapi.yaml",
+            "docker-compose.yml",
+            "private/db_pass_secret_path.txt",
+        ] {
+            assert!(!secret_path(Path::new(safe)), "must NOT be secret: {safe}");
+        }
     }
 }
