@@ -1738,17 +1738,24 @@ impl Parsers {
             );
         }
         // Walk once before reference resolution to gather imports, import
-        // ranges, in-file route prefixes, HCL refs, and embedded SQL so
-        // namespace qualifiers and bottom-up router prefixes are known upfront.
+        // ranges, in-file route prefixes, HCL refs, ORM tables, messaging
+        // topics, GraphQL/gRPC client links, and embedded SQL so namespace
+        // qualifiers and bottom-up router prefixes are known upfront.
         let mut hcl_nodes = Vec::new();
         let mut elixir_extra_refs = Vec::new();
         let mut route_prefixes = RoutePrefixes::default();
         let mut route_nodes = Vec::new();
         let mut embedded_queries = Vec::new();
         let mut orm_table_refs = Vec::new();
+        let mut extra_symbol_refs = Vec::new();
         let is_hcl = grammar == Grammar::Hcl;
         let is_elixir = grammar == Grammar::Elixir;
         let is_kotlin = grammar == Grammar::Kotlin;
+        let is_js_family = grammar.family() == Grammar::JavaScript;
+        let has_messaging = matches!(
+            grammar.family(),
+            Grammar::JavaScript | Grammar::Python | Grammar::Go
+        );
         let has_routes = matches!(
             grammar.family(),
             Grammar::Python
@@ -1805,6 +1812,17 @@ impl Parsers {
             if has_orm_tables {
                 collect_orm_table_refs(grammar, kind, node, source, &mut orm_table_refs);
             }
+            if has_messaging {
+                collect_messaging_topic_refs(grammar, kind, node, source, &mut extra_symbol_refs);
+            }
+            if is_js_family {
+                if kind == "call_expression" {
+                    collect_js_graphql_refs(node, source, &mut extra_symbol_refs);
+                }
+                if matches!(kind, "new_expression" | "call_expression") {
+                    collect_js_grpc_refs(kind, node, source, &mut extra_symbol_refs);
+                }
+            }
             if !is_sql && let Some(sql) = embedded_sql(kind, node, source) {
                 embedded_queries.push((
                     sql,
@@ -1813,6 +1831,9 @@ impl Parsers {
                 ));
             }
         });
+        if has_routes {
+            route_prefixes.resolve();
+        }
         let imported_qualifiers: HashSet<String> = facts
             .imports
             .iter()
@@ -2016,6 +2037,30 @@ impl Parsers {
                     from,
                     line,
                     kind: Kind::Data,
+                });
+            }
+        }
+        for (ref_kind, name, qualifier, line, range) in extra_symbol_refs {
+            let from = parent_symbol(&def_spans, range);
+            let key = (
+                ref_kind as u8,
+                line,
+                from,
+                Cow::Owned(name),
+                qualifier,
+                None,
+            );
+            if !seen.contains(&key) {
+                let owned = key.3.as_ref().to_owned();
+                let qualifier = key.4.clone();
+                seen.insert(key);
+                facts.references.push(Reference {
+                    qualifier,
+                    target: None,
+                    name: owned,
+                    from,
+                    line,
+                    kind: ref_kind,
                 });
             }
         }
@@ -5209,7 +5254,10 @@ fn py_pattern_binds(node: Node<'_>, name: &str, source: &str) -> bool {
     found
 }
 
-fn py_as_pattern_parts(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+fn py_as_pattern_parts(mut node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    while node.kind() == "parenthesized_expression" {
+        node = node.named_child(0)?;
+    }
     if node.kind() != "as_pattern" {
         return None;
     }
@@ -5227,13 +5275,12 @@ fn py_with_target_type(ty: PyType, is_async: bool, env: &PyFileEnv) -> Option<Py
     match ty {
         PyType::ContextManager(inner) | PyType::Yielding(inner) => Some(PyType::Named(inner)),
         PyType::Named(owner) => {
-            let short = owner.rsplit('.').next().unwrap_or(&owner);
-            let enter = if is_async { "__aenter__" } else { "__enter__" };
-            if let Some(Some(ret)) = env
-                .method_returns
-                .get(&(short.to_owned(), enter.to_owned()))
-            {
-                return Some(ret.clone());
+            if !owner.contains('.') {
+                let enter = if is_async { "__aenter__" } else { "__enter__" };
+                if let Some(Some(ret)) = env.method_returns.get(&(owner.clone(), enter.to_owned()))
+                {
+                    return Some(ret.clone());
+                }
             }
             Some(PyType::Named(owner))
         }
@@ -15349,16 +15396,27 @@ fn orm_static_string_literal<'a>(
         return None;
     }
     match grammar.family() {
-        Grammar::JavaScript => match node.kind() {
-            "string" => literal(text(node, source)),
-            "template_string" => {
-                let raw = text(node, source);
-                (node.named_child_count() == 0 && !raw.contains("${"))
-                    .then(|| literal(raw))
-                    .flatten()
+        Grammar::JavaScript => {
+            let mut cur = node;
+            for _ in 0..8 {
+                match cur.kind() {
+                    "parenthesized_expression" | "as_expression" | "satisfies_expression" => {
+                        cur = cur.named_child(0)?;
+                    }
+                    _ => break,
+                }
             }
-            _ => None,
-        },
+            match cur.kind() {
+                "string" => literal(text(cur, source)),
+                "template_string" => {
+                    let raw = text(cur, source);
+                    (cur.named_child_count() == 0 && !raw.contains("${"))
+                        .then(|| literal(raw))
+                        .flatten()
+                }
+                _ => None,
+            }
+        }
         Grammar::Python => {
             if node.kind() != "string" {
                 return None;
@@ -16003,8 +16061,1292 @@ fn collect_orm_table_refs(
 }
 
 // ---------------------------------------------------------------------------
+// Messaging producer/consumer topic references (AsyncAPI 2.x/3.x bridge)
+// ---------------------------------------------------------------------------
+
+type ExtraSymbolRef = (Kind, String, Option<String>, usize, std::ops::Range<usize>);
+
+/// Extracts the unquoted body of a strictly static (non-interpolated, non-bytes)
+/// string literal across JS/TS, Python, and Go messaging call sites.
+fn messaging_static_string<'a>(
+    grammar: Grammar,
+    node: Node<'_>,
+    source: &'a str,
+) -> Option<&'a str> {
+    if node.has_error() {
+        return None;
+    }
+    match grammar.family() {
+        Grammar::JavaScript => {
+            let mut cur = node;
+            for _ in 0..8 {
+                match cur.kind() {
+                    "parenthesized_expression" | "as_expression" | "satisfies_expression" => {
+                        cur = cur.named_child(0)?;
+                    }
+                    _ => break,
+                }
+            }
+            match cur.kind() {
+                "string" => literal(text(cur, source)),
+                "template_string" => {
+                    let raw = text(cur, source);
+                    (cur.named_child_count() == 0 && !raw.contains("${"))
+                        .then(|| literal(raw))
+                        .flatten()
+                }
+                _ => None,
+            }
+        }
+        Grammar::Python => {
+            if node.kind() != "string" {
+                return None;
+            }
+            let raw = text(node, source);
+            let prefix_end = raw.find(['\'', '"']).unwrap_or(0);
+            // Reject f-strings and bytes literals (`b"..."`) used by raw sockets.
+            if raw[..prefix_end]
+                .bytes()
+                .any(|b| matches!(b, b'f' | b'F' | b'b' | b'B'))
+            {
+                return None;
+            }
+            let mut cur = node.walk();
+            if node
+                .named_children(&mut cur)
+                .any(|c| c.kind() == "interpolation")
+            {
+                return None;
+            }
+            literal(raw)
+        }
+        Grammar::Go => match node.kind() {
+            "interpreted_string_literal" | "raw_string_literal" => literal(text(node, source)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_generic_messaging_topic_word(compact: &str) -> bool {
+    matches!(
+        compact,
+        "events"
+            | "orders"
+            | "messages"
+            | "message"
+            | "event"
+            | "health"
+            | "status"
+            | "default"
+            | "errors"
+            | "error"
+            | "system"
+            | "notify"
+            | "notifications"
+            | "alerts"
+            | "topics"
+            | "queues"
+            | "stream"
+            | "public"
+            | "global"
+            | "internal"
+            | "metrics"
+            | "logging"
+            | "channel"
+            | "channels"
+            | "update"
+            | "updates"
+            | "change"
+            | "changes"
+            | "connect"
+            | "disconnect"
+            | "reconnect"
+            | "heartbeat"
+            | "keepalive"
+            | "request"
+            | "response"
+            | "payload"
+            | "signal"
+            | "action"
+            | "actions"
+            | "result"
+            | "results"
+            | "values"
+            | "timeout"
+            | "closed"
+    )
+}
+
+/// Validates a static messaging topic / subject / queue / routing key string,
+/// keeping real broker channels (e.g. `orders.created`, `user/signedup`,
+/// `billing-invoices`, `order_events`, `userSignedup`) while rejecting URLs,
+/// HTTP/file paths, MIME types, host:port pairs, file names, and short or
+/// generic event words.
+fn valid_messaging_topic(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 160 || raw != raw.trim() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    if raw.contains("://") {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    for mime_pfx in [
+        "application/",
+        "text/",
+        "image/",
+        "audio/",
+        "video/",
+        "multipart/",
+        "font/",
+    ] {
+        if lower.starts_with(mime_pfx) {
+            return None;
+        }
+    }
+    for file_ext in [
+        ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs", ".java", ".json",
+        ".yaml", ".yml", ".toml", ".xml", ".html", ".css", ".scss", ".sql", ".proto", ".graphql",
+        ".gql", ".md", ".txt", ".log", ".csv", ".png", ".jpg", ".svg", ".pdf", ".env", ".sh",
+        ".wasm",
+    ] {
+        if lower.ends_with(file_ext) {
+            return None;
+        }
+    }
+    // Reject single `host:port` strings such as `localhost:9092` or `broker:5672`.
+    if let Some((before, after)) = raw.split_once(':')
+        && !before.contains(':')
+        && !after.is_empty()
+        && after.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut compact = String::with_capacity(raw.len());
+    let mut sep_count = 0usize;
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut prev_sep = false;
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() {
+            if b.is_ascii_uppercase() {
+                has_upper = true;
+            } else if b.is_ascii_lowercase() {
+                has_lower = true;
+            }
+            compact.push(b.to_ascii_lowercase() as char);
+            prev_sep = false;
+        } else if matches!(b, b'.' | b'/' | b'-' | b'_' | b':') {
+            if prev_sep {
+                return None;
+            }
+            sep_count += 1;
+            prev_sep = true;
+        } else {
+            return None;
+        }
+    }
+    if compact.len() < 6 || is_generic_messaging_topic_word(&compact) {
+        return None;
+    }
+    let is_compound = sep_count > 0 || (has_upper && has_lower);
+    (is_compound || compact.len() >= 10).then(|| raw.to_owned())
+}
+
+fn push_messaging_topic(
+    grammar: Grammar,
+    lit_node: Node<'_>,
+    owner_range: std::ops::Range<usize>,
+    source: &str,
+    out: &mut Vec<ExtraSymbolRef>,
+) {
+    if let Some(raw) = messaging_static_string(grammar, lit_node, source)
+        && let Some(topic) = valid_messaging_topic(raw)
+    {
+        out.push((
+            Kind::Reference,
+            topic,
+            None,
+            lit_node.start_position().row + 1,
+            owner_range,
+        ));
+    }
+}
+
+fn js_object_prop_node<'a>(obj: Node<'a>, key: &str, source: &str) -> Option<Node<'a>> {
+    if obj.kind() != "object" {
+        return None;
+    }
+    let mut cur = obj.walk();
+    for entry in obj.named_children(&mut cur) {
+        if entry.kind() == "pair"
+            && let Some(k) = entry.child_by_field_name("key")
+            && let kstr = text(k, source)
+            && literal(kstr).unwrap_or(kstr) == key
+        {
+            return entry.child_by_field_name("value");
+        }
+    }
+    None
+}
+
+fn js_member_receiver_short<'a>(member: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let obj = js_unwrap_transparent(member.child_by_field_name("object")?);
+    match obj.kind() {
+        "identifier" => Some(text(obj, source)),
+        "member_expression" => obj.child_by_field_name("property").map(|p| text(p, source)),
+        _ => None,
+    }
+}
+
+fn go_unwrap_literal_elem(node: Node<'_>) -> Node<'_> {
+    if node.kind() == "literal_element" {
+        node.named_child(0).unwrap_or(node)
+    } else {
+        node
+    }
+}
+
+fn go_push_string_slice_topics(
+    slice_lit: Node<'_>,
+    owner_range: std::ops::Range<usize>,
+    source: &str,
+    out: &mut Vec<ExtraSymbolRef>,
+) {
+    if slice_lit.kind() != "composite_literal" {
+        return;
+    }
+    let Some(body) = slice_lit.child_by_field_name("body") else {
+        return;
+    };
+    let mut cur = body.walk();
+    for child in body.named_children(&mut cur) {
+        let elem = go_unwrap_literal_elem(child);
+        push_messaging_topic(Grammar::Go, elem, owner_range.clone(), source, out);
+    }
+}
+
+fn collect_messaging_topic_refs(
+    grammar: Grammar,
+    kind: &str,
+    node: Node<'_>,
+    source: &str,
+    out: &mut Vec<ExtraSymbolRef>,
+) {
+    match grammar.family() {
+        Grammar::JavaScript if kind == "call_expression" => {
+            let Some(func) = node
+                .child_by_field_name("function")
+                .filter(|f| f.kind() == "member_expression")
+            else {
+                return;
+            };
+            let Some(prop) = func
+                .child_by_field_name("property")
+                .map(|p| text(p, source))
+            else {
+                return;
+            };
+            let Some(args) = node
+                .child_by_field_name("arguments")
+                .filter(|a| a.kind() == "arguments")
+            else {
+                return;
+            };
+            let mut acur = args.walk();
+            let arg_nodes: Vec<Node<'_>> = args.named_children(&mut acur).collect();
+            if arg_nodes.is_empty() {
+                return;
+            }
+            let recv_lower = js_member_receiver_short(func, source)
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let owner = node.byte_range();
+            match prop {
+                // kafkajs: `producer.send({ topic: 'orders.created', ... })`
+                "send" => {
+                    if matches!(recv_lower.as_str(), "res" | "response" | "reply" | "ctx") {
+                        return;
+                    }
+                    if let Some(topic_val) = js_object_prop_node(arg_nodes[0], "topic", source) {
+                        push_messaging_topic(grammar, topic_val, owner, source, out);
+                    }
+                }
+                // kafkajs: `producer.sendBatch({ topicMessages: [{ topic: 'orders.created', ... }] })`
+                "sendBatch" => {
+                    if let Some(list) = js_object_prop_node(arg_nodes[0], "topicMessages", source)
+                        && list.kind() == "array"
+                    {
+                        let mut lcur = list.walk();
+                        for elem in list.named_children(&mut lcur) {
+                            if let Some(topic_val) = js_object_prop_node(elem, "topic", source) {
+                                push_messaging_topic(
+                                    grammar,
+                                    topic_val,
+                                    owner.clone(),
+                                    source,
+                                    out,
+                                );
+                            }
+                        }
+                    }
+                }
+                // kafkajs: `consumer.subscribe({ topic / topics })`, nats: `nc.subscribe('orders.created')`
+                "subscribe" => {
+                    let arg0 = arg_nodes[0];
+                    if arg0.kind() == "object" {
+                        if let Some(topic_val) = js_object_prop_node(arg0, "topic", source) {
+                            push_messaging_topic(grammar, topic_val, owner.clone(), source, out);
+                        }
+                        if let Some(topics_val) = js_object_prop_node(arg0, "topics", source)
+                            && topics_val.kind() == "array"
+                        {
+                            let mut tcur = topics_val.walk();
+                            for elem in topics_val.named_children(&mut tcur) {
+                                push_messaging_topic(grammar, elem, owner.clone(), source, out);
+                            }
+                        }
+                    } else {
+                        push_messaging_topic(grammar, arg0, owner, source, out);
+                    }
+                }
+                // nats: `nc.publish('orders.created', ...)`, `js.publish(...)`
+                // amqplib: `channel.publish(exchange, 'orders.created', content, opts?)`
+                "publish" => {
+                    let arg1_topic = arg_nodes
+                        .get(1)
+                        .and_then(|&n| messaging_static_string(grammar, n, source))
+                        .and_then(valid_messaging_topic);
+                    let arg0_topic = messaging_static_string(grammar, arg_nodes[0], source)
+                        .and_then(valid_messaging_topic);
+                    let is_amqp_recv = matches!(
+                        recv_lower.as_str(),
+                        "channel" | "ch" | "amqp" | "rmq" | "rabbit"
+                    ) || recv_lower.contains("channel")
+                        || recv_lower.contains("amqp")
+                        || recv_lower.contains("rabbit");
+                    if arg_nodes.len() >= 3
+                        && let Some(routing_key) = arg1_topic
+                        && (arg0_topic.is_none() || arg_nodes[2].kind() != "object" || is_amqp_recv)
+                    {
+                        out.push((
+                            Kind::Reference,
+                            routing_key,
+                            None,
+                            arg_nodes[1].start_position().row + 1,
+                            owner,
+                        ));
+                    } else if let Some(subject) = arg0_topic {
+                        out.push((
+                            Kind::Reference,
+                            subject,
+                            None,
+                            arg_nodes[0].start_position().row + 1,
+                            owner,
+                        ));
+                    }
+                }
+                // amqplib: `channel.sendToQueue('orders.created', ...)`, `channel.consume('orders.created', ...)`
+                "sendToQueue" | "consume" | "assertQueue" => {
+                    push_messaging_topic(grammar, arg_nodes[0], owner, source, out);
+                }
+                _ => {}
+            }
+        }
+        Grammar::Python if kind == "call" => {
+            let Some(func) = node
+                .child_by_field_name("function")
+                .filter(|f| f.kind() == "attribute")
+            else {
+                return;
+            };
+            let Some(method) = func
+                .child_by_field_name("attribute")
+                .map(|a| text(a, source))
+            else {
+                return;
+            };
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return;
+            };
+            let pos = py_positional_args(args);
+            let recv_lower = func
+                .child_by_field_name("object")
+                .map(|o| {
+                    let raw = text(o, source);
+                    raw.rsplit('.').next().unwrap_or(raw).to_ascii_lowercase()
+                })
+                .unwrap_or_default();
+            let owner = node.byte_range();
+            match method {
+                // confluent_kafka: `producer.produce('orders.created', ...)`
+                "produce" => {
+                    if let Some(target) =
+                        py_kwarg_value(args, &["topic"], source).or_else(|| pos.first().copied())
+                    {
+                        push_messaging_topic(grammar, target, owner, source, out);
+                    }
+                }
+                // aiokafka / kafka-python: `producer.send('orders.created', ...)`
+                "send" | "send_and_wait" => {
+                    let kw = py_kwarg_value(args, &["topic"], source);
+                    if kw.is_none()
+                        && matches!(
+                            recv_lower.as_str(),
+                            "sock"
+                                | "socket"
+                                | "ws"
+                                | "websocket"
+                                | "gen"
+                                | "coro"
+                                | "pipe"
+                                | "signal"
+                                | "response"
+                                | "resp"
+                        )
+                    {
+                        return;
+                    }
+                    if let Some(target) = kw.or_else(|| pos.first().copied()) {
+                        push_messaging_topic(grammar, target, owner, source, out);
+                    }
+                }
+                // kafka (`consumer.subscribe(['orders.created'])`) & nats (`nc.subscribe('orders.created')`)
+                "subscribe" => {
+                    let Some(target) =
+                        py_kwarg_value(args, &["topics", "topic", "subject"], source)
+                            .or_else(|| pos.first().copied())
+                    else {
+                        return;
+                    };
+                    if matches!(target.kind(), "list" | "tuple" | "set") {
+                        let mut lcur = target.walk();
+                        for elem in target.named_children(&mut lcur) {
+                            push_messaging_topic(grammar, elem, owner.clone(), source, out);
+                        }
+                    } else {
+                        push_messaging_topic(grammar, target, owner, source, out);
+                    }
+                }
+                // pika: `channel.basic_publish(exchange='', routing_key='orders.created', body=...)`
+                "basic_publish" => {
+                    if let Some(target) = py_kwarg_value(args, &["routing_key"], source)
+                        .or_else(|| pos.get(1).copied())
+                    {
+                        push_messaging_topic(grammar, target, owner, source, out);
+                    }
+                }
+                // pika: `channel.basic_consume(queue='orders.created', ...)`
+                "basic_consume" => {
+                    if let Some(target) =
+                        py_kwarg_value(args, &["queue"], source).or_else(|| pos.first().copied())
+                    {
+                        push_messaging_topic(grammar, target, owner, source, out);
+                    }
+                }
+                // nats-py / JetStream: `nc.publish('orders.created', ...)`
+                "publish" => {
+                    if let Some(target) = py_kwarg_value(
+                        args,
+                        &["subject", "routing_key", "topic", "channel"],
+                        source,
+                    )
+                    .or_else(|| pos.first().copied())
+                    {
+                        push_messaging_topic(grammar, target, owner, source, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Grammar::Go if kind == "composite_literal" => {
+            // segmentio/kafka-go: `kafka.Writer{Topic: ...}`, `kafka.ReaderConfig{Topic: ...}`,
+            // sarama: `ProducerMessage{Topic: ...}`, nats.go: `nats.Msg{Subject: ...}`.
+            let Some(ty) = node.child_by_field_name("type") else {
+                return;
+            };
+            let (pkg, type_name) = match ty.kind() {
+                "qualified_type" => (
+                    ty.child_by_field_name("package")
+                        .map(|p| text(p, source))
+                        .unwrap_or(""),
+                    ty.child_by_field_name("name")
+                        .map(|n| text(n, source))
+                        .unwrap_or(""),
+                ),
+                "type_identifier" => ("", text(ty, source)),
+                _ => return,
+            };
+            let pkg_lower = pkg.to_ascii_lowercase();
+            let is_kafka_struct = matches!(
+                type_name,
+                "ReaderConfig" | "ProducerMessage" | "ConsumerMessage"
+            ) || (pkg_lower.contains("kafka")
+                && matches!(type_name, "Writer" | "Message"));
+            let is_nats_msg = pkg_lower.contains("nats") && type_name == "Msg";
+            if !is_kafka_struct && !is_nats_msg {
+                return;
+            }
+            let Some(body) = node.child_by_field_name("body") else {
+                return;
+            };
+            let owner = node.byte_range();
+            let mut cur = body.walk();
+            for entry in body.named_children(&mut cur) {
+                if entry.kind() != "keyed_element" {
+                    continue;
+                }
+                let Some(key_node) = entry.child_by_field_name("key").map(go_unwrap_literal_elem)
+                else {
+                    continue;
+                };
+                let Some(val_node) = entry
+                    .child_by_field_name("value")
+                    .map(go_unwrap_literal_elem)
+                else {
+                    continue;
+                };
+                let key = text(key_node, source);
+                if is_kafka_struct {
+                    if key == "Topic" {
+                        push_messaging_topic(grammar, val_node, owner.clone(), source, out);
+                    } else if key == "GroupTopics" {
+                        go_push_string_slice_topics(val_node, owner.clone(), source, out);
+                    }
+                } else if is_nats_msg && key == "Subject" {
+                    push_messaging_topic(grammar, val_node, owner.clone(), source, out);
+                }
+            }
+        }
+        Grammar::Go if kind == "call_expression" => {
+            let Some(sel) = node
+                .child_by_field_name("function")
+                .filter(|f| f.kind() == "selector_expression")
+            else {
+                return;
+            };
+            let Some(method) = sel.child_by_field_name("field").map(|f| text(f, source)) else {
+                return;
+            };
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return;
+            };
+            let mut acur = args.walk();
+            let arg_nodes: Vec<Node<'_>> = args.named_children(&mut acur).collect();
+            if arg_nodes.is_empty() {
+                return;
+            }
+            let owner = node.byte_range();
+            match method {
+                // nats.go `nc.Publish("orders.created", data)` vs amqp091 `ch.Publish(ex, key, mand, imm, msg)`
+                "Publish" => {
+                    if arg_nodes.len() >= 5 {
+                        push_messaging_topic(grammar, arg_nodes[1], owner, source, out);
+                    } else if arg_nodes.len() >= 2 {
+                        push_messaging_topic(grammar, arg_nodes[0], owner, source, out);
+                    }
+                }
+                // nats.go: `nc.PublishRequest("orders.created", reply, data)`
+                "PublishRequest" => {
+                    if arg_nodes.len() >= 3 {
+                        push_messaging_topic(grammar, arg_nodes[0], owner, source, out);
+                    }
+                }
+                // amqp091: `ch.PublishWithContext(ctx, exchange, "orders.created", ...)`
+                "PublishWithContext" => {
+                    if arg_nodes.len() >= 3 {
+                        push_messaging_topic(grammar, arg_nodes[2], owner, source, out);
+                    }
+                }
+                // nats.go: `nc.Subscribe("orders.created", ...)`, `nc.QueueSubscribe(...)`, etc.
+                "Subscribe" | "SubscribeSync" | "QueueSubscribe" | "QueueSubscribeSync"
+                | "ChanSubscribe" | "ChanQueueSubscribe" => {
+                    push_messaging_topic(grammar, arg_nodes[0], owner, source, out);
+                }
+                // amqp091 `ch.Consume("orders.created", ...)` & sarama `ConsumePartition` / `group.Consume(ctx, []string{...}, h)`
+                "Consume" | "ConsumePartition" => {
+                    if messaging_static_string(grammar, arg_nodes[0], source).is_some() {
+                        push_messaging_topic(grammar, arg_nodes[0], owner, source, out);
+                    } else if method == "Consume"
+                        && arg_nodes.len() >= 2
+                        && arg_nodes[1].kind() == "composite_literal"
+                    {
+                        go_push_string_slice_topics(arg_nodes[1], owner, source, out);
+                    }
+                }
+                // amqp091: `ch.ConsumeWithContext(ctx, "orders.created", ...)`
+                "ConsumeWithContext" => {
+                    if arg_nodes.len() >= 2 {
+                        push_messaging_topic(grammar, arg_nodes[1], owner, source, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TypeScript / JavaScript GraphQL tagged templates & gRPC client links
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GqlTokKind {
+    Ident,
+    Punct(u8),
+    Spread,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GqlTok {
+    kind: GqlTokKind,
+    start: usize,
+    end: usize,
+    line_offset: usize,
+}
+
+impl GqlTok {
+    fn text<'a>(&self, buf: &'a str) -> &'a str {
+        &buf[self.start..self.end]
+    }
+}
+
+fn is_gql_builtin_scalar(name: &str) -> bool {
+    matches!(name, "ID" | "String" | "Int" | "Float" | "Boolean")
+}
+
+fn lex_embedded_graphql(body: &str) -> Vec<GqlTok> {
+    let bytes = body.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    let mut line_offset = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            line_offset += 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() || b == b',' {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            i += 3;
+            while i < bytes.len() {
+                if bytes[i..].starts_with(b"\\\"\"\"") {
+                    i += 4;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    i += 3;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    line_offset += 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else if bytes[i] == b'\n' {
+                    line_offset += 1;
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"...") {
+            tokens.push(GqlTok {
+                kind: GqlTokKind::Spread,
+                start: i,
+                end: i + 3,
+                line_offset,
+            });
+            i += 3;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(GqlTok {
+                kind: GqlTokKind::Ident,
+                start,
+                end: i,
+                line_offset,
+            });
+            continue;
+        }
+        if matches!(
+            b,
+            b'{' | b'}' | b'(' | b')' | b'[' | b']' | b':' | b'=' | b'@' | b'$' | b'!'
+        ) {
+            tokens.push(GqlTok {
+                kind: GqlTokKind::Punct(b),
+                start: i,
+                end: i + 1,
+                line_offset,
+            });
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let step = body[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
+        tokens.push(GqlTok {
+            kind: GqlTokKind::Other,
+            start,
+            end: i,
+            line_offset,
+        });
+    }
+    tokens
+}
+
+fn gql_skip_balanced(tokens: &[GqlTok], pos: &mut usize, open: u8, close: u8) {
+    if *pos >= tokens.len() || tokens[*pos].kind != GqlTokKind::Punct(open) {
+        return;
+    }
+    let mut depth = 0usize;
+    while *pos < tokens.len() {
+        match tokens[*pos].kind {
+            GqlTokKind::Punct(b) if b == open => depth += 1,
+            GqlTokKind::Punct(b) if b == close => {
+                depth -= 1;
+                *pos += 1;
+                if depth == 0 {
+                    break;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        *pos += 1;
+    }
+}
+
+fn gql_skip_directives(tokens: &[GqlTok], pos: &mut usize) {
+    while *pos < tokens.len() && tokens[*pos].kind == GqlTokKind::Punct(b'@') {
+        *pos += 1;
+        if *pos < tokens.len() && tokens[*pos].kind == GqlTokKind::Ident {
+            *pos += 1;
+        }
+        if *pos < tokens.len() && tokens[*pos].kind == GqlTokKind::Punct(b'(') {
+            gql_skip_balanced(tokens, pos, b'(', b')');
+        }
+    }
+}
+
+fn gql_scan_var_defs(
+    buf: &str,
+    tokens: &[GqlTok],
+    pos: &mut usize,
+    base_line: usize,
+    owner: &std::ops::Range<usize>,
+    out: &mut Vec<ExtraSymbolRef>,
+) {
+    if *pos >= tokens.len() || tokens[*pos].kind != GqlTokKind::Punct(b'(') {
+        return;
+    }
+    *pos += 1;
+    let mut depth = 1usize;
+    while *pos < tokens.len() && depth > 0 {
+        match tokens[*pos].kind {
+            GqlTokKind::Punct(b'(') => {
+                depth += 1;
+                *pos += 1;
+            }
+            GqlTokKind::Punct(b')') => {
+                depth -= 1;
+                *pos += 1;
+            }
+            GqlTokKind::Punct(b':') if depth == 1 => {
+                *pos += 1;
+                while *pos < tokens.len() && tokens[*pos].kind == GqlTokKind::Punct(b'[') {
+                    *pos += 1;
+                }
+                if *pos < tokens.len() && tokens[*pos].kind == GqlTokKind::Ident {
+                    let tok = tokens[*pos];
+                    let ty_name = tok.text(buf);
+                    if !is_gql_builtin_scalar(ty_name) && is_upper_ident(ty_name) {
+                        out.push((
+                            Kind::Reference,
+                            ty_name.to_owned(),
+                            None,
+                            base_line + tok.line_offset,
+                            owner.clone(),
+                        ));
+                    }
+                    *pos += 1;
+                }
+                while *pos < tokens.len()
+                    && matches!(
+                        tokens[*pos].kind,
+                        GqlTokKind::Punct(b']') | GqlTokKind::Punct(b'!')
+                    )
+                {
+                    *pos += 1;
+                }
+            }
+            GqlTokKind::Punct(b'=') if depth == 1 => {
+                // Skip default value (including nested `{...}` or `[...]`).
+                *pos += 1;
+                if *pos < tokens.len() {
+                    match tokens[*pos].kind {
+                        GqlTokKind::Punct(b'{') => gql_skip_balanced(tokens, pos, b'{', b'}'),
+                        GqlTokKind::Punct(b'[') => gql_skip_balanced(tokens, pos, b'[', b']'),
+                        _ => *pos += 1,
+                    }
+                }
+            }
+            GqlTokKind::Punct(b'@') if depth == 1 => {
+                gql_skip_directives(tokens, pos);
+            }
+            _ => *pos += 1,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gql_scan_selection_set(
+    buf: &str,
+    tokens: &[GqlTok],
+    pos: &mut usize,
+    root_owner: Option<&str>,
+    base_line: usize,
+    owner: &std::ops::Range<usize>,
+    spreads: &mut Vec<(String, usize)>,
+    out: &mut Vec<ExtraSymbolRef>,
+) {
+    if *pos >= tokens.len() || tokens[*pos].kind != GqlTokKind::Punct(b'{') {
+        return;
+    }
+    *pos += 1;
+    let mut depth = 1usize;
+    while *pos < tokens.len() && depth > 0 {
+        match tokens[*pos].kind {
+            GqlTokKind::Punct(b'{') => {
+                depth += 1;
+                *pos += 1;
+            }
+            GqlTokKind::Punct(b'}') => {
+                depth -= 1;
+                *pos += 1;
+            }
+            GqlTokKind::Punct(b'(') => {
+                gql_skip_balanced(tokens, pos, b'(', b')');
+            }
+            GqlTokKind::Punct(b'@') => {
+                gql_skip_directives(tokens, pos);
+            }
+            GqlTokKind::Spread => {
+                *pos += 1;
+                if *pos < tokens.len() && tokens[*pos].kind == GqlTokKind::Ident {
+                    let tok = tokens[*pos];
+                    let word = tok.text(buf);
+                    if word == "on" {
+                        *pos += 1;
+                        if *pos < tokens.len() && tokens[*pos].kind == GqlTokKind::Ident {
+                            let ttok = tokens[*pos];
+                            let ty_name = ttok.text(buf);
+                            if !is_gql_builtin_scalar(ty_name) && is_upper_ident(ty_name) {
+                                out.push((
+                                    Kind::Reference,
+                                    ty_name.to_owned(),
+                                    None,
+                                    base_line + ttok.line_offset,
+                                    owner.clone(),
+                                ));
+                            }
+                            *pos += 1;
+                        }
+                    } else if !word.starts_with("__") {
+                        spreads.push((word.to_owned(), base_line + tok.line_offset));
+                        *pos += 1;
+                    } else {
+                        *pos += 1;
+                    }
+                }
+            }
+            GqlTokKind::Ident if depth == 1 && root_owner.is_some() => {
+                let mut field_tok = tokens[*pos];
+                *pos += 1;
+                // Handle GraphQL field alias `alias: realField`.
+                if *pos + 1 < tokens.len()
+                    && tokens[*pos].kind == GqlTokKind::Punct(b':')
+                    && tokens[*pos + 1].kind == GqlTokKind::Ident
+                {
+                    field_tok = tokens[*pos + 1];
+                    *pos += 2;
+                }
+                let field_name = field_tok.text(buf);
+                if !field_name.starts_with("__")
+                    && let Some(root) = root_owner
+                {
+                    out.push((
+                        Kind::Call,
+                        field_name.to_owned(),
+                        Some(root.to_owned()),
+                        base_line + field_tok.line_offset,
+                        owner.clone(),
+                    ));
+                }
+            }
+            _ => *pos += 1,
+        }
+    }
+}
+
+fn blank_js_template_interpolations(node: Node<'_>, source: &str) -> Option<String> {
+    let raw = text(node, source);
+    let inner = match node.kind() {
+        "template_string" => raw.strip_prefix('`')?.strip_suffix('`')?,
+        "string" => literal(raw)?,
+        _ => return None,
+    };
+    if node.kind() != "template_string" {
+        return Some(inner.to_owned());
+    }
+    let content_start = node.start_byte() + 1;
+    let content_end = node.end_byte().saturating_sub(1);
+    let mut bytes = inner.as_bytes().to_vec();
+    let mut cur = node.walk();
+    for child in node.named_children(&mut cur) {
+        if child.kind() == "template_substitution" {
+            let s = child.start_byte().saturating_sub(content_start);
+            let e = child
+                .end_byte()
+                .min(content_end)
+                .saturating_sub(content_start);
+            if s < e && e <= bytes.len() {
+                for b in &mut bytes[s..e] {
+                    if *b != b'\n' {
+                        *b = b' ';
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn collect_js_graphql_refs(node: Node<'_>, source: &str, out: &mut Vec<ExtraSymbolRef>) {
+    let Some(func) = node.child_by_field_name("function") else {
+        return;
+    };
+    let is_gql_tag = match func.kind() {
+        "identifier" => matches!(text(func, source), "gql" | "graphql"),
+        "member_expression" => func
+            .child_by_field_name("property")
+            .is_some_and(|p| matches!(text(p, source), "gql" | "graphql")),
+        _ => false,
+    };
+    if !is_gql_tag {
+        return;
+    }
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return;
+    };
+    let template_node = if args.kind() == "template_string" {
+        args
+    } else if args.kind() == "arguments" && args.named_child_count() == 1 {
+        let Some(arg0) = args.named_child(0) else {
+            return;
+        };
+        if !matches!(arg0.kind(), "template_string" | "string") {
+            return;
+        }
+        arg0
+    } else {
+        return;
+    };
+    let Some(buf) = blank_js_template_interpolations(template_node, source) else {
+        return;
+    };
+    let tokens = lex_embedded_graphql(&buf);
+    let Some(first) = tokens.first() else {
+        return;
+    };
+    // Require a valid GraphQL executable document opener so non-GraphQL text is ignored.
+    let valid_start = match first.kind {
+        GqlTokKind::Ident => matches!(
+            first.text(&buf),
+            "query" | "mutation" | "subscription" | "fragment"
+        ),
+        GqlTokKind::Punct(b'{') => tokens
+            .get(1)
+            .is_some_and(|t| matches!(t.kind, GqlTokKind::Ident | GqlTokKind::Spread)),
+        _ => false,
+    };
+    if !valid_start {
+        return;
+    }
+    let base_line = template_node.start_position().row + 1;
+    let owner = node.byte_range();
+    let mut local_fragments = HashSet::<String>::new();
+    let mut spreads = Vec::<(String, usize)>::new();
+    let mut pos = 0usize;
+    while pos < tokens.len() {
+        let tok = tokens[pos];
+        if tok.kind == GqlTokKind::Ident {
+            match tok.text(&buf) {
+                "query" | "mutation" | "subscription" => {
+                    let root_owner = match tok.text(&buf) {
+                        "mutation" => "Mutation",
+                        "subscription" => "Subscription",
+                        _ => "Query",
+                    };
+                    pos += 1;
+                    if pos < tokens.len() && tokens[pos].kind == GqlTokKind::Ident {
+                        let name_tok = tokens[pos];
+                        let op_name = name_tok.text(&buf);
+                        if is_upper_ident(op_name) {
+                            out.push((
+                                Kind::Reference,
+                                op_name.to_owned(),
+                                None,
+                                base_line + name_tok.line_offset,
+                                owner.clone(),
+                            ));
+                        }
+                        pos += 1;
+                    }
+                    if pos < tokens.len() && tokens[pos].kind == GqlTokKind::Punct(b'(') {
+                        gql_scan_var_defs(&buf, &tokens, &mut pos, base_line, &owner, out);
+                    }
+                    gql_skip_directives(&tokens, &mut pos);
+                    if pos < tokens.len() && tokens[pos].kind == GqlTokKind::Punct(b'{') {
+                        gql_scan_selection_set(
+                            &buf,
+                            &tokens,
+                            &mut pos,
+                            Some(root_owner),
+                            base_line,
+                            &owner,
+                            &mut spreads,
+                            out,
+                        );
+                    }
+                    continue;
+                }
+                "fragment" => {
+                    pos += 1;
+                    if pos < tokens.len() && tokens[pos].kind == GqlTokKind::Ident {
+                        local_fragments.insert(tokens[pos].text(&buf).to_owned());
+                        pos += 1;
+                    }
+                    if pos < tokens.len()
+                        && tokens[pos].kind == GqlTokKind::Ident
+                        && tokens[pos].text(&buf) == "on"
+                    {
+                        pos += 1;
+                        if pos < tokens.len() && tokens[pos].kind == GqlTokKind::Ident {
+                            let ttok = tokens[pos];
+                            let ty_name = ttok.text(&buf);
+                            if !is_gql_builtin_scalar(ty_name) && is_upper_ident(ty_name) {
+                                out.push((
+                                    Kind::Reference,
+                                    ty_name.to_owned(),
+                                    None,
+                                    base_line + ttok.line_offset,
+                                    owner.clone(),
+                                ));
+                            }
+                            pos += 1;
+                        }
+                    }
+                    gql_skip_directives(&tokens, &mut pos);
+                    if pos < tokens.len() && tokens[pos].kind == GqlTokKind::Punct(b'{') {
+                        gql_scan_selection_set(
+                            &buf,
+                            &tokens,
+                            &mut pos,
+                            None,
+                            base_line,
+                            &owner,
+                            &mut spreads,
+                            out,
+                        );
+                    }
+                    continue;
+                }
+                _ => {
+                    pos += 1;
+                    continue;
+                }
+            }
+        } else if tok.kind == GqlTokKind::Punct(b'{') {
+            gql_scan_selection_set(
+                &buf,
+                &tokens,
+                &mut pos,
+                Some("Query"),
+                base_line,
+                &owner,
+                &mut spreads,
+                out,
+            );
+            continue;
+        }
+        pos += 1;
+    }
+    for (frag_name, line) in spreads {
+        if !local_fragments.contains(&frag_name) {
+            out.push((Kind::Reference, frag_name, None, line, owner.clone()));
+        }
+    }
+}
+
+/// Extracts the underlying Protobuf/gRPC service name from a generated TS/JS
+/// gRPC client constructor name (e.g. `OrderServiceClient` -> `OrderService`,
+/// `OrderServicePromiseClient` -> `OrderService`, `OrderServiceStub` ->
+/// `OrderService`), rejecting generic clients like `HttpClient` or `ServiceClient`.
+fn grpc_service_from_client_ctor(ctor_name: &str) -> Option<String> {
+    const SUFFIXES: &[&str] = &[
+        "ServicePromiseClient",
+        "ServiceGrpcClient",
+        "ServiceBlockingStub",
+        "ServiceFutureStub",
+        "ServiceClient",
+        "ServiceStub",
+    ];
+    for suffix in SUFFIXES {
+        if let Some(prefix) = ctor_name.strip_suffix(suffix)
+            && !prefix.is_empty()
+            && is_upper_ident(prefix)
+        {
+            return Some(format!("{prefix}Service"));
+        }
+    }
+    None
+}
+
+fn collect_js_grpc_refs(kind: &str, node: Node<'_>, source: &str, out: &mut Vec<ExtraSymbolRef>) {
+    match kind {
+        "new_expression" => {
+            let Some(mut ctor) = node.child_by_field_name("constructor") else {
+                return;
+            };
+            while ctor.kind() == "parenthesized_expression" {
+                let Some(inner) = ctor.named_child(0) else {
+                    return;
+                };
+                ctor = inner;
+            }
+            let (ctor_name, name_node) = match ctor.kind() {
+                "identifier" | "type_identifier" => (text(ctor, source), ctor),
+                "member_expression" => {
+                    let Some(prop) = ctor.child_by_field_name("property") else {
+                        return;
+                    };
+                    (text(prop, source), prop)
+                }
+                _ => return,
+            };
+            if let Some(service_name) = grpc_service_from_client_ctor(ctor_name) {
+                out.push((
+                    Kind::Reference,
+                    service_name,
+                    None,
+                    name_node.start_position().row + 1,
+                    node.byte_range(),
+                ));
+            }
+        }
+        "call_expression" => {
+            // Connect-ES / Buf: `createClient(OrderService, transport)` /
+            // `createPromiseClient(pb.OrderService, transport)`.
+            let Some(func) = node.child_by_field_name("function") else {
+                return;
+            };
+            let fn_name = match func.kind() {
+                "identifier" => text(func, source),
+                "member_expression" => func
+                    .child_by_field_name("property")
+                    .map(|p| text(p, source))
+                    .unwrap_or(""),
+                _ => return,
+            };
+            if !matches!(
+                fn_name,
+                "createClient" | "createPromiseClient" | "createCallbackClient"
+            ) {
+                return;
+            }
+            let Some(args) = node
+                .child_by_field_name("arguments")
+                .filter(|a| a.kind() == "arguments")
+            else {
+                return;
+            };
+            let Some(arg0) = args.named_child(0) else {
+                return;
+            };
+            let (svc_name, svc_node) = match arg0.kind() {
+                "identifier" => (text(arg0, source), arg0),
+                "member_expression" => {
+                    let Some(prop) = arg0.child_by_field_name("property") else {
+                        return;
+                    };
+                    (text(prop, source), prop)
+                }
+                _ => return,
+            };
+            if let Some(prefix) = svc_name.strip_suffix("Service")
+                && !prefix.is_empty()
+                && is_upper_ident(prefix)
+            {
+                out.push((
+                    Kind::Reference,
+                    svc_name.to_owned(),
+                    None,
+                    svc_node.start_position().row + 1,
+                    node.byte_range(),
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Multi-framework HTTP route extraction & in-file router prefixes
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct RouteMount {
+    parent: String,
+    parent_is_fn: bool,
+    mount_prefix: String,
+    child: String,
+    child_is_fn: bool,
+}
 
 #[derive(Default)]
 struct RoutePrefixes {
@@ -16014,6 +17356,93 @@ struct RoutePrefixes {
     fn_server: HashMap<String, String>,
     /// HTTP client instance base URLs (`api` -> `"/api/v1"` for `axios.create` / `ky.create` / `$fetch.create` / `httpx.Client`).
     client: HashMap<String, String>,
+    /// Deferred mount edges (`parent` mounts `child` at `mount_prefix`) resolved
+    /// after the AST walk so multi-hop and out-of-order mounts compose cleanly.
+    mounts: Vec<RouteMount>,
+}
+
+impl RoutePrefixes {
+    fn resolve(&mut self) {
+        if self.mounts.is_empty() {
+            return;
+        }
+        let base_server = self.server.clone();
+        let base_fn_server = self.fn_server.clone();
+        let mut by_child = HashMap::<(bool, String), &RouteMount>::new();
+        for m in &self.mounts {
+            by_child.insert((m.child_is_fn, m.child.clone()), m);
+        }
+
+        fn resolve_node(
+            is_fn: bool,
+            name: &str,
+            base_server: &HashMap<String, String>,
+            base_fn_server: &HashMap<String, String>,
+            by_child: &HashMap<(bool, String), &RouteMount>,
+            visiting: &mut HashSet<(bool, String)>,
+            depth: u8,
+        ) -> String {
+            let own = if is_fn {
+                base_fn_server.get(name)
+            } else {
+                base_server.get(name)
+            }
+            .map(String::as_str)
+            .unwrap_or("");
+            if depth == 0 || !visiting.insert((is_fn, name.to_owned())) {
+                return own.to_owned();
+            }
+            let combined = if let Some(mount) = by_child.get(&(is_fn, name.to_owned())) {
+                let parent_pfx = if mount.parent.is_empty() {
+                    String::new()
+                } else {
+                    resolve_node(
+                        mount.parent_is_fn,
+                        &mount.parent,
+                        base_server,
+                        base_fn_server,
+                        by_child,
+                        visiting,
+                        depth - 1,
+                    )
+                };
+                let mut acc = String::new();
+                for part in [parent_pfx.as_str(), mount.mount_prefix.as_str(), own] {
+                    if !part.is_empty()
+                        && let Some(joined) = join_route_paths(&acc, part)
+                    {
+                        acc = joined;
+                    }
+                }
+                acc
+            } else {
+                own.to_owned()
+            };
+            visiting.remove(&(is_fn, name.to_owned()));
+            combined
+        }
+
+        let keys: Vec<(bool, String)> = by_child.keys().cloned().collect();
+        for (is_fn, name) in keys {
+            let mut visiting = HashSet::new();
+            let resolved = resolve_node(
+                is_fn,
+                &name,
+                &base_server,
+                &base_fn_server,
+                &by_child,
+                &mut visiting,
+                8,
+            );
+            if !resolved.is_empty() {
+                if is_fn {
+                    self.fn_server.insert(name, resolved);
+                } else {
+                    self.server.insert(name, resolved);
+                }
+            }
+        }
+    }
 }
 
 fn route_literal<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
@@ -16209,15 +17638,14 @@ fn is_route_candidate(grammar: Grammar, kind: &str) -> bool {
     }
 }
 
-fn js_chain_prefix(mut expr: Node<'_>, prefixes: &RoutePrefixes, source: &str) -> String {
+fn js_chain_prefix_parts<'a>(mut expr: Node<'_>, source: &'a str) -> (Option<&'a str>, String) {
+    let mut root_ident = None;
     let mut segments: Vec<String> = Vec::new();
     for _ in 0..16 {
         expr = js_unwrap_transparent(expr);
         match expr.kind() {
             "identifier" => {
-                if let Some(pfx) = prefixes.server.get(text(expr, source)) {
-                    segments.push(pfx.clone());
-                }
+                root_ident = Some(text(expr, source));
                 break;
             }
             "new_expression" => {
@@ -16240,15 +17668,21 @@ fn js_chain_prefix(mut expr: Node<'_>, prefixes: &RoutePrefixes, source: &str) -
                 else {
                     break;
                 };
-                if let Some(prop) = func.child_by_field_name("property")
-                    && matches!(text(prop, source), "basePath" | "prefix")
-                    && let Some(arg0) = expr
-                        .child_by_field_name("arguments")
-                        .and_then(|a| a.named_child(0))
-                    && let Some(lit) = route_literal(arg0, source)
-                    && let Some(norm) = join_route_paths("", lit)
-                {
-                    segments.push(norm);
+                if let Some(prop) = func.child_by_field_name("property") {
+                    let pname = text(prop, source);
+                    if (matches!(pname, "basePath" | "prefix")
+                        || (pname == "route"
+                            && expr
+                                .child_by_field_name("arguments")
+                                .is_some_and(|a| a.named_child_count() == 1)))
+                        && let Some(arg0) = expr
+                            .child_by_field_name("arguments")
+                            .and_then(|a| a.named_child(0))
+                        && let Some(lit) = route_literal(arg0, source)
+                        && let Some(norm) = join_route_paths("", lit)
+                    {
+                        segments.push(norm);
+                    }
                 }
                 let Some(obj) = func.child_by_field_name("object") else {
                     break;
@@ -16265,7 +17699,104 @@ fn js_chain_prefix(mut expr: Node<'_>, prefixes: &RoutePrefixes, source: &str) -
             out = joined;
         }
     }
-    out
+    (root_ident, out)
+}
+
+fn js_chain_has_route_call(mut expr: Node<'_>, source: &str) -> bool {
+    for _ in 0..16 {
+        expr = js_unwrap_transparent(expr);
+        if expr.kind() != "call_expression" {
+            return false;
+        }
+        let Some(func) = expr
+            .child_by_field_name("function")
+            .filter(|f| f.kind() == "member_expression")
+        else {
+            return false;
+        };
+        if let Some(prop) = func.child_by_field_name("property")
+            && text(prop, source) == "route"
+            && expr
+                .child_by_field_name("arguments")
+                .is_some_and(|a| a.named_child_count() == 1)
+            && expr
+                .child_by_field_name("arguments")
+                .and_then(|a| a.named_child(0))
+                .and_then(|a0| route_literal(a0, source))
+                .is_some()
+        {
+            return true;
+        }
+        let Some(obj) = func.child_by_field_name("object") else {
+            return false;
+        };
+        expr = obj;
+    }
+    false
+}
+
+fn js_chain_prefix(expr: Node<'_>, prefixes: &RoutePrefixes, source: &str) -> String {
+    let (root_ident, chain) = js_chain_prefix_parts(expr, source);
+    let root_pfx = root_ident
+        .and_then(|id| prefixes.server.get(id))
+        .map(String::as_str)
+        .unwrap_or("");
+    if root_pfx.is_empty() {
+        chain
+    } else if chain.is_empty() {
+        root_pfx.to_owned()
+    } else {
+        join_route_paths(root_pfx, &chain).unwrap_or(chain)
+    }
+}
+
+/// Finds the enclosing named Fastify route-registration function (if any) plus
+/// any enclosing inline `.register(..., { prefix })` prefixes around `node`.
+fn js_enclosing_register_context<'a>(node: Node<'_>, source: &'a str) -> (Option<&'a str>, String) {
+    let mut enclosing_fn = None;
+    let mut inline_parts = Vec::<String>::new();
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        match parent.kind() {
+            "call_expression" => {
+                if let Some(func) = parent
+                    .child_by_field_name("function")
+                    .filter(|f| f.kind() == "member_expression")
+                    && func
+                        .child_by_field_name("property")
+                        .is_some_and(|p| text(p, source) == "register")
+                    && let Some(args) = parent.child_by_field_name("arguments")
+                {
+                    let mut acur = args.walk();
+                    let arg_nodes: Vec<Node<'_>> = args.named_children(&mut acur).collect();
+                    if arg_nodes.len() >= 2
+                        && let Some(lit) = js_object_string_prop(arg_nodes[1], &["prefix"], source)
+                    {
+                        inline_parts.push(lit.to_owned());
+                    }
+                }
+            }
+            "function_declaration" if enclosing_fn.is_none() => {
+                enclosing_fn = parent.child_by_field_name("name").map(|n| text(n, source));
+            }
+            "variable_declarator" if enclosing_fn.is_none() => {
+                enclosing_fn = parent
+                    .child_by_field_name("name")
+                    .filter(|n| n.kind() == "identifier")
+                    .map(|n| text(n, source));
+            }
+            _ => {}
+        }
+        cur = parent;
+    }
+    inline_parts.reverse();
+    let mut inline_pfx = String::new();
+    for part in inline_parts {
+        if let Some(joined) = join_route_paths(&inline_pfx, &part) {
+            inline_pfx = joined;
+        }
+    }
+    (enclosing_fn, inline_pfx)
 }
 
 fn js_enclosing_route_prefix(node: Node<'_>, prefixes: &RoutePrefixes, source: &str) -> String {
@@ -16309,6 +17840,7 @@ fn js_enclosing_route_prefix(node: Node<'_>, prefixes: &RoutePrefixes, source: &
                     && let Some(pfx) = prefixes.fn_server.get(name)
                 {
                     parts.push(pfx.clone());
+                    break;
                 }
             }
             "variable_declarator" => {
@@ -16319,6 +17851,7 @@ fn js_enclosing_route_prefix(node: Node<'_>, prefixes: &RoutePrefixes, source: &
                     && let Some(pfx) = prefixes.fn_server.get(name)
                 {
                     parts.push(pfx.clone());
+                    break;
                 }
             }
             _ => {}
@@ -16335,14 +17868,13 @@ fn js_enclosing_route_prefix(node: Node<'_>, prefixes: &RoutePrefixes, source: &
     out
 }
 
-fn go_chain_prefix(mut expr: Node<'_>, prefixes: &RoutePrefixes, source: &str) -> String {
+fn go_chain_prefix_parts<'a>(mut expr: Node<'_>, source: &'a str) -> (Option<&'a str>, String) {
+    let mut root_ident = None;
     let mut segments: Vec<String> = Vec::new();
     for _ in 0..16 {
         match expr.kind() {
             "identifier" => {
-                if let Some(pfx) = prefixes.server.get(text(expr, source)) {
-                    segments.push(pfx.clone());
-                }
+                root_ident = Some(text(expr, source));
                 break;
             }
             "call_expression" => {
@@ -16378,7 +17910,22 @@ fn go_chain_prefix(mut expr: Node<'_>, prefixes: &RoutePrefixes, source: &str) -
             out = joined;
         }
     }
-    out
+    (root_ident, out)
+}
+
+fn go_chain_prefix(expr: Node<'_>, prefixes: &RoutePrefixes, source: &str) -> String {
+    let (root_ident, chain) = go_chain_prefix_parts(expr, source);
+    let root_pfx = root_ident
+        .and_then(|id| prefixes.server.get(id))
+        .map(String::as_str)
+        .unwrap_or("");
+    if root_pfx.is_empty() {
+        chain
+    } else if chain.is_empty() {
+        root_pfx.to_owned()
+    } else {
+        join_route_paths(root_pfx, &chain).unwrap_or(chain)
+    }
 }
 
 fn go_record_group_prefix(
@@ -16390,9 +17937,26 @@ fn go_record_group_prefix(
     if lhs.kind() != "identifier" || rhs.kind() != "call_expression" {
         return;
     }
-    let full = go_chain_prefix(rhs, prefixes, source);
-    if !full.is_empty() {
-        prefixes.server.insert(text(lhs, source).to_owned(), full);
+    let var_name = text(lhs, source);
+    let (root_ident, chain) = go_chain_prefix_parts(rhs, source);
+    if chain.is_empty() {
+        return;
+    }
+    if let Some(parent) = root_ident
+        && parent != var_name
+    {
+        prefixes.mounts.push(RouteMount {
+            parent: parent.to_owned(),
+            parent_is_fn: false,
+            mount_prefix: chain,
+            child: var_name.to_owned(),
+            child_is_fn: false,
+        });
+    } else {
+        let full = go_chain_prefix(rhs, prefixes, source);
+        if !full.is_empty() {
+            prefixes.server.insert(var_name.to_owned(), full);
+        }
     }
 }
 
@@ -16425,8 +17989,17 @@ fn collect_route_prefix(
             let Some(args) = right.child_by_field_name("arguments") else {
                 return;
             };
-            if matches!(short, "APIRouter" | "Blueprint") {
-                if let Some(val) = py_kwarg_value(args, &["prefix", "url_prefix"], source)
+            if matches!(short, "APIRouter" | "Blueprint" | "FastAPI") {
+                let pfx_node = if short == "FastAPI" {
+                    py_kwarg_value(args, &["root_path"], source)
+                } else {
+                    py_kwarg_value(args, &["prefix", "url_prefix"], source).or_else(|| {
+                        (short == "APIRouter")
+                            .then(|| py_positional_args(args).first().copied())
+                            .flatten()
+                    })
+                };
+                if let Some(val) = pfx_node
                     && let Some(lit) = route_literal(val, source)
                     && let Some(norm) = join_route_paths("", lit)
                 {
@@ -16454,22 +18027,19 @@ fn collect_route_prefix(
             let Some(val) = node.child_by_field_name("value") else {
                 return;
             };
-            if val.kind() != "as_pattern" {
+            let Some((ctx_expr, target)) = py_as_pattern_parts(val) else {
+                return;
+            };
+            if ctx_expr.kind() != "call" {
                 return;
             }
-            let Some(call) = val.named_child(0).filter(|c| c.kind() == "call") else {
-                return;
-            };
-            let Some(alias) = val.child_by_field_name("alias") else {
-                return;
-            };
-            let alias_name = text(alias, source).trim();
+            let alias_name = text(target, source).trim();
             if alias_name.is_empty()
                 || alias_name.contains(|c: char| !c.is_alphanumeric() && c != '_')
             {
                 return;
             }
-            let Some(func) = call.child_by_field_name("function") else {
+            let Some(func) = ctx_expr.child_by_field_name("function") else {
                 return;
             };
             let callee = text(func, source);
@@ -16482,7 +18052,7 @@ fn collect_route_prefix(
                     | "requests.Session"
                     | "Session"
             ) {
-                let base = call
+                let base = ctx_expr
                     .child_by_field_name("arguments")
                     .and_then(|args| py_kwarg_value(args, &["base_url"], source))
                     .and_then(|v| route_literal(v, source))
@@ -16514,26 +18084,17 @@ fn collect_route_prefix(
                 };
                 let kw_pfx = py_kwarg_value(args, &["prefix", "url_prefix"], source)
                     .and_then(|v| route_literal(v, source))
-                    .unwrap_or("");
-                let parent_pfx = prefixes.server.get(obj).map(String::as_str).unwrap_or("");
+                    .and_then(|lit| join_route_paths("", lit))
+                    .unwrap_or_default();
                 let rname = text(router_id, source);
-                let child_pfx = prefixes.server.get(rname).map(String::as_str).unwrap_or("");
-                let outer = if parent_pfx.is_empty() {
-                    kw_pfx.to_owned()
-                } else if kw_pfx.is_empty() {
-                    parent_pfx.to_owned()
-                } else {
-                    join_route_paths(parent_pfx, kw_pfx).unwrap_or_else(|| kw_pfx.to_owned())
-                };
-                let combined = if outer.is_empty() {
-                    child_pfx.to_owned()
-                } else if child_pfx.is_empty() {
-                    join_route_paths("", &outer).unwrap_or(outer)
-                } else {
-                    join_route_paths(&outer, child_pfx).unwrap_or(outer)
-                };
-                if !combined.is_empty() {
-                    prefixes.server.insert(rname.to_owned(), combined);
+                if obj != rname {
+                    prefixes.mounts.push(RouteMount {
+                        parent: obj.to_owned(),
+                        parent_is_fn: false,
+                        mount_prefix: kw_pfx,
+                        child: rname.to_owned(),
+                        child_is_fn: false,
+                    });
                 }
                 return;
             }
@@ -16554,9 +18115,19 @@ fn collect_route_prefix(
                     && inc_arg0.kind() == "identifier"
                     && let Some(norm) = join_route_paths("", raw_lit)
                 {
-                    prefixes
-                        .server
-                        .insert(text(inc_arg0, source).to_owned(), norm);
+                    let parent = py_enclosing_assignment(node, source)
+                        .map(|(_, var)| var.to_owned())
+                        .unwrap_or_default();
+                    let child = text(inc_arg0, source);
+                    if parent != child {
+                        prefixes.mounts.push(RouteMount {
+                            parent,
+                            parent_is_fn: false,
+                            mount_prefix: norm,
+                            child: child.to_owned(),
+                            child_is_fn: false,
+                        });
+                    }
                 }
             }
         }
@@ -16593,9 +18164,24 @@ fn collect_route_prefix(
                 return;
             }
             // `const app = new Elysia({ prefix: '/api/v1' })` / `const api = new Hono().basePath('/api')` / `const v1 = api.basePath('/v1')`
-            let pfx = js_chain_prefix(val, prefixes, source);
-            if !pfx.is_empty() {
-                prefixes.server.insert(var_name.to_owned(), pfx);
+            let (root_ident, chain) = js_chain_prefix_parts(val, source);
+            if !chain.is_empty() {
+                if let Some(parent) = root_ident
+                    && parent != var_name
+                {
+                    prefixes.mounts.push(RouteMount {
+                        parent: parent.to_owned(),
+                        parent_is_fn: false,
+                        mount_prefix: chain,
+                        child: var_name.to_owned(),
+                        child_is_fn: false,
+                    });
+                } else {
+                    let full = js_chain_prefix(val, prefixes, source);
+                    if !full.is_empty() {
+                        prefixes.server.insert(var_name.to_owned(), full);
+                    }
+                }
             }
         }
         Grammar::JavaScript if kind == "call_expression" => {
@@ -16621,29 +18207,67 @@ fn collect_route_prefix(
                 {
                     let last = *arg_nodes.last().unwrap();
                     if last.kind() == "identifier" {
-                        let parent_pfx = func
+                        let child_name = text(last, source);
+                        let (parent_ident, obj_chain) = func
                             .child_by_field_name("object")
-                            .map(|o| js_chain_prefix(o, prefixes, source))
-                            .unwrap_or_default();
-                        if let Some(full) = join_route_paths(&parent_pfx, &norm) {
-                            prefixes.server.insert(text(last, source).to_owned(), full);
-                        }
+                            .map(|o| js_chain_prefix_parts(o, source))
+                            .unwrap_or((None, String::new()));
+                        let mount_prefix = if obj_chain.is_empty() {
+                            norm
+                        } else {
+                            join_route_paths(&obj_chain, &norm).unwrap_or(norm)
+                        };
+                        let parent = parent_ident
+                            .filter(|&p| p != child_name)
+                            .unwrap_or("")
+                            .to_owned();
+                        prefixes.mounts.push(RouteMount {
+                            parent,
+                            parent_is_fn: false,
+                            mount_prefix,
+                            child: child_name.to_owned(),
+                            child_is_fn: false,
+                        });
                     }
                 }
             } else if prop_name == "register"
-                && arg_nodes.len() >= 2
+                && !arg_nodes.is_empty()
                 && arg_nodes[0].kind() == "identifier"
-                && let Some(lit) = js_object_string_prop(arg_nodes[1], &["prefix"], source)
-                && let Some(norm) = join_route_paths("", lit)
             {
-                let parent_pfx = func
-                    .child_by_field_name("object")
-                    .map(|o| js_chain_prefix(o, prefixes, source))
+                let child_fn = text(arg_nodes[0], source);
+                let arg_pfx = arg_nodes
+                    .get(1)
+                    .and_then(|opts| js_object_string_prop(*opts, &["prefix"], source))
+                    .and_then(|lit| join_route_paths("", lit))
                     .unwrap_or_default();
-                if let Some(full) = join_route_paths(&parent_pfx, &norm) {
-                    prefixes
-                        .fn_server
-                        .insert(text(arg_nodes[0], source).to_owned(), full);
+                let (enclosing_fn, inline_pfx) = js_enclosing_register_context(node, source);
+                let (parent_ident, obj_chain) = func
+                    .child_by_field_name("object")
+                    .map(|o| js_chain_prefix_parts(o, source))
+                    .unwrap_or((None, String::new()));
+                let mut mount_prefix = String::new();
+                for part in [inline_pfx.as_str(), obj_chain.as_str(), arg_pfx.as_str()] {
+                    if !part.is_empty()
+                        && let Some(joined) = join_route_paths(&mount_prefix, part)
+                    {
+                        mount_prefix = joined;
+                    }
+                }
+                let (parent, parent_is_fn) = if let Some(enc_fn) = enclosing_fn
+                    && enc_fn != child_fn
+                {
+                    (enc_fn.to_owned(), true)
+                } else {
+                    (parent_ident.unwrap_or("").to_owned(), false)
+                };
+                if !mount_prefix.is_empty() || !parent.is_empty() {
+                    prefixes.mounts.push(RouteMount {
+                        parent,
+                        parent_is_fn,
+                        mount_prefix,
+                        child: child_fn.to_owned(),
+                        child_is_fn: true,
+                    });
                 }
             }
         }
@@ -16686,17 +18310,30 @@ fn collect_route_prefix(
                 let arg_nodes: Vec<Node<'_>> = args.named_children(&mut cur).collect();
                 if arg_nodes.len() >= 2
                     && let Some(lit) = route_literal(arg_nodes[0], source)
+                    && let Some(norm) = join_route_paths("", lit)
                     && arg_nodes[1].kind() == "identifier"
                 {
-                    let parent_pfx = sel
+                    let child_name = text(arg_nodes[1], source);
+                    let (parent_ident, obj_chain) = sel
                         .child_by_field_name("operand")
-                        .map(|o| go_chain_prefix(o, prefixes, source))
-                        .unwrap_or_default();
-                    if let Some(full) = join_route_paths(&parent_pfx, lit) {
-                        prefixes
-                            .server
-                            .insert(text(arg_nodes[1], source).to_owned(), full);
-                    }
+                        .map(|o| go_chain_prefix_parts(o, source))
+                        .unwrap_or((None, String::new()));
+                    let mount_prefix = if obj_chain.is_empty() {
+                        norm
+                    } else {
+                        join_route_paths(&obj_chain, &norm).unwrap_or(norm)
+                    };
+                    let parent = parent_ident
+                        .filter(|&p| p != child_name)
+                        .unwrap_or("")
+                        .to_owned();
+                    prefixes.mounts.push(RouteMount {
+                        parent,
+                        parent_is_fn: false,
+                        mount_prefix,
+                        child: child_name.to_owned(),
+                        child_is_fn: false,
+                    });
                 }
             }
         }
@@ -18043,10 +19680,8 @@ fn extract_routes<'a>(
                 }
 
                 // Standard `app.get('/api/...', handler)` / Fastify `fastify.get('/api/...', opts, handler)`
-                // / Elysia `app.post('/api/...', handler, { body: ... })`.
-                if arg_nodes.len() < 2 {
-                    return;
-                }
+                // / Elysia `app.post('/api/...', handler, { body: ... })`
+                // / Express chained `router.route('/orders/:id').get(getOrder).post(createOrder)`.
                 let method_opt = if prop_name == "all" {
                     Some(None)
                 } else {
@@ -18055,6 +19690,21 @@ fn extract_routes<'a>(
                 let Some(method) = method_opt else {
                     return;
                 };
+                if arg_nodes.len() == 1 {
+                    if !prefix.is_empty()
+                        && func
+                            .child_by_field_name("object")
+                            .is_some_and(|o| js_chain_has_route_call(o, source))
+                        && let Some(handler_id) =
+                            js_handler_id(arg_nodes[0], node, js_ctx, definitions, def_spans, false)
+                    {
+                        push_server_route(method, prefix, handler_id, routes, seen_routes);
+                    }
+                    return;
+                }
+                if arg_nodes.len() < 2 {
+                    return;
+                }
                 let Some(raw_route) = route_literal(arg_nodes[0], source) else {
                     return;
                 };
@@ -26330,6 +27980,586 @@ mod tests {
             assert!(
                 calls.contains(&expected),
                 "go defer/go/generics missing {expected:?} in {calls:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "lang-core")]
+    #[test]
+    fn messaging_topic_refs_across_ts_python_go_and_false_positive_guards() {
+        let mut parsers = Parsers::default();
+
+        // 1. TypeScript / JavaScript: kafkajs, nats, amqplib + false-positive guards
+        let ts = concat!(
+            "export async function publishAll(producer: any, consumer: any, nc: any, js: any, channel: any, res: any, obs: any, exchange: string, buf: Buffer, env: string) {\n",
+            "  await producer.send({ topic: 'orders.created', messages: [{ value: 'ok' }] });\n",
+            "  await producer.send({ topic: 'orders.shipped' as const, messages: [] });\n",
+            "  await producer.sendBatch({ topicMessages: [{ topic: 'orders.batched', messages: [] }] });\n",
+            "  await consumer.subscribe({ topic: 'orders.updated', fromBeginning: true });\n",
+            "  await consumer.subscribe({ topics: ['billing.invoices', 'user/signedup'] });\n",
+            "  nc.publish('orders.confirmed', buf);\n",
+            "  await js.publish('payments.settled', buf);\n",
+            "  nc.subscribe('orders.cancelled');\n",
+            "  channel.publish(exchange, 'orders.dispatched', buf);\n",
+            "  channel.publish('', 'orders.refunded', buf);\n",
+            "  channel.publish('orders.exchange', 'orders.archived', buf);\n",
+            "  channel.sendToQueue('billing.queue', buf);\n",
+            "  channel.consume('audit.queue', () => {});\n",
+            "  // False-positive guards:\n",
+            "  res.send({ topic: 'orders.ignored_res' });\n",
+            "  nc.publish('ping', buf);\n",
+            "  nc.subscribe('events');\n",
+            "  nc.subscribe('orders');\n",
+            "  nc.subscribe('messages');\n",
+            "  nc.publish('/api/v1/orders', buf);\n",
+            "  nc.publish('https://example.com/events', buf);\n",
+            "  nc.publish('application/json', buf);\n",
+            "  nc.publish('localhost:9092', buf);\n",
+            "  nc.publish('schema.json', buf);\n",
+            "  nc.publish(`orders.${env}`, buf);\n",
+            "  obs.subscribe({ next: () => {} });\n",
+            "  console.log('orders.ignored_log');\n",
+            "}\n",
+        );
+        let ts_facts = parsers.parse(Grammar::TypeScript, ts).unwrap();
+        let ts_refs: Vec<(Option<&str>, &str)> = ts_facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Reference && r.qualifier.is_none())
+            .map(|r| {
+                (
+                    r.from.map(|id| ts_facts.definitions[id].name.as_str()),
+                    r.name.as_str(),
+                )
+            })
+            .collect();
+        for expected in [
+            "orders.created",
+            "orders.shipped",
+            "orders.batched",
+            "orders.updated",
+            "billing.invoices",
+            "user/signedup",
+            "orders.confirmed",
+            "payments.settled",
+            "orders.cancelled",
+            "orders.dispatched",
+            "orders.refunded",
+            "orders.archived",
+            "billing.queue",
+            "audit.queue",
+        ] {
+            assert!(
+                ts_refs.contains(&(Some("publishAll"), expected)),
+                "TS missing messaging topic {expected:?} in {ts_refs:?}"
+            );
+        }
+        for forbidden in [
+            "orders.ignored_res",
+            "orders.exchange",
+            "ping",
+            "events",
+            "orders",
+            "messages",
+            "/api/v1/orders",
+            "https://example.com/events",
+            "application/json",
+            "localhost:9092",
+            "schema.json",
+            "orders.ignored_log",
+        ] {
+            assert!(
+                !ts_refs.iter().any(|(_, name)| *name == forbidden),
+                "TS emitted false-positive topic {forbidden:?} in {ts_refs:?}"
+            );
+        }
+
+        // 2. Python: confluent_kafka, aiokafka, kafka-python, pika, nats + false-positive guards
+        let py = concat!(
+            "async def handle_messaging(producer, consumer, channel, nc, sock, ws, kind):\n",
+            "    producer.produce('orders.created', value=b'ok')\n",
+            "    producer.produce(topic='orders.updated', value=b'ok')\n",
+            "    producer.send('orders.shipped', value=b'ok')\n",
+            "    await producer.send_and_wait('orders.settled', value=b'ok')\n",
+            "    consumer.subscribe(['orders.created', 'billing.invoices'])\n",
+            "    consumer.subscribe(topics=('user/signedup',))\n",
+            "    channel.basic_publish(exchange='', routing_key='orders.dispatched', body=b'ok')\n",
+            "    channel.basic_publish('', 'orders.refunded', b'ok')\n",
+            "    channel.basic_consume(queue='billing.queue', on_message_callback=cb)\n",
+            "    channel.basic_consume('audit.queue', cb)\n",
+            "    await nc.publish('payments.settled', b'ok')\n",
+            "    await nc.publish(subject='payments.failed', payload=b'ok')\n",
+            "    await nc.subscribe('orders.cancelled')\n",
+            "    # False-positive guards:\n",
+            "    sock.send(b'orders.socket')\n",
+            "    ws.send('orders.websocket')\n",
+            "    producer.send(f'orders.{kind}')\n",
+            "    await nc.publish('events', b'ok')\n",
+            "    await nc.subscribe('ping')\n",
+            "    print('orders.ignored_print')\n",
+        );
+        let py_facts = parsers.parse(Grammar::Python, py).unwrap();
+        let py_refs: Vec<(Option<&str>, &str)> = py_facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Reference && r.qualifier.is_none())
+            .map(|r| {
+                (
+                    r.from.map(|id| py_facts.definitions[id].name.as_str()),
+                    r.name.as_str(),
+                )
+            })
+            .collect();
+        for expected in [
+            "orders.created",
+            "orders.updated",
+            "orders.shipped",
+            "orders.settled",
+            "billing.invoices",
+            "user/signedup",
+            "orders.dispatched",
+            "orders.refunded",
+            "billing.queue",
+            "audit.queue",
+            "payments.settled",
+            "payments.failed",
+            "orders.cancelled",
+        ] {
+            assert!(
+                py_refs.contains(&(Some("handle_messaging"), expected)),
+                "Python missing messaging topic {expected:?} in {py_refs:?}"
+            );
+        }
+        for forbidden in [
+            "orders.socket",
+            "orders.websocket",
+            "events",
+            "ping",
+            "orders.ignored_print",
+        ] {
+            assert!(
+                !py_refs.iter().any(|(_, name)| *name == forbidden),
+                "Python emitted false-positive topic {forbidden:?} in {py_refs:?}"
+            );
+        }
+
+        // 3. Go: segmentio/kafka-go, sarama, nats.go, amqp091 + false-positive guards
+        let go = concat!(
+            "package events\n",
+            "func wireMessaging(ctx context.Context, nc *nats.Conn, ch *amqp091.Channel, group sarama.ConsumerGroup, exchange string, data []byte, msg amqp091.Publishing, handler any) {\n",
+            "\t_ = kafka.Writer{Topic: \"orders.created\"}\n",
+            "\t_ = kafka.NewReader(kafka.ReaderConfig{Topic: \"orders.updated\"})\n",
+            "\t_ = kafka.ReaderConfig{GroupTopics: []string{\"billing.invoices\", \"user/signedup\"}}\n",
+            "\t_ = ProducerMessage{Topic: \"orders.shipped\"}\n",
+            "\t_ = &sarama.ProducerMessage{Topic: \"orders.settled\"}\n",
+            "\t_ = group.Consume(ctx, []string{\"orders.grouped\"}, handler)\n",
+            "\t_ = nc.Publish(\"payments.settled\", data)\n",
+            "\t_ = nc.PublishRequest(\"payments.verify\", \"reply.inbox\", data)\n",
+            "\t_, _ = nc.Subscribe(\"orders.cancelled\", handler)\n",
+            "\t_, _ = nc.QueueSubscribe(\"orders.queued\", \"workers\", handler)\n",
+            "\t_ = &nats.Msg{Subject: \"orders.subject\"}\n",
+            "\t_ = ch.PublishWithContext(ctx, exchange, \"orders.dispatched\", false, false, msg)\n",
+            "\t_ = ch.Publish(exchange, \"orders.refunded\", false, false, msg)\n",
+            "\t_, _ = ch.Consume(\"billing.queue\", \"\", true, false, false, false, nil)\n",
+            "\t_, _ = ch.ConsumeWithContext(ctx, \"audit.queue\", \"\", true, false, false, false, nil)\n",
+            "\t// False-positive guards:\n",
+            "\t_ = nc.Publish(\"events\", data)\n",
+            "\t_, _ = nc.Subscribe(\"ping\", handler)\n",
+            "\t_ = nc.Publish(\"localhost:4222\", data)\n",
+            "\t_ = nc.Publish(\"https://example.com/hook\", data)\n",
+            "\t_ = fmt.Println(\"orders.ignored_go\")\n",
+            "}\n",
+        );
+        let go_facts = parsers.parse(Grammar::Go, go).unwrap();
+        let go_refs: Vec<(Option<&str>, &str)> = go_facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Reference && r.qualifier.is_none())
+            .map(|r| {
+                (
+                    r.from.map(|id| go_facts.definitions[id].name.as_str()),
+                    r.name.as_str(),
+                )
+            })
+            .collect();
+        for expected in [
+            "orders.created",
+            "orders.updated",
+            "billing.invoices",
+            "user/signedup",
+            "orders.shipped",
+            "orders.settled",
+            "orders.grouped",
+            "payments.settled",
+            "payments.verify",
+            "orders.cancelled",
+            "orders.queued",
+            "orders.subject",
+            "orders.dispatched",
+            "orders.refunded",
+            "billing.queue",
+            "audit.queue",
+        ] {
+            assert!(
+                go_refs.contains(&(Some("wireMessaging"), expected)),
+                "Go missing messaging topic {expected:?} in {go_refs:?}"
+            );
+        }
+        for forbidden in [
+            "events",
+            "ping",
+            "localhost:4222",
+            "https://example.com/hook",
+            "orders.ignored_go",
+        ] {
+            assert!(
+                !go_refs.iter().any(|(_, name)| *name == forbidden),
+                "Go emitted false-positive topic {forbidden:?} in {go_refs:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "lang-core")]
+    #[test]
+    fn mounted_http_router_prefix_composition_multi_hop_and_order_independent() {
+        let mut parsers = Parsers::default();
+
+        // 1. Python FastAPI: direct prefix, multi-hop out-of-order include_router, root_path, cycle guard
+        let py = concat!(
+            "app = FastAPI(root_path=\"/svc\")\n",
+            "direct = APIRouter(prefix=\"/api/v1/orders\")\n",
+            "@direct.get(\"/{id}\")\n",
+            "def get_direct_order(id: int): pass\n",
+            "sub = APIRouter(prefix=\"/orders\")\n",
+            "@sub.post(\"/{id}/cancel\")\n",
+            "def cancel_order(id: int): pass\n",
+            "v1 = APIRouter(prefix=\"/v1\")\n",
+            "v1.include_router(sub)\n",
+            "app.include_router(v1, prefix=\"/api\")\n",
+            "items = APIRouter()\n",
+            "@items.delete(\"/{item_id}\")\n",
+            "def delete_item(item_id: int): pass\n",
+            "app.include_router(items, prefix=\"/v2/items\")\n",
+            "# Cycle safety:\n",
+            "cyc_a = APIRouter(prefix=\"/a\")\n",
+            "cyc_b = APIRouter(prefix=\"/b\")\n",
+            "cyc_a.include_router(cyc_b)\n",
+            "cyc_b.include_router(cyc_a)\n",
+        );
+        let py_facts = parsers.parse(Grammar::Python, py).unwrap();
+        let py_routes: Vec<_> = py_facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    py_facts.definitions[r.handler].name.as_str(),
+                )
+            })
+            .collect();
+        for expected in [
+            (
+                Some(HttpMethod::Get),
+                "/api/v1/orders/:param",
+                "get_direct_order",
+            ),
+            (
+                Some(HttpMethod::Post),
+                "/svc/api/v1/orders/:param/cancel",
+                "cancel_order",
+            ),
+            (
+                Some(HttpMethod::Delete),
+                "/svc/v2/items/:param",
+                "delete_item",
+            ),
+        ] {
+            assert!(
+                py_routes.contains(&expected),
+                "FastAPI missing composed route {expected:?} in {py_routes:?}"
+            );
+        }
+
+        // 2. TypeScript: Hono basePath + mounted child basePath, Express multi-hop & chained .route(),
+        //    Fastify top-level & nested plugin register without double-prefixing
+        let ts = concat!(
+            "function getOrder() {}\n",
+            "function createOrder() {}\n",
+            "function updateOrder() {}\n",
+            "function deleteOrder() {}\n",
+            "function ping() {}\n",
+            "// Hono basePath directly & mounted child preserving child's own basePath\n",
+            "const honoDirect = new Hono().basePath('/api/v1');\n",
+            "honoDirect.get('/orders/:id', getOrder);\n",
+            "const honoOrders = new Hono().basePath('/orders');\n",
+            "honoOrders.post('/:id', createOrder);\n",
+            "const honoRoot = new Hono().basePath('/api');\n",
+            "honoRoot.route('/v2', honoOrders);\n",
+            "// Express multi-hop out-of-order + chained router.route(...).get().put()\n",
+            "const expSub = express.Router();\n",
+            "expSub.delete('/:id', deleteOrder);\n",
+            "const expApi = express.Router();\n",
+            "expApi.use('/orders', expSub);\n",
+            "app.use('/api/v3', expApi);\n",
+            "const expChain = express.Router();\n",
+            "expChain.route('/items/:id').get(getOrder).put(updateOrder);\n",
+            "app.use('/api/v4', expChain);\n",
+            "// Fastify nested named plugin + inline-wrapped nested plugin (no double prefix)\n",
+            "async function fastifyOrders(f: any) {\n",
+            "  f.get('/:id', getOrder);\n",
+            "}\n",
+            "const fastifyV1 = async (f: any) => {\n",
+            "  f.register(fastifyOrders, { prefix: '/orders' });\n",
+            "};\n",
+            "fastify.register(fastifyV1, { prefix: '/api/v5' });\n",
+            "fastify.register(async (f: any) => {\n",
+            "  async function innerPlugin(sub: any) {\n",
+            "    sub.get('/ping', ping);\n",
+            "  }\n",
+            "  f.register(innerPlugin, { prefix: '/nested' });\n",
+            "}, { prefix: '/api/v6' });\n",
+            "// Non-route 1-arg map.get must not produce a route\n",
+            "const cache = new Map();\n",
+            "cache.get(getOrder);\n",
+        );
+        let ts_facts = parsers.parse(Grammar::TypeScript, ts).unwrap();
+        let ts_routes: Vec<_> = ts_facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    ts_facts.definitions[r.handler].name.as_str(),
+                )
+            })
+            .collect();
+        for expected in [
+            (Some(HttpMethod::Get), "/api/v1/orders/:param", "getOrder"),
+            (
+                Some(HttpMethod::Post),
+                "/api/v2/orders/:param",
+                "createOrder",
+            ),
+            (
+                Some(HttpMethod::Delete),
+                "/api/v3/orders/:param",
+                "deleteOrder",
+            ),
+            (Some(HttpMethod::Get), "/api/v4/items/:param", "getOrder"),
+            (Some(HttpMethod::Put), "/api/v4/items/:param", "updateOrder"),
+            (Some(HttpMethod::Get), "/api/v5/orders/:param", "getOrder"),
+            (Some(HttpMethod::Get), "/api/v6/nested/ping", "ping"),
+        ] {
+            assert!(
+                ts_routes.contains(&expected),
+                "TS missing composed route {expected:?} in {ts_routes:?}"
+            );
+        }
+        assert!(
+            !ts_routes
+                .iter()
+                .any(|(_, p, _)| p.contains("/api/v6/api/v6")),
+            "Fastify nested plugin must not double-prefix: {ts_routes:?}"
+        );
+    }
+
+    #[cfg(feature = "lang-core")]
+    #[test]
+    fn ts_js_graphql_tagged_templates_grpc_clients_and_python_async_with() {
+        let mut parsers = Parsers::default();
+
+        // 1. TypeScript GraphQL tagged templates, graphql() call, gRPC constructors + false positives
+        let ts = concat!(
+            "import { gql } from '@apollo/client';\n",
+            "import * as pb from './gen/orders_grpc_pb';\n",
+            "export function loadOrder(client: any, sharedFrag: any) {\n",
+            "  const q = gql`\n",
+            "    # query FakeComment { fakeField }\n",
+            "    query GetOrder($id: ID!, $filter: OrderFilter) {\n",
+            "      order(id: $id, filter: $filter) {\n",
+            "        id\n",
+            "        ...LocalFields\n",
+            "        ...ExternalOrderFields\n",
+            "        ... on PaidOrder { paidAt }\n",
+            "      }\n",
+            "    }\n",
+            "    fragment LocalFields on Order {\n",
+            "      total\n",
+            "    }\n",
+            "    ${sharedFrag}\n",
+            "  `;\n",
+            "  const m = graphql`\n",
+            "    mutation CreateOrder($input: CreateOrderInput!) {\n",
+            "      created: createOrder(input: $input) { id }\n",
+            "    }\n",
+            "  `;\n",
+            "  const s = graphql(`subscription OnOrderUpdated($id: ID!) { orderUpdated(id: $id) { status } }`);\n",
+            "  // Non-GraphQL templates must produce zero GraphQL refs:\n",
+            "  const markup = html`query FakeHtml { badField }`;\n",
+            "  const badGql = gql`not a graphql document`;\n",
+            "  return { q, m, s, markup, badGql };\n",
+            "}\n",
+            "export function buildGrpcClients(addr: string, creds: any, transport: any, config: any) {\n",
+            "  const orders = new OrderServiceClient(addr, creds);\n",
+            "  orders.createOrder({});\n",
+            "  const billing = new pb.BillingServiceClient(addr, creds);\n",
+            "  const auth = new AuthServicePromiseClient(addr);\n",
+            "  const inv = new InventoryServiceStub(addr);\n",
+            "  const ship = createPromiseClient(ShippingService, transport);\n",
+            "  // Non-gRPC clients must not emit stripped service names:\n",
+            "  const http = new HttpClient();\n",
+            "  const api = new ApiClient();\n",
+            "  const prisma = new PrismaClient();\n",
+            "  const bare = new ServiceClient();\n",
+            "  const cfg = createClient(config);\n",
+            "  return { orders, billing, auth, inv, ship, http, api, prisma, bare, cfg };\n",
+            "}\n",
+        );
+        let ts_facts = parsers.parse(Grammar::TypeScript, ts).unwrap();
+        let ts_refs: Vec<(Option<&str>, Kind, &str, Option<&str>)> = ts_facts
+            .references
+            .iter()
+            .map(|r| {
+                (
+                    r.from.map(|id| ts_facts.definitions[id].name.as_str()),
+                    r.kind,
+                    r.name.as_str(),
+                    r.qualifier.as_deref(),
+                )
+            })
+            .collect();
+
+        for expected in [
+            (Some("loadOrder"), Kind::Reference, "GetOrder", None),
+            (Some("loadOrder"), Kind::Reference, "OrderFilter", None),
+            (Some("loadOrder"), Kind::Call, "order", Some("Query")),
+            (
+                Some("loadOrder"),
+                Kind::Reference,
+                "ExternalOrderFields",
+                None,
+            ),
+            (Some("loadOrder"), Kind::Reference, "PaidOrder", None),
+            (Some("loadOrder"), Kind::Reference, "Order", None),
+            (Some("loadOrder"), Kind::Reference, "CreateOrder", None),
+            (Some("loadOrder"), Kind::Reference, "CreateOrderInput", None),
+            (
+                Some("loadOrder"),
+                Kind::Call,
+                "createOrder",
+                Some("Mutation"),
+            ),
+            (Some("loadOrder"), Kind::Reference, "OnOrderUpdated", None),
+            (
+                Some("loadOrder"),
+                Kind::Call,
+                "orderUpdated",
+                Some("Subscription"),
+            ),
+            (
+                Some("buildGrpcClients"),
+                Kind::Reference,
+                "OrderService",
+                None,
+            ),
+            (
+                Some("buildGrpcClients"),
+                Kind::Call,
+                "createOrder",
+                Some("OrderServiceClient"),
+            ),
+            (
+                Some("buildGrpcClients"),
+                Kind::Reference,
+                "BillingService",
+                None,
+            ),
+            (
+                Some("buildGrpcClients"),
+                Kind::Reference,
+                "AuthService",
+                None,
+            ),
+            (
+                Some("buildGrpcClients"),
+                Kind::Reference,
+                "InventoryService",
+                None,
+            ),
+            (
+                Some("buildGrpcClients"),
+                Kind::Reference,
+                "ShippingService",
+                None,
+            ),
+        ] {
+            assert!(
+                ts_refs.contains(&expected),
+                "TS GraphQL/gRPC missing {expected:?} in {ts_refs:?}"
+            );
+        }
+        for forbidden in [
+            "ID",
+            "LocalFields",
+            "created",
+            "FakeComment",
+            "fakeField",
+            "FakeHtml",
+            "badField",
+            "Http",
+            "Api",
+            "Prisma",
+            "Service",
+        ] {
+            assert!(
+                !ts_refs.iter().any(|(_, _, name, _)| *name == forbidden),
+                "TS GraphQL/gRPC emitted false positive {forbidden:?} in {ts_refs:?}"
+            );
+        }
+
+        // 2. Python `async with ClientSession() as client:` (__aenter__ return type,
+        //    parenthesized single item, forward-ref return type, and fallback to ClientSession)
+        let py = concat!(
+            "import aiohttp\n",                                                      // 1
+            "class HttpClient:\n",                                                   // 2
+            "    async def fetch(self): pass\n",                                     // 3
+            "class ClientSession:\n",                                                // 4
+            "    async def __aenter__(self) -> HttpClient: return HttpClient()\n",   // 5
+            "class ForwardSession:\n",                                               // 6
+            "    async def __aenter__(self) -> 'HttpClient': return HttpClient()\n", // 7
+            "class PlainSession:\n",                                                 // 8
+            "    async def fetch(self): pass\n",                                     // 9
+            "async def exercise_sessions():\n",                                      // 10
+            "    async with ClientSession() as client:\n",                           // 11
+            "        await client.fetch()\n",                                        // 12
+            "    async with (ClientSession() as pclient):\n",                        // 13
+            "        await pclient.fetch()\n",                                       // 14
+            "    async with ForwardSession() as fclient:\n",                         // 15
+            "        await fclient.fetch()\n",                                       // 16
+            "    async with PlainSession() as plain:\n",                             // 17
+            "        await plain.fetch()\n",                                         // 18
+            "    async with aiohttp.ClientSession() as ext:\n",                      // 19
+            "        await ext.fetch()\n",                                           // 20
+        );
+        let py_facts = parsers.parse(Grammar::Python, py).unwrap();
+        let py_calls: Vec<(usize, &str, Option<&str>)> = py_facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| (r.line, r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+        for expected in [
+            (12, "fetch", Some("HttpClient")),
+            (14, "fetch", Some("HttpClient")),
+            (16, "fetch", Some("HttpClient")),
+            (18, "fetch", Some("PlainSession")),
+            (20, "fetch", Some("aiohttp.ClientSession")),
+        ] {
+            assert!(
+                py_calls.contains(&expected),
+                "Python async-with missing {expected:?} in {py_calls:?}"
             );
         }
     }
