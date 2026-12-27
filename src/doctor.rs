@@ -52,8 +52,19 @@ const PROXY_RECENT_DAYS: u64 = 7;
 const PROXY_SCAN_BYTES: u64 = 8 << 20;
 /// Maximum recent monthly proxy ledgers scanned (7 days spans at most 2 months).
 const PROXY_MAX_FILES: usize = 2;
-/// Maximum TOML configuration file size read by `doctor` (matching `filters_cli`).
+/// Maximum user filter TOML file size read by `doctor` (matching `filters_cli`).
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum `.justless.toml` size read by `doctor` (matching `Workspace::settings`).
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+/// Maximum small state JSON (`record.json`, `activity.json`) read by `doctor`.
+const MAX_STATE_JSON_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper bounds matching `Workspace::settings` in `justless_core::workspace`.
+const MAX_CONTEXT_BUDGET: usize = 64 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ADAPTIVE_CAP_BYTES: usize = 256 * 1024 * 1024;
+const MAX_READ_OUTLINE_LINES: u64 = 10_000_000;
+/// Maximum observation `.json` files spot-checked for JSON boundary corruption.
+const SCANNED_OBSERVATIONS: usize = 256;
 /// Binary header constants matching `justless_graph::index::binary` (`JLIX` + u64
 /// checksum + u32 format version + u32 cache schema version + u64 fast section len).
 const INDEX_BIN_MAGIC: &[u8; 4] = b"JLIX";
@@ -70,6 +81,8 @@ const LOOKUP_MANIFEST_MIN_BYTES: u64 = 44;
 /// (`JLS1` + u32 lookup version + 3×u32 counts + 6×u64 section offsets + 5×u64 sums).
 const LOOKUP_SEGMENT_MAGIC: &[u8; 4] = b"JLS1";
 const LOOKUP_SEGMENT_HEADER_BYTES: usize = 108;
+const LOOKUP_SEGMENT_ROW_BYTES: u64 = 38;
+const LOOKUP_SEGMENT_ENTRY_BYTES: u64 = 22;
 /// Prefix bytes read from legacy `.justless/index.json` to inspect its schema version.
 const INDEX_JSON_HEADER_SCAN: u64 = 512;
 /// Directories in `.justless/` that Justless creates files in.
@@ -83,6 +96,11 @@ const STATE_DIRECTORIES: &[&str] = &[
     "sessions",
     "seen",
     "lookup",
+    "agy-reads",
+    "cursor-reads",
+    "gemini-reads",
+    "windsurf-reads",
+    "kiro-reads",
 ];
 /// The lock files `lock_state` opens in `.justless/`.
 const LOCK_FILES: &[&str] = &[
@@ -1847,13 +1865,20 @@ impl Doctor<'_> {
                         human_bytes(bytes)
                     ))
                 } else if facts.lookup_stale {
-                    let detail = match (facts.lookup_version, facts.lookup_index_version) {
-                        (Some(ver), _) if ver != LOOKUP_VERSION => format!(
+                    let detail = match (
+                        facts.lookup_version,
+                        facts.lookup_index_version,
+                        facts.lookup_stale_segment.as_ref(),
+                    ) {
+                        (Some(ver), _, _) if ver != LOOKUP_VERSION => format!(
                             "uses format v{ver} (this binary expects v{LOOKUP_VERSION})"
                         ),
-                        (_, Some(idx)) if idx != justless_graph::index::VERSION => format!(
+                        (_, Some(idx), _) if idx != justless_graph::index::VERSION => format!(
                             "was built for index schema v{idx} (this binary expects v{})",
                             justless_graph::index::VERSION
+                        ),
+                        (_, _, Some((segment, ver))) => format!(
+                            "segment {segment} uses format v{ver} (this binary expects v{LOOKUP_VERSION})"
                         ),
                         _ => "uses an outdated segment format".to_owned(),
                     };
@@ -1872,6 +1897,40 @@ impl Doctor<'_> {
                 });
             }
             checks.push(facts.runs_check());
+            if facts.corrupt_runs > 0 {
+                checks.push(
+                    Check::warn(format!(
+                        "Runs: {} under .justless/runs/ {} corrupt, unreadable, or not a regular directory/record",
+                        plural(facts.corrupt_runs, "run record"),
+                        if facts.corrupt_runs == 1 { "is" } else { "are" }
+                    ))
+                    .manual_fix(
+                        "Inspect or remove broken run-* entries under .justless/runs/",
+                    ),
+                );
+            }
+            if facts.corrupt_observations > 0 {
+                checks.push(
+                    Check::warn(format!(
+                        "Observations: {} under .justless/observations/ {} empty, corrupt, or not a regular file",
+                        plural(facts.corrupt_observations, "archived file"),
+                        if facts.corrupt_observations == 1 { "is" } else { "are" }
+                    ))
+                    .manual_fix(
+                        "Inspect or remove corrupt .json files under .justless/observations/",
+                    ),
+                );
+            }
+            if facts.activity_corrupt {
+                checks.push(
+                    Check::warn(
+                        "Activity: .justless/activity.json is corrupt or not a regular file, so hook bypass and permission counts could not be read",
+                    )
+                    .manual_fix(
+                        "Remove or repair .justless/activity.json; the next hook call recreates it",
+                    ),
+                );
+            }
             let limits = match project_audit {
                 ProjectSettingsAudit::Loaded {
                     settings,
@@ -1933,6 +1992,42 @@ impl Doctor<'_> {
                     checks.push(Check::warn(
                         "redact = false in .justless.toml: secret redaction is disabled for captured command output",
                     ));
+                }
+                for (key, entries) in [
+                    ("redact_allow", &settings.redact_allow),
+                    ("exclude_commands", &settings.exclude_commands),
+                    ("route_commands", &settings.route_commands),
+                ] {
+                    let dups = duplicate_entries(entries);
+                    if !dups.is_empty() {
+                        checks.push(
+                            Check::warn(format!(
+                                "{key}: {} in .justless.toml ({})",
+                                plural(dups.len(), "duplicate entry"),
+                                format_rule_preview(&dups)
+                            ))
+                            .manual_fix(format!(
+                                "Remove duplicate entries from `{key}` in .justless.toml"
+                            )),
+                        );
+                    }
+                }
+                for (key, patterns) in [
+                    ("test.full_suite_on", &settings.test.full_suite_on),
+                    ("test.ignore", &settings.test.ignore),
+                ] {
+                    let empty = patterns.iter().filter(|p| p.trim().is_empty()).count();
+                    if empty > 0 {
+                        checks.push(
+                            Check::warn(format!(
+                                "{key}: {} in .justless.toml (ignored by affected test selection)",
+                                plural(empty, "empty glob entry")
+                            ))
+                            .manual_fix(format!(
+                                "Remove empty entries from `{key}` in .justless.toml"
+                            )),
+                        );
+                    }
                 }
                 if settings.lossless_only {
                     checks.push(Check::info(
@@ -2421,8 +2516,20 @@ fn validate_project_settings(settings: &Settings) -> Result<()> {
         "context_budget must be at least 128"
     );
     ensure!(
+        settings.context_budget <= MAX_CONTEXT_BUDGET,
+        "context_budget must be at most {MAX_CONTEXT_BUDGET}"
+    );
+    ensure!(
+        settings.read_outline_lines <= MAX_READ_OUTLINE_LINES,
+        "read_outline_lines must be at most {MAX_READ_OUTLINE_LINES}"
+    );
+    ensure!(
         settings.max_output_bytes >= 512,
         "max_output_bytes must be at least 512"
+    );
+    ensure!(
+        settings.max_output_bytes <= MAX_OUTPUT_BYTES,
+        "max_output_bytes must be at most {MAX_OUTPUT_BYTES}"
     );
     ensure!(
         settings.max_file_bytes > 0,
@@ -2435,6 +2542,12 @@ fn validate_project_settings(settings: &Settings) -> Result<()> {
             .adaptive_cap_bytes
             .is_none_or(|cap| cap >= settings.max_output_bytes),
         "adaptive_cap_bytes must be at least max_output_bytes"
+    );
+    ensure!(
+        settings
+            .adaptive_cap_bytes
+            .is_none_or(|cap| cap <= MAX_ADAPTIVE_CAP_BYTES),
+        "adaptive_cap_bytes must be at most {MAX_ADAPTIVE_CAP_BYTES}"
     );
     ensure!(
         settings
@@ -2458,6 +2571,19 @@ fn validate_project_settings(settings: &Settings) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Distinct duplicate values in `entries`, in order of first repetition.
+fn duplicate_entries(entries: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut dup_seen = HashSet::new();
+    let mut duplicates = Vec::new();
+    for entry in entries {
+        if !seen.insert(entry.as_str()) && dup_seen.insert(entry.as_str()) {
+            duplicates.push(entry.clone());
+        }
+    }
+    duplicates
 }
 
 fn format_rule_preview(entries: &[String]) -> String {
@@ -2535,11 +2661,11 @@ fn audit_project_settings(path: &Path) -> ProjectSettingsAudit {
             likely_filters: false,
         };
     }
-    if metadata.len() > MAX_CONFIG_BYTES {
+    if metadata.len() > MAX_SETTINGS_BYTES {
         return ProjectSettingsAudit::Unreadable {
             error: format!(
                 ".justless.toml exceeds {} config limit",
-                human_bytes(MAX_CONFIG_BYTES)
+                human_bytes(MAX_SETTINGS_BYTES)
             ),
             likely_filters: false,
         };
@@ -3217,9 +3343,12 @@ struct Facts {
     run_bytes: u64,
     /// Runs whose files were measured, up to `MEASURED_RUNS`.
     measured: usize,
+    corrupt_runs: usize,
     observations: usize,
     observation_bytes: u64,
     last_observation: Option<u64>,
+    corrupt_observations: usize,
+    activity_corrupt: bool,
     index_bytes: Option<u64>,
     index_saved: Option<u64>,
     index_format: Option<&'static str>,
@@ -3232,6 +3361,7 @@ struct Facts {
     lookup_version: Option<u32>,
     lookup_index_version: Option<u32>,
     lookup_files: Option<u32>,
+    lookup_stale_segment: Option<(String, u32)>,
     lookup_stale: bool,
     lookup_corrupt: bool,
     /// Commands the hooks saw and passed through unchanged.
@@ -3270,53 +3400,74 @@ struct Activity {
 impl Facts {
     fn collect(state: &Path) -> Self {
         let mut facts = Self::default();
-        let mut runs: Vec<(u64, PathBuf)> = fs::read_dir(state.join("runs"))
+        let mut runs: Vec<(u64, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(state.join("runs"))
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|entry| {
-                entry.file_name().to_string_lossy().starts_with("run-")
-                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
-            })
-            .map(|entry| {
-                let directory = entry.path();
-                let modified = fs::metadata(directory.join("record.json"))
-                    .or_else(|_| entry.metadata())
-                    .and_then(|metadata| metadata.modified())
-                    .map_or(0, millis);
-                (modified, directory)
-            })
-            .collect();
+        {
+            if !entry.file_name().to_string_lossy().starts_with("run-") {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                facts.corrupt_runs += 1;
+                continue;
+            };
+            if !kind.is_dir() {
+                facts.corrupt_runs += 1;
+                continue;
+            }
+            let directory = entry.path();
+            let modified = fs::symlink_metadata(directory.join("record.json"))
+                .or_else(|_| entry.metadata())
+                .and_then(|metadata| metadata.modified())
+                .map_or(0, millis);
+            runs.push((modified, directory));
+        }
         runs.sort_unstable_by(|a, b| b.cmp(a));
         facts.runs = runs.len();
         let mut seen = HashSet::new();
         for (position, (modified, directory)) in runs.iter().enumerate() {
             if position < SCANNED_RUNS {
                 facts.scanned += 1;
-                let record = justless_core::text::read_regular(&directory.join("record.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<RunFacts>(&bytes).ok());
-                if let Some(record) = record {
-                    let when = if record.completed_ms > 0 {
-                        record.completed_ms
-                    } else {
-                        *modified
-                    };
-                    facts.last_run = facts.last_run.max(Some(when));
-                    if record.hook {
-                        facts.hook_runs += 1;
-                        if facts
-                            .last_hook_run
-                            .as_ref()
-                            .is_none_or(|(last, _)| when > *last)
-                        {
-                            let label = if record.label.is_empty() {
-                                record.family
+                let record_path = directory.join("record.json");
+                match fs::symlink_metadata(&record_path) {
+                    Ok(meta) if meta.is_file() => {
+                        let record =
+                            read_regular_bytes_nofollow(&record_path, MAX_STATE_JSON_BYTES)
+                                .and_then(|bytes| serde_json::from_slice::<RunFacts>(&bytes).ok());
+                        if let Some(record) = record {
+                            let when = if record.completed_ms > 0 {
+                                record.completed_ms
                             } else {
-                                record.label
+                                *modified
                             };
-                            facts.last_hook_run = Some((when, label));
+                            facts.last_run = facts.last_run.max(Some(when));
+                            if record.hook {
+                                facts.hook_runs += 1;
+                                if facts
+                                    .last_hook_run
+                                    .as_ref()
+                                    .is_none_or(|(last, _)| when > *last)
+                                {
+                                    let label = if record.label.is_empty() {
+                                        record.family
+                                    } else {
+                                        record.label
+                                    };
+                                    facts.last_hook_run = Some((when, label));
+                                }
+                            }
+                        } else {
+                            facts.corrupt_runs += 1;
                         }
+                    }
+                    Ok(_) => {
+                        facts.corrupt_runs += 1;
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(_) => {
+                        facts.corrupt_runs += 1;
                     }
                 }
             }
@@ -3332,38 +3483,74 @@ impl Facts {
                 }
             }
         }
+        let mut obs_checked = 0usize;
         for file in fs::read_dir(state.join("observations"))
             .into_iter()
             .flatten()
             .flatten()
         {
-            if let Ok(metadata) = file.metadata()
-                && metadata.is_file()
-                && file.path().extension().is_some_and(|ext| ext == "json")
-            {
-                facts.observations += 1;
-                facts.observation_bytes += metadata.len();
-                let modified = metadata.modified().map_or(0, millis);
-                facts.last_observation = facts.last_observation.max(Some(modified));
+            let path = file.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
             }
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                facts.corrupt_observations += 1;
+                continue;
+            };
+            if !metadata.is_file() || metadata.len() == 0 {
+                facts.corrupt_observations += 1;
+                continue;
+            }
+            if obs_checked < SCANNED_OBSERVATIONS {
+                obs_checked += 1;
+                if !observation_looks_valid_json(&path, metadata.len()) {
+                    facts.corrupt_observations += 1;
+                    continue;
+                }
+            }
+            facts.observations += 1;
+            facts.observation_bytes += metadata.len();
+            let modified = metadata.modified().map_or(0, millis);
+            facts.last_observation = facts.last_observation.max(Some(modified));
         }
         for name in ["index.bin", "index.json"] {
             let path = state.join(name);
-            if let Ok(metadata) = fs::symlink_metadata(&path)
-                && metadata.is_file()
-            {
+            if let Ok(metadata) = fs::symlink_metadata(&path) {
                 facts.index_bytes = Some(metadata.len());
                 facts.index_saved = metadata.modified().ok().map(millis);
                 facts.index_format = Some(name);
-                facts.inspect_index(&path, name, metadata.len());
+                if metadata.is_file() {
+                    facts.inspect_index(&path, name, metadata.len());
+                } else {
+                    facts.index_corrupt = true;
+                }
                 break;
             }
         }
         facts.inspect_lookup(state);
-        let activity = justless_core::text::read_regular(&state.join("activity.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Activity>(&bytes).ok())
-            .unwrap_or_default();
+        let activity_path = state.join("activity.json");
+        let activity = match fs::symlink_metadata(&activity_path) {
+            Ok(meta) if meta.is_file() => {
+                match read_regular_bytes_nofollow(&activity_path, MAX_STATE_JSON_BYTES)
+                    .and_then(|bytes| serde_json::from_slice::<Activity>(&bytes).ok())
+                {
+                    Some(activity) => activity,
+                    None => {
+                        facts.activity_corrupt = true;
+                        Activity::default()
+                    }
+                }
+            }
+            Ok(_) => {
+                facts.activity_corrupt = true;
+                Activity::default()
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Activity::default(),
+            Err(_) => {
+                facts.activity_corrupt = true;
+                Activity::default()
+            }
+        };
         facts.passed_through = activity.bypasses.values().sum();
         facts.left = activity.permission_leaves;
         facts.collect_proxy(state);
@@ -3433,7 +3620,25 @@ impl Facts {
         let manifest_path = lookup_dir.join("manifest.bin");
         let manifest_meta = match fs::symlink_metadata(&manifest_path) {
             Ok(meta) => meta,
-            Err(error) if error.kind() == ErrorKind::NotFound => return,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                // Missing manifest alongside leftover `.seg` files indicates an incomplete or
+                // corrupt lookup store.
+                let mut orphan_bytes = 0u64;
+                let mut found_orphan = false;
+                for entry in fs::read_dir(&lookup_dir).into_iter().flatten().flatten() {
+                    if entry.path().extension().is_some_and(|ext| ext == "seg") {
+                        found_orphan = true;
+                        if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                            orphan_bytes = orphan_bytes.saturating_add(meta.len());
+                        }
+                    }
+                }
+                if found_orphan {
+                    self.lookup_bytes = Some(orphan_bytes);
+                    self.lookup_corrupt = true;
+                }
+                return;
+            }
             Err(_) => {
                 self.lookup_bytes = Some(0);
                 self.lookup_corrupt = true;
@@ -3508,16 +3713,26 @@ impl Facts {
             let seg_ver = u32::from_le_bytes(seg_hdr[4..8].try_into().unwrap());
             if seg_ver != LOOKUP_VERSION {
                 self.lookup_stale = true;
+                if self.lookup_stale_segment.is_none() {
+                    self.lookup_stale_segment = Some((format!("{kind}-{generation}.seg"), seg_ver));
+                }
                 continue;
             }
+            let files = u32::from_le_bytes(seg_hdr[8..12].try_into().unwrap());
+            let chunks = u32::from_le_bytes(seg_hdr[12..16].try_into().unwrap());
+            let terms = u32::from_le_bytes(seg_hdr[16..20].try_into().unwrap());
             let offsets: [u64; 6] = std::array::from_fn(|slot| {
                 let start = 20 + 8 * slot;
                 u64::from_le_bytes(seg_hdr[start..start + 8].try_into().unwrap())
             });
-            if offsets[0] != LOOKUP_SEGMENT_HEADER_BYTES as u64
+            let bad_offsets = offsets[0] != LOOKUP_SEGMENT_HEADER_BYTES as u64
                 || !offsets.windows(2).all(|pair| pair[0] <= pair[1])
-                || offsets[5] != seg_meta.len()
-            {
+                || offsets[5] != seg_meta.len();
+            let bad_sections = !bad_offsets
+                && ((offsets[2] - offsets[1]) != u64::from(chunks) * LOOKUP_SEGMENT_ROW_BYTES
+                    || (offsets[3] - offsets[2]) != u64::from(terms) * LOOKUP_SEGMENT_ENTRY_BYTES
+                    || u64::from(files) > (offsets[1] - offsets[0]));
+            if bad_offsets || bad_sections {
                 self.lookup_corrupt = true;
             }
         }
@@ -3773,9 +3988,12 @@ impl Facts {
             "hook_left_by_permissions": self.left,
             "run_bytes": self.run_bytes,
             "runs_measured": self.measured,
+            "corrupt_runs": self.corrupt_runs,
             "observations": self.observations,
             "observation_bytes": self.observation_bytes,
             "last_observation_ms": self.last_observation,
+            "corrupt_observations": self.corrupt_observations,
+            "activity_corrupt": self.activity_corrupt,
             "index_bytes": self.index_bytes,
             "index_saved_ms": self.index_saved,
             "index_format": self.index_format,
@@ -3790,6 +4008,10 @@ impl Facts {
             "expected_lookup_version": LOOKUP_VERSION,
             "lookup_index_version": self.lookup_index_version,
             "lookup_files": self.lookup_files,
+            "lookup_stale_segment": self
+                .lookup_stale_segment
+                .as_ref()
+                .map(|(segment, version)| json!({"segment": segment, "version": version})),
             "lookup_stale": self.lookup_stale,
             "lookup_corrupt": self.lookup_corrupt,
             "proxy_requests": self.proxy_requests,
@@ -4038,6 +4260,67 @@ fn machine_section(project: Option<&Workspace>) -> Section {
         )));
     }
     section
+}
+
+/// Bounded, non-following regular-file read that never blocks on FIFOs and
+/// caps memory usage for small state JSON files (`record.json`, `activity.json`).
+fn read_regular_bytes_nofollow(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    let file = justless_core::text::open_regular_nofollow(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= cap).then_some(bytes)
+}
+
+/// O(1) read-only check that an archived observation `.json` file opens as a
+/// regular non-symlink file and starts/ends with plausible JSON delimiters.
+/// Avoids loading megabyte archives into memory while catching truncated or
+/// garbage files without ever blocking on FIFOs.
+fn observation_looks_valid_json(path: &Path, len: u64) -> bool {
+    const EDGE: usize = 64;
+    let Ok(mut file) = justless_core::text::open_regular_nofollow(path) else {
+        return false;
+    };
+    let mut head = [0u8; EDGE];
+    let head_len = match file.read(&mut head) {
+        Ok(n) if n > 0 => n,
+        _ => return false,
+    };
+    let Some(&first) = head[..head_len].iter().find(|b| !b.is_ascii_whitespace()) else {
+        return false;
+    };
+    let tail_slice = if len <= EDGE as u64 {
+        &head[..head_len]
+    } else {
+        let mut tail = [0u8; EDGE];
+        if file.seek(SeekFrom::Start(len - EDGE as u64)).is_err() {
+            return false;
+        }
+        let Ok(n) = file.read(&mut tail) else {
+            return false;
+        };
+        let Some(&last) = tail[..n].iter().rev().find(|b| !b.is_ascii_whitespace()) else {
+            return false;
+        };
+        return valid_json_delimiters(first, last);
+    };
+    let Some(&last) = tail_slice.iter().rev().find(|b| !b.is_ascii_whitespace()) else {
+        return false;
+    };
+    valid_json_delimiters(first, last)
+}
+
+fn valid_json_delimiters(first: u8, last: u8) -> bool {
+    match first {
+        b'"' => last == b'"',
+        b'{' => last == b'}',
+        b'[' => last == b']',
+        b't' | b'f' => last == b'e',
+        b'n' => last == b'l',
+        b'-' | b'0'..=b'9' => last.is_ascii_digit(),
+        _ => false,
+    }
 }
 
 /// Extracts a shallow unsigned integer JSON field (such as `"version": 27`)
@@ -5692,6 +5975,254 @@ mod tests {
             std::os::unix::fs::symlink(&base_seg, &manifest_path).unwrap();
             let link_facts = Facts::collect(&ws.state);
             assert!(link_facts.lookup_corrupt);
+        }
+    }
+
+    #[test]
+    fn settings_upper_bounds_duplicates_and_empty_test_globs_stay_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+        let ws = Workspace::discover_from(&root).unwrap();
+        let doctor = Doctor {
+            workspace: &ws,
+            explicit_root: true,
+            at_root: true,
+        };
+
+        // 1. Numeric upper bounds matching `Workspace::settings` fail cleanly without writing `.justless/`.
+        for (toml, expected) in [
+            (
+                format!("context_budget = {}\n", MAX_CONTEXT_BUDGET + 1),
+                "context_budget must be at most",
+            ),
+            (
+                format!("read_outline_lines = {}\n", MAX_READ_OUTLINE_LINES + 1),
+                "read_outline_lines must be at most",
+            ),
+            (
+                format!("max_output_bytes = {}\n", MAX_OUTPUT_BYTES + 1),
+                "max_output_bytes must be at most",
+            ),
+            (
+                format!("adaptive_cap_bytes = {}\n", MAX_ADAPTIVE_CAP_BYTES + 1),
+                "adaptive_cap_bytes must be at most",
+            ),
+        ] {
+            fs::write(root.join(".justless.toml"), &toml).unwrap();
+            let checks = doctor.state_checks(&Facts::default());
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c.status == Status::Fail && c.message.contains(expected)),
+                "{toml}: {:?}",
+                checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+            );
+            assert!(!root.join(".justless").exists());
+        }
+
+        // 2. Duplicate `redact_allow`, `exclude_commands`, `route_commands` and empty `[test]` globs warn cleanly.
+        fs::write(
+            root.join(".justless.toml"),
+            concat!(
+                "redact_allow = [\"^DEMO_[0-9]+$\", \"^DEMO_[0-9]+$\"]\n",
+                "exclude_commands = [\"cargo bench\", \"cargo bench\"]\n",
+                "route_commands = [\"python3\", \"python3\"]\n",
+                "[test]\n",
+                "full_suite_on = [\"Cargo.lock\", \"   \"]\n",
+                "ignore = [\"\"]\n",
+            ),
+        )
+        .unwrap();
+        let checks = doctor.state_checks(&Facts::default());
+        for needle in [
+            "redact_allow: 1 duplicate entry",
+            "exclude_commands: 1 duplicate entry",
+            "route_commands: 1 duplicate entry",
+            "test.full_suite_on: 1 empty glob entry",
+            "test.ignore: 1 empty glob entry",
+        ] {
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c.status == Status::Warn && c.message.contains(needle)),
+                "missing warning {needle:?} in {:?}",
+                checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+            );
+        }
+        assert!(!root.join(".justless").exists());
+    }
+
+    #[test]
+    fn lookup_segment_version_mismatch_section_corruption_and_orphan_segments_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"lkp_seg\"\n").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn estimate_tax(amount: u64) -> u64 { amount / 10 }\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::discover_from(&root).unwrap();
+        let _ = justless_graph::lookup::rank(
+            &ws,
+            "estimate_tax",
+            &justless_graph::lookup::Options {
+                limit: 5,
+                logs: false,
+            },
+        )
+        .unwrap();
+        let doctor = Doctor {
+            workspace: &ws,
+            explicit_root: false,
+            at_root: true,
+        };
+        let manifest_path = ws.state.join("lookup/manifest.bin");
+        let original_manifest = fs::read(&manifest_path).unwrap();
+        let base_gen = u64::from_le_bytes(original_manifest[12..20].try_into().unwrap());
+        let base_name = format!("base-{base_gen}.seg");
+        let base_seg = ws.state.join("lookup").join(&base_name);
+        let original_seg = fs::read(&base_seg).unwrap();
+
+        // 1. Manifest version is current, but referenced segment has an older `LOOKUP_VERSION`.
+        let mut stale_seg = original_seg.clone();
+        let old_ver = LOOKUP_VERSION.wrapping_sub(1);
+        stale_seg[4..8].copy_from_slice(&old_ver.to_le_bytes());
+        fs::write(&base_seg, &stale_seg).unwrap();
+        let stale_facts = Facts::collect(&ws.state);
+        assert!(stale_facts.lookup_stale);
+        assert!(!stale_facts.lookup_corrupt);
+        assert_eq!(
+            stale_facts.lookup_stale_segment,
+            Some((base_name.clone(), old_ver))
+        );
+        assert_eq!(
+            stale_facts.json()["lookup_stale_segment"],
+            json!({"segment": base_name, "version": old_ver})
+        );
+        let stale_checks = doctor.state_checks(&stale_facts);
+        assert!(
+            stale_checks.iter().any(|c| {
+                c.status == Status::Warn
+                    && c.message
+                        .contains(&format!("segment {base_name} uses format v{old_ver}"))
+            }),
+            "{:?}",
+            stale_checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+        assert_eq!(fs::read(&base_seg).unwrap(), stale_seg);
+
+        // 2. Segment header section-size mismatch (`chunks` disagrees with `offsets[2] - offsets[1]`).
+        let mut bad_sections = original_seg.clone();
+        let orig_chunks = u32::from_le_bytes(bad_sections[12..16].try_into().unwrap());
+        bad_sections[12..16].copy_from_slice(&(orig_chunks.wrapping_add(5)).to_le_bytes());
+        fs::write(&base_seg, &bad_sections).unwrap();
+        let bad_facts = Facts::collect(&ws.state);
+        assert!(bad_facts.lookup_corrupt);
+        assert_eq!(fs::read(&base_seg).unwrap(), bad_sections);
+
+        // 3. Orphan `.seg` file when `manifest.bin` is missing is flagged corrupt read-only.
+        fs::write(&base_seg, &original_seg).unwrap();
+        fs::remove_file(&manifest_path).unwrap();
+        let orphan_facts = Facts::collect(&ws.state);
+        assert!(orphan_facts.lookup_corrupt);
+        assert_eq!(orphan_facts.lookup_bytes, Some(original_seg.len() as u64));
+        assert!(!manifest_path.exists());
+    }
+
+    #[test]
+    fn corrupt_runs_observations_activity_and_index_anomalies_detected_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = root.join(".justless");
+        fs::create_dir_all(state.join("runs/run-good")).unwrap();
+        fs::create_dir_all(state.join("runs/run-inflight")).unwrap();
+        fs::create_dir_all(state.join("runs/run-bad")).unwrap();
+        fs::create_dir_all(state.join("observations")).unwrap();
+        fs::write(state.join(".gitignore"), "*\n").unwrap();
+
+        fs::write(
+            state.join("runs/run-good/record.json"),
+            r#"{"completed_ms":1000,"hook":true,"label":"cargo test"}"#,
+        )
+        .unwrap();
+        // Corrupt `record.json` and stray non-dir `run-stray` file.
+        fs::write(state.join("runs/run-bad/record.json"), "{broken").unwrap();
+        fs::write(state.join("runs/run-stray"), "not-a-dir").unwrap();
+
+        // Observations: one valid, one 0-byte empty, one truncated JSON.
+        fs::write(state.join("observations/valid.json"), "\"archived ok\"").unwrap();
+        fs::write(state.join("observations/empty.json"), "").unwrap();
+        fs::write(
+            state.join("observations/truncated.json"),
+            "{\"unclosed\": 1",
+        )
+        .unwrap();
+
+        // Corrupt `activity.json` and broken `agy-reads` file.
+        fs::write(state.join("activity.json"), "{bad-activity").unwrap();
+        fs::write(state.join("agy-reads"), "not-a-dir").unwrap();
+
+        let ws = Workspace::discover_from(&root).unwrap();
+        let doctor = Doctor {
+            workspace: &ws,
+            explicit_root: false,
+            at_root: true,
+        };
+        let facts = Facts::collect(&ws.state);
+        assert_eq!(facts.runs, 3);
+        assert_eq!(facts.corrupt_runs, 2); // `run-bad/record.json` + `run-stray`; `run-inflight` is NOT flagged!
+        assert_eq!(facts.observations, 1);
+        assert_eq!(facts.corrupt_observations, 2);
+        assert!(facts.activity_corrupt);
+
+        let fjson = facts.json();
+        assert_eq!(fjson["corrupt_runs"], json!(2));
+        assert_eq!(fjson["corrupt_observations"], json!(2));
+        assert_eq!(fjson["activity_corrupt"], json!(true));
+
+        let checks = doctor.state_checks(&facts);
+        for needle in [
+            ".justless/agy-reads is a file",
+            "Runs: 2 run records under .justless/runs/ are corrupt",
+            "Observations: 2 archived files under .justless/observations/ are empty, corrupt",
+            "Activity: .justless/activity.json is corrupt",
+        ] {
+            assert!(
+                checks.iter().any(|c| c.message.contains(needle)),
+                "missing {needle:?} in {:?}",
+                checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+            );
+        }
+
+        // Verify strictly read-only: no lock files created and corrupt files untouched.
+        for lock in LOCK_FILES {
+            assert!(!state.join(lock).exists(), "doctor must not create {lock}");
+        }
+        assert_eq!(
+            fs::read_to_string(state.join("activity.json")).unwrap(),
+            "{bad-activity"
+        );
+
+        // Symlinked `index.bin` and FIFO observation/activity never block and are flagged corrupt.
+        #[cfg(unix)]
+        {
+            let target = root.join("dummy");
+            fs::write(&target, "x").unwrap();
+            std::os::unix::fs::symlink(&target, state.join("index.bin")).unwrap();
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(state.join("observations/fifo.json"))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let unix_facts = Facts::collect(&ws.state);
+            assert!(unix_facts.index_corrupt);
+            assert_eq!(unix_facts.corrupt_observations, 3);
         }
     }
 }

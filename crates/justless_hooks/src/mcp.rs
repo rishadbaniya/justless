@@ -719,6 +719,8 @@ enum Kind {
     Location,
     /// `|` or `,`-separated outline entry kind filter (e.g. `operation|schema`).
     EntryKinds,
+    /// `|`-separated outline entry name/signature filter (e.g. `orders|invoice`).
+    EntryFilter,
     RunId,
     RecallId,
     GitRef,
@@ -924,7 +926,8 @@ const TOOLS: &[Tool] = &[
                 ..positional("files", Kind::Files, "")
             },
             option("outline", "outline", Kind::Flag, ""),
-            option("match", "match", Kind::Text, ""),
+            option("match", "match", Kind::EntryFilter, ""),
+            option("filter", "filter", Kind::EntryFilter, ""),
             option("kind", "kind", Kind::EntryKinds, ""),
             option("depth", "depth", Kind::Count(1, 32), ""),
             option("limit", "limit", Kind::Count(1, MAX_LIMIT as u64), ""),
@@ -1137,6 +1140,13 @@ fn read_input(arguments: &Map<String, Value>) -> Result<(), String> {
             "missing required argument `file` or `files`".into()
         });
     }
+    let has_match = arguments.get("match").is_some_and(|value| !value.is_null());
+    let has_filter = arguments
+        .get("filter")
+        .is_some_and(|value| !value.is_null());
+    if has_match && has_filter {
+        return Err("pass `match` or `filter`, not both".into());
+    }
     Ok(())
 }
 
@@ -1251,6 +1261,7 @@ impl Tool {
                 | Kind::File
                 | Kind::Location
                 | Kind::EntryKinds
+                | Kind::EntryFilter
                 | Kind::RunId
                 | Kind::RecallId
                 | Kind::GitRef => {
@@ -1477,6 +1488,17 @@ fn validate(param: &Param, value: &Value) -> Result<String, String> {
                 });
             valid.then(|| trimmed.to_owned())
         }
+        Kind::EntryFilter => {
+            let trimmed = text.trim();
+            let valid = !trimmed.is_empty()
+                && !text.chars().any(char::is_control)
+                && !trimmed.starts_with('-')
+                && trimmed.split('|').all(|part| {
+                    let part = part.trim();
+                    !part.is_empty() && !part.starts_with('-')
+                });
+            valid.then(|| trimmed.to_owned())
+        }
         Kind::Choice(values) => values.contains(&text).then(|| text.to_owned()),
         _ => Some(text.to_owned()),
     };
@@ -1503,6 +1525,9 @@ fn validate(param: &Param, value: &Value) -> Result<String, String> {
         Kind::EntryKinds => format!(
             "`{name}` must be one or more entry kinds separated by `|` or `,` (such as operation|schema)"
         ),
+        Kind::EntryFilter => format!(
+            "`{name}` must be one or more non-flag filter terms separated by `|` without control characters (such as orders|invoice)"
+        ),
         Kind::Choice(values) => format!("`{name}` must be one of {}", values.join(", ")),
         _ => format!("invalid `{name}`"),
     })
@@ -1525,7 +1550,15 @@ fn ensure_text(name: &str, text: &str) -> Result<(), String> {
 /// while rejecting absolute paths and `..`. When `allow_dot` is true, `.`
 /// itself resolves to `"."` (for directory scopes such as `find --path`).
 fn normalize_relative(text: &str, allow_dot: bool) -> Option<String> {
-    if text.is_empty() {
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes.get(2), None | Some(b'/' | b'\\'))
+    {
         return None;
     }
     let mut parts = Vec::new();
@@ -1538,8 +1571,15 @@ fn normalize_relative(text: &str, allow_dot: bool) -> Option<String> {
     }
     // Any `.justless/` segment (at the workspace root or in a nested project)
     // holds raw, unredacted run archives and internal state, which only `log`,
-    // `search` and the other history tools may show (redacted).
-    if parts.contains(&".justless") {
+    // `search` and the other history tools may show (redacted). Also guard
+    // Windows-style backslash segments (`..\` or `.justless\`) cross-platform.
+    if parts.contains(&".justless")
+        || parts.iter().any(|segment| {
+            segment
+                .split('\\')
+                .any(|piece| matches!(piece, ".." | ".justless"))
+        })
+    {
         return None;
     }
     if parts.is_empty() {
@@ -3301,6 +3341,360 @@ mod tests {
                 "{name} {bad}: expected {needle:?} in {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn read_filter_and_kind_parity_flag_injection_and_schema_budget() {
+        // 1. Schema includes `filter`, `match`, `kind`, stays compact (< 6,200 B < 6,500 B),
+        //    exposes 19 read-only tools and zero mutating commands.
+        let defs: Vec<Value> = TOOLS.iter().map(Tool::definition).collect();
+        assert_eq!(defs.len(), 19);
+        let schema_bytes = serde_json::to_string(&defs).unwrap().len();
+        assert!(
+            schema_bytes < 6_200,
+            "tools/list schema must stay < 6,200 B (< 6,500 B budget), got {schema_bytes}"
+        );
+        for forbidden in [
+            "edit", "rename", "move", "run", "exec", "init", "mask", "doctor", "test", "apply",
+            "write",
+        ] {
+            assert!(
+                !TOOLS.iter().any(|t| t.name == forbidden),
+                "mutating/unscoped tool {forbidden} must never be exposed"
+            );
+        }
+        let read_props = &tool("read").definition()["inputSchema"]["properties"];
+        assert_eq!(read_props["filter"]["type"], "string");
+        assert_eq!(read_props["match"]["type"], "string");
+        assert_eq!(read_props["kind"]["type"], "string");
+
+        // `lookup` exposes both `graph` and `logs`.
+        let lookup_props = &tool("lookup").definition()["inputSchema"]["properties"];
+        assert_eq!(lookup_props["graph"]["type"], "boolean");
+        assert_eq!(lookup_props["logs"]["type"], "boolean");
+        assert_eq!(
+            tool("lookup")
+                .argv(&map(
+                    json!({"question": "orders", "logs": true, "graph": true, "json": true})
+                ))
+                .unwrap(),
+            ["lookup", "--logs", "--graph", "--json", "--", "orders"]
+        );
+
+        // 2. Wave 28/31 config outlines: `kind` + `filter` forward cleanly.
+        for (file, kind, filter) in [
+            ("openapi.yaml", "operation|schema", "getOrder|Order"),
+            ("events/orders.yaml", "channel|message", "orders.created"),
+            (".github/workflows/ci.yml", "job|step", "build|test"),
+            (".gitlab-ci.yml", "job", ".build-template"),
+            ("docker-compose.yml", "service", "api-service|postgres"),
+            ("infra/main.tf", "resource,variable", "aws_s3_bucket.assets"),
+            ("db/schema.sql", "table|index", "purchase_orders"),
+            ("nginx.conf", "location|upstream", "/api/v1"),
+            ("Justfile", "recipe", "test|lint"),
+            ("Dockerfile", "stage", "builder"),
+        ] {
+            assert_eq!(
+                tool("read")
+                    .argv(&map(json!({
+                        "file": file,
+                        "outline": true,
+                        "kind": kind,
+                        "filter": filter,
+                        "json": true
+                    })))
+                    .unwrap(),
+                [
+                    "read",
+                    "--outline",
+                    &format!("--filter={filter}"),
+                    &format!("--kind={kind}"),
+                    "--json",
+                    "--",
+                    file
+                ]
+            );
+        }
+        assert_eq!(
+            tool("read")
+                .argv(&map(json!({
+                    "files": ["openapi.yaml", "events/orders.yaml"],
+                    "kind": "operation|channel",
+                    "filter": "GET /orders"
+                })))
+                .unwrap(),
+            [
+                "read",
+                "--filter=GET /orders",
+                "--kind=operation|channel",
+                "--",
+                "openapi.yaml",
+                "events/orders.yaml"
+            ]
+        );
+        assert_eq!(
+            tool("read")
+                .argv(&map(json!({"file": "src/lib.rs", "match": "Foo::bar"})))
+                .unwrap(),
+            ["read", "--match=Foo::bar", "--", "src/lib.rs"]
+        );
+
+        // 3. `match` and `filter` are mutually exclusive aliases.
+        let both_err = tool("read")
+            .argv(&map(json!({
+                "file": "openapi.yaml",
+                "match": "orders",
+                "filter": "invoice"
+            })))
+            .unwrap_err();
+        assert!(
+            both_err.contains("`match` or `filter`, not both"),
+            "{both_err}"
+        );
+
+        // 4. Strict flag-injection and control-character rejection across `filter`, `match`, `kind`, and paths.
+        for bad_filter in [
+            "--unredacted",
+            "-x",
+            "  --json",
+            "orders|--unredacted",
+            "orders|-v",
+            "orders|",
+            "|orders",
+            "|",
+            "",
+            "   ",
+            "orders\n--json",
+            "orders\r--json",
+            "orders\tfoo",
+            "orders\x1b[31m",
+        ] {
+            for field in ["filter", "match"] {
+                let err = tool("read")
+                    .argv(&map(json!({"file": "openapi.yaml", field: bad_filter})))
+                    .expect_err(&format!("read must reject {field}={bad_filter:?}"));
+                assert!(
+                    err.contains(&format!("`{field}`")),
+                    "{field}={bad_filter:?}: {err}"
+                );
+            }
+        }
+        for bad_path in [
+            "../outside.yaml",
+            "C:\\Windows\\win.ini",
+            "C:/etc/passwd",
+            "..\\outside.yaml",
+            ".justless\\runs\\r1\\stdout",
+            "src/a.rs\n--json",
+            "src/a.rs\tfoo",
+        ] {
+            assert!(
+                tool("read").argv(&map(json!({"file": bad_path}))).is_err(),
+                "read must reject file={bad_path:?}"
+            );
+            assert!(
+                tool("read")
+                    .argv(&map(json!({"files": ["openapi.yaml", bad_path]})))
+                    .is_err(),
+                "read must reject files containing {bad_path:?}"
+            );
+        }
+    }
+
+    /// Drives `integrations/opencode.js` (the OpenCode counterpart of this
+    /// server's read-only surface) with a fake `justless` binary: secret paths
+    /// never reach the binary, and reasoning blocks survive masking untouched.
+    #[cfg(unix)]
+    #[test]
+    fn mcp_opencode_plugin_keeps_secrets_and_reasoning_out_of_masking() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        if Command::new("node").arg("--version").output().is_err() {
+            eprintln!("skipped: node is not on PATH");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let plugin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../integrations/opencode.js")
+            .canonicalize()
+            .unwrap();
+        let call_log = root.join("calls.log");
+        let fake = root.join("fake-justless");
+        std::fs::write(
+            &fake,
+            r##"#!/usr/bin/env node
+const fs = require("node:fs");
+const mode = process.argv[3];
+let body = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { body += chunk; });
+process.stdin.on("end", () => {
+  fs.appendFileSync(process.env.CALL_LOG, JSON.stringify({ mode, body }) + "\n");
+  if (mode === "after-tool") { process.stdout.write(JSON.stringify({ output: "shrunk" })); return; }
+  if (mode !== "mask") return;
+  const request = JSON.parse(body);
+  for (const message of request.messages) {
+    for (const part of message.parts || message.content || []) {
+      if (part.state && part.state.output) part.state.output = "[justless recall MASKED]";
+      if (part.result && typeof part.result.value === "string" && part.result.value) {
+        part.result.value = "[justless recall MASKED]";
+      }
+    }
+  }
+  process.stdout.write(JSON.stringify(request));
+});
+"##,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let harness = r#"
+const fs = await import("node:fs");
+const plugin = (await import(process.env.PLUGIN)).default;
+const log = process.env.CALL_LOG;
+const calls = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "");
+const reset = () => { if (fs.existsSync(log)) fs.unlinkSync(log); };
+const v1 = await plugin.server({ directory: process.env.PROJECT });
+let v2After;
+let v2Context;
+await plugin.setup({
+  location: { directory: process.env.PROJECT },
+  tool: { hook: async (name, cb) => { if (name === "execute.after") v2After = cb; } },
+  session: { hook: async (name, cb) => { if (name === "context") v2Context = cb; } },
+});
+const big = "PRIVATE_VALUE=abcdefghijklmnop0123456789\n".repeat(40);
+
+// 1. Secret paths stay raw for read, grep and glob in v1 and v2 without spawning the binary.
+const secrets = [
+  ".env", ".env.local", "config/.envrc", "deploy/prod.env",
+  "terraform.tfvars", "infra/prod.tfvars.bak", "infra/prod.auto.tfvars.json",
+  "terraform.tfstate", "terraform.tfstate.backup", "env/prod.tfstate", "terraform.tfstate.d/dev/x",
+  "kubeconfig", ".kube/config", "kubeconfig-prod", "dev_kubeconfig", "clusters/admin.kubeconfig",
+  "credentials", "config/credentials.json", "C:\\Users\\a\\.aws\\credentials",
+  ".ssh/id_ed25519", "keys/server.key", "certs/tls.pem", "file:///home/a/.ssh/id_rsa",
+];
+for (const p of secrets) {
+  for (const [tool, args] of [
+    ["read", { filePath: p }],
+    ["grep", { pattern: "KEY", path: p }],
+    ["glob", { pattern: "*", path: p }],
+  ]) {
+    const out = { output: big, metadata: {} };
+    await v1["tool.execute.after"]({ tool, args }, out);
+    if (out.output !== big) throw new Error(`v1 ${tool} compacted secret ${p}`);
+    const event = {
+      status: "completed",
+      tool,
+      input: tool === "read" ? { path: p } : args,
+      result: { content: big, metadata: {}, output: { type: "text", content: big } },
+    };
+    await v2After(event);
+    if (event.result.content !== big) throw new Error(`v2 ${tool} compacted secret ${p}`);
+  }
+}
+if (calls()) throw new Error(`secret access reached the binary: ${calls()}`);
+// Control: an ordinary read does reach the binary.
+const plain = { output: big, metadata: {} };
+await v1["tool.execute.after"]({ tool: "read", args: { filePath: "src/lib.rs" } }, plain);
+if (plain.output !== "shrunk") throw new Error("ordinary read was not compacted");
+reset();
+
+const keep = ["SIG-ANTHROPIC-KEEP", "REDACTED-KEEP", "ENC-OPENAI-KEEP", "GEMINI-SIG-KEEP", "PRIVATE_VALUE"];
+const leaked = () => keep.filter((marker) => calls().includes(marker));
+const logA = "running 12 tests\n".repeat(30);
+const logB = "Compiling crate v0.1.0\n".repeat(30);
+const masked = "[justless recall MASKED]";
+
+// 2. v1: reasoning parts and secret tool parts survive; duplicate bash output is masked.
+const tool = (id, name, input, output) => ({
+  type: "tool", callID: id, tool: name, state: { status: "completed", input, output },
+});
+const v1Msgs = [
+  { info: { role: "user", model: { providerID: "anthropic", id: "claude-sonnet-4-6" } }, parts: [] },
+  { info: { role: "assistant" }, parts: [
+    { type: "reasoning", text: "plan", metadata: { anthropic: { signature: "SIG-ANTHROPIC-KEEP" } } },
+    { type: "reasoning", text: "", metadata: { anthropic: { redactedData: "REDACTED-KEEP" } } },
+    tool("s1", "read", { filePath: "deploy/terraform.tfstate" }, big),
+    tool("s2", "grep", { pattern: "token", path: "kubeconfig-prod" }, big),
+    tool("s3", "glob", { pattern: "*", path: "config/credentials.json" }, big),
+    tool("b1", "bash", { command: "cargo test" }, logA),
+    tool("b2", "bash", { command: "cargo test" }, logA),
+    tool("b3", "bash", { command: "cargo build" }, logB),
+    tool("b4", "bash", { command: "cargo build" }, logB),
+  ] },
+];
+const v1Kept = JSON.stringify(v1Msgs[1].parts.slice(0, 5));
+await v1["experimental.chat.messages.transform"]({}, { messages: v1Msgs });
+if (JSON.stringify(v1Msgs[1].parts.slice(0, 5)) !== v1Kept) throw new Error("v1 altered reasoning or secret parts");
+if (!v1Msgs[1].parts.slice(5).every((part) => part.state.output === masked)) {
+  throw new Error("v1 did not mask duplicate bash output");
+}
+if (!calls().includes("\"mode\":\"mask\"")) throw new Error("v1 mask was not requested");
+if (leaked().length) throw new Error(`v1 mask request leaked ${leaked()}`);
+reset();
+
+// 3. v2: Anthropic thinking/redacted_thinking, OpenAI reasoning and Gemini thought parts stay
+//    byte-identical; secret results and results carrying a thought signature stay raw.
+const call = (id, name, input) => ({ type: "tool-call", id, name, input });
+const result = (id, name, value, extra = {}) => ({ type: "tool-result", id, name, result: { type: "text", value }, ...extra });
+const v2Msgs = [
+  { role: "user", content: [{ type: "text", text: "fix it" }] },
+  { role: "assistant", content: [
+    { type: "thinking", thinking: "anthropic plan", signature: "SIG-ANTHROPIC-KEEP" },
+    { type: "redacted_thinking", data: "REDACTED-KEEP" },
+    { type: "reasoning", text: "summary", providerOptions: { openai: { itemId: "rs_1", reasoningEncryptedContent: "ENC-OPENAI-KEEP" } } },
+    { type: "text", text: "gemini thought", thought: true, providerOptions: { google: { thoughtSignature: "GEMINI-SIG-KEEP" } } },
+    call("c1", "read", { path: "infra/prod.tfvars.bak" }),
+    call("c2", "grep", { pattern: "x", path: ".env.local" }),
+    call("c3", "glob", { pattern: "*", path: "keys/server.key" }),
+    call("c4", "bash", { command: "cargo test" }),
+    call("c5", "bash", { command: "cargo test" }),
+    call("c6", "bash", { command: "cargo build" }),
+    call("c7", "bash", { command: "cargo build" }),
+    call("c8", "bash", { command: "cargo build" }),
+  ] },
+  { role: "tool", content: [
+    result("c1", "read", big),
+    result("c2", "grep", big),
+    result("c3", "glob", big),
+    result("c4", "bash", logA),
+    result("c5", "bash", logA),
+    result("c6", "bash", logB),
+    result("c7", "bash", logB),
+    result("c8", "bash", logB, { providerOptions: { google: { thoughtSignature: "GEMINI-SIG-KEEP" } } }),
+  ] },
+];
+const v2Assistant = JSON.stringify(v2Msgs[1]);
+const v2Raw = JSON.stringify([...v2Msgs[2].content.slice(0, 3), v2Msgs[2].content[7]]);
+await v2Context({ model: { providerID: "anthropic", id: "claude-sonnet-4-6" }, messages: v2Msgs });
+if (JSON.stringify(v2Msgs[1]) !== v2Assistant) throw new Error("v2 altered reasoning or tool-call parts");
+if (JSON.stringify([...v2Msgs[2].content.slice(0, 3), v2Msgs[2].content[7]]) !== v2Raw) {
+  throw new Error("v2 retired a secret or signed result");
+}
+if (!v2Msgs[2].content.slice(3, 7).every((part) => part.result.value === masked)) {
+  throw new Error("v2 did not mask duplicate bash output");
+}
+if (!calls().includes("\"mode\":\"mask\"")) throw new Error("v2 mask was not requested");
+if (leaked().length) throw new Error(`v2 mask request leaked ${leaked()}`);
+console.log("ok");
+"#;
+        let output = Command::new("node")
+            .args(["--input-type=module", "-e", harness])
+            .current_dir(&root)
+            .env("PLUGIN", format!("file://{}", plugin.display()))
+            .env("PROJECT", &root)
+            .env("CALL_LOG", &call_log)
+            .env("JUSTLESS_BIN", &fake)
+            .env_remove("JUSTLESS_DISABLE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "ok",
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 

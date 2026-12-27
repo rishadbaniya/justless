@@ -22,13 +22,16 @@ const RUN_MARKER_RE = /(?:^|\n)\[justless run-[A-Za-z0-9]+(?:\]| · )/;
 const RECALL_MARKER_RE = /(?:^|\n)\[justless recall [0-9a-f]{64}(?:\]| · )/;
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
-const SECRET_DIRS = new Set([".ssh", ".gnupg", ".aws", ".docker", ".kube", ".git"]);
+const SECRET_DIRS = new Set([".ssh", ".gnupg", ".aws", ".docker", ".kube", ".git", "terraform.tfstate.d"]);
 const SECRET_NAMES = new Set([
   ".envrc", ".netrc", "_netrc", ".npmrc", ".pypirc", ".pgpass", ".htpasswd",
-  ".git-credentials", "id_rsa", "id_dsa", "id_ecdsa", "id_ecdsa_sk",
+  ".git-credentials", "kubeconfig", ".kubeconfig",
+  "credentials", ".credentials", "credentials.json", "credentials.yaml", "credentials.yml",
+  "credentials.toml", "credentials.xml", "credentials.db",
+  "id_rsa", "id_dsa", "id_ecdsa", "id_ecdsa_sk",
   "id_ed25519", "id_ed25519_sk",
 ]);
-const SECRET_EXTS = new Set(["pem", "key", "p12", "pfx", "jks", "keystore", "ppk", "tfvars"]);
+const SECRET_EXTS = new Set(["pem", "key", "p12", "pfx", "jks", "keystore", "ppk", "tfvars", "tfstate", "kubeconfig"]);
 
 const MAP_BLOCKED_FLAGS = new Set(["--html", "--out", "--serve", "--port", "--no-open"]);
 const FILTERS_ALLOWED_SUBCOMMANDS = new Set(["list", "show", "check"]);
@@ -64,6 +67,15 @@ function isWellFormedValue(value, depth = 0) {
 }
 
 function readPath(args) {
+  if (typeof args === "string") {
+    const trimmed = args.trim();
+    if (trimmed.startsWith("{")) {
+      try { args = JSON.parse(trimmed); }
+      catch { return ""; }
+    } else {
+      return "";
+    }
+  }
   if (!args || typeof args !== "object") return "";
   for (const key of ["filePath", "file_path", "path", "AbsolutePath", "absolute_path", "file"]) {
     const val = args[key];
@@ -82,13 +94,16 @@ function isSecretPath(rawPath) {
   }
   const name = parts[parts.length - 1];
   if (
-    name === ".env"
-    || name.startsWith(".env.")
-    || name.startsWith(".env-")
-    || name.startsWith(".env_")
+    name.startsWith(".env")
     || (name.length > 4 && name.endsWith(".env"))
-    || name === ".tfvars"
-    || name.endsWith(".tfvars.json")
+    || name.includes(".tfvars")
+    || name.includes(".tfstate")
+    || name.startsWith("terraform.tfstate")
+    || name.startsWith("kubeconfig.")
+    || name.startsWith("kubeconfig-")
+    || name.startsWith("kubeconfig_")
+    || name.endsWith("-kubeconfig")
+    || name.endsWith("_kubeconfig")
   ) {
     return true;
   }
@@ -226,7 +241,10 @@ function mayCompact(tool, text) {
 
 async function compactTool(directory, payload) {
   if (disabled() || !mayCompact(payload.tool, payload.output)) return;
-  if (payload.tool === "read" && isSecretPath(readPath(payload.input))) return;
+  if ((payload.tool === "read" || payload.tool === "grep" || payload.tool === "glob")
+      && isSecretPath(readPath(payload.input))) {
+    return;
+  }
   const reply = await callHook(directory, "after-tool", { cwd: directory, ...payload });
   const next = reply?.output;
   return typeof next === "string" && next.length > 0 && next.length < payload.output.length
@@ -344,6 +362,8 @@ async function createV1({ directory } = {}) {
         if (disabled() || !Array.isArray(messages)) return;
         const model = selectedModelV1(messages);
         if (!model) return;
+        const boundary = cacheBoundary(messages, "parts");
+        const strictSameMsg = isAnthropicModel(model) || hasExplicitAnthropicCache(messages);
         const locs = [];
         for (const [i, message] of messages.entries()) {
           if (message?.info?.role !== "assistant") continue;
@@ -353,12 +373,21 @@ async function createV1({ directory } = {}) {
             }
           }
         }
-        const entries = locs.map(({ part }) => {
+        const entries = locs.map(({ i, j, part }) => {
           const tool = String(part.tool ?? "").trim().toLowerCase();
+          const family = toolFamily(tool);
           const toolInput = part.state.input !== undefined ? part.state.input : part.input;
-          const secretRead = toolFamily(tool) === "read" && isSecretPath(readPath(toolInput));
+          const secretAccess = (family === "read" || family === "grep" || family === "glob")
+            && isSecretPath(readPath(toolInput));
+          const cacheProtected = isCacheProtected(boundary, strictSameMsg, i, j)
+            || hasDirectCacheControl(messages[i])
+            || hasCacheControl(messages[i]?.info)
+            || hasCacheControl(part);
+          const reasoningProtected = hasProtectedReasoning(part) || hasProtectedReasoning(part.state);
           const retirable = part.state.status === "completed"
-            && !secretRead
+            && !secretAccess
+            && !cacheProtected
+            && !reasoningProtected
             && !part.state.attachments?.length
             && typeof part.state.output === "string"
             && !part.state.output.startsWith("[justless recall ")
@@ -419,15 +448,139 @@ function readV2Content(content) {
   }
 }
 
-function hasCacheControl(node) {
-  return Boolean(
-    node && typeof node === "object"
-    && (node.cache_control != null || node.providerOptions?.anthropic?.cacheControl != null),
-  );
+function isAnthropicModel(model) {
+  return typeof model === "string" && /(?:^|[/:._-])(anthropic|claude)(?:$|[/:._-])/i.test(model);
+}
+
+function hasNonEmptyField(node, key) {
+  const val = node?.[key];
+  if (val == null) return false;
+  if (typeof val === "string") return val.length > 0;
+  if (Array.isArray(val)) return val.length > 0;
+  return true;
+}
+
+function hasProtectedReasoning(node, depth = 0) {
+  if (depth > 6 || !node || typeof node !== "object") return false;
+  if (
+    node.type === "thinking"
+    || node.type === "redacted_thinking"
+    || node.type === "reasoning"
+    || node.thought === true
+    || hasNonEmptyField(node, "thoughtSignature")
+    || hasNonEmptyField(node, "thought_signature")
+    || hasNonEmptyField(node, "signature")
+    || hasNonEmptyField(node, "encrypted_content")
+    || hasNonEmptyField(node, "reasoning_details")
+    || hasNonEmptyField(node, "thinking_blocks")
+    || hasNonEmptyField(node, "reasoningEncryptedContent")
+  ) {
+    return true;
+  }
+  if (Array.isArray(node)) {
+    return node.some((item) => hasProtectedReasoning(item, depth + 1));
+  }
+  for (const key of ["providerOptions", "providerMetadata", "metadata", "anthropic", "google", "openai"]) {
+    const child = node[key];
+    if (child && typeof child === "object" && hasProtectedReasoning(child, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasDirectCacheControl(node) {
+  if (!node || typeof node !== "object") return false;
+  return node.cache_control != null
+    || node.cacheControl != null
+    || node.providerOptions?.anthropic?.cacheControl != null
+    || node.providerOptions?.anthropic?.cache_control != null
+    || node.providerMetadata?.anthropic?.cacheControl != null
+    || node.providerMetadata?.anthropic?.cache_control != null
+    || node.metadata?.anthropic?.cacheControl != null
+    || node.metadata?.anthropic?.cache_control != null
+    || node.metadata?.cache_control != null
+    || node.metadata?.cacheControl != null
+    || node.providerOptions?.bedrock?.cachePoint != null
+    || node.providerMetadata?.bedrock?.cachePoint != null;
+}
+
+function hasExplicitAnthropicCache(node, depth = 0) {
+  if (depth > 8 || !node || typeof node !== "object") return false;
+  if (
+    node.providerOptions?.anthropic?.cacheControl != null
+    || node.providerOptions?.anthropic?.cache_control != null
+    || node.providerMetadata?.anthropic?.cacheControl != null
+    || node.providerMetadata?.anthropic?.cache_control != null
+    || node.metadata?.anthropic?.cacheControl != null
+    || node.metadata?.anthropic?.cache_control != null
+    || node.providerOptions?.bedrock?.cachePoint != null
+    || node.providerMetadata?.bedrock?.cachePoint != null
+  ) {
+    return true;
+  }
+  if (Array.isArray(node)) {
+    return node.some((item) => hasExplicitAnthropicCache(item, depth + 1));
+  }
+  for (const val of Object.values(node)) {
+    if (val && typeof val === "object" && hasExplicitAnthropicCache(val, depth + 1)) return true;
+  }
+  return false;
+}
+
+function hasCacheControl(node, depth = 0) {
+  if (depth > 8 || !node || typeof node !== "object") return false;
+  if (hasDirectCacheControl(node)) return true;
+  if (Array.isArray(node)) {
+    return node.some((item) => hasCacheControl(item, depth + 1));
+  }
+  for (const val of Object.values(node)) {
+    if (val && typeof val === "object" && hasCacheControl(val, depth + 1)) return true;
+  }
+  return false;
+}
+
+function cacheBoundary(messages, itemsKey) {
+  let lastMsg = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (hasCacheControl(messages[i])) {
+      lastMsg = i;
+      break;
+    }
+  }
+  if (lastMsg === -1) return null;
+  const msg = messages[lastMsg];
+  const direct = hasDirectCacheControl(msg) || hasCacheControl(msg?.info);
+  let lastItem = -1;
+  if (!direct && Array.isArray(msg?.[itemsKey])) {
+    const items = msg[itemsKey];
+    for (let j = items.length - 1; j >= 0; j -= 1) {
+      if (hasCacheControl(items[j])) {
+        lastItem = j;
+        break;
+      }
+    }
+  }
+  return { lastMsg, direct, lastItem };
+}
+
+function isCacheProtected(boundary, strictSameMsg, i, j) {
+  if (!boundary) return false;
+  if (i < boundary.lastMsg) return true;
+  if (i > boundary.lastMsg) return false;
+  if (boundary.direct || boundary.lastItem === -1) return true;
+  return strictSameMsg && j <= boundary.lastItem;
 }
 
 function readV2Result(result, part) {
-  if (!result || typeof result !== "object" || hasCacheControl(part) || hasCacheControl(result)) {
+  if (
+    !result
+    || typeof result !== "object"
+    || hasCacheControl(part)
+    || hasCacheControl(result)
+    || hasProtectedReasoning(part)
+    || hasProtectedReasoning(result)
+  ) {
     return { retirable: false, text: "", kind: "other" };
   }
   if ((result.type === "text" || result.type === "json") && typeof result.value === "string") {
@@ -436,7 +589,8 @@ function readV2Result(result, part) {
   }
   if (result.type === "content" && Array.isArray(result.value) && result.value.length === 1
       && result.value[0]?.type === "text" && typeof result.value[0].text === "string"
-      && !hasCacheControl(result.value[0])) {
+      && !hasCacheControl(result.value[0])
+      && !hasProtectedReasoning(result.value[0])) {
     const text = result.value[0].text;
     const retirable = !text.startsWith("[justless recall ") && !hasLoneSurrogate(text);
     return { retirable, text: retirable ? text : "", kind: "content" };
@@ -452,8 +606,12 @@ async function setupV2(ctx) {
     await ctx.tool.hook("execute.after", async (event) => {
       try {
         if (disabled() || event?.status !== "completed" || !event.result) return;
+        if (hasCacheControl(event.result) || hasProtectedReasoning(event.result)) return;
         const body = readV2Content(event.result.content);
         if (!body || !body.text) return;
+        if (body.asArray && (hasCacheControl(event.result.content[0]) || hasProtectedReasoning(event.result.content[0]))) {
+          return;
+        }
         const tool = String(event.tool ?? "").trim().toLowerCase();
         const input = event.input && typeof event.input === "object" ? event.input : {};
         const metadata = event.result.metadata;
@@ -514,6 +672,8 @@ async function setupV2(ctx) {
         if (disabled() || !Array.isArray(event?.messages)) return;
         const model = formatModel(event.model);
         if (!model) return;
+        const boundary = cacheBoundary(event.messages, "content");
+        const strictSameMsg = isAnthropicModel(model) || hasExplicitAnthropicCache(event.messages);
         const calls = new Map();
         const locs = [];
         for (const [i, message] of event.messages.entries()) {
@@ -532,12 +692,20 @@ async function setupV2(ctx) {
             }
           }
         }
-        const entries = locs.map(({ part, callId }) => {
+        const entries = locs.map(({ i, j, part, callId }) => {
           const call = calls.get(callId);
           const name = part.name ?? part.toolName ?? call?.name ?? call?.toolName ?? "";
           const tool = String(name).trim().toLowerCase();
-          const callInput = call ? (call.input !== undefined ? call.input : call.args) : undefined;
-          if (toolFamily(tool) === "read" && isSecretPath(readPath(callInput))) {
+          const family = toolFamily(tool);
+          const callInput = call
+            ? (call.input !== undefined ? call.input : (call.args !== undefined ? call.args : call.arguments))
+            : undefined;
+          if ((family === "read" || family === "grep" || family === "glob")
+              && isSecretPath(readPath(callInput))) {
+            return { retirable: false, text: "", kind: "other", tool };
+          }
+          if (isCacheProtected(boundary, strictSameMsg, i, j)
+              || hasDirectCacheControl(event.messages[i])) {
             return { retirable: false, text: "", kind: "other", tool };
           }
           return {
