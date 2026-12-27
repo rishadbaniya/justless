@@ -86,6 +86,10 @@ static VITEST_FILES_TOTAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^Test Files\s+(?:no tests|.*\b(?:passed|failed|skipped)\b)")
         .expect("vitest files total pattern")
 });
+static VITEST_SNAPSHOTS_TOTAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Snapshots\s+(?:no snapshots|.*\b(?:passed|failed|obsolete|updated|written)\b)")
+        .expect("vitest snapshots total pattern")
+});
 static VITEST_ERRORS_TOTAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Errors\s+(\d+)\s+errors?").expect("vitest errors pattern"));
 static FAILED_COUNT: LazyLock<Regex> =
@@ -162,10 +166,16 @@ impl Failure {
         if !self.error.is_empty() {
             parts.push(self.error.as_str());
         }
+        let saw_diff_hdr = self
+            .excerpt
+            .iter()
+            .any(|l| is_explicit_diff_header_or_value(l));
         for line in &self.excerpt {
-            if is_key_assertion_line(line) && !self.error.contains(line.as_str()) {
+            if is_high_priority_excerpt_line(line, saw_diff_hdr)
+                && !self.error.contains(line.as_str())
+            {
                 parts.push(line.as_str());
-                if parts.len() >= 4 {
+                if parts.len() >= 6 {
                     break;
                 }
             }
@@ -471,16 +481,20 @@ impl Scan {
 // Shared parsing & normalization helpers
 // ---------------------------------------------------------------------------
 
-/// Push an excerpt line while keeping `Expected`/`Received`/`-`/`+`/`Locator`/`Timeout`
-/// diff lines crisp even when unchanged multi-line diff context would fill `MAX_EXCERPT`.
+/// Push an excerpt line while keeping `Expected`/`Received`/`Snapshot`/`-`/`+`/
+/// `Locator`/`Timeout`/error lines crisp even when unchanged multi-line diff
+/// context or help boilerplate would fill `MAX_EXCERPT`.
 fn push_excerpt_line(excerpt: &mut Vec<String>, trimmed: &str) {
     let line = short(trimmed, 200);
     if excerpt.len() < MAX_EXCERPT {
         excerpt.push(line);
         return;
     }
-    if is_key_assertion_line(trimmed)
-        && let Some(pos) = excerpt.iter().rposition(|l| !is_key_assertion_line(l))
+    let saw_diff_hdr = excerpt.iter().any(|l| is_explicit_diff_header_or_value(l));
+    if is_high_priority_excerpt_line(trimmed, saw_diff_hdr)
+        && let Some(pos) = excerpt
+            .iter()
+            .rposition(|l| !is_high_priority_excerpt_line(l, saw_diff_hdr))
     {
         excerpt.remove(pos);
         excerpt.push(line);
@@ -506,6 +520,10 @@ fn is_code_frame_line(line: &str) -> bool {
     CODE_FRAME_GUTTER.is_match(line) || CODE_FRAME_CARET.is_match(line) || CARET_ONLY.is_match(line)
 }
 
+fn is_caret_line(line: &str) -> bool {
+    CODE_FRAME_CARET.is_match(line) || CARET_ONLY.is_match(line)
+}
+
 fn is_explicit_diff_header_or_value(trimmed: &str) -> bool {
     trimmed.starts_with("Expected:")
         || trimmed.starts_with("Received:")
@@ -515,6 +533,17 @@ fn is_explicit_diff_header_or_value(trimmed: &str) -> bool {
         || trimmed.starts_with("Timeout:")
         || trimmed.starts_with("- Expected")
         || trimmed.starts_with("+ Received")
+        || trimmed.starts_with("- Snapshot")
+        || trimmed.starts_with("-Expected")
+        || trimmed.starts_with("+Received")
+        || trimmed.starts_with("-Snapshot")
+        || trimmed.starts_with("Snapshot name:")
+        || (trimmed.contains("Snapshot ") && trimmed.contains(" mismatched"))
+}
+
+fn is_unspaced_diff_value(trimmed: &str) -> bool {
+    (trimmed.starts_with('-') && !trimmed.starts_with("--") && trimmed.len() > 1)
+        || (trimmed.starts_with('+') && !trimmed.starts_with("++") && trimmed.len() > 1)
 }
 
 fn is_key_assertion_line(line: &str) -> bool {
@@ -524,6 +553,29 @@ fn is_key_assertion_line(line: &str) -> bool {
         || trimmed.starts_with("+ ")
         || trimmed.starts_with("Cause:")
         || trimmed.starts_with("Caused by:")
+}
+
+fn is_key_assertion_line_in_context(line: &str, saw_diff_hdr: bool) -> bool {
+    let trimmed = line.trim();
+    is_key_assertion_line(trimmed) || (saw_diff_hdr && is_unspaced_diff_value(trimmed))
+}
+
+fn is_high_priority_excerpt_line(line: &str, saw_diff_hdr: bool) -> bool {
+    let trimmed = line.trim();
+    is_key_assertion_line_in_context(trimmed, saw_diff_hdr)
+        || is_js_error_header(trimmed)
+        || trimmed.starts_with("Cannot find module ")
+        || trimmed.starts_with("Cannot use import statement")
+        || trimmed.contains(" - error TS")
+}
+
+fn is_suite_crash_start(trimmed: &str) -> bool {
+    is_js_error_header(trimmed)
+        || trimmed.starts_with("Cannot find module ")
+        || trimmed.starts_with("Cannot use import statement")
+        || trimmed.contains(" - error TS")
+        || trimmed.starts_with("Jest encountered an unexpected token")
+        || trimmed.starts_with("Test suite failed to run")
 }
 
 fn is_js_error_header(trimmed: &str) -> bool {
@@ -615,8 +667,9 @@ fn normalize_root_cause(error: &str, excerpt: &[String], location: Option<&str>)
     if !error.is_empty() {
         parts.push(normalize_text(error));
     }
+    let saw_diff_hdr = excerpt.iter().any(|l| is_explicit_diff_header_or_value(l));
     for line in excerpt {
-        if is_key_assertion_line(line) {
+        if is_high_priority_excerpt_line(line, saw_diff_hdr) {
             parts.push(normalize_text(line));
         }
     }
@@ -694,6 +747,8 @@ struct OpenFailure {
     stream: Stream,
     has_in_repo_loc: bool,
     saw_stack: bool,
+    code_frame_line: Option<usize>,
+    code_frame_pinned: bool,
 }
 
 impl OpenFailure {
@@ -703,6 +758,25 @@ impl OpenFailure {
             stream,
             has_in_repo_loc: false,
             saw_stack: false,
+            code_frame_line: None,
+            code_frame_pinned: false,
+        }
+    }
+
+    fn observe_code_frame(&mut self, line: &str) {
+        if is_caret_line(line) {
+            if self.code_frame_line.is_some() {
+                self.code_frame_pinned = true;
+            }
+            return;
+        }
+        if !self.code_frame_pinned
+            && let Some(ln) = code_frame_line_number(line)
+        {
+            self.code_frame_line = Some(ln);
+            if line.trim_start().starts_with('>') {
+                self.code_frame_pinned = true;
+            }
         }
     }
 
@@ -713,6 +787,13 @@ impl OpenFailure {
                 record_location(failure, &mut self.has_in_repo_loc, loc, in_repo);
             }
         } else if !self.saw_stack {
+            if failure.location.is_none()
+                && let Some((loc, true)) = extract_location(trimmed)
+            {
+                // Keep non-stack in-repo `file:line` (e.g. Babel/TS syntax errors)
+                // without setting `has_in_repo_loc`, so a later `at ` frame still wins.
+                failure.location = Some(loc);
+            }
             if failure.error.is_empty() {
                 failure.error = short(trimmed, 220);
             } else {
@@ -728,7 +809,11 @@ struct JestScan {
     seen_keys: HashSet<(String, String)>,
     open: Option<OpenFailure>,
     current_fail_file: String,
+    fail_file_line: Option<(usize, Stream)>,
+    saw_verbose_in_file: bool,
     in_pass_suite: bool,
+    in_console_block: bool,
+    in_snapshot_summary: bool,
     in_summary_repeat: bool,
     skip_duplicate_block: bool,
     saw_totals: bool,
@@ -741,6 +826,20 @@ struct JestScan {
 }
 
 impl JestScan {
+    fn close_open(&mut self) {
+        if let Some(open) = self.open.take() {
+            let failure = &mut self.failures[open.index];
+            let has_in_repo =
+                open.has_in_repo_loc || failure.location.as_deref().is_some_and(is_in_repo_path);
+            if !has_in_repo
+                && let Some(ln) = open.code_frame_line
+                && !self.current_fail_file.is_empty()
+            {
+                failure.location = Some(format!("{}:{ln}", self.current_fail_file));
+            }
+        }
+    }
+
     fn observe(&mut self, line: &str, n: usize, stream: Stream) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -749,7 +848,7 @@ impl JestScan {
         let idx = stream as usize;
         // Stream switch closes any open block from the other stream.
         if self.open.as_ref().is_some_and(|o| o.stream != stream) {
-            self.open = None;
+            self.close_open();
             self.skip_duplicate_block = false;
             self.in_pass_suite = false;
         }
@@ -761,8 +860,10 @@ impl JestScan {
             || trimmed.starts_with("Time:")
             || trimmed.starts_with("Ran all test suites")
         {
-            self.open = None;
+            self.close_open();
             self.in_pass_suite = false;
+            self.in_console_block = false;
+            self.in_snapshot_summary = false;
             self.in_summary_repeat = false;
             self.skip_duplicate_block = false;
             if stream == Stream::Stderr {
@@ -773,6 +874,8 @@ impl JestScan {
                 if FAILED_COUNT.is_match(trimmed) {
                     self.reported_failed = true;
                 }
+            } else if trimmed.starts_with("Snapshots:") && FAILED_COUNT.is_match(trimmed) {
+                self.reported_failed = true;
             }
             if !trimmed.starts_with("Ran all test suites") {
                 self.totals.push(short(trimmed, 220));
@@ -782,9 +885,29 @@ impl JestScan {
             return;
         }
 
-        if trimmed == "Summary of all failing tests" {
-            self.open = None;
+        if trimmed == "Snapshot Summary" {
+            self.close_open();
             self.in_pass_suite = false;
+            self.in_console_block = false;
+            self.in_snapshot_summary = true;
+            self.skip_duplicate_block = false;
+            if stream == Stream::Stderr {
+                self.has_test_stderr = true;
+            }
+            self.status[idx].add(n);
+            return;
+        }
+
+        if self.in_snapshot_summary && trimmed.starts_with("› ") {
+            self.status[idx].add(n);
+            return;
+        }
+
+        if trimmed == "Summary of all failing tests" {
+            self.close_open();
+            self.in_pass_suite = false;
+            self.in_console_block = false;
+            self.in_snapshot_summary = false;
             self.in_summary_repeat = true;
             self.skip_duplicate_block = false;
             if stream == Stream::Stderr {
@@ -804,9 +927,13 @@ impl JestScan {
             && !rest.trim_start().starts_with('[')
             && !rest.trim().is_empty()
         {
-            self.open = None;
+            self.close_open();
             self.in_pass_suite = true;
+            self.in_console_block = false;
+            self.in_snapshot_summary = false;
             self.skip_duplicate_block = false;
+            self.current_fail_file.clear();
+            self.fail_file_line = None;
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
@@ -820,14 +947,18 @@ impl JestScan {
             && !rest.contains(" > ")
             && !rest.trim().is_empty()
         {
-            self.open = None;
+            self.close_open();
             self.in_pass_suite = false;
+            self.in_console_block = false;
+            self.in_snapshot_summary = false;
             self.skip_duplicate_block = false;
+            self.saw_verbose_in_file = false;
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
             let file = strip_trailing_timing(rest.trim()).trim();
             self.current_fail_file = file.to_owned();
+            self.fail_file_line = Some((n, stream));
             self.status[idx].add(n);
             return;
         }
@@ -836,8 +967,10 @@ impl JestScan {
         if let Some(test_name) = trimmed.strip_prefix("● ").map(str::trim)
             && !test_name.is_empty()
         {
-            self.open = None;
+            self.close_open();
             self.in_pass_suite = false;
+            self.in_console_block = false;
+            self.in_snapshot_summary = false;
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
@@ -848,6 +981,7 @@ impl JestScan {
                 "Console" | "Validation Warning:" | "Deprecation Warning:"
             ) {
                 self.skip_duplicate_block = false;
+                self.in_console_block = test_name == "Console";
                 self.other[idx].observe(line, n);
                 return;
             }
@@ -864,14 +998,26 @@ impl JestScan {
             if self.failures.len() >= FAILURE_LIMIT {
                 return;
             }
-            let display_name =
-                if test_name == "Test suite failed to run" && !self.current_fail_file.is_empty() {
-                    format!("{} › {test_name}", self.current_fail_file)
-                } else {
-                    test_name.to_owned()
-                };
+            let is_suite_crash = test_name == "Test suite failed to run";
+            let display_name = if is_suite_crash && !self.current_fail_file.is_empty() {
+                format!("{} › {test_name}", self.current_fail_file)
+            } else {
+                test_name.to_owned()
+            };
+            let first = if is_suite_crash
+                && !self.saw_verbose_in_file
+                && let Some((fl, fs)) = self.fail_file_line
+                && fs == stream
+            {
+                fl
+            } else {
+                n
+            };
+            let mut failure = Failure::new(&display_name, stream, first);
+            failure.last = n;
+            failure.suite = is_suite_crash;
             let failure_idx = self.failures.len();
-            self.failures.push(Failure::new(&display_name, stream, n));
+            self.failures.push(failure);
             self.open = Some(OpenFailure::new(failure_idx, stream));
             return;
         }
@@ -885,10 +1031,64 @@ impl JestScan {
         if let Some(open) = self.open.as_mut() {
             let failure = &mut self.failures[open.index];
             failure.last = n;
-            if !is_code_frame_line(line) {
+            if is_code_frame_line(line) {
+                open.observe_code_frame(line);
+            } else {
                 open.observe_stack_or_detail(failure, trimmed);
             }
             return;
+        }
+
+        // Console blocks outside failure blocks should not trigger direct suite-crash detection.
+        if trimmed == "console.error"
+            || trimmed == "console.warn"
+            || trimmed == "console.log"
+            || trimmed == "console.info"
+            || trimmed == "console.debug"
+            || trimmed.starts_with("console.error ")
+            || trimmed.starts_with("console.warn ")
+            || trimmed.starts_with("console.log ")
+            || trimmed.starts_with("console.info ")
+            || trimmed.starts_with("console.debug ")
+        {
+            self.in_console_block = true;
+            self.other[idx].observe(line, n);
+            return;
+        }
+
+        // Suite-level module/syntax/transform crash directly under `FAIL <file>`
+        // before any individual `●` test block runs.
+        if !self.in_pass_suite
+            && !self.in_console_block
+            && !self.current_fail_file.is_empty()
+            && !self.saw_verbose_in_file
+            && is_suite_crash_start(trimmed)
+        {
+            let key = (
+                self.current_fail_file.clone(),
+                "Test suite failed to run".to_owned(),
+            );
+            if !self.seen_keys.insert(key) && self.in_summary_repeat {
+                self.skip_duplicate_block = true;
+                self.status[idx].add(n);
+                return;
+            }
+            if self.failures.len() < FAILURE_LIMIT {
+                let first = self
+                    .fail_file_line
+                    .filter(|&(_, fs)| fs == stream)
+                    .map_or(n, |(fl, _)| fl);
+                let display_name = format!("{} › Test suite failed to run", self.current_fail_file);
+                let mut failure = Failure::new(&display_name, stream, first);
+                failure.last = n;
+                failure.suite = true;
+                let failure_idx = self.failures.len();
+                self.failures.push(failure);
+                let mut open = OpenFailure::new(failure_idx, stream);
+                open.observe_stack_or_detail(&mut self.failures[failure_idx], trimmed);
+                self.open = Some(open);
+                return;
+            }
         }
 
         // Verbose per-test lines under PASS or FAIL before `●`.
@@ -900,9 +1100,11 @@ impl JestScan {
                 || trimmed.starts_with("✕ ")
                 || trimmed.starts_with("× "))
         {
+            self.in_console_block = false;
             if self.in_pass_suite {
                 self.passed[idx].extend_line(n);
             } else {
+                self.saw_verbose_in_file = true;
                 self.status[idx].add(n);
             }
             return;
@@ -923,6 +1125,7 @@ impl JestScan {
     }
 
     fn finish(mut self) -> Option<(usize, Report)> {
+        self.close_open();
         if !self.saw_totals {
             return None;
         }
@@ -1026,18 +1229,24 @@ impl VitestScan {
             || (trimmed.starts_with("───")
                 && (trimmed.contains("Failed Tests")
                     || trimmed.contains("Failed Suites")
-                    || trimmed.contains("Unhandled Error")))
+                    || trimmed.contains("Unhandled Error")
+                    || (trimmed.contains('[') && trimmed.ends_with('─'))))
         {
             self.open = None;
             self.open_fallback = None;
             self.saw_marker = true;
-            self.in_unhandled = trimmed.contains("Unhandled Error");
-            self.in_failed_section =
-                trimmed.contains("Failed Tests") || trimmed.contains("Failed Suites");
             if trimmed.contains("Failed Suites") {
+                self.in_failed_section = true;
                 self.in_failed_suites = true;
-            } else if trimmed.contains("Failed Tests") || self.in_unhandled {
+                self.in_unhandled = false;
+            } else if trimmed.contains("Failed Tests") {
+                self.in_failed_section = true;
                 self.in_failed_suites = false;
+                self.in_unhandled = false;
+            } else if trimmed.contains("Unhandled Error") {
+                self.in_failed_section = false;
+                self.in_failed_suites = false;
+                self.in_unhandled = true;
             }
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
@@ -1054,6 +1263,18 @@ impl VitestScan {
             self.in_failed_suites = false;
             self.in_unhandled = false;
             self.saw_totals = true;
+            if FAILED_COUNT.is_match(trimmed) {
+                self.reported_failed = true;
+            }
+            self.totals.push(short(trimmed, 220));
+            return;
+        }
+        if VITEST_SNAPSHOTS_TOTAL.is_match(trimmed) {
+            self.open = None;
+            self.open_fallback = None;
+            self.in_failed_section = false;
+            self.in_failed_suites = false;
+            self.in_unhandled = false;
             if FAILED_COUNT.is_match(trimmed) {
                 self.reported_failed = true;
             }
@@ -1152,20 +1373,28 @@ impl VitestScan {
                 return;
             }
             if !open.saw_stack {
+                if failure.location.is_none()
+                    && let Some((loc, true)) = extract_location(trimmed)
+                {
+                    failure.location = Some(loc);
+                }
                 if failure.error.is_empty() {
                     failure.error = short(trimmed, 220);
                 } else {
                     push_excerpt_line(&mut failure.excerpt, trimmed);
                 }
             } else {
-                // Vitest v3 can emit `- Expected` / `+ Received` / `Expected:` / `Received:`
-                // diffs after a `❯ file:line:col` pointer; keep those crisp diff lines too.
+                // Vitest v3 can emit `- Expected` / `- Snapshot` / `+ Received` / `Expected:` /
+                // `Received:` diffs after a `❯ file:line:col` pointer; keep those crisp diff lines too.
                 let saw_diff_hdr = failure
                     .excerpt
                     .iter()
                     .any(|l| is_explicit_diff_header_or_value(l));
                 if is_explicit_diff_header_or_value(trimmed)
-                    || (saw_diff_hdr && (trimmed.starts_with("- ") || trimmed.starts_with("+ ")))
+                    || (saw_diff_hdr
+                        && (trimmed.starts_with("- ")
+                            || trimmed.starts_with("+ ")
+                            || is_unspaced_diff_value(trimmed)))
                 {
                     push_excerpt_line(&mut failure.excerpt, trimmed);
                 }
@@ -1293,6 +1522,7 @@ struct PendingBunError {
     excerpt: Vec<String>,
     location: Option<String>,
     code_frame_line: Option<usize>,
+    code_frame_pinned: bool,
     has_in_repo_loc: bool,
     saw_stack: bool,
 }
@@ -1303,6 +1533,7 @@ struct BunScan {
     pending: Option<PendingBunError>,
     open_after: Option<OpenFailure>,
     current_file: String,
+    saw_test_in_file: bool,
     saw_banner: bool,
     saw_outcome: bool,
     saw_pass_fail: bool,
@@ -1316,6 +1547,20 @@ struct BunScan {
 }
 
 impl BunScan {
+    fn close_open_after(&mut self) {
+        if let Some(open) = self.open_after.take() {
+            let failure = &mut self.failures[open.index];
+            let has_in_repo =
+                open.has_in_repo_loc || failure.location.as_deref().is_some_and(is_in_repo_path);
+            if !has_in_repo
+                && let Some(ln) = open.code_frame_line
+                && !self.current_file.is_empty()
+            {
+                failure.location = Some(format!("{}:{ln}", self.current_file));
+            }
+        }
+    }
+
     fn observe(&mut self, line: &str, n: usize, stream: Stream) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1326,7 +1571,7 @@ impl BunScan {
             self.flush_unclaimed();
         }
         if self.open_after.as_ref().is_some_and(|o| o.stream != stream) {
-            self.open_after = None;
+            self.close_open_after();
         }
 
         if trimmed.starts_with("bun test v") {
@@ -1340,7 +1585,7 @@ impl BunScan {
 
         if BUN_RAN.is_match(trimmed) {
             self.flush_unclaimed();
-            self.open_after = None;
+            self.close_open_after();
             self.saw_ran = true;
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
@@ -1351,7 +1596,7 @@ impl BunScan {
 
         if let Some(cap) = BUN_COUNT.captures(trimmed) {
             self.flush_unclaimed();
-            self.open_after = None;
+            self.close_open_after();
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
@@ -1363,6 +1608,9 @@ impl BunScan {
                     self.reported_fail = self.reported_fail.max(count);
                 }
                 "error" | "errors" => {
+                    if self.saw_banner {
+                        self.saw_pass_fail = true;
+                    }
                     self.reported_fail = self.reported_fail.max(count);
                 }
                 _ => {}
@@ -1373,8 +1621,9 @@ impl BunScan {
 
         if trimmed.starts_with("(pass) ") {
             self.pending = None;
-            self.open_after = None;
+            self.close_open_after();
             self.saw_outcome = true;
+            self.saw_test_in_file = true;
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
@@ -1384,8 +1633,9 @@ impl BunScan {
 
         if trimmed.starts_with("(skip) ") || trimmed.starts_with("(todo) ") {
             self.pending = None;
-            self.open_after = None;
+            self.close_open_after();
             self.saw_outcome = true;
+            self.saw_test_in_file = true;
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
@@ -1394,8 +1644,9 @@ impl BunScan {
         }
 
         if let Some(rest) = trimmed.strip_prefix("(fail) ") {
-            self.open_after = None;
+            self.close_open_after();
             self.saw_outcome = true;
+            self.saw_test_in_file = true;
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
@@ -1414,12 +1665,17 @@ impl BunScan {
                     || pending.location.is_some()
                     || pending.code_frame_line.is_some())
             {
-                let location = pending.location.or_else(|| {
+                let location = if pending.has_in_repo_loc
+                    || pending.location.as_deref().is_some_and(is_in_repo_path)
+                {
+                    pending.location
+                } else {
                     pending
                         .code_frame_line
                         .filter(|_| !self.current_file.is_empty())
                         .map(|ln| format!("{}:{ln}", self.current_file))
-                });
+                        .or(pending.location)
+                };
                 self.failures.push(Failure {
                     name: short(&name, 260),
                     location,
@@ -1442,8 +1698,9 @@ impl BunScan {
         // File header: `src/billing.test.ts:`.
         if is_bun_file_header(line) {
             self.flush_unclaimed();
-            self.open_after = None;
+            self.close_open_after();
             self.current_file = trimmed.trim_end_matches(':').to_owned();
+            self.saw_test_in_file = false;
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
@@ -1451,9 +1708,23 @@ impl BunScan {
             return;
         }
 
+        // Unhandled error banner / rule lines between Bun tests.
+        if trimmed == "# Unhandled error between tests"
+            || (trimmed.len() >= 10 && trimmed.bytes().all(|b| b == b'-'))
+        {
+            self.status[idx].add(n);
+            return;
+        }
+
         // Code frame lines preceding `error:` in Bun.
         if is_code_frame_line(line) {
-            let frame_line = code_frame_line_number(line);
+            let caret = is_caret_line(line);
+            let frame_line = if caret {
+                None
+            } else {
+                code_frame_line_number(line)
+            };
+            let arrow = line.trim_start().starts_with('>');
             if self.pending.is_none() && self.open_after.is_none() {
                 self.pending = Some(PendingBunError {
                     stream,
@@ -1463,16 +1734,25 @@ impl BunScan {
                     excerpt: Vec::new(),
                     location: None,
                     code_frame_line: frame_line,
+                    code_frame_pinned: arrow && frame_line.is_some(),
                     has_in_repo_loc: false,
                     saw_stack: false,
                 });
             } else if let Some(pending) = self.pending.as_mut() {
                 pending.last = n;
-                if frame_line.is_some() {
+                if caret {
+                    if pending.code_frame_line.is_some() {
+                        pending.code_frame_pinned = true;
+                    }
+                } else if !pending.code_frame_pinned && frame_line.is_some() {
                     pending.code_frame_line = frame_line;
+                    if arrow {
+                        pending.code_frame_pinned = true;
+                    }
                 }
             } else if let Some(open) = self.open_after.as_mut() {
                 self.failures[open.index].last = n;
+                open.observe_code_frame(line);
             }
             return;
         }
@@ -1490,13 +1770,24 @@ impl BunScan {
                 }
                 return;
             }
-            if starts_error || is_key_assertion_line(trimmed) {
+            let saw_diff_hdr = failure
+                .excerpt
+                .iter()
+                .any(|l| is_explicit_diff_header_or_value(l));
+            if starts_error || is_key_assertion_line_in_context(trimmed, saw_diff_hdr) {
                 failure.last = n;
                 if failure.error.is_empty() {
                     failure.error = short(trimmed, 220);
                 } else {
                     push_excerpt_line(&mut failure.excerpt, trimmed);
                 }
+                return;
+            }
+            if !open.saw_stack
+                && !failure.error.is_empty()
+                && (line.starts_with("  ") || matches!(trimmed, "{" | "}" | "[" | "]"))
+            {
+                failure.last = n;
                 return;
             }
         }
@@ -1510,6 +1801,7 @@ impl BunScan {
                 excerpt: Vec::new(),
                 location: None,
                 code_frame_line: None,
+                code_frame_pinned: false,
                 has_in_repo_loc: false,
                 saw_stack: false,
             });
@@ -1537,7 +1829,11 @@ impl BunScan {
                 }
                 return;
             }
-            if !pending.saw_stack && is_key_assertion_line(trimmed) {
+            let saw_diff_hdr = pending
+                .excerpt
+                .iter()
+                .any(|l| is_explicit_diff_header_or_value(l));
+            if !pending.saw_stack && is_key_assertion_line_in_context(trimmed, saw_diff_hdr) {
                 pending.last = n;
                 push_excerpt_line(&mut pending.excerpt, trimmed);
                 return;
@@ -1592,12 +1888,13 @@ impl BunScan {
                 stderr: pending.stream == Stream::Stderr,
                 first: pending.first,
                 last: pending.last,
-                suite: false,
+                suite: !self.saw_test_in_file,
             });
         }
     }
 
     fn finish(mut self) -> Option<(usize, Report)> {
+        self.close_open_after();
         let recognized =
             self.saw_ran || (self.saw_pass_fail && (self.saw_banner || self.saw_outcome));
         if !recognized {
@@ -1738,12 +2035,14 @@ impl NodeTapFailure {
 struct NodeTestScan {
     failures: Vec<NodeTapFailure>,
     suite_stack: Vec<(usize, String)>,
-    last_subtest: Option<(usize, Stream)>,
+    last_subtest: Option<(usize, usize, Stream)>,
     awaiting_yaml: Option<(YamlTarget, Stream)>,
     in_yaml: Option<(YamlTarget, Stream, usize, YamlBlock)>,
     // Spec reporter state (`✖ failing tests:`).
+    spec_suites: Vec<(usize, String)>,
+    spec_tree_failures: Vec<NodeTapFailure>,
     in_spec_failures: bool,
-    spec_pending_loc: Option<String>,
+    spec_pending_loc: Option<(String, usize)>,
     spec_open: Option<OpenFailure>,
     saw_tests_total: bool,
     saw_pass_or_fail: bool,
@@ -1810,7 +2109,16 @@ impl NodeTestScan {
                         if block != YamlBlock::None && indent > yaml_indent {
                             match block {
                                 YamlBlock::Error => {
-                                    if entry.err_lines.len() < 4 {
+                                    if entry.err_lines.len() < 6 {
+                                        entry.err_lines.push(short(trimmed, 200));
+                                    } else if is_key_assertion_line(trimmed)
+                                        && let Some(pos) = entry
+                                            .err_lines
+                                            .iter()
+                                            .rposition(|l| !is_key_assertion_line(l))
+                                        && pos > 0
+                                    {
+                                        entry.err_lines.remove(pos);
                                         entry.err_lines.push(short(trimmed, 200));
                                     }
                                 }
@@ -1931,7 +2239,7 @@ impl NodeTestScan {
             if !subtest.is_empty() {
                 self.suite_stack.push((indent, subtest.to_owned()));
             }
-            self.last_subtest = Some((n, stream));
+            self.last_subtest = Some((n, indent, stream));
             self.status[idx].add(n);
             return;
         }
@@ -1943,8 +2251,8 @@ impl NodeTestScan {
             let subtest_start = self
                 .last_subtest
                 .take()
-                .filter(|(_, s)| *s == stream)
-                .map(|(line_no, _)| line_no);
+                .filter(|&(_, sub_indent, s)| s == stream && sub_indent == indent)
+                .map(|(line_no, _, _)| line_no);
             // Pop same-or-deeper subtest entries; remaining entries are ancestor suites.
             while self.suite_stack.last().is_some_and(|(d, _)| *d >= indent) {
                 self.suite_stack.pop();
@@ -1991,34 +2299,25 @@ impl NodeTestScan {
         if self.in_spec_failures {
             if let Some(rest) = trimmed.strip_prefix("test at ") {
                 self.spec_open = None;
-                self.spec_pending_loc = extract_location(rest).map(|(loc, _)| loc);
+                self.spec_pending_loc = extract_location(rest).map(|(loc, _)| (loc, n));
                 return;
             }
             if let Some(rest) = trimmed.strip_prefix("✖ ") {
                 let name = strip_trailing_timing(rest.trim());
-                let pending_loc = self.spec_pending_loc.take();
-                // Update an existing spec tree failure if present, else push new.
-                let fidx =
-                    if let Some(pos) = self.failures.iter().position(|f| f.failure.name == name) {
-                        let f = &mut self.failures[pos];
-                        f.failure.first = n;
-                        f.failure.last = n;
-                        f.failure.stderr = stream == Stream::Stderr;
-                        if f.yaml_location.is_none() {
-                            f.yaml_location = pending_loc;
-                        }
-                        pos
-                    } else if self.failures.len() < FAILURE_LIMIT {
-                        let pos = self.failures.len();
-                        self.failures.push(NodeTapFailure::new(
-                            Failure::new(name, stream, n),
-                            pending_loc,
-                        ));
-                        pos
-                    } else {
-                        return;
-                    };
-                self.spec_open = Some(OpenFailure::new(fidx, stream));
+                let pending = self.spec_pending_loc.take();
+                let (pending_loc, first_line) = match pending {
+                    Some((loc, loc_line)) => (Some(loc), loc_line),
+                    None => (None, n),
+                };
+                if self.failures.len() >= FAILURE_LIMIT {
+                    return;
+                }
+                let pos = self.failures.len();
+                let mut failure = Failure::new(name, stream, first_line);
+                failure.last = n;
+                self.failures
+                    .push(NodeTapFailure::new(failure, pending_loc));
+                self.spec_open = Some(OpenFailure::new(pos, stream));
                 return;
             }
             if let Some(open) = self.spec_open.as_mut() {
@@ -2039,8 +2338,8 @@ impl NodeTestScan {
                 if !open.saw_stack {
                     if entry.failure.error.is_empty() {
                         entry.failure.error = short(trimmed, 220);
-                    } else if entry.failure.excerpt.len() < MAX_EXCERPT {
-                        entry.failure.excerpt.push(short(trimmed, 200));
+                    } else {
+                        push_excerpt_line(&mut entry.failure.excerpt, trimmed);
                     }
                 }
                 return;
@@ -2048,7 +2347,13 @@ impl NodeTestScan {
         }
 
         // Spec tree lines (`▶ suite`, `✔ test (0.4ms)`, `✖ test (1.2ms)`).
-        if trimmed.starts_with("▶ ") {
+        if let Some(suite) = trimmed.strip_prefix("▶ ").map(str::trim) {
+            while self.spec_suites.last().is_some_and(|(d, _)| *d >= indent) {
+                self.spec_suites.pop();
+            }
+            if !suite.is_empty() {
+                self.spec_suites.push((indent, suite.to_owned()));
+            }
             self.status[idx].add(n);
             return;
         }
@@ -2059,11 +2364,41 @@ impl NodeTestScan {
         if let Some(rest) = trimmed.strip_prefix("✖ ")
             && trimmed.ends_with("ms)")
         {
-            if self.failures.len() < FAILURE_LIMIT {
-                let name = strip_trailing_timing(rest.trim());
-                if !self.failures.iter().any(|f| f.failure.name == name) {
-                    self.failures
-                        .push(NodeTapFailure::new(Failure::new(name, stream, n), None));
+            let name = strip_trailing_timing(rest.trim());
+            while self.spec_suites.last().is_some_and(|(d, _)| *d > indent) {
+                self.spec_suites.pop();
+            }
+            if self
+                .spec_suites
+                .last()
+                .is_some_and(|(d, s)| *d == indent && s == name)
+            {
+                // Closing wrapper line for a parent `▶ suite` that had failing subtests.
+                self.spec_suites.pop();
+                self.status[idx].add(n);
+                return;
+            }
+            if self.spec_tree_failures.len() < FAILURE_LIMIT {
+                let full_name = if self.spec_suites.is_empty() {
+                    name.to_owned()
+                } else {
+                    let prefix = self
+                        .spec_suites
+                        .iter()
+                        .map(|(_, s)| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" › ");
+                    format!("{prefix} › {name}")
+                };
+                if !self
+                    .spec_tree_failures
+                    .iter()
+                    .any(|f| f.failure.name == full_name)
+                {
+                    self.spec_tree_failures.push(NodeTapFailure::new(
+                        Failure::new(&full_name, stream, n),
+                        None,
+                    ));
                 }
             }
             return;
@@ -2081,9 +2416,13 @@ impl NodeTestScan {
         if !(self.saw_tests_total && self.saw_pass_or_fail) {
             return None;
         }
-        let has_leaf = self.failures.iter().any(|f| !f.is_subtests_failed);
-        let failures: Vec<Failure> = self
-            .failures
+        let raw_failures = if !self.failures.is_empty() {
+            self.failures
+        } else {
+            self.spec_tree_failures
+        };
+        let has_leaf = raw_failures.iter().any(|f| !f.is_subtests_failed);
+        let failures: Vec<Failure> = raw_failures
             .into_iter()
             .filter(|f| !has_leaf || !f.is_subtests_failed)
             .map(NodeTapFailure::into_failure)
@@ -2205,7 +2544,10 @@ impl PlaywrightScan {
             let clean = strip_box_trailing(trimmed);
             match section {
                 PwSummarySection::Flaky => {
-                    self.totals.push(short(&format!("  flaky: {clean}"), 220));
+                    self.totals.push(short(
+                        &format!("  flaky: {clean} [{}:{n}]", stream.name()),
+                        240,
+                    ));
                 }
                 PwSummarySection::Failed | PwSummarySection::Other => {
                     self.status[idx].add(n);
@@ -2269,6 +2611,16 @@ impl PlaywrightScan {
                 if trimmed.starts_with("at ") || is_boundary {
                     self.in_call_log = false;
                 } else {
+                    // For timeouts on `locator.click()` / `waitForSelector()` that emit no
+                    // `Locator:` header, keep the first `- waiting for ...` line once.
+                    let has_locator_hint = failure
+                        .excerpt
+                        .iter()
+                        .any(|l| l.starts_with("Locator:") || l.starts_with("- waiting for "));
+                    if !open.saw_stack && !has_locator_hint && trimmed.starts_with("- waiting for ")
+                    {
+                        push_excerpt_line(&mut failure.excerpt, trimmed);
+                    }
                     return;
                 }
             }
@@ -2279,7 +2631,10 @@ impl PlaywrightScan {
         }
 
         // List/line/dot reporter progress lines.
-        if PW_LIST_LINE.is_match(trimmed) && trimmed.contains(" › ") {
+        if (PW_LIST_LINE.is_match(trimmed)
+            || trimmed.starts_with(['✓', '✔', '✘', '×', '°', '±', '-']))
+            && trimmed.contains(" › ")
+        {
             self.saw_marker = true;
             if trimmed.starts_with(['✓', '✔']) {
                 self.passed[idx].add(n);
@@ -3247,5 +3602,457 @@ Ran all test suites.
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         let rendered = report.render();
         assert!(!rendered.contains("failing test"), "{rendered}");
+    }
+
+    #[test]
+    fn jest_suite_level_crashes_with_and_without_bullet_pin_file_error_and_range() {
+        // 1. Direct suite-level SyntaxError and Cannot find module under `FAIL <file>`
+        //    without any `●` header, plus `● Test suite failed to run` with Jest's
+        //    verbose ESM transform boilerplate before the real `SyntaxError`.
+        let err = "\
+PASS src/ok.test.ts
+FAIL src/syntax.test.ts
+  SyntaxError: /repo/src/syntax.test.ts: Unexpected token (4:1)
+
+    2 | export function bad( {
+    3 |   return 1;
+  > 4 | }
+      | ^
+    5 | export const after = 2;
+
+    at constructor (node_modules/@babel/parser/lib/index.js:359:19)
+
+FAIL src/esm.test.ts
+  ● Test suite failed to run
+
+    Jest encountered an unexpected token
+
+    Jest failed to parse a file.
+    This happens e.g. when your code or its dependencies use non-standard JavaScript syntax.
+    Out of the box Jest supports Babel, which will be used to transform your files.
+    By default node_modules folder is ignored by transformers.
+    Here's what you can do:
+    • To have some of your node_modules files transformed, specify transformIgnorePatterns.
+    • If you need a custom transformation specify a transform option.
+
+    Details:
+
+    /repo/src/esm.test.ts:1
+    import foo from './bar';
+    ^^^^^^
+
+    SyntaxError: Cannot use import statement outside a module
+
+FAIL src/missing.test.ts
+  Cannot find module './missing-dep' from 'src/missing.test.ts'
+
+Test Suites: 3 failed, 1 passed, 4 total
+Tests:       4 passed, 4 total
+Time:        0.84 s
+Ran all test suites.
+";
+        let report = scan(&[("", Stream::Stdout), (err, Stream::Stderr)]).unwrap();
+        assert_eq!(report.runner, Runner::Jest);
+        assert_eq!(report.failures.len(), 3, "{:?}", report.failures);
+        assert!(report.failures.iter().all(|f| f.suite));
+
+        // Direct `SyntaxError` without `●` pins exact file, error, in-repo code-frame line
+        // (beating the `node_modules/@babel/parser` frame!), and exact stderr range.
+        assert_eq!(
+            report.failures[0].name,
+            "src/syntax.test.ts › Test suite failed to run"
+        );
+        assert_eq!(
+            report.failures[0].location.as_deref(),
+            Some("src/syntax.test.ts:4")
+        );
+        assert!(report.failures[0].error.contains("SyntaxError"));
+
+        // `● Test suite failed to run` evicts Jest help prose so the real `SyntaxError`
+        // and `/repo/src/esm.test.ts:1` stay pinned.
+        assert_eq!(
+            report.failures[1].name,
+            "src/esm.test.ts › Test suite failed to run"
+        );
+        assert_eq!(
+            report.failures[1].location.as_deref(),
+            Some("/repo/src/esm.test.ts:1")
+        );
+        assert!(
+            report.failures[1]
+                .excerpt
+                .iter()
+                .any(|l| l.contains("SyntaxError: Cannot use import statement outside a module")),
+            "{:?}",
+            report.failures[1].excerpt
+        );
+
+        // Direct `Cannot find module` without `●` is pinned too.
+        assert_eq!(
+            report.failures[2].name,
+            "src/missing.test.ts › Test suite failed to run"
+        );
+        assert!(
+            report.failures[2]
+                .error
+                .contains("Cannot find module './missing-dep'")
+        );
+
+        let rendered = report.render();
+        assert!(rendered.contains("3 failing suite(s)"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "src/syntax.test.ts › Test suite failed to run · src/syntax.test.ts:4 [stderr:2-11]"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("SyntaxError: Cannot use import statement outside a module"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("src/missing.test.ts › Test suite failed to run [stderr:34-35]"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn jest_and_vitest_snapshot_diffs_and_multi_failed_suites_pin_diff_cause() {
+        // 1. Jest snapshot mismatch with many unchanged lines before the actual diff.
+        let jest_snap = "\
+FAIL src/card.test.tsx
+  ● Card › renders price
+
+    expect(received).toMatchSnapshot()
+
+    Snapshot name: `Card renders price 1`
+
+    - Snapshot  - 1
+    + Received  + 1
+
+      <div className=\"card\">
+        <header>Title</header>
+        <section>Row 1</section>
+        <section>Row 2</section>
+        <section>Row 3</section>
+        <section>Row 4</section>
+    -   <span>$10.00</span>
+    +   <span>$12.00</span>
+      </div>
+
+      12 |   expect(render(<Card price={12} />)).toMatchSnapshot();
+         |                                       ^
+
+      at Object.toMatchSnapshot (src/card.test.tsx:12:39)
+
+Snapshot Summary
+ › 1 snapshot failed from 1 test suite. Inspect your code changes or re-run jest with `-u` to update them.
+
+Test Suites: 1 failed, 1 total
+Tests:       1 failed, 1 total
+Snapshots:   1 failed, 3 passed, 4 total
+Time:        0.92 s
+Ran all test suites.
+";
+        let jreport = scan(&[(jest_snap, Stream::Stderr)]).unwrap();
+        assert_eq!(jreport.runner, Runner::Jest);
+        assert_eq!(jreport.failures.len(), 1);
+        let jrendered = jreport.render();
+        assert!(jrendered.contains("- Snapshot  - 1"), "{jrendered}");
+        assert!(jrendered.contains("+ Received  + 1"), "{jrendered}");
+        assert!(jrendered.contains("-   <span>$10.00</span>"), "{jrendered}");
+        assert!(jrendered.contains("+   <span>$12.00</span>"), "{jrendered}");
+        assert!(jrendered.contains("src/card.test.tsx:12:39"), "{jrendered}");
+        assert!(
+            jrendered.contains("Snapshots:   1 failed, 3 passed, 4 total"),
+            "{jrendered}"
+        );
+        assert!(
+            jreport.notes.iter().all(|n| !n.contains("other line(s)")),
+            "Snapshot Summary must not leak into other notes: {:?}",
+            jreport.notes
+        );
+
+        // 2. Vitest v3 snapshot mismatch with stack pointer BEFORE unspaced `-`/`+` diff,
+        //    plus `Snapshots` summary line and two `Failed Suites` across `[1/2]` divider.
+        let v_out = "\
+ RUN  v3.1.0 /repo/web
+
+ ✓ src/ok.test.ts (5 tests) 4ms
+
+ Test Files  3 failed | 1 passed (4)
+      Tests  1 failed | 5 passed (6)
+  Snapshots  1 failed | 4 passed (5)
+   Duration  410ms
+";
+        let v_err = "\
+⎯⎯⎯⎯⎯⎯ Failed Suites 2 ⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/broken_a.test.ts
+Error: Cannot find module './missing_a'
+ ❯ src/broken_a.test.ts:1:1
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯
+
+ FAIL  src/broken_b.test.ts
+SyntaxError: Unexpected token
+  Plugin: vite:esbuild
+  File: /repo/web/src/broken_b.test.ts:9:4
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯
+
+⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/card.test.tsx > Card > renders price
+Error: Snapshot `Card > renders price 1` mismatched
+ ❯ src/card.test.tsx:12:39
+     11|   const html = renderCard(12);
+     12|   expect(html).toMatchSnapshot();
+       |                ^
+-Expected
++Received
+
+  <div>
+    <p>1</p>
+    <p>2</p>
+    <p>3</p>
+    <p>4</p>
+-<span>$10.00</span>
++<span>$12.00</span>
+  </div>
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/3]⎯
+";
+        let vreport = scan(&[(v_out, Stream::Stdout), (v_err, Stream::Stderr)]).unwrap();
+        assert_eq!(vreport.runner, Runner::Vitest);
+        assert_eq!(vreport.failures.len(), 3, "{:?}", vreport.failures);
+        assert!(vreport.failures[0].suite);
+        assert!(vreport.failures[1].suite);
+        assert!(!vreport.failures[2].suite);
+        assert_eq!(
+            vreport.failures[1].location.as_deref(),
+            Some("/repo/web/src/broken_b.test.ts:9:4")
+        );
+        let vrendered = vreport.render();
+        assert!(
+            vrendered.starts_with("1 reported failing test(s), 2 failing suite(s)\n"),
+            "{vrendered}"
+        );
+        assert!(vrendered.contains("src/broken_a.test.ts"), "{vrendered}");
+        assert!(vrendered.contains("src/broken_b.test.ts"), "{vrendered}");
+        assert!(vrendered.contains("-<span>$10.00</span>"), "{vrendered}");
+        assert!(vrendered.contains("+<span>$12.00</span>"), "{vrendered}");
+        assert!(
+            vrendered.contains("Snapshots  1 failed | 4 passed (5)"),
+            "{vrendered}"
+        );
+        assert!(
+            vreport.notes.iter().all(|n| !n.contains("other line(s)")),
+            "Vitest Snapshots total must not leak into other notes: {:?}",
+            vreport.notes
+        );
+    }
+
+    #[test]
+    fn bun_code_frame_pinning_suite_load_error_and_node_nested_subtests() {
+        // 1. Bun `expect(received).toBe(expected)` where code frame has trailing context
+        //    lines 15-16 after the `^` caret on line 14, plus a suite load `SyntaxError`.
+        let bun_err = "\
+bun test v1.2.4 (deadbeef)
+
+src/broken.test.ts:
+1 | import { bad } from \"./bad\";
+                      ^
+SyntaxError: Cannot find module './bad' from '/repo/src/broken.test.ts'
+      at /repo/src/broken.test.ts:1:21
+
+src/pricing.test.ts:
+(pass) Pricing > free tier [0.08ms]
+12 |   test(\"applies vat\", () => {
+13 |     const total = vat(100);
+14 |     expect(total).toBe(120);
+                       ^
+15 |     expect(total).toBeGreaterThan(0);
+16 |   });
+error: expect(received).toBe(expected)
+
+Expected: 120
+Received: 110
+
+(fail) Pricing > applies vat [0.95ms]
+
+ 1 pass
+ 1 fail
+ 1 error
+Ran 2 tests across 2 files. [18.4ms]
+";
+        let breport = scan(&[("", Stream::Stdout), (bun_err, Stream::Stderr)]).unwrap();
+        assert_eq!(breport.runner, Runner::Bun);
+        assert_eq!(breport.failures.len(), 2, "{:?}", breport.failures);
+        assert!(breport.failures[0].suite);
+        assert_eq!(
+            breport.failures[0].location.as_deref(),
+            Some("/repo/src/broken.test.ts:1:21")
+        );
+        // Trailing context lines 15-16 after `^` MUST NOT overwrite line 14!
+        assert_eq!(
+            breport.failures[1].location.as_deref(),
+            Some("src/pricing.test.ts:14")
+        );
+        let brendered = breport.render();
+        assert!(
+            brendered.contains("1 reported failing test(s), 1 failing suite(s)"),
+            "{brendered}"
+        );
+        assert!(brendered.contains("src/pricing.test.ts:14"), "{brendered}");
+        assert!(
+            brendered.contains("Expected: 120\n  Received: 110"),
+            "{brendered}"
+        );
+
+        // 2. Node `--test` spec reporter with nested subtests: closing parent suite lines
+        //    (`✖ login`, `✖ Auth`) must NOT create phantom failures!
+        let node_spec = "\
+▶ Auth
+  ▶ login
+    ✔ accepts valid token (0.42ms)
+    ✖ rejects expired token (1.83ms)
+  ✖ login (2.41ms)
+✖ Auth (2.95ms)
+ℹ tests 2
+ℹ suites 2
+ℹ pass 1
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 14.20
+
+✖ failing tests:
+
+test at test/auth.test.js:14:5
+✖ rejects expired token (1.83ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  401 !== 200
+    at TestContext.<anonymous> (test/auth.test.js:15:12)
+    at Test.runInAsyncScope (node:async_hooks:206:9)
+";
+        let nreport = scan(&[(node_spec, Stream::Stdout)]).unwrap();
+        assert_eq!(nreport.runner, Runner::NodeTest);
+        assert_eq!(nreport.failures.len(), 1, "{:?}", nreport.failures);
+        assert_eq!(nreport.failures[0].name, "rejects expired token");
+        assert_eq!(
+            nreport.failures[0].location.as_deref(),
+            Some("test/auth.test.js:15:12")
+        );
+        let nrendered = nreport.render();
+        assert!(
+            nrendered.contains("1 reported failing test(s)"),
+            "{nrendered}"
+        );
+        assert!(nrendered.contains("[stdout:18-23]"), "{nrendered}");
+        assert!(nrendered.contains("401 !== 200"), "{nrendered}");
+    }
+
+    #[test]
+    fn playwright_timeout_flaky_and_locator_errors_stay_pinned_with_line_pointers() {
+        let pw_out = "\
+Running 15 tests using 4 workers
+
+  ✓  [chromium] › tests/home.spec.ts:5:5 › Home › renders hero (110ms)
+  ✓  2 [chromium] › tests/home.spec.ts:12:5 › Home › renders nav (95ms)
+  ±  3 [chromium] › tests/cart.spec.ts:10:5 › Cart › updates badge (retry #1) (1.2s)
+  ✘  4 [chromium] › tests/checkout.spec.ts:15:5 › Checkout › pays order (30.1s)
+  ✘  5 [chromium] › tests/auth.spec.ts:24:5 › Auth › shows alert (5.2s)
+
+  1) [chromium] › tests/checkout.spec.ts:15:5 › Checkout › pays order ───────────────────
+
+    Test timeout of 30000ms exceeded.
+
+    Error: locator.click: Test timeout of 30000ms exceeded.
+    Call log:
+      - waiting for getByRole('button', { name: 'Pay now' })
+      - locator resolved to <button disabled>Pay now</button>
+      - attempting click action
+        4 × waiting for element to be enabled
+          - element is not enabled
+
+      17 |   await page.goto('/checkout');
+    > 18 |   await page.getByRole('button', { name: 'Pay now' }).click();
+         |                                                       ^
+
+        at /repo/tests/checkout.spec.ts:18:55
+
+  2) [chromium] › tests/auth.spec.ts:24:5 › Auth › shows alert ──────────────────────────
+
+    Error: expect(locator).toBeVisible() failed
+
+    Locator:  getByRole('alert')
+    Expected: visible
+    Received: hidden
+    Timeout:  5000ms
+
+        at /repo/tests/auth.spec.ts:27:43
+
+  2 failed
+    [chromium] › tests/checkout.spec.ts:15:5 › Checkout › pays order ────────────────────
+    [chromium] › tests/auth.spec.ts:24:5 › Auth › shows alert ───────────────────────────
+  1 flaky
+    [chromium] › tests/cart.spec.ts:10:5 › Cart › updates badge ─────────────────────────
+  12 passed (38.2s)
+";
+        let report = scan(&[(pw_out, Stream::Stdout)]).unwrap();
+        assert_eq!(report.runner, Runner::Playwright);
+        assert_eq!(report.failures.len(), 2, "{:?}", report.failures);
+        let rendered = report.render();
+
+        // Timeout test keeps timeout error, waiting locator, exact assertion line, and range,
+        // while dropping Call log retry chatter.
+        assert!(
+            rendered.contains("Test timeout of 30000ms exceeded."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Error: locator.click: Test timeout of 30000ms exceeded."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("- waiting for getByRole('button', { name: 'Pay now' })"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("element is not enabled"),
+            "Call log chatter must not leak:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("/repo/tests/checkout.spec.ts:18:55 [stdout:9-25]"),
+            "{rendered}"
+        );
+
+        // Locator assertion error stays pinned cleanly.
+        assert!(
+            rendered.contains("Error: expect(locator).toBeVisible() failed"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Locator:  getByRole('alert')"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("/repo/tests/auth.spec.ts:27:43 [stdout:27-36]"),
+            "{rendered}"
+        );
+
+        // Flaky summary recap includes its exact stdout line pointer.
+        assert!(
+            rendered.contains(
+                "flaky: [chromium] › tests/cart.spec.ts:10:5 › Cart › updates badge [stdout:42]"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("playwright: 2 passed test(s) [stdout:3-4]"),
+            "{rendered}"
+        );
     }
 }

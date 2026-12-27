@@ -27,6 +27,13 @@ const LOCKFILE_BUFFER_CAP: usize = 8 * 1024;
 /// Buffer cap for a single contiguous `-`/`+` block while verifying whether a large
 /// hunk is pure whitespace/reindent noise.
 const WS_BLOCK_BUFFER_CAP: usize = 512 * 1024;
+/// Raw section byte threshold above which generated or vendored files fold even
+/// when they have fewer than `GENERATED_FOLD_LINES` lines (e.g. long single-line dumps).
+const GENERATED_FOLD_BYTES: usize = 2048;
+/// Raw section byte threshold above which explicitly minified bundles fold.
+const MINIFIED_FOLD_BYTES: usize = 512;
+/// Single hunk line length above which an explicitly minified file folds immediately.
+const MINIFIED_LINE_LEN: usize = 200;
 
 /// Structured details for Terraform, OpenTofu and Pulumi plan summaries.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -145,6 +152,7 @@ pub struct DiffFile {
     items_start: usize,
     items_end: usize,
     generated_folded: bool,
+    vendored_folded: bool,
     /// `(old_path, new_path)` for a 100% pure file rename with no content or mode edits.
     pure_rename: Option<(String, String)>,
     /// First stdout line number of each hunk confirmed to be whitespace/indent only.
@@ -808,7 +816,6 @@ struct ActiveDiffFile {
     deleted: usize,
     meta_lines: Vec<String>,
     saw_mode_header: bool,
-    saw_sim_100: bool,
     rename_from: Option<String>,
     rename_to: Option<String>,
     saw_non_rename_meta: bool,
@@ -816,8 +823,11 @@ struct ActiveDiffFile {
     hunks: Option<Vec<CompactHunk>>,
     current_hunk: Option<ActiveCompactHunk>,
     buffered_bytes: usize,
+    raw_section_bytes: usize,
     items_start: usize,
     is_generated: bool,
+    is_vendored: bool,
+    is_minified: bool,
     is_svg: bool,
     is_lockfile: bool,
     generated_folded: bool,
@@ -858,6 +868,8 @@ enum Place {
     AfterStat,
     /// A file's extended header lines, from `diff --git` / `diff --cc` to its first hunk.
     File,
+    /// `GIT binary patch` literal/delta base85 payload inside `git show --binary` / `git log -p --binary`.
+    BinaryPatch,
     Hunk,
 }
 
@@ -1161,6 +1173,12 @@ impl Parser {
             file.hunks = None;
             if file.is_svg {
                 file.svg_overflowed = true;
+            } else if file.is_generated || file.is_vendored {
+                file.generated_folded = true;
+                if !file.is_lockfile {
+                    *compact_bytes = compact_bytes.saturating_sub(file.buffered_bytes);
+                }
+                file.buffered_bytes = 0;
             } else if !file.is_lockfile {
                 *compact_overflowed = true;
             }
@@ -1202,6 +1220,10 @@ impl Parser {
         if *compact_bytes + added_bytes > COMPACT_BUFFER_CAP {
             if file.is_svg {
                 file.svg_overflowed = true;
+            } else if file.is_generated || file.is_vendored {
+                file.generated_folded = true;
+                *compact_bytes = compact_bytes.saturating_sub(file.buffered_bytes);
+                file.buffered_bytes = 0;
             } else {
                 *compact_overflowed = true;
             }
@@ -1226,8 +1248,7 @@ impl Parser {
         if file.is_svg && !file.generated_folded && file.svg_overflowed {
             self.compact_overflowed = true;
         }
-        let pure_rename = if file.saw_sim_100
-            && !file.saw_hunk
+        let pure_rename = if !file.saw_hunk
             && file.added == 0
             && file.deleted == 0
             && !file.saw_non_rename_meta
@@ -1253,6 +1274,7 @@ impl Parser {
             items_start: file.items_start,
             items_end,
             generated_folded: file.generated_folded,
+            vendored_folded: file.generated_folded && file.is_vendored && !file.is_generated,
             pure_rename,
             whitespace_hunk_firsts: file.whitespace_hunk_firsts,
             lockfile: file.is_lockfile,
@@ -1304,10 +1326,12 @@ impl Parser {
             self.place = Place::Fields;
         } else if line.is_empty() {
             // A blank line ends the fields, a `--stat` block, or the patch before
-            // the next commit. It belongs to no item.
+            // the next commit. Inside a `GIT binary patch` it separates the forward
+            // and reverse binary chunks. It belongs to no item.
             self.place = match place {
                 Place::Fields | Place::Message => Place::Message,
                 Place::Stat | Place::AfterStat => Place::AfterStat,
+                Place::BinaryPatch => Place::BinaryPatch,
                 _ => Place::Between,
             };
             return true;
@@ -1316,6 +1340,8 @@ impl Parser {
             self.place = Place::File;
         } else if is_hunk_header(line) && matches!(place, Place::File | Place::Hunk) {
             self.place = Place::Hunk;
+        } else if place == Place::File && line == "GIT binary patch" {
+            self.place = Place::BinaryPatch;
         } else if place == Place::Message && line == "---" {
             self.flush();
             self.place = Place::Stat;
@@ -1336,6 +1362,7 @@ impl Parser {
                 Place::Fields => FIELDS.iter().any(|field| line.starts_with(field)),
                 Place::Message => line.starts_with("    "),
                 Place::File => HEADERS.iter().any(|header| line.starts_with(header)),
+                Place::BinaryPatch => is_git_binary_patch_body(line),
                 Place::Hunk => line.starts_with([' ', '+', '-', '\\']),
             };
             if !fits {
@@ -1359,8 +1386,12 @@ impl Parser {
             self.finish_diff_file();
             self.file = path.into_owned();
             let items_start = self.summary.items.len();
-            let is_generated = crate::lockdiff::is_generated_path(&self.file);
-            let is_svg = !is_generated && crate::lockdiff::is_svg_path(&self.file);
+            let is_minified = is_minified_path(&self.file);
+            let is_generated = crate::lockdiff::is_generated_path(&self.file)
+                || is_minified
+                || is_extra_generated_path(&self.file);
+            let is_vendored = is_vendored_path(&self.file);
+            let is_svg = !is_generated && !is_vendored && crate::lockdiff::is_svg_path(&self.file);
             let is_lockfile = crate::lockdiff::is_lockfile_path(&self.file);
             let indent_significant = is_indent_significant_path(&self.file);
             let mut item = Item::new(&self.file, "file metadata", n);
@@ -1374,7 +1405,6 @@ impl Parser {
                 deleted: 0,
                 meta_lines: Vec::new(),
                 saw_mode_header: false,
-                saw_sim_100: false,
                 rename_from: None,
                 rename_to: None,
                 saw_non_rename_meta: false,
@@ -1386,8 +1416,11 @@ impl Parser {
                 },
                 current_hunk: None,
                 buffered_bytes: 0,
+                raw_section_bytes: line.len() + 1,
                 items_start,
                 is_generated,
+                is_vendored,
+                is_minified,
                 is_svg,
                 is_lockfile,
                 generated_folded: false,
@@ -1441,17 +1474,30 @@ impl Parser {
             }
             self.pending = Some(item);
         } else {
-            if (line.starts_with("old mode ")
-                || line.starts_with("rename from ")
-                || line.starts_with("new file mode ")
-                || line.starts_with("deleted file mode ")
-                || line.starts_with("copy from "))
-                && let Some(item) = &mut self.pending
-            {
-                item.detail = short(line, 360);
+            if let Some(item) = &mut self.pending {
+                if line.starts_with("old mode ")
+                    || line.starts_with("new file mode ")
+                    || line.starts_with("deleted file mode ")
+                    || line.starts_with("copy from ")
+                {
+                    item.detail = short(line, 360);
+                } else if line.starts_with("new mode ") && item.detail.starts_with("old mode ") {
+                    item.detail = short(&format!("{} -> {line}", item.detail), 360);
+                } else if line.starts_with("rename from ") {
+                    if item.detail.starts_with("old mode ") {
+                        item.detail = short(&format!("{}, {line}", item.detail), 360);
+                    } else {
+                        item.detail = short(line, 360);
+                    }
+                } else if (line.starts_with("Binary files ") || line == "GIT binary patch")
+                    && item.detail == "file metadata"
+                {
+                    item.detail = short(line, 360);
+                }
             }
             if let Some(file) = self.current_file.as_mut() {
                 file.last = n;
+                file.raw_section_bytes = file.raw_section_bytes.saturating_add(line.len() + 1);
                 let in_hunk = self
                     .pending
                     .as_ref()
@@ -1470,10 +1516,15 @@ impl Parser {
                         }
                     }
                 }
+                let lines_so_far = file.last.saturating_sub(file.first) + 1;
                 let should_fold_generated = !file.generated_folded
-                    && ((file.is_generated
-                        && file.last.saturating_sub(file.first) + 1
-                            > crate::lockdiff::GENERATED_FOLD_LINES)
+                    && ((file.is_minified
+                        && (lines_so_far > crate::lockdiff::GENERATED_FOLD_LINES
+                            || file.raw_section_bytes > MINIFIED_FOLD_BYTES
+                            || (in_hunk && line.len() > MINIFIED_LINE_LEN)))
+                        || ((file.is_generated || file.is_vendored)
+                            && (lines_so_far > crate::lockdiff::GENERATED_FOLD_LINES
+                                || file.raw_section_bytes > GENERATED_FOLD_BYTES))
                         || (file.is_svg
                             && file.added + file.deleted
                                 > crate::lockdiff::SVG_FOLD_CHANGED_LINES));
@@ -1550,9 +1601,7 @@ impl Parser {
                         }
                     }
                 } else {
-                    if line == "similarity index 100%" {
-                        file.saw_sim_100 = true;
-                    } else if let Some(old) = line.strip_prefix("rename from ") {
+                    if let Some(old) = line.strip_prefix("rename from ") {
                         file.rename_from = Some(justless_core::git_paths::shown_path(old));
                     } else if let Some(new) = line.strip_prefix("rename to ") {
                         let new = justless_core::git_paths::shown_path(new);
@@ -1981,9 +2030,13 @@ enum RspecSection {
 struct RspecScan {
     section: RspecSection,
     failures: Vec<Item>,
+    enriched_by_failed_examples: Vec<bool>,
+    fallback_locs: Vec<Option<String>>,
     by_desc: BTreeMap<String, VecDeque<usize>>,
     current: Option<usize>,
     capture_after_error: usize,
+    saw_backtrace: bool,
+    in_multiline_failure_expr: bool,
     detail_lines: usize,
     outcomes: Vec<String>,
 }
@@ -2007,15 +2060,23 @@ impl RspecScan {
         if trimmed == "Pending:"
             || trimmed.starts_with("Pending: (Failures listed here")
             || trimmed.starts_with("Finished in ")
+            || trimmed == "No examples found."
+            || trimmed.starts_with("Randomized with seed ")
+            || trimmed.starts_with("Coverage report ")
+            || (trimmed.starts_with("Top ") && trimmed.contains(" slowest example"))
         {
             self.section = RspecSection::None;
             self.current = None;
             return;
         }
-        if trimmed.starts_with("An error occurred while loading ") {
+        if trimmed.starts_with("An error occurred while loading ")
+            || trimmed.starts_with("An error occurred in ")
+        {
             let name = trimmed.trim_end_matches('.');
             let idx = self.failures.len();
             self.failures.push(Item::new(name, "", n));
+            self.enriched_by_failed_examples.push(true);
+            self.fallback_locs.push(None);
             self.section = RspecSection::LoadError;
             self.current = Some(idx);
             self.detail_lines = 0;
@@ -2034,17 +2095,25 @@ impl RspecScan {
                 if let Some(desc) = parse_numbered_heading(trimmed) {
                     let idx = self.failures.len();
                     self.failures.push(Item::new(desc, "", n));
+                    self.enriched_by_failed_examples.push(false);
+                    self.fallback_locs.push(None);
                     self.by_desc
                         .entry(desc.to_owned())
                         .or_default()
                         .push_back(idx);
                     self.current = Some(idx);
                     self.capture_after_error = 0;
+                    self.saw_backtrace = false;
+                    self.in_multiline_failure_expr = false;
                     return;
                 }
                 if let Some(idx) = self.current {
                     let item = &mut self.failures[idx];
                     if trimmed.is_empty() {
+                        if self.in_multiline_failure_expr {
+                            self.in_multiline_failure_expr = false;
+                            self.capture_after_error = self.capture_after_error.max(2);
+                        }
                         return;
                     }
                     item.last = n;
@@ -2056,14 +2125,36 @@ impl RspecScan {
                         }
                         item.digest = justless_core::text::source_digest(item.detail.as_bytes());
                         self.capture_after_error = 3;
-                    } else if trimmed.starts_with("# ") || trimmed.starts_with("Diff:") {
+                        self.saw_backtrace = false;
+                        self.in_multiline_failure_expr = trimmed == "Failure/Error:";
+                    } else if let Some(rest) = trimmed.strip_prefix("# ") {
                         self.capture_after_error = 0;
-                    } else if self.capture_after_error > 0
+                        self.saw_backtrace = true;
+                        self.in_multiline_failure_expr = false;
+                        if self.fallback_locs[idx].is_none()
+                            && let Some(loc) = extract_rspec_backtrace_loc(rest)
+                        {
+                            self.fallback_locs[idx] = Some(loc.to_owned());
+                        }
+                    } else if trimmed.starts_with("Diff:") {
+                        self.capture_after_error = 0;
+                        self.saw_backtrace = true;
+                        self.in_multiline_failure_expr = false;
+                    } else if !self.saw_backtrace
                         && !trimmed.starts_with("(compared using")
                         && !trimmed.starts_with("Shared Example Group:")
                     {
-                        append_item_snippet(item, trimmed);
-                        self.capture_after_error -= 1;
+                        if self.capture_after_error > 0 {
+                            append_item_snippet(item, trimmed);
+                            self.capture_after_error -= 1;
+                        } else if trimmed.starts_with("expected")
+                            || trimmed.starts_with("got:")
+                            || trimmed.starts_with("got ")
+                            || is_ruby_exception_header(trimmed)
+                        {
+                            append_item_snippet(item, trimmed);
+                            self.capture_after_error = 1;
+                        }
                     }
                 }
             }
@@ -2077,9 +2168,12 @@ impl RspecScan {
                         && let Some(idx) = queue.pop_front()
                     {
                         self.failures[idx].name = short(&format!("{loc} {desc}"), 320);
+                        self.enriched_by_failed_examples[idx] = true;
                     } else {
                         self.failures
                             .push(Item::new(&format!("{loc} {desc}"), "", n));
+                        self.enriched_by_failed_examples.push(true);
+                        self.fallback_locs.push(None);
                     }
                 }
             }
@@ -2091,8 +2185,11 @@ impl RspecScan {
                     }
                     item.last = n;
                     if trimmed.starts_with("# ") {
-                        self.detail_lines = 3;
-                    } else if self.detail_lines < 3 {
+                        self.detail_lines = 5;
+                    } else if trimmed == "Failure/Error:" {
+                        // Bare multiline Failure/Error header: save detail slots for the
+                        // exception class and message that follow.
+                    } else if self.detail_lines < 5 {
                         append_item_snippet(item, trimmed);
                         self.detail_lines += 1;
                     }
@@ -2101,9 +2198,38 @@ impl RspecScan {
         }
     }
 
-    fn finish(self) -> (Vec<Item>, Vec<String>) {
+    fn finish(mut self) -> (Vec<Item>, Vec<String>) {
+        for (idx, item) in self.failures.iter_mut().enumerate() {
+            if !self.enriched_by_failed_examples[idx]
+                && let Some(loc) = self.fallback_locs[idx].as_deref()
+                && !item.name.contains(loc)
+            {
+                item.name = short(&format!("{loc} {}", item.name), 320);
+            }
+        }
         (self.failures, self.outcomes)
     }
+}
+
+fn extract_rspec_backtrace_loc(rest: &str) -> Option<&str> {
+    let loc = rest.split(":in ").next().unwrap_or(rest).trim();
+    if (loc.starts_with("./") || loc.contains("_spec.rb:")) && loc.contains(':') {
+        Some(loc)
+    } else {
+        None
+    }
+}
+
+fn is_ruby_exception_header(trimmed: &str) -> bool {
+    let Some(head) = trimmed.strip_suffix(':') else {
+        return false;
+    };
+    !head.is_empty()
+        && head.as_bytes()[0].is_ascii_uppercase()
+        && head
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':'))
+        && (head.ends_with("Error") || head.ends_with("Exception") || head.contains("::"))
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2111,6 +2237,7 @@ enum PhpunitSection {
     #[default]
     None,
     Failure,
+    Risky,
     PestFail,
 }
 
@@ -2118,18 +2245,31 @@ enum PhpunitSection {
 struct PhpunitScan {
     section: PhpunitSection,
     current: Option<Item>,
+    current_is_risky: bool,
     detail_lines: usize,
     saw_blank_after_detail: bool,
     failures: Vec<Item>,
+    pest_class: String,
+    pest_class_warn: bool,
+    pest_fallback: Vec<Item>,
     outcomes: Vec<String>,
     pending_banner: Option<String>,
 }
 
 impl PhpunitScan {
     fn flush(&mut self) {
-        if let Some(item) = self.current.take() {
+        if let Some(mut item) = self.current.take() {
+            if self.current_is_risky && !item.detail.starts_with("[risky]") {
+                item.detail = if item.detail.is_empty() {
+                    "[risky]".to_owned()
+                } else {
+                    short(&format!("[risky] {}", item.detail), 360)
+                };
+                item.digest = justless_core::text::source_digest(item.detail.as_bytes());
+            }
             self.failures.push(item);
         }
+        self.current_is_risky = false;
         self.detail_lines = 0;
         self.saw_blank_after_detail = false;
     }
@@ -2144,6 +2284,11 @@ impl PhpunitScan {
             self.section = PhpunitSection::Failure;
             return;
         }
+        if is_phpunit_risky_section(trimmed) {
+            self.flush();
+            self.section = PhpunitSection::Risky;
+            return;
+        }
         if is_phpunit_other_section(trimmed) {
             self.flush();
             self.section = PhpunitSection::None;
@@ -2154,7 +2299,15 @@ impl PhpunitScan {
             self.section = PhpunitSection::None;
             return;
         }
-        if trimmed == "FAILURES!" || trimmed == "ERRORS!" {
+        if matches!(
+            trimmed,
+            "FAILURES!"
+                | "ERRORS!"
+                | "RISKY!"
+                | "WARNINGS!"
+                | "OK, but there were issues!"
+                | "OK, but incomplete, skipped, or risky tests!"
+        ) {
             self.flush();
             self.section = PhpunitSection::None;
             self.pending_banner = Some(trimmed.to_owned());
@@ -2185,7 +2338,7 @@ impl PhpunitScan {
         if let Some(rest) = trimmed.strip_prefix("FAILED  ").or_else(|| {
             trimmed
                 .strip_prefix("FAILED ")
-                .filter(|r| r.contains(" > "))
+                .filter(|r| r.contains(" > ") || r.contains(" → "))
         }) {
             let name = rest.trim();
             if !name.is_empty() {
@@ -2195,15 +2348,75 @@ impl PhpunitScan {
                 return;
             }
         }
+        if let Some(cls) = trimmed.strip_prefix("PASS  ").map(str::trim)
+            && !cls.is_empty()
+        {
+            self.pest_class.clear();
+            self.pest_class_warn = false;
+            return;
+        }
+        if let Some(cls) = trimmed.strip_prefix("FAIL  ").map(str::trim)
+            && !cls.is_empty()
+        {
+            self.pest_class = cls.to_owned();
+            self.pest_class_warn = false;
+            return;
+        }
+        if let Some(cls) = trimmed
+            .strip_prefix("WARN  ")
+            .or_else(|| trimmed.strip_prefix("RISKY  "))
+            .map(str::trim)
+            && !cls.is_empty()
+        {
+            self.pest_class = cls.to_owned();
+            self.pest_class_warn = true;
+            return;
+        }
 
         match self.section {
-            PhpunitSection::None => {}
-            PhpunitSection::Failure => {
+            PhpunitSection::None => {
+                if !self.pest_class.is_empty() {
+                    if self.pest_class_warn
+                        && let Some(rest) = trimmed.strip_prefix("! ").map(str::trim)
+                        && !rest.is_empty()
+                    {
+                        let body = strip_pest_timing(rest);
+                        let (test_name, reason) = body
+                            .split_once(" → ")
+                            .map_or((body, "risky test"), |(t, r)| (t.trim(), r.trim()));
+                        let full = format!("{} > {test_name}", self.pest_class);
+                        let detail = format!("[risky] {reason}");
+                        let mut item = Item::new(&full, &detail, n);
+                        item.digest = justless_core::text::source_digest(item.detail.as_bytes());
+                        self.failures.push(item);
+                    } else if !self.pest_class_warn
+                        && let Some(rest) = trimmed
+                            .strip_prefix("⨯ ")
+                            .or_else(|| trimmed.strip_prefix("✕ "))
+                            .map(str::trim)
+                        && !rest.is_empty()
+                    {
+                        let body = strip_pest_timing(rest);
+                        let (test_name, reason) = body
+                            .split_once(" → ")
+                            .map_or((body, ""), |(t, r)| (t.trim(), r.trim()));
+                        let full = format!("{} > {test_name}", self.pest_class);
+                        let mut item = Item::new(&full, reason, n);
+                        if !item.detail.is_empty() {
+                            item.digest =
+                                justless_core::text::source_digest(item.detail.as_bytes());
+                        }
+                        self.pest_fallback.push(item);
+                    }
+                }
+            }
+            PhpunitSection::Failure | PhpunitSection::Risky => {
                 if !line.starts_with([' ', '\t'])
                     && let Some(name) = parse_numbered_heading(trimmed)
                 {
                     self.flush();
                     self.current = Some(Item::new(name, "", n));
+                    self.current_is_risky = self.section == PhpunitSection::Risky;
                     return;
                 }
                 if let Some(item) = self.current.as_mut() {
@@ -2214,7 +2427,11 @@ impl PhpunitScan {
                         return;
                     }
                     item.last = n;
-                    if !self.saw_blank_after_detail && self.detail_lines < 3 {
+                    if !self.saw_blank_after_detail
+                        && self.detail_lines < 3
+                        && !(self.detail_lines > 0
+                            && matches!(trimmed, "--- Expected" | "+++ Actual" | "@@ @@"))
+                    {
                         append_item_snippet(item, trimmed);
                         self.detail_lines += 1;
                     }
@@ -2244,11 +2461,26 @@ impl PhpunitScan {
 
     fn finish(mut self) -> (Vec<Item>, Vec<String>) {
         self.flush();
+        if self.failures.is_empty() && !self.pest_fallback.is_empty() {
+            self.failures = self.pest_fallback;
+        }
         if let Some(banner) = self.pending_banner.take() {
             self.outcomes.push(banner);
         }
         (self.failures, self.outcomes)
     }
+}
+
+fn strip_pest_timing(text: &str) -> &str {
+    let trimmed = text.trim_end();
+    if let Some((head, tail)) = trimmed.rsplit_once(' ')
+        && let Some(num) = tail.strip_suffix('s')
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return head.trim_end();
+    }
+    trimmed
 }
 
 fn append_item_snippet(item: &mut Item, trimmed: &str) {
@@ -2296,8 +2528,55 @@ fn is_phpunit_failure_section(trimmed: &str) -> bool {
     PHPUNIT_FAIL_SEC.is_match(trimmed)
 }
 
+fn is_phpunit_risky_section(trimmed: &str) -> bool {
+    if !trimmed.starts_with("There ") {
+        return false;
+    }
+    static PHPUNIT_RISKY_SEC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^There (?:was 1|were \d+) risky tests?:$").unwrap());
+    PHPUNIT_RISKY_SEC.is_match(trimmed)
+}
+
 fn is_phpunit_other_section(trimmed: &str) -> bool {
     trimmed.starts_with("There was ") || trimmed.starts_with("There were ")
+}
+
+/// Whether `address` is a Terraform/OpenTofu resource address (allowing spaces
+/// only inside `[...]` `for_each` keys or `(...)` deposed/tainted qualifiers).
+fn is_valid_tf_address(address: &str) -> bool {
+    if address.is_empty() || !address.contains('.') {
+        return false;
+    }
+    let first = address.as_bytes()[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut prev_was_space = false;
+    for ch in address.chars() {
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ' ' => {
+                // Allow spaces inside `[...]` / `(...)` and a single space directly
+                // before an opening `(` such as `aws_instance.web (deposed object abc)`.
+                if bracket_depth == 0 && paren_depth == 0 {
+                    prev_was_space = true;
+                    continue;
+                }
+            }
+            _ => {
+                if prev_was_space {
+                    return false;
+                }
+            }
+        }
+        prev_was_space = false;
+    }
+    !prev_was_space && bracket_depth == 0 && paren_depth == 0
 }
 
 /// Parse a Terraform/OpenTofu resource plan header such as
@@ -2306,7 +2585,9 @@ fn terraform_action(rest: &str) -> Option<(&'static str, &str, &str)> {
     const ACTIONS: &[(&str, &str)] = &[
         (" must be replaced", "-/+"),
         (" is tainted, so it must be replaced", "-/+"),
+        (" is tainted, so must be replaced", "-/+"),
         (" will be created", "+"),
+        (" will be imported", "+"),
         (" will be updated in-place", "~"),
         (" will be destroyed", "-"),
         (" will be read during apply", "<="),
@@ -2318,12 +2599,33 @@ fn terraform_action(rest: &str) -> Option<(&'static str, &str, &str)> {
         if let Some(pos) = rest.find(phrase) {
             let address = rest[..pos].trim();
             let action = rest[pos..].trim();
-            if !address.is_empty() && !address.contains(' ') {
+            if is_valid_tf_address(address) {
                 return Some((glyph, address, action));
             }
         }
     }
     None
+}
+
+/// Risk-first ordering for IaC plan changes: destroys (`-`/`--`) and
+/// replacements (`-/+`/`+/-`/`+-`/`++`) are always pinned before updates (`~`)
+/// and creates (`+`), preserving original plan order within each tier.
+fn plan_item_priority(item: &Item) -> u8 {
+    if item.name.starts_with("- ") || item.name.starts_with("-- ") {
+        0
+    } else if item.name.starts_with("-/+ ")
+        || item.name.starts_with("+/- ")
+        || item.name.starts_with("+- ")
+        || item.name.starts_with("++ ")
+    {
+        1
+    } else if item.name.starts_with("~ ") {
+        2
+    } else if item.name.starts_with("+ ") {
+        3
+    } else {
+        4
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2681,10 +2983,17 @@ impl PlanScan {
                         .outputs
                         .push(format!("{} [stdout:{n}]", short(trimmed, 240)));
                 }
-            } else {
-                self.tf_in_outputs = false;
+                return;
             }
-            return;
+            self.tf_in_outputs = false;
+            if self.tf_active.is_none() && is_tf_refresh_line(trimmed) {
+                self.details.refreshed += 1;
+                if self.details.refreshed_first == 0 {
+                    self.details.refreshed_first = n;
+                }
+                self.details.refreshed_last = n;
+                return;
+            }
         }
         if let Some(res) = &mut self.tf_active {
             if trimmed.is_empty() {
@@ -2991,6 +3300,7 @@ impl PlanScan {
             .flush("stderr", &mut self.details.diagnostics);
         self.flush_pulumi_active();
         self.flush_pulumi_resources();
+        self.items.sort_by_key(plan_item_priority);
         let details = (!self.details.is_empty()).then_some(self.details);
         (self.items, self.outcomes, details)
     }
@@ -3437,8 +3747,11 @@ fn parse_xcodebuild_banner(trimmed: &str) -> Option<bool> {
         Some(action) => (action, true),
         None => (inner.strip_suffix(" FAILED")?, false),
     };
-    (!action.is_empty() && action.bytes().all(|b| b.is_ascii_uppercase() || b == b' '))
-        .then_some(succeeded)
+    (!action.is_empty()
+        && action
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b == b' ' || b == b'-'))
+    .then_some(succeeded)
 }
 
 fn is_xcodebuild_failure_count(trimmed: &str) -> bool {
@@ -3643,6 +3956,8 @@ fn parse_xcodebuild_error<'a>(
                 | "libtool"
                 | "lipo"
                 | "dsymutil"
+                | "xcrun"
+                | "plutil"
                 | "CompileAssetCatalog"
         ) {
             if rest.starts_with("warning:") || rest.starts_with("note:") {
@@ -4336,6 +4651,85 @@ fn is_stat_summary(line: &str) -> bool {
         && (tail.starts_with("file changed") || tail.starts_with("files changed"))
 }
 
+/// Whether `path` lies inside a vendored dependency tree (`vendor/`, `third_party/`,
+/// `vendored/`, `node_modules/`, `Pods/`).
+fn is_vendored_path(path: &str) -> bool {
+    let mut parts = path.split(['/', '\\']).peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        if matches!(
+            part,
+            "vendor" | "third_party" | "vendored" | "node_modules" | "Pods"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `path` is an explicitly minified JS/CSS bundle whose diffs fold aggressively.
+fn is_minified_path(path: &str) -> bool {
+    let Some(name) = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+    else {
+        return false;
+    };
+    [
+        ".min.js",
+        ".min.mjs",
+        ".min.cjs",
+        ".min.css",
+        ".bundle.js",
+        ".bundle.css",
+        ".chunk.js",
+    ]
+    .iter()
+    .any(|s| name.ends_with(s))
+}
+
+/// Additional generated code / source-map path conventions beyond `lockdiff::is_generated_path`.
+fn is_extra_generated_path(path: &str) -> bool {
+    let Some(name) = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+    else {
+        return false;
+    };
+    name.contains("_generated.")
+        || [
+            ".mjs.map",
+            ".cjs.map",
+            ".g.ts",
+            ".g.js",
+            ".pb.swift",
+            ".pb.dart",
+            ".pb.kt",
+            ".pb.java",
+            "_pb.js",
+            "_pb.d.ts",
+        ]
+        .iter()
+        .any(|s| name.ends_with(s))
+}
+
+/// Whether `line` is a valid `GIT binary patch` body line (`literal N`, `delta N`,
+/// or a git base85 payload line).
+fn is_git_binary_patch_body(line: &str) -> bool {
+    if let Some(rest) = line
+        .strip_prefix("literal ")
+        .or_else(|| line.strip_prefix("delta "))
+    {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    !line.is_empty()
+        && line
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"' | b'\''))
+}
+
 /// Mode/rename summary lines emitted by `git --stat --summary`.
 fn is_stat_mode_line(line: &str) -> bool {
     let line = line.strip_suffix('\r').unwrap_or(line);
@@ -4549,7 +4943,7 @@ impl Summary {
     fn failing_outcome(&self) -> Option<&str> {
         static FAILED: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
-                r"\bFAILED\b|\bFAIL\b|\b(?:FAILURES|ERRORS)!|\b(?:Failures|Errors):\s*[1-9][0-9]*\b|(?:^|[^0-9])[1-9][0-9]* (?:fail(?:ed|ing|s)?|failures?|errors?|timed out)\b",
+                r"\bFAILED\b|\bFAIL\b|\b(?:FAILURES|ERRORS|RISKY)!|\b(?:Failures|Errors):\s*[1-9][0-9]*\b|(?:^|[^0-9])[1-9][0-9]* (?:fail(?:ed|ing|s)?|failures?|errors?|timed out)\b",
             )
             .expect("failing outcome pattern")
         });
@@ -4961,6 +5355,46 @@ impl Summary {
         self.render_hunk_index(&heading, flags, &replace)
     }
 
+    fn ordered_diff_entries(&self) -> Vec<usize> {
+        let has_commits = self
+            .diff_entries
+            .iter()
+            .any(|e| matches!(e, DiffEntry::Commit { .. }));
+        if !has_commits {
+            let mut indices: Vec<usize> = (0..self.diff_entries.len()).collect();
+            indices.sort_by_key(|&idx| match &self.diff_entries[idx] {
+                DiffEntry::Commit { .. } => 0u8,
+                DiffEntry::File(file) if file.lockfile || file.generated_folded => 1u8,
+                DiffEntry::File(_) => 0u8,
+            });
+            return indices;
+        }
+        // Within commit-bearing diffs (`git show` / `git log -p`), keep each commit's
+        // files attached to its commit header and place folded generated/vendored files
+        // after real code files.
+        let mut out = Vec::with_capacity(self.diff_entries.len());
+        let mut i = 0;
+        while i < self.diff_entries.len() {
+            if matches!(self.diff_entries[i], DiffEntry::Commit { .. }) {
+                out.push(i);
+                i += 1;
+            }
+            let start = i;
+            while i < self.diff_entries.len()
+                && !matches!(self.diff_entries[i], DiffEntry::Commit { .. })
+            {
+                i += 1;
+            }
+            let mut slice: Vec<usize> = (start..i).collect();
+            slice.sort_by_key(|&idx| match &self.diff_entries[idx] {
+                DiffEntry::File(file) if file.generated_folded => 1u8,
+                _ => 0u8,
+            });
+            out.extend(slice);
+        }
+        out
+    }
+
     fn try_render_compact<F>(
         &self,
         heading: &str,
@@ -4971,47 +5405,105 @@ impl Summary {
     where
         F: Fn(&str, usize, usize, Option<usize>) -> Option<String>,
     {
-        let mut out = String::with_capacity(heading.len() + flags.len() + budget.min(4096));
-        out.push_str(heading);
-        out.push_str(flags);
-        for entry in &self.diff_entries {
-            match entry {
-                DiffEntry::Commit { item_index } => {
-                    if let Some(item) = self.items.get(*item_index) {
-                        item.write_display(&mut out);
-                        out.push('\n');
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum LockMode {
+            Normal,
+            HunkGroup,
+            OneLine,
+            HeadOnly,
+        }
+        let order = self.ordered_diff_entries();
+        let has_lockfile = self
+            .diff_entries
+            .iter()
+            .any(|e| matches!(e, DiffEntry::File(f) if f.lockfile));
+        let modes: &[LockMode] = if has_lockfile {
+            &[
+                LockMode::Normal,
+                LockMode::HunkGroup,
+                LockMode::OneLine,
+                LockMode::HeadOnly,
+            ]
+        } else {
+            &[LockMode::Normal]
+        };
+        for &mode in modes {
+            let mut out = String::with_capacity(heading.len() + flags.len() + budget.min(4096));
+            out.push_str(heading);
+            out.push_str(flags);
+            let mut failed_default = false;
+            let mut over_budget = false;
+            for &entry_idx in &order {
+                match &self.diff_entries[entry_idx] {
+                    DiffEntry::Commit { item_index } => {
+                        if let Some(item) = self.items.get(*item_index) {
+                            item.write_display(&mut out);
+                            out.push('\n');
+                        }
+                    }
+                    DiffEntry::File(file) => {
+                        let default = file.render_compact();
+                        let replaced = replace(
+                            &file.path,
+                            file.first,
+                            file.last,
+                            default.as_ref().map(String::len),
+                        );
+                        let chosen = if file.lockfile {
+                            match (mode, replaced) {
+                                (LockMode::HeadOnly, Some(text)) => {
+                                    if let Some(head) = text.lines().next() {
+                                        format!("{head}\n")
+                                    } else {
+                                        text
+                                    }
+                                }
+                                (_, Some(text)) => text,
+                                (LockMode::Normal, None) => match default {
+                                    Some(compact) => compact,
+                                    None => file.render_hunk_group(&self.items),
+                                },
+                                (LockMode::HunkGroup, None) => file.render_hunk_group(&self.items),
+                                (LockMode::OneLine | LockMode::HeadOnly, None) => {
+                                    file.render_lockfile_folded(&self.items)
+                                }
+                            }
+                        } else {
+                            match replaced {
+                                Some(text) => text,
+                                None => match default {
+                                    Some(compact) => compact,
+                                    None => {
+                                        failed_default = true;
+                                        break;
+                                    }
+                                },
+                            }
+                        };
+                        out.push_str(&chosen);
                     }
                 }
-                DiffEntry::File(file) => {
-                    let default = file.render_compact();
-                    let chosen = match replace(
-                        &file.path,
-                        file.first,
-                        file.last,
-                        default.as_ref().map(String::len),
-                    ) {
-                        Some(replaced) => replaced,
-                        // A lockfile too large to keep, with no description of its
-                        // changes, gets its hunk index, which names its metadata and
-                        // every hunk, so the other files stay compact.
-                        None if default.is_none() && file.lockfile => {
-                            file.render_hunk_group(&self.items)
-                        }
-                        None => default?,
-                    };
-                    out.push_str(&chosen);
+                if out.len() > budget {
+                    over_budget = true;
+                    break;
                 }
             }
-            if out.len() > budget {
+            if failed_default {
                 return None;
             }
+            if over_budget {
+                continue;
+            }
+            for line in &self.outcomes {
+                out.push_str(line);
+                out.push('\n');
+            }
+            let smaller = self.diff_raw_bytes == 0 || out.len() < self.diff_raw_bytes;
+            if out.len() <= budget && smaller {
+                return Some(out);
+            }
         }
-        for line in &self.outcomes {
-            out.push_str(line);
-            out.push('\n');
-        }
-        let smaller = self.diff_raw_bytes == 0 || out.len() < self.diff_raw_bytes;
-        (out.len() <= budget && smaller).then_some(out)
+        None
     }
 
     fn render_hunk_index<F>(&self, heading: &str, flags: &str, replace: &F) -> String
@@ -5053,8 +5545,9 @@ impl Summary {
                 i = end;
             }
         } else {
-            for entry in &self.diff_entries {
-                match entry {
+            let order = self.ordered_diff_entries();
+            for entry_idx in order {
+                match &self.diff_entries[entry_idx] {
                     DiffEntry::Commit { item_index } => {
                         if let Some(item) = self.items.get(*item_index) {
                             item.write_display(&mut out);
@@ -5084,10 +5577,32 @@ impl Summary {
 
 impl DiffFile {
     fn render_folded(&self) -> String {
+        let tag = if self.vendored_folded {
+            "vendored"
+        } else {
+            "generated"
+        };
         format!(
-            "=== {} (generated, +{} -{}) [stdout:{}-{}]\n",
+            "=== {} ({tag}, +{} -{}) [stdout:{}-{}]\n",
             self.path, self.added, self.deleted, self.first, self.last
         )
+    }
+
+    fn render_lockfile_folded(&self, items: &[Item]) -> String {
+        let slice = items.get(self.items_start..self.items_end).unwrap_or(&[]);
+        let hunk_count = slice.iter().filter(|i| is_hunk_header(&i.detail)).count();
+        if hunk_count > 0 {
+            let noun = if hunk_count == 1 { "hunk" } else { "hunks" };
+            format!(
+                "=== {} (lockfile, +{} -{}, {hunk_count} {noun}) [stdout:{}-{}]\n",
+                self.path, self.added, self.deleted, self.first, self.last
+            )
+        } else {
+            format!(
+                "=== {} (lockfile, +{} -{}) [stdout:{}-{}]\n",
+                self.path, self.added, self.deleted, self.first, self.last
+            )
+        }
     }
 
     fn render_pure_rename(&self) -> Option<String> {
@@ -7945,5 +8460,551 @@ Tests: 9, Assertions: 14, Failures: 1.
                 "{cmd} must leave summary.kind empty so capture routes through cloud_views"
             );
         }
+    }
+
+    #[test]
+    fn semantic_diff_handles_binary_mode_renames_vendored_minified_and_prioritizes_logic_over_lockfile()
+     {
+        // Build a multi-file `git diff` where noise comes FIRST in raw order:
+        // 1. Large `Cargo.lock` (>5 KB of hunks, exceeding 4096-byte budget if kept inline!)
+        // 2. Large vendored file `vendor/github.com/pkg/big.go` (>25 lines)
+        // 3. Single-line minified bundle `web/dist/app.min.js` (only 7 lines, 1400 bytes!)
+        // 4. Real logic edit `src/checkout.rs`
+        // 5. Modified binary file `assets/banner.png`
+        // 6. Mode-only change `scripts/migrate.sh` (100644 -> 100755)
+        // 7. Empty-file pure rename without `similarity index 100%`
+        // 8. Mode + rename `bin/old.sh -> bin/new.sh`
+        let mut diff = String::new();
+        diff.push_str(concat!(
+            "diff --git a/Cargo.lock b/Cargo.lock\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/Cargo.lock\n",
+            "+++ b/Cargo.lock\n",
+            "@@ -1,2 +1,120 @@\n",
+            " version = 4\n",
+        ));
+        for i in 0..118 {
+            let _ = writeln!(
+                diff,
+                "+name = \"dep-crate-{i:03}-with-long-lockfile-padding-entry\""
+            );
+        }
+        diff.push_str(concat!(
+            "diff --git a/vendor/github.com/pkg/big.go b/vendor/github.com/pkg/big.go\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/vendor/github.com/pkg/big.go\n",
+            "+++ b/vendor/github.com/pkg/big.go\n",
+            "@@ -1,1 +1,35 @@\n",
+            " package pkg\n",
+        ));
+        for i in 0..34 {
+            let _ = writeln!(diff, "+var vendored_{i:02} = {i}");
+        }
+        let min_old = "a=1;".repeat(160);
+        let min_new = "a=2;".repeat(160);
+        let _ = write!(
+            diff,
+            "diff --git a/web/dist/app.min.js b/web/dist/app.min.js\n\
+             index 1111111..2222222 100644\n\
+             --- a/web/dist/app.min.js\n\
+             +++ b/web/dist/app.min.js\n\
+             @@ -1 +1 @@\n\
+             -{min_old}\n\
+             +{min_new}\n"
+        );
+        diff.push_str(concat!(
+            "diff --git a/src/checkout.rs b/src/checkout.rs\n",
+            "index 3333333..4444444 100644\n",
+            "--- a/src/checkout.rs\n",
+            "+++ b/src/checkout.rs\n",
+            "@@ -10,5 +10,5 @@ pub fn total(sub: u64, tax: u64) -> u64 {\n",
+            "     let a = sub;\n",
+            "-    a - tax\n",
+            "+    a + tax\n",
+            " }\n",
+            "diff --git a/assets/banner.png b/assets/banner.png\n",
+            "index 5555555..6666666 100644\n",
+            "Binary files a/assets/banner.png and b/assets/banner.png differ\n",
+            "diff --git a/scripts/migrate.sh b/scripts/migrate.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "diff --git a/docs/empty_old.txt b/docs/empty_new.txt\n",
+            "rename from docs/empty_old.txt\n",
+            "rename to docs/empty_new.txt\n",
+            "diff --git a/bin/old.sh b/bin/new.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "similarity index 100%\n",
+            "rename from bin/old.sh\n",
+            "rename to bin/new.sh\n",
+        ));
+
+        let summary = parse("git diff", &diff);
+        // Tier 1 (budget 4096): real logic edit stays 100% inline AND outranks lockfile/vendored/minified!
+        let compact = summary.render_with_budget(None, 0, 4096).unwrap();
+        assert!(compact.len() <= 4096, "len = {}", compact.len());
+        assert!(
+            compact.contains("-    a - tax\n+    a + tax\n"),
+            "{compact}"
+        );
+        assert!(
+            compact.contains("=== vendor/github.com/pkg/big.go (vendored, +34 -0) [stdout:"),
+            "{compact}"
+        );
+        assert!(
+            compact.contains("=== web/dist/app.min.js (generated, +1 -1) [stdout:"),
+            "{compact}"
+        );
+        assert!(
+            compact.contains("Binary files a/assets/banner.png and b/assets/banner.png differ\n"),
+            "{compact}"
+        );
+        assert!(
+            compact.contains("old mode 100644\nnew mode 100755\n"),
+            "{compact}"
+        );
+        assert!(
+            compact.contains("rename docs/empty_old.txt -> docs/empty_new.txt (100%) [stdout:"),
+            "{compact}"
+        );
+        // Logic hunk MUST appear BEFORE Cargo.lock, vendored, and minified noise!
+        let pos_logic = compact.find("=== src/checkout.rs").unwrap();
+        let pos_lock = compact.find("Cargo.lock").unwrap();
+        let pos_vendor = compact.find("vendor/github.com/pkg/big.go").unwrap();
+        let pos_min = compact.find("web/dist/app.min.js").unwrap();
+        assert!(
+            pos_logic < pos_lock && pos_logic < pos_vendor && pos_logic < pos_min,
+            "logic hunks must outrank lockfile/vendored/minified noise:\n{compact}"
+        );
+
+        // Tier 2 (tight budget hunk index): binary, mode-only, and mode+rename stay descriptive!
+        let tier2 = summary.render_diff_with(10, "", |_, _, _, _| None);
+        assert!(
+            tier2.contains(
+                "assets/banner.png Binary files a/assets/banner.png and b/assets/banner.png differ [stdout:"
+            ),
+            "{tier2}"
+        );
+        assert!(
+            tier2.contains("scripts/migrate.sh old mode 100644 -> new mode 100755 [stdout:"),
+            "{tier2}"
+        );
+        assert!(
+            tier2.contains(
+                "bin/new.sh old mode 100644 -> new mode 100755, rename from bin/old.sh [stdout:"
+            ),
+            "{tier2}"
+        );
+        assert!(
+            tier2.find("src/checkout.rs").unwrap() < tier2.find("Cargo.lock").unwrap(),
+            "Tier 2 must also rank logic before lockfile:\n{tier2}"
+        );
+
+        // `git show --binary` (`GIT binary patch`) parses cleanly without discarding.
+        let show_bin = concat!(
+            "commit abcdef1234567890abcdef1234567890abcdef12\n",
+            "Author: Dev <dev@example.com>\n",
+            "Date:   Mon Jan 1 00:00:00 2026 +0000\n",
+            "\n",
+            "    chore: update logo binary\n",
+            "\n",
+            "diff --git a/assets/logo.png b/assets/logo.png\n",
+            "index 1111111..2222222 100644\n",
+            "GIT binary patch\n",
+            "literal 4\n",
+            "LcmZQzU|<0R00031\n",
+            "\n",
+            "literal 0\n",
+            "HcmV?d00001\n",
+        );
+        let bin_summary = parse("git show", show_bin);
+        assert_eq!(bin_summary.items.len(), 2);
+        let bin_tier2 = bin_summary.render_diff_with(10, "", |_, _, _, _| None);
+        assert!(
+            bin_tier2.contains("assets/logo.png GIT binary patch [stdout:7-14]"),
+            "{bin_tier2}"
+        );
+    }
+
+    #[test]
+    fn iac_plans_pin_destructive_actions_before_updates_and_creates_and_fold_refreshes() {
+        // Raw plan emits creates and updates FIRST, followed by replaces and destroys LAST
+        // (including a `for_each` key with a space and a deposed resource destroy).
+        let mut tf = String::new();
+        for i in 0..15 {
+            let _ = writeln!(
+                tf,
+                "aws_subnet.priv[{i}]: Refreshing state... [id=subnet-{i:04}]"
+            );
+        }
+        tf.push_str("data.aws_ami.ubuntu: Reading...\n");
+        tf.push_str("data.aws_ami.ubuntu: Still reading... [10s elapsed]\n");
+        tf.push_str("data.aws_ami.ubuntu: Read complete after 12s [id=ami-9999]\n\n");
+        tf.push_str(concat!(
+            "Terraform will perform the following actions:\n\n",
+            "  # aws_iam_role.worker will be created\n",
+            "  + resource \"aws_iam_role\" \"worker\" {\n",
+            "      + name = \"worker\"\n",
+            "    }\n\n",
+            "  # aws_security_group.api will be updated in-place\n",
+            "  ~ resource \"aws_security_group\" \"api\" {\n",
+            "      ~ description = \"old\" -> \"new\"\n",
+            "    }\n\n",
+            "  # data.aws_caller_identity.current will be read during apply\n",
+            " <= data \"aws_caller_identity\" \"current\" {\n",
+            "      + account_id = (known after apply)\n",
+            "    }\n\n",
+            "  # aws_instance.web must be replaced\n",
+            "-/+ resource \"aws_instance\" \"web\" {\n",
+            "      ~ ami = \"ami-1\" -> \"ami-2\" # forces replacement\n",
+            "    }\n\n",
+            "  # aws_iam_policy.rules[\"read only\"] will be destroyed\n",
+            "  - resource \"aws_iam_policy\" \"rules\" {\n",
+            "      - name = \"read only\" -> null\n",
+            "    }\n\n",
+            "  # aws_instance.web (deposed object 12345678) will be destroyed\n",
+            "  - resource \"aws_instance\" \"web\" {\n",
+            "      - id = \"i-old\" -> null\n",
+            "    }\n\n",
+            "Plan: 2 to add, 1 to change, 3 to destroy.\n",
+        ));
+        let summary = parse("terraform plan", &tf);
+        assert_eq!(summary.items.len(), 6, "{:?}", summary.items);
+        let rendered = summary.render(None, 0).unwrap();
+
+        assert!(
+            rendered.contains("Refreshed/read 18 resource(s) [stdout:1-18]\n"),
+            "{rendered}"
+        );
+        let tf_lines: Vec<&str> = tf.lines().collect();
+        let line_of = |needle: &str| {
+            tf_lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("missing line {needle}"))
+                + 1
+        };
+        let d1 = line_of("aws_iam_policy.rules[\"read only\"] will be destroyed");
+        let d2 = line_of("aws_instance.web (deposed object 12345678) will be destroyed");
+        let rep = line_of("aws_instance.web must be replaced");
+        let upd = line_of("aws_security_group.api will be updated in-place");
+        let add = line_of("aws_iam_role.worker will be created");
+        let rd = line_of("data.aws_caller_identity.current will be read during apply");
+
+        let pos_destroy_1 = rendered
+            .find(&format!(
+                "- aws_iam_policy.rules[\"read only\"] will be destroyed [stdout:{d1}-{}]",
+                d1 + 3
+            ))
+            .unwrap_or_else(|| panic!("missing for_each destroy:\n{rendered}"));
+        let pos_destroy_2 = rendered
+            .find(&format!(
+                "- aws_instance.web (deposed object 12345678) will be destroyed [stdout:{d2}-{}]",
+                d2 + 3
+            ))
+            .unwrap_or_else(|| panic!("missing deposed destroy:\n{rendered}"));
+        let pos_replace = rendered
+            .find(&format!(
+                "-/+ aws_instance.web must be replaced (replace: ami) [stdout:{rep}-{}]",
+                rep + 3
+            ))
+            .unwrap_or_else(|| panic!("missing replace:\n{rendered}"));
+        let pos_update = rendered
+            .find(&format!(
+                "~ aws_security_group.api will be updated in-place (description) [stdout:{upd}-{}]",
+                upd + 3
+            ))
+            .unwrap_or_else(|| panic!("missing update:\n{rendered}"));
+        let pos_create = rendered
+            .find(&format!(
+                "+ aws_iam_role.worker will be created [stdout:{add}-{}]",
+                add + 3
+            ))
+            .unwrap_or_else(|| panic!("missing create:\n{rendered}"));
+        let pos_read = rendered
+            .find(&format!(
+                "<= data.aws_caller_identity.current will be read during apply [stdout:{rd}-{}]",
+                rd + 3
+            ))
+            .unwrap_or_else(|| panic!("missing read:\n{rendered}"));
+
+        assert!(
+            pos_destroy_1 < pos_destroy_2
+                && pos_destroy_2 < pos_replace
+                && pos_replace < pos_update
+                && pos_update < pos_create
+                && pos_create < pos_read,
+            "destructive actions MUST be pinned before update and create:\n{rendered}"
+        );
+
+        // Pulumi preview also pins deletes & replaces ahead of updates & creates.
+        let pulumi_raw = concat!(
+            "Previewing update (prod)\n\n",
+            "     Type                Name       Plan     Info\n",
+            " +   ├─ aws:ec2:Vpc      main-vpc   create\n",
+            " ~   ├─ aws:s3:Bucket    assets     update   [diff: ~tags]\n",
+            " +-  ├─ aws:ec2:Instance web        replace  [diff: ~ami]\n",
+            " -   └─ aws:rds:Instance legacy-db  delete\n\n",
+            "Resources:\n",
+            "    + 1 to create\n",
+            "    ~ 1 to update\n",
+            "    - 1 to delete\n",
+            "    +-1 to replace\n",
+            "    4 changes\n",
+        );
+        let p_rendered = parse("pulumi preview", pulumi_raw).render(None, 0).unwrap();
+        let p_del = p_rendered.find("- aws:rds:Instance legacy-db").unwrap();
+        let p_rep = p_rendered.find("+- aws:ec2:Instance web").unwrap();
+        let p_upd = p_rendered.find("~ aws:s3:Bucket assets").unwrap();
+        let p_add = p_rendered.find("+ aws:ec2:Vpc main-vpc").unwrap();
+        assert!(
+            p_del < p_rep && p_rep < p_upd && p_upd < p_add,
+            "Pulumi destructive actions must precede update/create:\n{p_rendered}"
+        );
+    }
+
+    #[test]
+    fn rspec_pending_vs_failures_multiline_and_load_or_syntax_errors() {
+        // 1. Pending examples are NOT reported as failures; multiline `Failure/Error:`
+        //    preserves the actual expectation error; trailing profile/seed lines do not
+        //    bleed into the failure range.
+        let rspec_mixed = "\
+*F..
+
+Pending: (Failures listed here are expected and do not affect your suite's status)
+
+  1) Billing#refund handles partial refunds
+     # Not yet implemented
+     Failure/Error: expect(refund).to eq(50)
+       expected: 50
+            got: 0
+     # ./spec/billing_spec.rb:18
+
+Failures:
+
+  1) Order#charge rejects expired card
+     Failure/Error:
+       expect {
+         order.charge(card)
+       }.to raise_error(PaymentError)
+
+       expected PaymentError, got #<RuntimeError: card expired>
+     # ./spec/order_spec.rb:42:in `block (3 levels) in <top (required)>'
+
+Top 2 slowest examples (0.40 seconds, 90.0% of total time):
+  Order#charge rejects expired card
+    0.35 seconds ./spec/order_spec.rb:38
+
+Finished in 0.45 seconds (files took 0.30 seconds to load)
+4 examples, 1 failure, 1 pending
+
+Failed examples:
+
+rspec ./spec/order_spec.rb:42 # Order#charge rejects expired card
+
+Randomized with seed 54321
+";
+        let s1 = parse("rspec", rspec_mixed);
+        assert_eq!(s1.items.len(), 1, "{:?}", s1.items);
+        let r1 = s1.render(None, 1).unwrap();
+        assert!(r1.contains("1 reported failing test(s)"), "{r1}");
+        assert!(
+            !r1.contains("Billing#refund"),
+            "Pending example must not appear as failure:\n{r1}"
+        );
+        assert!(
+            r1.contains("./spec/order_spec.rb:42 Order#charge rejects expired card"),
+            "{r1}"
+        );
+        assert!(
+            r1.contains("expected PaymentError, got #<RuntimeError: card expired>"),
+            "multiline Failure/Error must retain assertion message:\n{r1}"
+        );
+        assert!(
+            r1.contains("[stdout:14-21]"),
+            "Top slowest examples must not bleed into failure range:\n{r1}"
+        );
+        assert!(r1.contains("4 examples, 1 failure, 1 pending"), "{r1}");
+
+        // 2. RSpec SyntaxError / LoadError before examples run (`An error occurred while loading`
+        //    and `An error occurred in a before(:suite) hook`) are pinned with exact ranges.
+        let rspec_load_err = "\
+An error occurred while loading ./spec/bad_syntax_spec.rb.
+Failure/Error:
+  __send__(method, file)
+
+SyntaxError:
+  /repo/spec/bad_syntax_spec.rb:8: syntax error, unexpected `end', expecting end-of-input
+# ./spec/bad_syntax_spec.rb:8
+
+An error occurred in a `before(:suite)` hook.
+Failure/Error: require \"missing_adapter\"
+LoadError:
+  cannot load such file -- missing_adapter
+# ./spec/spec_helper.rb:12:in `require'
+No examples found.
+
+Finished in 0.00014 seconds (files took 0.12 seconds to load)
+0 examples, 0 failures, 2 errors occurred outside of examples
+";
+        let s2 = parse("rspec", rspec_load_err);
+        assert_eq!(s2.items.len(), 2, "{:?}", s2.items);
+        let r2 = s2.render(None, 1).unwrap();
+        assert!(
+            r2.contains("An error occurred while loading ./spec/bad_syntax_spec.rb"),
+            "{r2}"
+        );
+        assert!(
+            r2.contains("SyntaxError: /repo/spec/bad_syntax_spec.rb:8: syntax error"),
+            "{r2}"
+        );
+        assert!(r2.contains("[stdout:1-7]"), "{r2}");
+        assert!(
+            r2.contains("An error occurred in a `before(:suite)` hook"),
+            "{r2}"
+        );
+        assert!(
+            r2.contains("LoadError: cannot load such file -- missing_adapter"),
+            "{r2}"
+        );
+        assert!(
+            r2.contains("[stdout:9-13]"),
+            "No examples found. must not bleed into LoadError range:\n{r2}"
+        );
+        assert!(
+            r2.contains("0 examples, 0 failures, 2 errors occurred outside of examples"),
+            "{r2}"
+        );
+    }
+
+    #[test]
+    fn phpunit_and_pest_pin_errors_failures_risky_and_array_diffs() {
+        // 1. PHPUnit run combining error, array-diff failure, and risky test.
+        let php_all = "\
+PHPUnit 11.4.3 by Sebastian Bergmann and contributors.
+
+..E.F.R..                                                           9 / 9 (100%)
+
+Time: 00:00.180, Memory: 20.00 MB
+
+There was 1 error:
+
+1) Tests\\Unit\\BillingTest::testChargesCard
+RuntimeException: Gateway unreachable
+
+/app/tests/Unit/BillingTest.php:22
+
+--
+
+There was 1 failure:
+
+1) Tests\\Unit\\CartTest::testComputesBreakdown
+Failed asserting that two arrays are identical.
+--- Expected
++++ Actual
+@@ @@
+-    'total' => 110,
++    'total' => 100,
+
+/app/tests/Unit/CartTest.php:31
+
+--
+
+There was 1 risky test:
+
+1) Tests\\Unit\\PaymentTest::testProcessesRefund
+This test did not perform any assertions
+
+/app/tests/Unit/PaymentTest.php:48
+
+ERRORS!
+Tests: 9, Assertions: 12, Errors: 1, Failures: 1, Risky: 1.
+";
+        let s1 = parse("phpunit", php_all);
+        assert_eq!(s1.items.len(), 3, "{:?}", s1.items);
+        let r1 = s1.render(None, 2).unwrap();
+        assert!(r1.contains("3 reported failing test(s)"), "{r1}");
+        assert!(
+            r1.contains("Tests\\Unit\\BillingTest::testChargesCard RuntimeException: Gateway unreachable [stdout:9-12]"),
+            "{r1}"
+        );
+        assert!(
+            r1.contains("Tests\\Unit\\CartTest::testComputesBreakdown Failed asserting that two arrays are identical. -    'total' => 110, +    'total' => 100, [stdout:18-26]"),
+            "array diff lines must survive past --- Expected / +++ Actual:\n{r1}"
+        );
+        assert!(
+            r1.contains("Tests\\Unit\\PaymentTest::testProcessesRefund [risky] This test did not perform any assertions [stdout:32-35]"),
+            "{r1}"
+        );
+        assert!(
+            r1.contains("ERRORS! Tests: 9, Assertions: 12, Errors: 1, Failures: 1, Risky: 1."),
+            "{r1}"
+        );
+
+        // 2. PHPUnit `--fail-on-risky` (`RISKY!` banner + exit 1) pins the risky test.
+        let php_risky = "\
+PHPUnit 11.4.3 by Sebastian Bergmann and contributors.
+
+..R..                                                               5 / 5 (100%)
+
+There was 1 risky test:
+
+1) Tests\\Unit\\AuditTest::testLogsEvent
+This test did not perform any assertions
+
+/app/tests/Unit/AuditTest.php:17
+
+RISKY!
+Tests: 5, Assertions: 8, Risky: 1.
+";
+        let r_risky = parse("phpunit", php_risky).render(None, 1).unwrap();
+        assert!(
+            r_risky.contains("Tests\\Unit\\AuditTest::testLogsEvent [risky] This test did not perform any assertions [stdout:7-10]"),
+            "{r_risky}"
+        );
+        assert!(
+            r_risky.contains("RISKY! Tests: 5, Assertions: 8, Risky: 1."),
+            "{r_risky}"
+        );
+
+        // 3. Pest `WARN` risky test + `FAIL` fallback when no `FAILED  ` detail block appears.
+        let pest_risky = "\
+   PASS  Tests\\Unit\\OrderTest
+  ✓ computes subtotal                                        0.01s
+
+   WARN  Tests\\Unit\\PaymentTest
+  ! processes refund → This test did not perform any assertions  0.01s
+
+  Tests:    1 risky, 1 passed (2 assertions)
+  Duration: 0.11s
+";
+        let pr = parse("phpunit", pest_risky).render(None, 1).unwrap();
+        assert!(
+            pr.contains(
+                "Tests\\Unit\\PaymentTest > processes refund [risky] This test did not perform any assertions [stdout:5-5]"
+            ),
+            "{pr}"
+        );
+        assert!(
+            pr.contains("Tests: 1 risky, 1 passed (2 assertions)"),
+            "{pr}"
+        );
+
+        let pest_fail_fallback = "\
+   FAIL  Tests\\Unit\\BrokenTest
+  ⨯ parses config → syntax error, unexpected token \"}\"       0.02s
+
+  Tests:    1 failed (0 assertions)
+  Duration: 0.08s
+";
+        let pf = parse("phpunit", pest_fail_fallback)
+            .render(None, 1)
+            .unwrap();
+        assert!(
+            pf.contains(
+                "Tests\\Unit\\BrokenTest > parses config syntax error, unexpected token \"}\" [stdout:2-2]"
+            ),
+            "{pf}"
+        );
     }
 }
