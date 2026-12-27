@@ -3,6 +3,8 @@ use std::fmt::Write as _;
 
 use proc_macro2::Span;
 use serde::{Deserialize, Serialize};
+use syn::ext::IdentExt as _;
+use syn::parse::discouraged::Speculative as _;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -305,7 +307,8 @@ pub fn normalize_route_template(raw: &str) -> Option<String> {
                 end = i;
                 break;
             }
-            b'\n' | b'\r' | b'\t' | b'\\' => return None,
+            b'\\' if brace_depth == 0 => return None,
+            b'\n' | b'\r' | b'\t' => return None,
             _ => {}
         }
         i += 1;
@@ -599,6 +602,7 @@ fn extract(text: &str, every_macro: bool) -> syn::Result<Syntax> {
     };
     visitor.pre_scan_items(&file.items);
     visitor.visit_file(&file);
+    visitor.finalize_routes();
     let offset = usize::from(text.starts_with('\u{feff}')) * '\u{feff}'.len_utf8()
         + file.shebang.as_ref().map_or(0, String::len);
     if offset > 0 {
@@ -661,6 +665,9 @@ const MAX_TUPLE_ARITY: usize = 8;
 /// Cap on nested tuple type depth tracked locally.
 const MAX_TUPLE_DEPTH: u8 = 4;
 
+/// Cap on recursive block tail type extraction depth.
+const MAX_BLOCK_TYPE_DEPTH: u8 = 4;
+
 /// Maximum type-alias hops followed during same-file scrutinee disambiguation.
 const MAX_LOCAL_ALIAS_HOPS: usize = 4;
 
@@ -675,6 +682,15 @@ enum LocalType {
     },
     /// Local tuple of positional element types (never serialized).
     Tuple(Vec<Option<LocalType>>),
+    /// Fallible tuple of positional element types, e.g. `tokio::try_join!` (never serialized).
+    FallibleTuple(Vec<Option<LocalType>>),
+    /// Future expression such as `async { ... }` or `tokio::spawn(...)` (never serialized).
+    Async {
+        output: Box<LocalType>,
+        /// `true` for `tokio::spawn` / `spawn_blocking` `JoinHandle<T>`, where
+        /// `.await` yields `Result<T, JoinError>`.
+        fallible: bool,
+    },
 }
 
 impl LocalType {
@@ -692,7 +708,7 @@ impl LocalType {
                 steps: Vec::new(),
             }),
             Self::Chain { root, steps } => Some(ReceiverExpr { root, steps }),
-            Self::Tuple(_) => None,
+            Self::Tuple(_) | Self::FallibleTuple(_) | Self::Async { .. } => None,
         }
     }
 
@@ -716,7 +732,7 @@ impl LocalType {
                 steps.push(step);
                 Some(Self::Chain { root, steps })
             }
-            Self::Tuple(_) => None,
+            Self::Tuple(_) | Self::FallibleTuple(_) | Self::Async { .. } => None,
         }
     }
 
@@ -736,14 +752,14 @@ impl LocalType {
             Self::Chain {
                 root: ReceiverRoot::Type(mut ty),
                 steps,
-            } if steps.is_empty() && ty.wrappers.len() < MAX_WRAPPERS => {
+            } if steps.is_empty() && !ty.is_async && ty.wrappers.len() < MAX_WRAPPERS => {
                 ty.wrappers.insert(0, wrapper);
                 Some(Self::Chain {
                     root: ReceiverRoot::Type(ty),
                     steps,
                 })
             }
-            Self::Tuple(_) => None,
+            Self::Tuple(_) | Self::FallibleTuple(_) | Self::Async { .. } => None,
             other => other.with_step(ReceiverStep::Wrap(wrapper)),
         }
     }
@@ -767,8 +783,33 @@ impl LocalType {
         }
     }
 
+    fn await_once(self) -> Option<Self> {
+        match self {
+            Self::Async { output, fallible } => {
+                if fallible {
+                    match *output {
+                        Self::Tuple(elems) => Some(Self::FallibleTuple(elems)),
+                        other => other.wrap_with(Wrapper::Fallible),
+                    }
+                } else {
+                    Some(*output)
+                }
+            }
+            Self::Chain {
+                root: ReceiverRoot::Type(mut ty),
+                steps,
+            } if steps.is_empty() && ty.is_async => {
+                ty.is_async = false;
+                Self::from_type_ref(ty)
+            }
+            Self::Tuple(_) | Self::FallibleTuple(_) => None,
+            other => other.with_step(ReceiverStep::Await),
+        }
+    }
+
     fn unwrap_once(self) -> Option<Self> {
         match self {
+            Self::FallibleTuple(elems) => Some(Self::Tuple(elems)),
             Self::Chain {
                 root: ReceiverRoot::Type(mut ty),
                 steps,
@@ -780,7 +821,13 @@ impl LocalType {
                 ty.err = None;
                 Self::from_type_ref(ty)
             }
-            Self::Tuple(_) => None,
+            Self::Chain { root, mut steps }
+                if steps.last() == Some(&ReceiverStep::Wrap(Wrapper::Fallible)) =>
+            {
+                steps.pop();
+                Some(Self::Chain { root, steps })
+            }
+            Self::Tuple(_) | Self::Async { .. } => None,
             other => other.with_step(ReceiverStep::Unwrap),
         }
     }
@@ -802,10 +849,24 @@ impl LocalType {
                     _ => None,
                 }
             }
-            Self::Tuple(_) => None,
+            Self::Tuple(_) | Self::FallibleTuple(_) | Self::Async { .. } => None,
             other => other.with_step(ReceiverStep::UnwrapErr),
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ReceiverRouteBase {
+    Scope(String),
+    Resource(String),
+}
+
+#[derive(Clone, Debug)]
+struct DeferredMount {
+    prefix: String,
+    module: Vec<String>,
+    target_path: Vec<String>,
+    caller: Option<usize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -902,20 +963,41 @@ struct Extractor {
     /// Pre-scanned module-level function & impl method return types keyed by
     /// `(module_path, owner_type_name, fn_or_method_name)`.
     local_returns: HashMap<(Vec<String>, Option<String>, String), Option<TypeRef>>,
+    /// Pre-scanned module-level `thread_local!` static inner types keyed by
+    /// `(module_path, name)` (for `.with(|c| ...)` / `.with_borrow(|c| ...)`).
+    local_thread_locals: HashMap<(Vec<String>, String), Option<TypeRef>>,
     /// Function/block-scoped structs (lexically scoped to the enclosing block).
     block_structs: Vec<(String, LocalStructInfo)>,
     /// Function/block-scoped enums (lexically scoped to the enclosing block).
     block_enums: Vec<(String, LocalEnumInfo)>,
+    /// Function/block-scoped `thread_local!` inner types.
+    block_thread_locals: Vec<(String, TypeRef)>,
     /// Reusable buffer for allocation-free `Ident` formatting during lookups.
     scratch: String,
     /// Whether to read the body of any macro call, not only the standard ones.
     every_macro: bool,
     /// Whether the pattern being bound may fail to match, as in a `match` arm.
     refutable: bool,
-    /// Enclosing Axum `.nest("/prefix", ...)` route prefixes.
+    /// Enclosing Axum `.nest("/prefix", ...)` or Actix `web::scope("/prefix")` route prefixes.
     route_prefixes: Vec<String>,
+    /// Scope-tracked local variables initialized to a Router/Scope/Resource that emitted routes.
+    router_locals: Vec<(String, Vec<RustRoute>, Vec<usize>)>,
+    router_local_starts: Vec<usize>,
+    /// Scope-tracked local variables holding an Actix `web::scope(...)` or `web::resource(...)`.
+    route_scope_locals: Vec<(String, ReceiverRouteBase)>,
+    route_scope_local_starts: Vec<usize>,
+    /// Route indices emitted per same-file function symbol.
+    fn_route_indices: HashMap<usize, Vec<usize>>,
+    /// Unique same-file function symbols keyed by `(module, name)`.
+    local_fns: HashMap<(Vec<String>, String), Option<usize>>,
+    /// Deferred same-file mounts (`.nest`, `.merge`, `.service`, `.configure`, `.mount`).
+    deferred_mounts: Vec<DeferredMount>,
+    /// Indices in `syntax.routes` superseded by a prefixed mount/nest/merge.
+    superseded_routes: Vec<bool>,
     /// Current nesting depth of `ReceiverRoot::CallWithArg` extraction.
     call_arg_depth: u8,
+    /// Current nesting depth of `block_tail_type` extraction.
+    block_type_depth: u8,
 }
 
 impl Extractor {
@@ -1219,6 +1301,30 @@ impl Extractor {
         self.extract_type_ref_inner(ty, generic_mode, is_async, true, true)
     }
 
+    fn imports_from_crate(&self, krate: &str, name: &str) -> bool {
+        self.syntax.imports.iter().any(|imp| {
+            imp.module == self.module
+                && imp.path.first().map(String::as_str) == Some(krate)
+                && (imp.alias.as_deref() == Some(name)
+                    || (imp.alias.is_none()
+                        && (imp.path.last().map(String::as_str) == Some(krate)
+                            || imp.path.last().map(String::as_str) == Some("task"))))
+        })
+    }
+
+    fn is_tokio_join_handle_path(&self, path: &syn::Path) -> bool {
+        let Some(last) = path.segments.last() else {
+            return false;
+        };
+        if last.ident != "JoinHandle" {
+            return false;
+        }
+        if path.segments.iter().any(|s| s.ident == "tokio") {
+            return true;
+        }
+        path.segments.len() == 1 && self.imports_from_crate("tokio", "JoinHandle")
+    }
+
     fn extract_type_ref_inner(
         &self,
         ty: &Type,
@@ -1232,6 +1338,7 @@ impl Extractor {
         let mut err = None;
         let mut bounds = Vec::new();
         let mut from_trait_type = false;
+        let mut is_async_out = is_async;
         let path = self.extract_type_inner(
             ty,
             generic_mode,
@@ -1242,6 +1349,7 @@ impl Extractor {
             allow_err,
             &mut bounds,
             &mut from_trait_type,
+            &mut is_async_out,
         )?;
         Some((
             TypeRef {
@@ -1250,7 +1358,7 @@ impl Extractor {
                 key,
                 err,
                 bounds,
-                is_async,
+                is_async: is_async_out,
             },
             from_trait_type,
         ))
@@ -1268,6 +1376,7 @@ impl Extractor {
         allow_err: bool,
         bounds_out: &mut Vec<Vec<String>>,
         from_trait_type: &mut bool,
+        is_async_out: &mut bool,
     ) -> Option<Vec<String>> {
         match ty {
             Type::Reference(reference) => self.extract_type_inner(
@@ -1280,6 +1389,7 @@ impl Extractor {
                 allow_err,
                 bounds_out,
                 from_trait_type,
+                is_async_out,
             ),
             Type::Paren(paren) => self.extract_type_inner(
                 &paren.elem,
@@ -1291,6 +1401,7 @@ impl Extractor {
                 allow_err,
                 bounds_out,
                 from_trait_type,
+                is_async_out,
             ),
             Type::Group(group) => self.extract_type_inner(
                 &group.elem,
@@ -1302,6 +1413,7 @@ impl Extractor {
                 allow_err,
                 bounds_out,
                 from_trait_type,
+                is_async_out,
             ),
             Type::Slice(slice) => {
                 if wrappers.len() >= MAX_WRAPPERS {
@@ -1318,6 +1430,7 @@ impl Extractor {
                     false,
                     bounds_out,
                     from_trait_type,
+                    is_async_out,
                 )
             }
             Type::Array(array) => {
@@ -1335,9 +1448,31 @@ impl Extractor {
                     false,
                     bounds_out,
                     from_trait_type,
+                    is_async_out,
                 )
             }
             Type::TraitObject(obj) => {
+                if !*is_async_out
+                    && wrappers
+                        .iter()
+                        .all(|w| matches!(w, Wrapper::Pin | Wrapper::Box))
+                    && let Some(out_ty) = extract_future_output(&obj.bounds)
+                {
+                    wrappers.clear();
+                    *is_async_out = true;
+                    return self.extract_type_inner(
+                        out_ty,
+                        generic_mode,
+                        wrappers,
+                        key_out,
+                        allow_key,
+                        err_out,
+                        allow_err,
+                        bounds_out,
+                        from_trait_type,
+                        is_async_out,
+                    );
+                }
                 let mut traits = self.extract_trait_bounds(&obj.bounds);
                 if traits.is_empty() {
                     return None;
@@ -1352,6 +1487,27 @@ impl Extractor {
                 Some(first)
             }
             Type::ImplTrait(imp) => {
+                if !*is_async_out
+                    && wrappers
+                        .iter()
+                        .all(|w| matches!(w, Wrapper::Pin | Wrapper::Box))
+                    && let Some(out_ty) = extract_future_output(&imp.bounds)
+                {
+                    wrappers.clear();
+                    *is_async_out = true;
+                    return self.extract_type_inner(
+                        out_ty,
+                        generic_mode,
+                        wrappers,
+                        key_out,
+                        allow_key,
+                        err_out,
+                        allow_err,
+                        bounds_out,
+                        from_trait_type,
+                        is_async_out,
+                    );
+                }
                 let mut traits = self.extract_trait_bounds(&imp.bounds);
                 if traits.is_empty() {
                     return None;
@@ -1370,6 +1526,54 @@ impl Extractor {
                     && let Some(last) = path.path.segments.last()
                     && let syn::PathArguments::AngleBracketed(args) = &last.arguments
                 {
+                    if !*is_async_out
+                        && wrappers
+                            .iter()
+                            .all(|w| matches!(w, Wrapper::Pin | Wrapper::Box))
+                        && (last.ident == "BoxFuture" || last.ident == "LocalBoxFuture")
+                        && let Some(out_ty) = args.args.iter().find_map(|arg| match arg {
+                            syn::GenericArgument::Type(inner) => Some(inner),
+                            _ => None,
+                        })
+                    {
+                        wrappers.clear();
+                        *is_async_out = true;
+                        return self.extract_type_inner(
+                            out_ty,
+                            generic_mode,
+                            wrappers,
+                            key_out,
+                            allow_key,
+                            err_out,
+                            allow_err,
+                            bounds_out,
+                            from_trait_type,
+                            is_async_out,
+                        );
+                    }
+                    if !*is_async_out
+                        && wrappers.is_empty()
+                        && self.is_tokio_join_handle_path(&path.path)
+                        && let Some(out_ty) = args.args.iter().find_map(|arg| match arg {
+                            syn::GenericArgument::Type(inner) => Some(inner),
+                            _ => None,
+                        })
+                    {
+                        *is_async_out = true;
+                        wrappers.push(Wrapper::Fallible);
+                        return self.extract_type_inner(
+                            out_ty,
+                            generic_mode,
+                            wrappers,
+                            key_out,
+                            allow_key,
+                            err_out,
+                            false,
+                            bounds_out,
+                            from_trait_type,
+                            is_async_out,
+                        );
+                    }
                     if is_map_type_ident(&last.ident) {
                         let mut type_args = args.args.iter().filter_map(|arg| match arg {
                             syn::GenericArgument::Type(inner) => Some(inner),
@@ -1399,6 +1603,7 @@ impl Extractor {
                                 false,
                                 bounds_out,
                                 from_trait_type,
+                                is_async_out,
                             ) {
                                 return Some(val_path);
                             }
@@ -1437,6 +1642,7 @@ impl Extractor {
                                 false,
                                 bounds_out,
                                 from_trait_type,
+                                is_async_out,
                             ) {
                                 return Some(ok_path);
                             }
@@ -1462,6 +1668,7 @@ impl Extractor {
                             allow_err && wrapper.is_auto_deref(),
                             bounds_out,
                             from_trait_type,
+                            is_async_out,
                         );
                     }
                 }
@@ -1609,27 +1816,83 @@ impl Extractor {
                     let prev_floor = self.push_generics_floor();
                     let prev_owner = std::mem::replace(&mut self.owner, owner);
                     self.with_generics(&implementation.generics, |this| {
-                        for impl_item in &implementation.items {
-                            if let syn::ImplItem::Fn(method) = impl_item
-                                && let syn::ReturnType::Type(_, ret_ty) = &method.sig.output
-                            {
-                                let name = identifier(&method.sig.ident);
-                                let is_async = method.sig.asyncness.is_some();
-                                let ty = this.with_generics_ret(&method.sig.generics, |this| {
-                                    this.extract_type_ref(ret_ty, GenericMode::Filter, is_async)
-                                });
-                                if let (Some(owner_name), Some(ty)) = (owner_name.as_ref(), ty) {
-                                    insert_unique(
-                                        &mut this.local_returns,
-                                        (this.module.clone(), Some(owner_name.clone()), name),
-                                        ty,
-                                    );
-                                }
-                            }
-                        }
+                        this.pre_scan_impl_items(&implementation.items, owner_name.as_deref());
                     });
                     self.owner = prev_owner;
                     self.pop_generics_floor(prev_floor);
+                }
+                Item::Macro(mac) if mac.ident.is_none() => {
+                    let name = mac
+                        .mac
+                        .path
+                        .segments
+                        .last()
+                        .map(|seg| identifier(&seg.ident));
+                    match name.as_deref() {
+                        Some("cfg_if") => {
+                            if let Ok(branches) = mac.mac.parse_body_with(parse_cfg_if_items) {
+                                for branch in branches {
+                                    self.pre_scan_items(&branch);
+                                }
+                            }
+                        }
+                        Some("thread_local") => {
+                            if let Ok(entries) = mac.mac.parse_body_with(parse_thread_local_entries)
+                            {
+                                for entry in entries {
+                                    let sym_name = identifier(&entry.ident);
+                                    if let Some(ty) =
+                                        self.extract_type_ref(&entry.ty, GenericMode::Filter, false)
+                                    {
+                                        insert_unique(
+                                            &mut self.local_thread_locals,
+                                            (self.module.clone(), sym_name),
+                                            ty,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn pre_scan_impl_items(&mut self, items: &[syn::ImplItem], owner_name: Option<&str>) {
+        for impl_item in items {
+            match impl_item {
+                syn::ImplItem::Fn(method) => {
+                    if let syn::ReturnType::Type(_, ret_ty) = &method.sig.output {
+                        let name = identifier(&method.sig.ident);
+                        let is_async = method.sig.asyncness.is_some();
+                        let ty = self.with_generics_ret(&method.sig.generics, |this| {
+                            this.extract_type_ref(ret_ty, GenericMode::Filter, is_async)
+                        });
+                        if let (Some(owner_name), Some(ty)) = (owner_name, ty) {
+                            insert_unique(
+                                &mut self.local_returns,
+                                (self.module.clone(), Some(owner_name.to_owned()), name),
+                                ty,
+                            );
+                        }
+                    }
+                }
+                syn::ImplItem::Macro(mac)
+                    if mac
+                        .mac
+                        .path
+                        .segments
+                        .last()
+                        .is_some_and(|s| s.ident == "cfg_if") =>
+                {
+                    if let Ok(branches) = mac.mac.parse_body_with(parse_cfg_if_impl_items) {
+                        for branch in branches {
+                            self.pre_scan_impl_items(&branch, owner_name);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1886,7 +2149,9 @@ impl Extractor {
 
     fn resolve_local_type_in_file(&self, ty: &LocalType) -> Option<TypeRef> {
         let mut cur = match ty {
-            LocalType::Tuple(_) => return None,
+            LocalType::Tuple(_) | LocalType::FallibleTuple(_) | LocalType::Async { .. } => {
+                return None;
+            }
             LocalType::Direct(path) => {
                 if path.len() == 1 && self.is_generic(&path[0]) {
                     return None;
@@ -2142,6 +2407,7 @@ impl Extractor {
                         _ => None,
                     },
                     Some(w) if w.is_auto_deref() => match method.as_str() {
+                        "clone" => Some(cur),
                         "deref" | "deref_mut" | "as_ref" | "as_mut" => {
                             cur.wrappers.remove(0);
                             Some(cur)
@@ -2223,6 +2489,7 @@ impl Extractor {
         let mut ret_err = None;
         let mut ret_bounds = Vec::new();
         let mut ret_trait = false;
+        let mut ret_async = is_async;
         let Some(ret_path) = self.extract_type_inner(
             ret_ty,
             GenericMode::KeepWithBounds,
@@ -2233,6 +2500,7 @@ impl Extractor {
             false,
             &mut ret_bounds,
             &mut ret_trait,
+            &mut ret_async,
         ) else {
             return;
         };
@@ -2251,6 +2519,7 @@ impl Extractor {
         let mut param_err = None;
         let mut param_bounds = Vec::new();
         let mut param_trait = false;
+        let mut param_async = false;
         let Some(param_path) = self.extract_type_inner(
             &first_param.ty,
             GenericMode::KeepWithBounds,
@@ -2261,10 +2530,12 @@ impl Extractor {
             false,
             &mut param_bounds,
             &mut param_trait,
+            &mut param_async,
         ) else {
             return;
         };
-        if param_key.is_some()
+        if param_async
+            || param_key.is_some()
             || param_err.is_some()
             || param_path.len() != 1
             || param_path[0] != ret_path[0]
@@ -2275,7 +2546,7 @@ impl Extractor {
             symbol,
             param_wrappers,
             return_wrappers,
-            is_async,
+            is_async: ret_async,
         });
     }
 
@@ -2366,15 +2637,110 @@ impl Extractor {
         }
     }
 
+    fn block_tail_type(&mut self, block: &syn::Block) -> Option<LocalType> {
+        let (last, init) = block.stmts.split_last()?;
+        let syn::Stmt::Expr(tail, None) = last else {
+            return None;
+        };
+        if init.iter().any(|stmt| matches!(stmt, syn::Stmt::Item(_))) {
+            return None;
+        }
+        let has_locals = init.iter().any(|stmt| matches!(stmt, syn::Stmt::Local(_)));
+        if !has_locals {
+            if init
+                .iter()
+                .any(|stmt| !matches!(stmt, syn::Stmt::Expr(_, Some(_)) | syn::Stmt::Macro(_)))
+            {
+                return None;
+            }
+            return self.expr_type(tail);
+        }
+        if self.block_type_depth >= MAX_BLOCK_TYPE_DEPTH || init.len() > 32 {
+            return None;
+        }
+        self.block_type_depth += 1;
+        self.push_scope();
+        for stmt in init {
+            if let syn::Stmt::Local(local) = stmt {
+                if matches!(local.pat, Pat::Wild(_)) {
+                    continue;
+                }
+                let inferred = local
+                    .init
+                    .as_ref()
+                    .and_then(|init| self.expr_type(&init.expr));
+                if local
+                    .init
+                    .as_ref()
+                    .is_some_and(|init| init.diverge.is_some())
+                {
+                    self.bind_refutable_with(&local.pat, inferred);
+                } else {
+                    self.bind(&local.pat, inferred);
+                }
+            }
+        }
+        let ty = self.expr_type(tail);
+        self.pop_scope();
+        self.block_type_depth -= 1;
+        ty
+    }
+
+    fn is_tokio_spawn_path(&self, path: &syn::Path) -> bool {
+        let Some(last) = path.segments.last() else {
+            return false;
+        };
+        let last_name = last.ident.to_string();
+        if !matches!(last_name.as_str(), "spawn" | "spawn_local") {
+            return false;
+        }
+        if path.segments.iter().any(|s| s.ident == "tokio") {
+            return true;
+        }
+        path.segments.len() == 1 && self.imports_from_crate("tokio", &last_name)
+    }
+
+    fn is_tokio_spawn_blocking_path(&self, path: &syn::Path) -> bool {
+        let Some(last) = path.segments.last() else {
+            return false;
+        };
+        if last.ident != "spawn_blocking" {
+            return false;
+        }
+        if path.segments.iter().any(|s| s.ident == "tokio") {
+            return true;
+        }
+        path.segments.len() == 1 && self.imports_from_crate("tokio", "spawn_blocking")
+    }
+
+    fn is_block_on_path(&self, path: &syn::Path) -> bool {
+        path.segments
+            .last()
+            .is_some_and(|seg| seg.ident == "block_on")
+            && path
+                .segments
+                .iter()
+                .any(|seg| seg.ident == "futures" || seg.ident == "tokio")
+    }
+
+    fn select_future_type(&mut self, future_expr: &Expr) -> Option<LocalType> {
+        let target = match unwrap_parens(future_expr) {
+            Expr::MethodCall(call) if call.args.is_empty() && call.method == "fuse" => {
+                &call.receiver
+            }
+            other => other,
+        };
+        self.expr_type(target)?.await_once()
+    }
+
     fn if_then_type(&mut self, branch: &syn::ExprIf) -> Option<LocalType> {
         if !contains_expr_let(&branch.cond) {
-            return tail_expr_without_bindings(&branch.then_branch)
-                .and_then(|tail| self.expr_type(tail));
+            return self.block_tail_type(&branch.then_branch);
         }
         self.push_scope();
         let bound = self.bind_let_chain(&branch.cond);
         let ty = if bound {
-            tail_expr_without_bindings(&branch.then_branch).and_then(|tail| self.expr_type(tail))
+            self.block_tail_type(&branch.then_branch)
         } else {
             None
         };
@@ -2390,11 +2756,14 @@ impl Extractor {
             Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
                 self.expr_type(&unary.expr)?.with_step(ReceiverStep::Deref)
             }
-            Expr::Block(block) if block.label.is_none() => {
-                tail_expr_without_bindings(&block.block).and_then(|tail| self.expr_type(tail))
-            }
-            Expr::Unsafe(block) => {
-                tail_expr_without_bindings(&block.block).and_then(|tail| self.expr_type(tail))
+            Expr::Block(block) if block.label.is_none() => self.block_tail_type(&block.block),
+            Expr::Unsafe(block) => self.block_tail_type(&block.block),
+            Expr::Async(async_block) => {
+                let output = self.block_tail_type(&async_block.block)?;
+                Some(LocalType::Async {
+                    output: Box::new(output),
+                    fallible: false,
+                })
             }
             Expr::Struct(value) => self.expand_self_path(&value.path).map(LocalType::Direct),
             Expr::Tuple(tuple)
@@ -2425,34 +2794,116 @@ impl Extractor {
                     .segments
                     .last()
                     .map(|seg| identifier(&seg.ident));
-                if name.as_deref() != Some("vec") {
-                    return None;
-                }
-                if let Ok(expressions) = mac
-                    .mac
-                    .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
-                {
-                    return expressions
-                        .first()
-                        .and_then(|first| self.expr_type(first))
-                        .and_then(|ty| ty.wrap_with(Wrapper::Collection));
-                }
-                if let Ok((elem, _count)) = mac.mac.parse_body_with(
-                    |input: syn::parse::ParseStream<'_>| -> syn::Result<(Expr, Expr)> {
-                        let elem: Expr = input.parse()?;
-                        let _: Token![;] = input.parse()?;
-                        let count: Expr = input.parse()?;
-                        if !input.is_empty() {
-                            return Err(input.error("unexpected trailing tokens in vec!"));
+                match name.as_deref() {
+                    Some("vec") => {
+                        if let Ok(expressions) = mac
+                            .mac
+                            .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                        {
+                            return expressions
+                                .first()
+                                .and_then(|first| self.expr_type(first))
+                                .and_then(|ty| ty.wrap_with(Wrapper::Collection));
                         }
-                        Ok((elem, count))
-                    },
-                ) {
-                    return self
-                        .expr_type(&elem)
-                        .and_then(|ty| ty.wrap_with(Wrapper::Collection));
+                        if let Ok((elem, _count)) = mac.mac.parse_body_with(
+                            |input: syn::parse::ParseStream<'_>| -> syn::Result<(Expr, Expr)> {
+                                let elem: Expr = input.parse()?;
+                                let _: Token![;] = input.parse()?;
+                                let count: Expr = input.parse()?;
+                                if !input.is_empty() {
+                                    return Err(input.error("unexpected trailing tokens in vec!"));
+                                }
+                                Ok((elem, count))
+                            },
+                        ) {
+                            return self
+                                .expr_type(&elem)
+                                .and_then(|ty| ty.wrap_with(Wrapper::Collection));
+                        }
+                        None
+                    }
+                    Some("join") => {
+                        let expressions = mac
+                            .mac
+                            .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                            .ok()?;
+                        if expressions.is_empty() || expressions.len() > MAX_TUPLE_ARITY {
+                            return None;
+                        }
+                        let elems: Vec<Option<LocalType>> = expressions
+                            .iter()
+                            .map(|expr| self.expr_type(expr).and_then(LocalType::await_once))
+                            .collect();
+                        elems
+                            .iter()
+                            .any(Option::is_some)
+                            .then_some(LocalType::Tuple(elems))
+                    }
+                    Some("try_join") => {
+                        let expressions = mac
+                            .mac
+                            .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                            .ok()?;
+                        if expressions.is_empty() || expressions.len() > MAX_TUPLE_ARITY {
+                            return None;
+                        }
+                        let elems: Vec<Option<LocalType>> = expressions
+                            .iter()
+                            .map(|expr| {
+                                self.expr_type(expr)
+                                    .and_then(LocalType::await_once)
+                                    .and_then(LocalType::unwrap_once)
+                            })
+                            .collect();
+                        elems
+                            .iter()
+                            .any(Option::is_some)
+                            .then_some(LocalType::FallibleTuple(elems))
+                    }
+                    Some("select" | "select_biased") => {
+                        let arms = mac.mac.parse_body_with(parse_select_macro).ok()?;
+                        let mut agreed: Option<LocalType> = None;
+                        for arm in &arms {
+                            if expr_diverges(&arm.body) {
+                                continue;
+                            }
+                            let arm_ty = if let (Some(pat), Some(fut)) = (&arm.pat, &arm.future) {
+                                let fut_ty = self.select_future_type(fut);
+                                self.push_scope();
+                                self.bind_refutable_with(pat, fut_ty);
+                                let ty = self.expr_type(&arm.body);
+                                self.pop_scope();
+                                ty
+                            } else {
+                                self.expr_type(&arm.body)
+                            };
+                            let arm_ty = arm_ty?;
+                            match &agreed {
+                                Some(prev) if prev != &arm_ty => return None,
+                                None => agreed = Some(arm_ty),
+                                Some(_) => {}
+                            }
+                        }
+                        agreed
+                    }
+                    Some("cfg_if") => {
+                        let branches = mac.mac.parse_body_with(parse_cfg_if_blocks).ok()?;
+                        let mut agreed: Option<LocalType> = None;
+                        for block in &branches {
+                            if block_diverges(block) {
+                                continue;
+                            }
+                            let ty = self.block_tail_type(block)?;
+                            match &agreed {
+                                Some(prev) if prev != &ty => return None,
+                                None => agreed = Some(ty),
+                                Some(_) => {}
+                            }
+                        }
+                        agreed
+                    }
+                    _ => None,
                 }
-                None
             }
             Expr::Path(path) if path.qself.is_none() => {
                 if path.path.is_ident("self") {
@@ -2509,6 +2960,27 @@ impl Extractor {
                         return None;
                     }
                 }
+                if call.args.len() == 1 && self.is_tokio_spawn_path(&path.path) {
+                    let output = self.expr_type(&call.args[0])?.await_once()?;
+                    return Some(LocalType::Async {
+                        output: Box::new(output),
+                        fallible: true,
+                    });
+                }
+                if call.args.len() == 1 && self.is_tokio_spawn_blocking_path(&path.path) {
+                    let closure = expr_closure(&call.args[0])?;
+                    if !closure.inputs.is_empty() {
+                        return None;
+                    }
+                    let output = self.expr_type(&closure.body)?;
+                    return Some(LocalType::Async {
+                        output: Box::new(output),
+                        fallible: true,
+                    });
+                }
+                if call.args.len() == 1 && self.is_block_on_path(&path.path) {
+                    return self.expr_type(&call.args[0])?.await_once();
+                }
                 if let Some(ctor) = classify_transparent_ctor(&path.path, call.args.len()) {
                     return match ctor {
                         TransparentCtor::Wrap(wrapper) => {
@@ -2563,9 +3035,7 @@ impl Extractor {
                 self.local_type_from_syn(&cast.ty)
             }
             Expr::Try(tried) => self.expr_type(&tried.expr)?.unwrap_once(),
-            Expr::Await(awaited) => self
-                .expr_type(&awaited.base)?
-                .with_step(ReceiverStep::Await),
+            Expr::Await(awaited) => self.expr_type(&awaited.base)?.await_once(),
             Expr::Index(index) => {
                 let base = self.expr_type(&index.expr)?;
                 if matches!(unwrap_parens(&index.index), Expr::Range(_)) {
@@ -2593,6 +3063,24 @@ impl Extractor {
             Expr::MethodCall(call) => {
                 let method = identifier(&call.method);
                 if let Some(recv) = self.expr_type(&call.receiver) {
+                    if let LocalType::FallibleTuple(elems) = recv {
+                        return match method.as_str() {
+                            "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else"
+                            | "unwrap_or_default" | "unwrap_unchecked" => {
+                                Some(LocalType::Tuple(elems))
+                            }
+                            _ => None,
+                        };
+                    }
+                    if matches!(recv, LocalType::Async { .. }) {
+                        return if call.args.is_empty()
+                            && matches!(method.as_str(), "fuse" | "boxed" | "boxed_local")
+                        {
+                            Some(recv)
+                        } else {
+                            None
+                        };
+                    }
                     if matches!(
                         method.as_str(),
                         "map" | "and_then" | "filter_map" | "flat_map"
@@ -2633,6 +3121,12 @@ impl Extractor {
                     return recv.with_step(ReceiverStep::Method(method));
                 }
                 match method.as_str() {
+                    "block_on"
+                        if call.args.len() == 1
+                            && matches!(unwrap_parens(&call.args[0]), Expr::Async(_)) =>
+                    {
+                        self.expr_type(&call.args[0])?.await_once()
+                    }
                     "get_or_init" | "get_or_insert_with" | "or_insert_with"
                         if call.args.len() == 1 =>
                     {
@@ -2691,16 +3185,23 @@ impl Extractor {
 
     fn push_scope(&mut self) {
         self.scope_starts.push(self.locals.len());
+        self.router_local_starts.push(self.router_locals.len());
+        self.route_scope_local_starts
+            .push(self.route_scope_locals.len());
     }
 
     fn pop_scope(&mut self) {
         let start = self.scope_starts.pop().unwrap_or(0);
         self.locals.truncate(start);
+        let rstart = self.router_local_starts.pop().unwrap_or(0);
+        self.router_locals.truncate(rstart);
+        let sstart = self.route_scope_local_starts.pop().unwrap_or(0);
+        self.route_scope_locals.truncate(sstart);
     }
 
     fn slice_elem_type(&self, ty: &LocalType) -> Option<LocalType> {
         match ty {
-            LocalType::Tuple(_) => None,
+            LocalType::Tuple(_) | LocalType::FallibleTuple(_) | LocalType::Async { .. } => None,
             LocalType::Direct(_) => ty.clone().with_step(ReceiverStep::Index),
             LocalType::Chain { root, steps } => {
                 if steps.is_empty()
@@ -3346,6 +3847,27 @@ impl Extractor {
         out
     }
 
+    fn combined_route_prefix_with(&self, extra: Option<&str>) -> String {
+        let mut out = self.combined_route_prefix();
+        if let Some(part) = extra {
+            let trimmed = part.trim().trim_matches('/');
+            if !trimmed.is_empty() {
+                out.push('/');
+                out.push_str(trimmed);
+            }
+        }
+        out
+    }
+
+    fn push_route(&mut self, route: RustRoute) {
+        let idx = self.syntax.routes.len();
+        self.syntax.routes.push(route);
+        self.superseded_routes.push(false);
+        if let Some(sym) = self.symbol {
+            self.fn_route_indices.entry(sym).or_default().push(idx);
+        }
+    }
+
     fn record_attr_routes(&mut self, attrs: &[syn::Attribute], symbol: usize) {
         let prefix = self.combined_route_prefix();
         for attr in attrs {
@@ -3369,14 +3891,14 @@ impl Extractor {
                 continue;
             };
             if methods.is_empty() {
-                self.syntax.routes.push(RustRoute {
+                self.push_route(RustRoute {
                     method: None,
                     path: normalized,
                     handler: RouteHandler::Symbol(symbol),
                 });
             } else {
                 for method in methods {
-                    self.syntax.routes.push(RustRoute {
+                    self.push_route(RustRoute {
                         method: Some(method),
                         path: normalized.clone(),
                         handler: RouteHandler::Symbol(symbol),
@@ -3386,18 +3908,23 @@ impl Extractor {
         }
     }
 
-    fn record_axum_routes(&mut self, raw_path: &str, router_expr: &Expr) {
-        let prefix = self.combined_route_prefix();
+    fn record_routes_for_path(
+        &mut self,
+        extra_prefix: Option<&str>,
+        raw_path: &str,
+        router_expr: &Expr,
+    ) {
+        let prefix = self.combined_route_prefix_with(extra_prefix);
         let Some(normalized) = join_route_paths(&prefix, raw_path) else {
             return;
         };
         let mut pairs = Vec::new();
-        extract_axum_handlers(router_expr, &mut pairs);
+        extract_route_handlers(router_expr, &mut pairs);
         for (method, path) in pairs {
             let Some(expanded) = self.expand_self_parts(path) else {
                 continue;
             };
-            self.syntax.routes.push(RustRoute {
+            self.push_route(RustRoute {
                 method,
                 path: normalized.clone(),
                 handler: RouteHandler::Path {
@@ -3406,6 +3933,331 @@ impl Extractor {
                     path: expanded,
                 },
             });
+        }
+    }
+
+    fn receiver_route_base(&self, mut expr: &Expr) -> Option<ReceiverRouteBase> {
+        for _ in 0..32 {
+            match unwrap_parens(expr) {
+                Expr::MethodCall(call) => {
+                    expr = &call.receiver;
+                }
+                Expr::Call(call) => {
+                    let Expr::Path(func) = call.func.as_ref() else {
+                        return None;
+                    };
+                    if func.qself.is_some() || call.args.len() != 1 {
+                        return None;
+                    }
+                    let path_arg = expr_str_lit(&call.args[0])?;
+                    let segs = &func.path.segments;
+                    let last = segs.last()?.ident.to_string();
+                    let prev = (segs.len() >= 2).then(|| segs[segs.len() - 2].ident.to_string());
+                    return match (prev.as_deref(), last.as_str()) {
+                        (Some("web") | None, "scope") | (Some("Scope"), "new") => {
+                            Some(ReceiverRouteBase::Scope(path_arg))
+                        }
+                        (Some("web") | None, "resource") | (Some("Resource"), "new") => {
+                            Some(ReceiverRouteBase::Resource(path_arg))
+                        }
+                        _ => None,
+                    };
+                }
+                Expr::Path(path) if path.qself.is_none() => {
+                    let ident = path.path.get_ident()?;
+                    let name = identifier(ident);
+                    return self
+                        .route_scope_locals
+                        .iter()
+                        .rev()
+                        .find(|(local, _)| local == &name)
+                        .map(|(_, base)| base.clone());
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn try_apply_local_router_mount(&mut self, arg: &Expr, full_prefix: &str) -> bool {
+        let base = unwrap_router_modifiers(arg);
+        let Expr::Path(path) = base else {
+            return false;
+        };
+        if path.qself.is_some() {
+            return false;
+        }
+        let Some(ident) = path.path.get_ident() else {
+            return false;
+        };
+        let name = identifier(ident);
+        let Some((_, routes, indices)) = self
+            .router_locals
+            .iter()
+            .rev()
+            .find(|(local, _, _)| local == &name)
+            .cloned()
+        else {
+            return false;
+        };
+        for idx in indices {
+            if let Some(slot) = self.superseded_routes.get_mut(idx) {
+                *slot = true;
+            }
+        }
+        for route in routes {
+            let Some(path) = join_route_paths(full_prefix, &route.path) else {
+                continue;
+            };
+            self.push_route(RustRoute {
+                method: route.method,
+                path,
+                handler: route.handler,
+            });
+        }
+        true
+    }
+
+    fn try_record_deferred_mount(&mut self, arg: &Expr, full_prefix: &str) {
+        let base = unwrap_router_modifiers(arg);
+        let target_path = match base {
+            Expr::Path(path) if path.qself.is_none() => self.expand_self_path(&path.path),
+            Expr::Call(call) => {
+                if let Expr::Path(func) = call.func.as_ref()
+                    && func.qself.is_none()
+                    && let Some(last) = func.path.segments.last()
+                    && !matches!(
+                        last.ident.to_string().as_str(),
+                        "new" | "scope" | "resource" | "default"
+                    )
+                {
+                    self.expand_self_path(&func.path)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some(target_path) = target_path else {
+            return;
+        };
+        self.deferred_mounts.push(DeferredMount {
+            prefix: full_prefix.to_owned(),
+            module: self.module.clone(),
+            target_path,
+            caller: self.symbol,
+        });
+    }
+
+    fn visit_mounted_router_arg(&mut self, arg: &Expr, mount_prefix: &str) {
+        let pushed = !mount_prefix.is_empty();
+        if pushed {
+            self.route_prefixes.push(mount_prefix.to_owned());
+        }
+        let full_prefix = self.combined_route_prefix();
+        if !self.try_apply_local_router_mount(arg, &full_prefix) {
+            self.try_record_deferred_mount(arg, &full_prefix);
+        }
+        self.visit_expr(arg);
+        if pushed {
+            self.route_prefixes.pop();
+        }
+    }
+
+    fn finalize_routes(&mut self) {
+        if !self.deferred_mounts.is_empty() {
+            let resolved_targets: Vec<Option<usize>> = self
+                .deferred_mounts
+                .iter()
+                .map(|m| {
+                    let (def_mod, name) =
+                        Self::resolve_module_and_name_from(&m.module, &m.target_path)?;
+                    self.local_fns.get(&(def_mod, name)).copied().flatten()
+                })
+                .collect();
+            let mut expanded = vec![false; self.deferred_mounts.len()];
+            for _ in 0..4 {
+                let mut ready = Vec::new();
+                for (idx, target) in resolved_targets.iter().enumerate() {
+                    if expanded[idx] {
+                        continue;
+                    }
+                    let Some(target_sym) = *target else {
+                        expanded[idx] = true;
+                        continue;
+                    };
+                    if self.deferred_mounts[idx].caller == Some(target_sym) {
+                        expanded[idx] = true;
+                        continue;
+                    }
+                    let target_has_pending = self
+                        .deferred_mounts
+                        .iter()
+                        .enumerate()
+                        .any(|(j, other)| !expanded[j] && other.caller == Some(target_sym));
+                    if !target_has_pending {
+                        ready.push((idx, target_sym));
+                    }
+                }
+                if ready.is_empty() {
+                    break;
+                }
+                let mut snapshots: HashMap<usize, (Vec<RustRoute>, Vec<usize>)> = HashMap::new();
+                for &(_, target_sym) in &ready {
+                    snapshots.entry(target_sym).or_insert_with(|| {
+                        let indices: Vec<usize> = self
+                            .fn_route_indices
+                            .get(&target_sym)
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(|&i| !self.superseded_routes.get(i).copied().unwrap_or(false))
+                            .collect();
+                        let routes = indices
+                            .iter()
+                            .map(|&i| self.syntax.routes[i].clone())
+                            .collect();
+                        (routes, indices)
+                    });
+                }
+                for &(idx, target_sym) in &ready {
+                    expanded[idx] = true;
+                    let mount = self.deferred_mounts[idx].clone();
+                    let Some((routes, orig_indices)) = snapshots.get(&target_sym) else {
+                        continue;
+                    };
+                    if routes.is_empty() {
+                        continue;
+                    }
+                    for &orig in orig_indices {
+                        if let Some(slot) = self.superseded_routes.get_mut(orig) {
+                            *slot = true;
+                        }
+                    }
+                    for route in routes {
+                        let Some(path) = join_route_paths(&mount.prefix, &route.path) else {
+                            continue;
+                        };
+                        let new_idx = self.syntax.routes.len();
+                        self.syntax.routes.push(RustRoute {
+                            method: route.method,
+                            path,
+                            handler: route.handler.clone(),
+                        });
+                        self.superseded_routes.push(false);
+                        if let Some(caller) = mount.caller {
+                            self.fn_route_indices
+                                .entry(caller)
+                                .or_default()
+                                .push(new_idx);
+                        }
+                    }
+                }
+            }
+        }
+        if self.superseded_routes.iter().any(|&s| s) {
+            let mut kept = Vec::with_capacity(self.syntax.routes.len());
+            for (idx, route) in self.syntax.routes.drain(..).enumerate() {
+                if !self.superseded_routes.get(idx).copied().unwrap_or(false) {
+                    kept.push(route);
+                }
+            }
+            self.syntax.routes = kept;
+        }
+        let mut deduped = Vec::with_capacity(self.syntax.routes.len());
+        for route in self.syntax.routes.drain(..) {
+            if !deduped.contains(&route) {
+                deduped.push(route);
+            }
+        }
+        self.syntax.routes = deduped;
+    }
+
+    fn lookup_thread_local_expr(&self, expr: &Expr) -> Option<TypeRef> {
+        let Expr::Path(path) = unwrap_parens(expr) else {
+            return None;
+        };
+        if path.qself.is_some() {
+            return None;
+        }
+        let parts = self.expand_self_path(&path.path)?;
+        if parts.len() == 1 {
+            if self.local(&parts[0]).is_some() {
+                return None;
+            }
+            if let Some((_, ty)) = self
+                .block_thread_locals
+                .iter()
+                .rev()
+                .find(|(name, _)| name == &parts[0])
+            {
+                return Some(ty.clone());
+            }
+        }
+        let key = Self::resolve_module_and_name_from(&self.module, &parts)?;
+        if key.0 != self.module {
+            return None;
+        }
+        self.local_thread_locals.get(&key)?.clone()
+    }
+
+    fn visit_json_node(&mut self, node: &JsonNode) {
+        match node {
+            JsonNode::Null => {}
+            JsonNode::Expr(expr) => self.visit_expr(expr),
+            JsonNode::Array(items) => {
+                for item in items {
+                    self.visit_json_node(item);
+                }
+            }
+            JsonNode::Object(entries) => {
+                for (key, val) in entries {
+                    if let Some(key_expr) = key {
+                        self.visit_expr(key_expr);
+                    }
+                    self.visit_json_node(val);
+                }
+            }
+        }
+    }
+
+    fn visit_thread_local_entries(&mut self, entries: &[ThreadLocalEntry]) {
+        for entry in entries {
+            let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+            let prev_generics = self.push_generics_floor();
+            self.with_symbol(&entry.ident, "static", entry.span, false, |this| {
+                for attr in &entry.attrs {
+                    this.visit_attribute(attr);
+                }
+                this.visit_type(&entry.ty);
+                this.visit_expr(&entry.init);
+            });
+            self.pop_generics_floor(prev_generics);
+            self.locals_floor = prev_floor;
+            if !self.scope_starts.is_empty()
+                && let Some(ty) = self.extract_type_ref(&entry.ty, GenericMode::Filter, false)
+            {
+                self.block_thread_locals
+                    .push((identifier(&entry.ident), ty));
+            }
+        }
+    }
+
+    fn visit_lazy_static_entries(&mut self, entries: &[LazyStaticEntry]) {
+        for entry in entries {
+            let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+            let prev_generics = self.push_generics_floor();
+            self.with_symbol(&entry.ident, "static", entry.span, false, |this| {
+                let symbol = this.symbol.unwrap();
+                this.record_symbol_type(symbol, &entry.ty, false);
+                for attr in &entry.attrs {
+                    this.visit_attribute(attr);
+                }
+                this.visit_type(&entry.ty);
+                this.visit_expr(&entry.init);
+            });
+            self.pop_generics_floor(prev_generics);
+            self.locals_floor = prev_floor;
         }
     }
 
@@ -3472,6 +4324,13 @@ impl<'ast> Visit<'ast> for Extractor {
                 is_test(&function.attrs),
                 |this| {
                     let symbol = this.symbol.unwrap();
+                    if this.scope_starts.is_empty() {
+                        insert_unique(
+                            &mut this.local_fns,
+                            (this.module.clone(), identifier(&function.sig.ident)),
+                            symbol,
+                        );
+                    }
                     this.record_attr_routes(&function.attrs, symbol);
                     this.signature(&function.sig, |this| visit::visit_item_fn(this, function));
                 },
@@ -3605,6 +4464,19 @@ impl<'ast> Visit<'ast> for Extractor {
                     self.with_symbol(ident, "macro", item.span(), false, |this| {
                         visit::visit_item_macro(this, value)
                     });
+                } else if value
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "cfg_if")
+                    && let Ok(branches) = value.mac.parse_body_with(parse_cfg_if_items)
+                {
+                    for branch in &branches {
+                        for inner in branch {
+                            self.visit_item(inner);
+                        }
+                    }
                 } else {
                     visit::visit_item_macro(self, value);
                 }
@@ -3684,6 +4556,25 @@ impl<'ast> Visit<'ast> for Extractor {
         );
     }
 
+    fn visit_impl_item_macro(&mut self, node: &'ast syn::ImplItemMacro) {
+        if node
+            .mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "cfg_if")
+            && let Ok(branches) = node.mac.parse_body_with(parse_cfg_if_impl_items)
+        {
+            for branch in &branches {
+                for inner in branch {
+                    self.visit_impl_item(inner);
+                }
+            }
+            return;
+        }
+        visit::visit_impl_item_macro(self, node);
+    }
+
     fn visit_trait_item_fn(&mut self, method: &'ast syn::TraitItemFn) {
         self.with_symbol(&method.sig.ident, "method", method.span(), false, |this| {
             this.signature(&method.sig, |this| visit::visit_trait_item_fn(this, method));
@@ -3714,6 +4605,7 @@ impl<'ast> Visit<'ast> for Extractor {
         self.push_scope();
         let saved_structs = self.block_structs.len();
         let saved_enums = self.block_enums.len();
+        let saved_thread_locals = self.block_thread_locals.len();
         for stmt in &block.stmts {
             if let syn::Stmt::Item(item) = stmt {
                 match item {
@@ -3744,15 +4636,37 @@ impl<'ast> Visit<'ast> for Extractor {
             }
         }
         visit::visit_block(self, block);
+        self.block_thread_locals.truncate(saved_thread_locals);
         self.block_enums.truncate(saved_enums);
         self.block_structs.truncate(saved_structs);
         self.pop_scope();
     }
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
+        let route_start = self.syntax.routes.len();
         visit::visit_local(self, local);
         if matches!(local.pat, Pat::Wild(_)) {
             return;
+        }
+        if let Some(init) = &local.init
+            && let Some(var_name) = pat_single_ident(&local.pat)
+            && !self.scope_starts.is_empty()
+        {
+            if let Some(base) = self.receiver_route_base(&init.expr) {
+                self.route_scope_locals.push((var_name.clone(), base));
+            }
+            if self.route_prefixes.is_empty() && self.syntax.routes.len() > route_start {
+                let indices: Vec<usize> = (route_start..self.syntax.routes.len())
+                    .filter(|&i| !self.superseded_routes.get(i).copied().unwrap_or(false))
+                    .collect();
+                if !indices.is_empty() {
+                    let routes = indices
+                        .iter()
+                        .map(|&i| self.syntax.routes[i].clone())
+                        .collect();
+                    self.router_locals.push((var_name, routes, indices));
+                }
+            }
         }
         let inferred = local
             .init
@@ -3883,10 +4797,41 @@ impl<'ast> Visit<'ast> for Extractor {
                     });
                 }
             }
-            Some(LocalType::Tuple(_)) | None => {
+            Some(LocalType::Tuple(_) | LocalType::FallibleTuple(_) | LocalType::Async { .. })
+            | None => {
                 self.reference(vec![method.clone()], Kind::Method, call.method.span(), true);
             }
         }
+        // `thread_local!` `LocalKey::{with, try_with, with_borrow, with_borrow_mut}` closure binding.
+        if matches!(
+            method.as_str(),
+            "with" | "try_with" | "with_borrow" | "with_borrow_mut"
+        ) && call.args.len() == 1
+            && let Some(closure) = expr_closure(&call.args[0])
+            && closure.inputs.len() == 1
+            && let Some(mut tl_ty) = self.lookup_thread_local_expr(&call.receiver)
+        {
+            let param_ty = if matches!(method.as_str(), "with_borrow" | "with_borrow_mut") {
+                if tl_ty.wrappers.first() == Some(&Wrapper::RefCell) {
+                    tl_ty.wrappers.remove(0);
+                    LocalType::from_type_ref(tl_ty)
+                } else {
+                    None
+                }
+            } else {
+                LocalType::from_type_ref(tl_ty)
+            };
+            for attr in &call.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_expr(&call.receiver);
+            if let Some(turbofish) = &call.turbofish {
+                self.visit_angle_bracketed_generic_arguments(turbofish);
+            }
+            self.visit_expr_closure_with(closure, &[param_ty]);
+            return;
+        }
+        // Axum `.nest("/prefix", sub_router)` (inline, local var, or same-file helper fn).
         if method == "nest"
             && call.args.len() == 2
             && let Some(prefix) = expr_str_lit(&call.args[0])
@@ -3899,16 +4844,146 @@ impl<'ast> Visit<'ast> for Extractor {
                 self.visit_angle_bracketed_generic_arguments(turbofish);
             }
             self.visit_expr(&call.args[0]);
-            self.route_prefixes.push(prefix);
-            self.visit_expr(&call.args[1]);
-            self.route_prefixes.pop();
+            self.visit_mounted_router_arg(&call.args[1], &prefix);
             return;
         }
+        // Axum `.merge(other_router)` (propagates local/helper routes through enclosing prefix).
+        if method == "merge" && call.args.len() == 1 {
+            for attr in &call.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_expr(&call.receiver);
+            if let Some(turbofish) = &call.turbofish {
+                self.visit_angle_bracketed_generic_arguments(turbofish);
+            }
+            self.visit_mounted_router_arg(&call.args[0], "");
+            return;
+        }
+        // Actix-web `web::scope("/prefix").service(...)` / `.configure(fn)`.
+        if matches!(method.as_str(), "service" | "configure")
+            && call.args.len() == 1
+            && let Some(ReceiverRouteBase::Scope(scope_prefix)) =
+                self.receiver_route_base(&call.receiver)
+        {
+            for attr in &call.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_expr(&call.receiver);
+            if let Some(turbofish) = &call.turbofish {
+                self.visit_angle_bracketed_generic_arguments(turbofish);
+            }
+            self.visit_mounted_router_arg(&call.args[0], &scope_prefix);
+            return;
+        }
+        // Rocket `.mount("/prefix", routes![h1, h2])`.
+        if method == "mount"
+            && call.args.len() == 2
+            && let Some(prefix) = expr_str_lit(&call.args[0])
+            && let Expr::Macro(mac) = unwrap_parens(&call.args[1])
+            && mac
+                .mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "routes")
+        {
+            for attr in &call.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_expr(&call.receiver);
+            if let Some(turbofish) = &call.turbofish {
+                self.visit_angle_bracketed_generic_arguments(turbofish);
+            }
+            self.visit_expr(&call.args[0]);
+            if let Ok(paths) = mac
+                .mac
+                .parse_body_with(Punctuated::<syn::ExprPath, Token![,]>::parse_terminated)
+            {
+                let full_prefix = self.combined_route_prefix_with(Some(&prefix));
+                for ep in &paths {
+                    if ep.qself.is_none()
+                        && let Some(target_path) = self.expand_self_path(&ep.path)
+                    {
+                        self.deferred_mounts.push(DeferredMount {
+                            prefix: full_prefix.clone(),
+                            module: self.module.clone(),
+                            target_path,
+                            caller: self.symbol,
+                        });
+                    }
+                    self.visit_expr_path(ep);
+                }
+            }
+            return;
+        }
+        // Axum `.route("/path", get(h))` and Actix `web::scope("/prefix").route("/path", web::get().to(h))`.
         if method == "route"
             && call.args.len() == 2
             && let Some(raw_path) = expr_str_lit(&call.args[0])
         {
-            self.record_axum_routes(&raw_path, &call.args[1]);
+            let scope_prefix = match self.receiver_route_base(&call.receiver) {
+                Some(ReceiverRouteBase::Scope(p)) => Some(p),
+                _ => None,
+            };
+            for attr in &call.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_expr(&call.receiver);
+            if let Some(turbofish) = &call.turbofish {
+                self.visit_angle_bracketed_generic_arguments(turbofish);
+            }
+            self.record_routes_for_path(scope_prefix.as_deref(), &raw_path, &call.args[1]);
+            for arg in &call.args {
+                self.visit_expr(arg);
+            }
+            return;
+        }
+        // Actix `web::resource("/orders/{id}").route(web::get().to(get_order))`.
+        if method == "route"
+            && call.args.len() == 1
+            && let Some(ReceiverRouteBase::Resource(raw_path)) =
+                self.receiver_route_base(&call.receiver)
+        {
+            for attr in &call.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_expr(&call.receiver);
+            if let Some(turbofish) = &call.turbofish {
+                self.visit_angle_bracketed_generic_arguments(turbofish);
+            }
+            self.record_routes_for_path(None, &raw_path, &call.args[0]);
+            self.visit_expr(&call.args[0]);
+            return;
+        }
+        // Actix `web::resource("/orders/{id}").to(handler)`.
+        if method == "to"
+            && call.args.len() == 1
+            && let Some(ReceiverRouteBase::Resource(raw_path)) =
+                self.receiver_route_base(&call.receiver)
+            && let Some(handler) = route_handler_path(&call.args[0])
+            && let Some(expanded) = self.expand_self_parts(handler)
+        {
+            for attr in &call.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_expr(&call.receiver);
+            if let Some(turbofish) = &call.turbofish {
+                self.visit_angle_bracketed_generic_arguments(turbofish);
+            }
+            let prefix = self.combined_route_prefix();
+            if let Some(normalized) = join_route_paths(&prefix, &raw_path) {
+                self.push_route(RustRoute {
+                    method: None,
+                    path: normalized,
+                    handler: RouteHandler::Path {
+                        module: self.module.clone(),
+                        from: self.symbol,
+                        path: expanded,
+                    },
+                });
+            }
+            self.visit_expr(&call.args[0]);
+            return;
         }
         if let Some(recv) = recv_ty
             && let Some((closure_arg_idx, binding)) = closure_binding_for_method(&method)
@@ -4003,38 +5078,15 @@ impl<'ast> Visit<'ast> for Extractor {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        let name = mac.path.segments.last().map_or("", |segment| {
-            raw_ident_str(&segment.ident, &mut self.scratch)
-        });
-        let standard = matches!(
-            name,
-            "assert"
-                | "assert_eq"
-                | "assert_ne"
-                | "debug_assert"
-                | "debug_assert_eq"
-                | "debug_assert_ne"
-                | "format"
-                | "format_args"
-                | "write"
-                | "writeln"
-                | "unreachable"
-                | "todo"
-                | "unimplemented"
-                | "print"
-                | "println"
-                | "eprint"
-                | "eprintln"
-                | "panic"
-                | "dbg"
-                | "vec"
-                | "matches"
-                | "ensure"
-                | "bail"
-                | "anyhow"
-        );
-        // `stringify!` turns its tokens into text, and a `macro_rules!` body is patterns.
-        let other = self.every_macro && !matches!(name, "stringify" | "macro_rules");
+        let name = mac
+            .path
+            .segments
+            .last()
+            .map_or("", |segment| {
+                raw_ident_str(&segment.ident, &mut self.scratch)
+            })
+            .to_owned();
+        let name = name.as_str();
         if name == "matches" {
             if let Ok((expr, pat, guard)) = mac.parse_body_with(
                 |input: syn::parse::ParseStream<'_>| -> syn::Result<(Expr, Pat, Option<Expr>)> {
@@ -4066,14 +5118,135 @@ impl<'ast> Visit<'ast> for Extractor {
             }
             return;
         }
+        if matches!(name, "select" | "select_biased") {
+            if let Ok(arms) = mac.parse_body_with(parse_select_macro) {
+                for arm in &arms {
+                    if let Some(precond) = &arm.precond {
+                        self.visit_expr(precond);
+                    }
+                    if let (Some(pat), Some(future)) = (&arm.pat, &arm.future) {
+                        self.visit_expr(future);
+                        let fut_ty = self.select_future_type(future);
+                        self.push_scope();
+                        self.visit_pat(pat);
+                        self.bind_refutable_with(pat, fut_ty);
+                        self.visit_expr(&arm.body);
+                        self.pop_scope();
+                    } else {
+                        self.visit_expr(&arm.body);
+                    }
+                }
+            }
+            return;
+        }
+        if name == "cfg_if" {
+            if let Ok(branches) = mac.parse_body_with(parse_cfg_if_blocks) {
+                for branch in &branches {
+                    self.visit_block(branch);
+                }
+            }
+            return;
+        }
+        if name == "thread_local" {
+            if let Ok(entries) = mac.parse_body_with(parse_thread_local_entries) {
+                self.visit_thread_local_entries(&entries);
+            }
+            return;
+        }
+        if name == "lazy_static" {
+            if let Ok(entries) = mac.parse_body_with(parse_lazy_static_entries) {
+                self.visit_lazy_static_entries(&entries);
+            }
+            return;
+        }
+        if name == "json" {
+            if let Ok(node) = mac.parse_body_with(parse_json_macro) {
+                self.visit_json_node(&node);
+            }
+            return;
+        }
+        if name == "routes" {
+            if let Ok(paths) =
+                mac.parse_body_with(Punctuated::<syn::ExprPath, Token![,]>::parse_terminated)
+            {
+                for ep in &paths {
+                    self.visit_expr_path(ep);
+                }
+            }
+            return;
+        }
+        let is_log_or_tracing = matches!(
+            name,
+            "info"
+                | "warn"
+                | "error"
+                | "debug"
+                | "trace"
+                | "info_span"
+                | "warn_span"
+                | "error_span"
+                | "debug_span"
+                | "trace_span"
+        ) || (matches!(name, "event" | "span")
+            && (mac.path.segments.iter().any(|s| s.ident == "tracing")
+                || self.imports_from_crate("tracing", name)))
+            || (name == "log"
+                && (mac.path.segments.iter().any(|s| s.ident == "log")
+                    || self.imports_from_crate("log", "log")));
+        if is_log_or_tracing {
+            if let Ok(expressions) = mac.parse_body_with(parse_log_or_tracing_args) {
+                for expr in &expressions {
+                    self.visit_expr(expr);
+                }
+            }
+            return;
+        }
+        let standard = matches!(
+            name,
+            "assert"
+                | "assert_eq"
+                | "assert_ne"
+                | "debug_assert"
+                | "debug_assert_eq"
+                | "debug_assert_ne"
+                | "format"
+                | "format_args"
+                | "write"
+                | "writeln"
+                | "unreachable"
+                | "todo"
+                | "unimplemented"
+                | "print"
+                | "println"
+                | "eprint"
+                | "eprintln"
+                | "panic"
+                | "dbg"
+                | "vec"
+                | "ensure"
+                | "bail"
+                | "anyhow"
+                | "join"
+                | "try_join"
+        );
+        // `stringify!` turns its tokens into text, and a `macro_rules!` body is patterns.
+        let other = self.every_macro && !matches!(name, "stringify" | "macro_rules");
         if standard || other {
             if let Ok(expressions) =
                 mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
             {
-                for expression in &expressions {
+                let named_arg_start = format_named_arg_start(name);
+                for (idx, expression) in expressions.iter().enumerate() {
                     match expression {
-                        // A field such as `info!(value = 3)` names no item.
-                        Expr::Assign(field) if !standard => self.visit_expr(&field.right),
+                        // A named format argument (`format!("{x}", x = compute())`) or structured
+                        // field (`macro!(value = 3)`) names no item on its left-hand side.
+                        Expr::Assign(field)
+                            if (!standard
+                                || (named_arg_start.is_some_and(|start| idx >= start)
+                                    && is_bare_ident_expr(&field.left))) =>
+                        {
+                            self.visit_expr(&field.right);
+                        }
                         _ => self.visit_expr(expression),
                     }
                 }
@@ -4172,18 +5345,604 @@ fn type_path(ty: &Type) -> Option<Vec<String>> {
     }
 }
 
-fn tail_expr_without_bindings(block: &syn::Block) -> Option<&Expr> {
-    let (last, init) = block.stmts.split_last()?;
-    let syn::Stmt::Expr(tail, None) = last else {
-        return None;
-    };
-    if init
-        .iter()
-        .any(|stmt| !matches!(stmt, syn::Stmt::Expr(_, Some(_))))
-    {
-        return None;
+fn extract_future_output(bounds: &Punctuated<syn::TypeParamBound, Token![+]>) -> Option<&Type> {
+    for bound in bounds {
+        let syn::TypeParamBound::Trait(tb) = bound else {
+            continue;
+        };
+        if !matches!(tb.modifier, syn::TraitBoundModifier::None) {
+            continue;
+        }
+        let Some(last) = tb.path.segments.last() else {
+            continue;
+        };
+        if last.ident != "Future" && last.ident != "IntoFuture" {
+            continue;
+        }
+        let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+            continue;
+        };
+        for arg in &args.args {
+            if let syn::GenericArgument::AssocType(assoc) = arg
+                && assoc.ident == "Output"
+            {
+                return Some(&assoc.ty);
+            }
+        }
     }
-    Some(tail)
+    None
+}
+
+fn parse_cfg_if_with<T>(
+    input: syn::parse::ParseStream<'_>,
+    mut parse_branch: impl FnMut(syn::parse::ParseStream<'_>) -> syn::Result<T>,
+) -> syn::Result<Vec<T>> {
+    let mut branches = Vec::new();
+    let _: Token![if] = input.parse()?;
+    let attrs = syn::Attribute::parse_outer(input)?;
+    if attrs.is_empty() {
+        return Err(input.error("expected #[cfg(...)] attribute in cfg_if!"));
+    }
+    let content;
+    syn::braced!(content in input);
+    branches.push(parse_branch(&content)?);
+    while input.peek(Token![else]) {
+        let _: Token![else] = input.parse()?;
+        if input.peek(Token![if]) {
+            let _: Token![if] = input.parse()?;
+            let attrs = syn::Attribute::parse_outer(input)?;
+            if attrs.is_empty() {
+                return Err(input.error("expected #[cfg(...)] attribute in cfg_if!"));
+            }
+            let content;
+            syn::braced!(content in input);
+            branches.push(parse_branch(&content)?);
+        } else {
+            let content;
+            syn::braced!(content in input);
+            branches.push(parse_branch(&content)?);
+            break;
+        }
+    }
+    if !input.is_empty() {
+        return Err(input.error("unexpected trailing tokens in cfg_if!"));
+    }
+    Ok(branches)
+}
+
+fn parse_cfg_if_items(input: syn::parse::ParseStream<'_>) -> syn::Result<Vec<Vec<Item>>> {
+    parse_cfg_if_with(input, |content| {
+        let mut items = Vec::new();
+        while !content.is_empty() {
+            items.push(content.parse::<Item>()?);
+        }
+        Ok(items)
+    })
+}
+
+fn parse_cfg_if_impl_items(
+    input: syn::parse::ParseStream<'_>,
+) -> syn::Result<Vec<Vec<syn::ImplItem>>> {
+    parse_cfg_if_with(input, |content| {
+        let mut items = Vec::new();
+        while !content.is_empty() {
+            items.push(content.parse::<syn::ImplItem>()?);
+        }
+        Ok(items)
+    })
+}
+
+fn parse_cfg_if_blocks(input: syn::parse::ParseStream<'_>) -> syn::Result<Vec<syn::Block>> {
+    parse_cfg_if_with(input, |content| {
+        let stmts = syn::Block::parse_within(content)?;
+        Ok(syn::Block {
+            brace_token: syn::token::Brace::default(),
+            stmts,
+        })
+    })
+}
+
+struct ThreadLocalEntry {
+    attrs: Vec<syn::Attribute>,
+    ident: syn::Ident,
+    ty: Type,
+    init: Expr,
+    span: Span,
+}
+
+fn parse_thread_local_entries(
+    input: syn::parse::ParseStream<'_>,
+) -> syn::Result<Vec<ThreadLocalEntry>> {
+    let mut entries = Vec::new();
+    while !input.is_empty() {
+        let attrs = syn::Attribute::parse_outer(input)?;
+        let vis: syn::Visibility = input.parse()?;
+        let static_kw: Token![static] = input.parse()?;
+        let ident: syn::Ident = input.parse()?;
+        let _: Token![:] = input.parse()?;
+        let ty: Type = input.parse()?;
+        let _: Token![=] = input.parse()?;
+        let init: Expr = input.parse()?;
+        let semi: Option<Token![;]> = input.parse()?;
+        if semi.is_none() && !input.is_empty() {
+            return Err(input.error("expected `;` between thread_local! items"));
+        }
+        let start_span = attrs
+            .first()
+            .map(Spanned::span)
+            .or_else(|| (!matches!(vis, syn::Visibility::Inherited)).then(|| vis.span()))
+            .unwrap_or(static_kw.span);
+        let end_span = semi.map(|s| s.span).unwrap_or_else(|| init.span());
+        let span = start_span.join(end_span).unwrap_or_else(|| ident.span());
+        entries.push(ThreadLocalEntry {
+            attrs,
+            ident,
+            ty,
+            init,
+            span,
+        });
+    }
+    Ok(entries)
+}
+
+struct LazyStaticEntry {
+    attrs: Vec<syn::Attribute>,
+    ident: syn::Ident,
+    ty: Type,
+    init: Expr,
+    span: Span,
+}
+
+fn parse_lazy_static_entries(
+    input: syn::parse::ParseStream<'_>,
+) -> syn::Result<Vec<LazyStaticEntry>> {
+    let mut entries = Vec::new();
+    while !input.is_empty() {
+        let attrs = syn::Attribute::parse_outer(input)?;
+        let vis: syn::Visibility = input.parse()?;
+        let static_kw: Token![static] = input.parse()?;
+        let _: Token![ref] = input.parse()?;
+        let ident: syn::Ident = input.parse()?;
+        let _: Token![:] = input.parse()?;
+        let ty: Type = input.parse()?;
+        let _: Token![=] = input.parse()?;
+        let init: Expr = input.parse()?;
+        let semi: Token![;] = input.parse()?;
+        let start_span = attrs
+            .first()
+            .map(Spanned::span)
+            .or_else(|| (!matches!(vis, syn::Visibility::Inherited)).then(|| vis.span()))
+            .unwrap_or(static_kw.span);
+        let span = start_span.join(semi.span).unwrap_or_else(|| ident.span());
+        entries.push(LazyStaticEntry {
+            attrs,
+            ident,
+            ty,
+            init,
+            span,
+        });
+    }
+    Ok(entries)
+}
+
+struct SelectArm {
+    pat: Option<Pat>,
+    future: Option<Expr>,
+    precond: Option<Expr>,
+    body: Expr,
+}
+
+fn parse_arm_body(input: syn::parse::ParseStream<'_>) -> syn::Result<Expr> {
+    if input.peek(syn::token::Brace) {
+        let fork = input.fork();
+        if let Ok(block) = fork.parse::<syn::Block>()
+            && !fork.peek(Token![.])
+            && !fork.peek(Token![?])
+        {
+            input.advance_to(&fork);
+            return Ok(Expr::Block(syn::ExprBlock {
+                attrs: Vec::new(),
+                label: None,
+                block,
+            }));
+        }
+    } else if input.peek(Token![if]) {
+        let fork = input.fork();
+        if let Ok(expr) = fork.parse::<syn::ExprIf>()
+            && !fork.peek(Token![.])
+            && !fork.peek(Token![?])
+        {
+            input.advance_to(&fork);
+            return Ok(Expr::If(expr));
+        }
+    } else if input.peek(Token![match]) {
+        let fork = input.fork();
+        if let Ok(expr) = fork.parse::<syn::ExprMatch>()
+            && !fork.peek(Token![.])
+            && !fork.peek(Token![?])
+        {
+            input.advance_to(&fork);
+            return Ok(Expr::Match(expr));
+        }
+    } else if input.peek(Token![loop]) {
+        let fork = input.fork();
+        if let Ok(expr) = fork.parse::<syn::ExprLoop>()
+            && !fork.peek(Token![.])
+            && !fork.peek(Token![?])
+        {
+            input.advance_to(&fork);
+            return Ok(Expr::Loop(expr));
+        }
+    } else if input.peek(Token![while]) {
+        let fork = input.fork();
+        if let Ok(expr) = fork.parse::<syn::ExprWhile>()
+            && !fork.peek(Token![.])
+            && !fork.peek(Token![?])
+        {
+            input.advance_to(&fork);
+            return Ok(Expr::While(expr));
+        }
+    } else if input.peek(Token![for]) {
+        let fork = input.fork();
+        if let Ok(expr) = fork.parse::<syn::ExprForLoop>()
+            && !fork.peek(Token![.])
+            && !fork.peek(Token![?])
+        {
+            input.advance_to(&fork);
+            return Ok(Expr::ForLoop(expr));
+        }
+    }
+    input.parse()
+}
+
+fn parse_select_macro(input: syn::parse::ParseStream<'_>) -> syn::Result<Vec<SelectArm>> {
+    if input.peek(syn::Ident) && input.peek2(Token![;]) {
+        let fork = input.fork();
+        let ident: syn::Ident = fork.parse()?;
+        if ident == "biased" {
+            let _: Token![;] = fork.parse()?;
+            input.advance_to(&fork);
+        }
+    }
+    let mut arms = Vec::new();
+    while !input.is_empty() {
+        let _ = syn::Attribute::parse_outer(input)?;
+        if input.peek(Token![else]) && input.peek2(Token![=>]) {
+            let _: Token![else] = input.parse()?;
+            let _: Token![=>] = input.parse()?;
+            let body = parse_arm_body(input)?;
+            let _ = input.parse::<Option<Token![,]>>()?;
+            arms.push(SelectArm {
+                pat: None,
+                future: None,
+                precond: None,
+                body,
+            });
+            continue;
+        }
+        if input.peek(syn::Ident) && input.peek2(Token![=>]) {
+            let fork = input.fork();
+            let ident: syn::Ident = fork.parse()?;
+            if ident == "default" || ident == "complete" {
+                let _: Token![=>] = fork.parse()?;
+                input.advance_to(&fork);
+                let body = parse_arm_body(input)?;
+                let _ = input.parse::<Option<Token![,]>>()?;
+                arms.push(SelectArm {
+                    pat: None,
+                    future: None,
+                    precond: None,
+                    body,
+                });
+                continue;
+            }
+        }
+        let pat = Pat::parse_multi_with_leading_vert(input)?;
+        let _: Token![=] = input.parse()?;
+        let future: Expr = input.parse()?;
+        let precond = if input.peek(Token![,]) && input.peek2(Token![if]) {
+            let _: Token![,] = input.parse()?;
+            let _: Token![if] = input.parse()?;
+            Some(input.parse::<Expr>()?)
+        } else if input.peek(Token![if]) {
+            let _: Token![if] = input.parse()?;
+            Some(input.parse::<Expr>()?)
+        } else {
+            None
+        };
+        let _: Token![=>] = input.parse()?;
+        let body = parse_arm_body(input)?;
+        let _ = input.parse::<Option<Token![,]>>()?;
+        arms.push(SelectArm {
+            pat: Some(pat),
+            future: Some(future),
+            precond,
+            body,
+        });
+    }
+    Ok(arms)
+}
+
+enum JsonNode {
+    Null,
+    Expr(Box<Expr>),
+    Array(Vec<JsonNode>),
+    Object(Vec<(Option<Box<Expr>>, JsonNode)>),
+}
+
+fn parse_json_macro(input: syn::parse::ParseStream<'_>) -> syn::Result<JsonNode> {
+    let node = parse_json_node(input, 0)?;
+    if !input.is_empty() {
+        return Err(input.error("unexpected trailing tokens in json!"));
+    }
+    Ok(node)
+}
+
+fn parse_json_node(input: syn::parse::ParseStream<'_>, depth: u8) -> syn::Result<JsonNode> {
+    if depth > 64 {
+        return Err(input.error("json! nesting too deep"));
+    }
+    if input.peek(syn::Ident) {
+        let fork = input.fork();
+        let ident: syn::Ident = fork.parse()?;
+        if ident == "null" && (fork.is_empty() || fork.peek(Token![,])) {
+            let _: syn::Ident = input.parse()?;
+            return Ok(JsonNode::Null);
+        }
+    }
+    if input.peek(syn::token::Brace) {
+        let fork = input.fork();
+        let content;
+        syn::braced!(content in fork);
+        let parsed = (|| -> syn::Result<Vec<(Option<Box<Expr>>, JsonNode)>> {
+            let mut entries = Vec::new();
+            while !content.is_empty() {
+                let key = if content.peek(syn::LitStr) {
+                    let _: syn::LitStr = content.parse()?;
+                    None
+                } else {
+                    Some(Box::new(content.parse::<Expr>()?))
+                };
+                let _: Token![:] = content.parse()?;
+                let val = parse_json_node(&content, depth + 1)?;
+                entries.push((key, val));
+                if !content.is_empty() {
+                    let _: Token![,] = content.parse()?;
+                }
+            }
+            Ok(entries)
+        })();
+        if let Ok(entries) = parsed
+            && (fork.is_empty() || fork.peek(Token![,]))
+        {
+            input.advance_to(&fork);
+            return Ok(JsonNode::Object(entries));
+        }
+    }
+    if input.peek(syn::token::Bracket) {
+        let fork = input.fork();
+        let content;
+        syn::bracketed!(content in fork);
+        let parsed = (|| -> syn::Result<Vec<JsonNode>> {
+            let mut items = Vec::new();
+            while !content.is_empty() {
+                items.push(parse_json_node(&content, depth + 1)?);
+                if !content.is_empty() {
+                    let _: Token![,] = content.parse()?;
+                }
+            }
+            Ok(items)
+        })();
+        if let Ok(items) = parsed
+            && (fork.is_empty() || fork.peek(Token![,]))
+        {
+            input.advance_to(&fork);
+            return Ok(JsonNode::Array(items));
+        }
+    }
+    Ok(JsonNode::Expr(Box::new(input.parse()?)))
+}
+
+fn is_log_kv_modifier(ident: &syn::Ident) -> bool {
+    matches!(
+        ident.to_string().as_str(),
+        "debug"
+            | "display"
+            | "serde"
+            | "sval"
+            | "err"
+            | "as_debug"
+            | "as_display"
+            | "as_serde"
+            | "as_sval"
+            | "as_error"
+    )
+}
+
+fn parse_log_or_tracing_args(input: syn::parse::ParseStream<'_>) -> syn::Result<Vec<Expr>> {
+    let mut exprs = Vec::new();
+    while !input.is_empty() {
+        let mut parsed = false;
+        // 1. `log` kv modifiers (`key:% = expr`, `key:serde = expr`, `key:%`)
+        //    and `tracing`/`log` metadata prefixes (`target: expr`, `parent: expr`, `name: expr`).
+        if input.peek(syn::Ident) || input.peek(syn::LitStr) {
+            let fork = input.fork();
+            let key_ident = if fork.peek(syn::LitStr) {
+                let _: syn::LitStr = fork.parse()?;
+                None
+            } else {
+                Some(fork.parse::<syn::Ident>()?)
+            };
+            if fork.peek(Token![:]) && !fork.peek(Token![::]) {
+                let _: Token![:] = fork.parse()?;
+                let mod_fork = fork.fork();
+                let is_mod = if mod_fork.peek(Token![%]) {
+                    let _: Token![%] = mod_fork.parse()?;
+                    true
+                } else if mod_fork.peek(Token![?]) {
+                    let _: Token![?] = mod_fork.parse()?;
+                    true
+                } else if mod_fork.peek(syn::Ident) {
+                    let m: syn::Ident = mod_fork.parse()?;
+                    is_log_kv_modifier(&m)
+                } else {
+                    false
+                };
+                if is_mod && mod_fork.peek(Token![=]) {
+                    let _: Token![=] = mod_fork.parse()?;
+                    if mod_fork.peek(Token![%]) {
+                        let _: Token![%] = mod_fork.parse()?;
+                    } else if mod_fork.peek(Token![?]) {
+                        let _: Token![?] = mod_fork.parse()?;
+                    }
+                    if let Ok(val) = mod_fork.parse::<Expr>()
+                        && (mod_fork.is_empty()
+                            || mod_fork.peek(Token![,])
+                            || mod_fork.peek(Token![;]))
+                    {
+                        input.advance_to(&mod_fork);
+                        exprs.push(val);
+                        parsed = true;
+                    }
+                } else if is_mod
+                    && (mod_fork.is_empty() || mod_fork.peek(Token![,]) || mod_fork.peek(Token![;]))
+                {
+                    input.advance_to(&mod_fork);
+                    if let Some(ident) = key_ident {
+                        exprs.push(Expr::Path(syn::ExprPath {
+                            attrs: Vec::new(),
+                            qself: None,
+                            path: syn::Path::from(ident),
+                        }));
+                    }
+                    parsed = true;
+                } else if let Some(ident) = key_ident
+                    && matches!(
+                        ident.to_string().as_str(),
+                        "target" | "parent" | "name" | "level"
+                    )
+                    && let Ok(val) = fork.parse::<Expr>()
+                    && (fork.is_empty() || fork.peek(Token![,]) || fork.peek(Token![;]))
+                {
+                    input.advance_to(&fork);
+                    exprs.push(val);
+                    parsed = true;
+                }
+            }
+        }
+        // 2. Structured field assignments (`order_id = %order.id()`, `http.status = s.code()`,
+        //    `"http.method" = %req.method()`, `count = count_items(&list)`, named format args).
+        if !parsed {
+            let fork = input.fork();
+            let key_ok = if fork.peek(syn::LitStr) {
+                fork.parse::<syn::LitStr>().is_ok()
+            } else if fork.call(syn::Ident::parse_any).is_ok() {
+                let mut ok = true;
+                while fork.peek(Token![.]) {
+                    let _: Token![.] = fork.parse()?;
+                    if fork.call(syn::Ident::parse_any).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            } else {
+                false
+            };
+            if key_ok && fork.peek(Token![=]) {
+                let _: Token![=] = fork.parse()?;
+                if fork.peek(Token![%]) {
+                    let _: Token![%] = fork.parse()?;
+                } else if fork.peek(Token![?]) {
+                    let _: Token![?] = fork.parse()?;
+                }
+                if let Ok(val) = fork.parse::<Expr>()
+                    && (fork.is_empty() || fork.peek(Token![,]) || fork.peek(Token![;]))
+                {
+                    input.advance_to(&fork);
+                    exprs.push(val);
+                    parsed = true;
+                }
+            }
+        }
+        // 3. Shorthand sigil fields (`%order.id`, `?err`).
+        if !parsed && (input.peek(Token![%]) || input.peek(Token![?])) {
+            if input.peek(Token![%]) {
+                let _: Token![%] = input.parse()?;
+            } else {
+                let _: Token![?] = input.parse()?;
+            }
+            exprs.push(input.parse::<Expr>()?);
+            parsed = true;
+        }
+        // 4. Plain expression (format string, level, positional argument, shorthand local/field).
+        if !parsed {
+            exprs.push(input.parse::<Expr>()?);
+        }
+        if !input.is_empty() {
+            if input.peek(Token![,]) {
+                let _: Token![,] = input.parse()?;
+            } else if input.peek(Token![;]) {
+                let _: Token![;] = input.parse()?;
+            } else {
+                return Err(input.error("expected `,` or `;` in log/tracing macro"));
+            }
+        }
+    }
+    Ok(exprs)
+}
+
+fn format_named_arg_start(name: &str) -> Option<usize> {
+    match name {
+        "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic"
+        | "unreachable" | "todo" | "unimplemented" | "bail" | "anyhow" => Some(1),
+        "write" | "writeln" | "ensure" | "assert" | "debug_assert" => Some(2),
+        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Some(3),
+        _ => None,
+    }
+}
+
+fn is_bare_ident_expr(expr: &Expr) -> bool {
+    matches!(unwrap_parens(expr), Expr::Path(p) if p.qself.is_none() && p.path.get_ident().is_some())
+}
+
+fn pat_single_ident(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Ident(binding) => Some(identifier(&binding.ident)),
+        Pat::Type(annotated) => pat_single_ident(&annotated.pat),
+        Pat::Paren(paren) => pat_single_ident(&paren.pat),
+        Pat::Reference(reference) => pat_single_ident(&reference.pat),
+        _ => None,
+    }
+}
+
+fn unwrap_router_modifiers(mut expr: &Expr) -> &Expr {
+    for _ in 0..16 {
+        match unwrap_parens(expr) {
+            Expr::MethodCall(call)
+                if matches!(
+                    call.method.to_string().as_str(),
+                    "with_state"
+                        | "layer"
+                        | "route_layer"
+                        | "fallback"
+                        | "fallback_service"
+                        | "clone"
+                        | "into"
+                        | "wrap"
+                        | "wrap_fn"
+                        | "app_data"
+                        | "data"
+                        | "default_service"
+                        | "guard"
+                ) =>
+            {
+                expr = &call.receiver;
+            }
+            other => return other,
+        }
+    }
+    expr
 }
 
 fn expr_diverges(expr: &Expr) -> bool {
@@ -4539,7 +6298,7 @@ fn parse_rust_route_attr(
 ) -> syn::Result<(String, Vec<HttpMethod>)> {
     syn::parse::Parser::parse2(
         |input: syn::parse::ParseStream<'_>| {
-            let path: syn::LitStr = input.parse()?;
+            let mut path: Option<String> = None;
             let mut methods = Vec::new();
             if let Some(m) = direct_method {
                 methods.push(m);
@@ -4549,52 +6308,129 @@ fn parse_rust_route_attr(
                     let _: Token![,] = input.parse()?;
                     continue;
                 }
+                if input.peek(syn::LitStr) {
+                    let lit: syn::LitStr = input.parse()?;
+                    if path.is_none() {
+                        path = Some(lit.value());
+                    }
+                    continue;
+                }
                 if input.peek(syn::Ident) {
                     let key: syn::Ident = input.parse()?;
-                    if key == "method" && input.peek(Token![=]) {
+                    if input.peek(Token![=]) {
                         let _: Token![=] = input.parse()?;
-                        if let Ok(lit) = input.parse::<syn::LitStr>()
-                            && let Some(m) = HttpMethod::parse(&lit.value())
+                        if key == "method"
+                            && let Ok(lit) = input.parse::<syn::LitStr>()
                         {
-                            methods.push(m);
+                            if let Some(m) = HttpMethod::parse(&lit.value())
+                                && !methods.contains(&m)
+                            {
+                                methods.push(m);
+                            }
+                        } else if key == "uri"
+                            && let Ok(lit) = input.parse::<syn::LitStr>()
+                        {
+                            if path.is_none() {
+                                path = Some(lit.value());
+                            }
+                        } else {
+                            while !input.is_empty() && !input.peek(Token![,]) {
+                                let _: proc_macro2::TokenTree = input.parse()?;
+                            }
                         }
                         continue;
                     }
+                    if direct_method.is_none()
+                        && let Some(m) = HttpMethod::parse(&key.to_string())
+                        && !methods.contains(&m)
+                    {
+                        methods.push(m);
+                    }
+                    continue;
                 }
                 let _: proc_macro2::TokenTree = input.parse()?;
             }
-            Ok((path.value(), methods))
+            let Some(path) = path else {
+                return Err(input.error("missing route path literal"));
+            };
+            Ok((path, methods))
         },
         tokens,
     )
 }
 
-fn extract_axum_handlers(expr: &Expr, out: &mut Vec<(Option<HttpMethod>, Vec<String>)>) {
+fn extract_route_handlers(expr: &Expr, out: &mut Vec<(Option<HttpMethod>, Vec<String>)>) {
     match expr {
-        Expr::Paren(p) => extract_axum_handlers(&p.expr, out),
-        Expr::Group(g) => extract_axum_handlers(&g.expr, out),
+        Expr::Paren(p) => extract_route_handlers(&p.expr, out),
+        Expr::Group(g) => extract_route_handlers(&g.expr, out),
         Expr::Call(call) => {
             if let Expr::Path(func) = call.func.as_ref()
                 && func.qself.is_none()
                 && let Some(last) = func.path.segments.last()
-                && let Some(arg0) = call.args.first()
             {
                 let name = identifier(&last.ident);
-                let method = if name == "any" {
-                    Some(None)
-                } else {
-                    HttpMethod::parse(&name).map(Some)
-                };
-                if let Some(method) = method
-                    && let Some(handler) = axum_handler_path(arg0)
+                // Axum `on(MethodFilter::GET, handler)`.
+                if name == "on"
+                    && call.args.len() >= 2
+                    && let Some(method) = extract_method_ident_from_expr(&call.args[0])
+                    && let Some(handler) = route_handler_path(&call.args[1])
                 {
-                    out.push((method, handler));
+                    out.push((Some(method), handler));
+                    return;
+                }
+                // Actix `web::to(handler)`.
+                if name == "to"
+                    && call.args.len() == 1
+                    && func.path.segments.len() >= 2
+                    && func.path.segments[func.path.segments.len() - 2].ident == "web"
+                    && let Some(handler) = route_handler_path(&call.args[0])
+                {
+                    out.push((None, handler));
+                    return;
+                }
+                // Axum `get(handler)` / `post(handler)` / ... / `any(handler)`.
+                if let Some(arg0) = call.args.first() {
+                    let method = if name == "any" {
+                        Some(None)
+                    } else {
+                        HttpMethod::parse(&name).map(Some)
+                    };
+                    if let Some(method) = method
+                        && let Some(handler) = route_handler_path(arg0)
+                    {
+                        out.push((method, handler));
+                    }
                 }
             }
         }
         Expr::MethodCall(call) => {
-            extract_axum_handlers(&call.receiver, out);
             let name = identifier(&call.method);
+            // Actix `web::get().to(handler)` / `web::route().guard(guard::Get()).to(handler)`.
+            if name == "to"
+                && call.args.len() == 1
+                && let Some(handler) = route_handler_path(&call.args[0])
+                && let Some(methods) = extract_actix_route_builder_methods(&call.receiver)
+            {
+                if methods.is_empty() {
+                    out.push((None, handler));
+                } else {
+                    for method in methods {
+                        out.push((Some(method), handler.clone()));
+                    }
+                }
+                return;
+            }
+            extract_route_handlers(&call.receiver, out);
+            // Axum `.on(MethodFilter::POST, handler)`.
+            if name == "on"
+                && call.args.len() >= 2
+                && let Some(method) = extract_method_ident_from_expr(&call.args[0])
+                && let Some(handler) = route_handler_path(&call.args[1])
+            {
+                out.push((Some(method), handler));
+                return;
+            }
+            // Axum `.post(handler)` / `.put(handler)` / ... / `.any(handler)`.
             let method = if name == "any" {
                 Some(None)
             } else {
@@ -4602,7 +6438,7 @@ fn extract_axum_handlers(expr: &Expr, out: &mut Vec<(Option<HttpMethod>, Vec<Str
             };
             if let Some(method) = method
                 && let Some(arg0) = call.args.first()
-                && let Some(handler) = axum_handler_path(arg0)
+                && let Some(handler) = route_handler_path(arg0)
             {
                 out.push((method, handler));
             }
@@ -4611,11 +6447,87 @@ fn extract_axum_handlers(expr: &Expr, out: &mut Vec<(Option<HttpMethod>, Vec<Str
     }
 }
 
-fn axum_handler_path(expr: &Expr) -> Option<Vec<String>> {
+fn extract_actix_route_builder_methods(mut expr: &Expr) -> Option<Vec<HttpMethod>> {
+    let mut methods = Vec::new();
+    for _ in 0..16 {
+        match unwrap_parens(expr) {
+            Expr::Call(call) => {
+                let Expr::Path(func) = call.func.as_ref() else {
+                    return None;
+                };
+                if func.qself.is_some() {
+                    return None;
+                }
+                let last = identifier(&func.path.segments.last()?.ident);
+                let prev = (func.path.segments.len() >= 2)
+                    .then(|| identifier(&func.path.segments[func.path.segments.len() - 2].ident));
+                if call.args.is_empty()
+                    && let Some(m) = HttpMethod::parse(&last)
+                {
+                    if !methods.contains(&m) {
+                        methods.push(m);
+                    }
+                    return Some(methods);
+                }
+                if last == "method"
+                    && call.args.len() == 1
+                    && let Some(m) = extract_method_ident_from_expr(&call.args[0])
+                {
+                    if !methods.contains(&m) {
+                        methods.push(m);
+                    }
+                    return Some(methods);
+                }
+                if call.args.is_empty()
+                    && (last == "route" || (last == "new" && prev.as_deref() == Some("Route")))
+                {
+                    return Some(methods);
+                }
+                return None;
+            }
+            Expr::MethodCall(call) => {
+                let name = identifier(&call.method);
+                if name == "method"
+                    && call.args.len() == 1
+                    && let Some(m) = extract_method_ident_from_expr(&call.args[0])
+                    && !methods.contains(&m)
+                {
+                    methods.push(m);
+                } else if name == "guard"
+                    && call.args.len() == 1
+                    && let Expr::Call(guard_call) = unwrap_parens(&call.args[0])
+                    && guard_call.args.is_empty()
+                    && let Expr::Path(gpath) = guard_call.func.as_ref()
+                    && gpath.qself.is_none()
+                    && let Some(last) = gpath.path.segments.last()
+                    && let Some(m) = HttpMethod::parse(&identifier(&last.ident))
+                    && !methods.contains(&m)
+                {
+                    methods.push(m);
+                }
+                expr = &call.receiver;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn extract_method_ident_from_expr(expr: &Expr) -> Option<HttpMethod> {
+    match unwrap_parens(expr) {
+        Expr::Path(path) if path.qself.is_none() => {
+            let last = path.path.segments.last()?;
+            HttpMethod::parse(&identifier(&last.ident))
+        }
+        _ => None,
+    }
+}
+
+fn route_handler_path(expr: &Expr) -> Option<Vec<String>> {
     match expr {
         Expr::Path(path) if path.qself.is_none() => Some(path_parts(&path.path)),
-        Expr::Paren(p) => axum_handler_path(&p.expr),
-        Expr::Group(g) => axum_handler_path(&g.expr),
+        Expr::Paren(p) => route_handler_path(&p.expr),
+        Expr::Group(g) => route_handler_path(&g.expr),
         _ => None,
     }
 }
@@ -6300,5 +8212,819 @@ mod tests {
                 is_async: false,
             })
         );
+    }
+
+    #[test]
+    fn extracts_tokio_and_futures_select_join_and_try_join_with_local_types() {
+        let src = concat!(
+            "pub struct Order;\n",
+            "pub struct Service;\n",
+            "pub struct ErrKind;\n",
+            "impl Service {\n",
+            "    async fn fetch(&self) -> Order { Order }\n",
+            "    async fn try_fetch(&self) -> Result<Order, ErrKind> { Ok(Order) }\n",
+            "    async fn run(&self) {}\n",
+            "}\n",
+            "impl Order {\n",
+            "    fn process(&self) {}\n",
+            "    fn save(&self) {}\n",
+            "}\n",
+            "fn handle(_o: Order) {}\n",
+            "fn fallback() {}\n",
+            "fn is_ready() -> bool { true }\n",
+            "async fn orchestrate(svc: &Service, other: &Service) -> Result<(), ErrKind> {\n",
+            "    tokio::select! {\n",
+            "        biased;\n",
+            "        res = svc.fetch(), if is_ready() => {\n",
+            "            res.process();\n",
+            "            handle(res);\n",
+            "        }\n",
+            "        is_ready = other.fetch(), if is_ready() => {\n",
+            "            is_ready.save();\n",
+            "        }\n",
+            "        else => fallback(),\n",
+            "    }\n",
+            "    let selected = tokio::select! {\n",
+            "        o = svc.fetch() => o,\n",
+            "        _ = other.run() => return Ok(()),\n",
+            "    };\n",
+            "    selected.save();\n",
+            "    futures::select! {\n",
+            "        res = svc.fetch().fuse() => res.process(),\n",
+            "        complete => fallback(),\n",
+            "    }\n",
+            "    let (a, b) = tokio::join!(svc.fetch(), other.fetch());\n",
+            "    a.process();\n",
+            "    b.save();\n",
+            "    let (c, d) = tokio::try_join!(svc.try_fetch(), other.try_fetch())?;\n",
+            "    c.process();\n",
+            "    d.save();\n",
+            "    let _ = futures::join!(svc.run(), other.run());\n",
+            "    let _ = futures::try_join!(svc.try_fetch(), other.try_fetch())?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        let syntax = parse(src).unwrap();
+
+        let direct_at = |line: usize, owner: &str, method: &str| {
+            syntax.references.iter().any(|r| {
+                r.line == line
+                    && r.kind == Kind::Method
+                    && !r.inferred_receiver
+                    && r.path == [owner, method]
+            })
+        };
+        let chain_at = |line: usize, method: &str| {
+            let ref_idx = syntax
+                .references
+                .iter()
+                .position(|r| r.line == line && r.kind == Kind::Method && r.path == [method])
+                .unwrap();
+            syntax
+                .receivers
+                .iter()
+                .find(|rc| rc.reference == ref_idx)
+                .unwrap()
+        };
+
+        // Calls inside `tokio::select!` branches & preconditions.
+        assert!(direct_at(19, "Service", "fetch"));
+        assert_eq!(
+            syntax
+                .references
+                .iter()
+                .filter(|r| r.kind == Kind::Call && r.path == ["is_ready"])
+                .count(),
+            2,
+            "both preconditions must call top-level `is_ready()`"
+        );
+        // `res` and shadowed `is_ready` inside arm bodies bind to `svc.fetch().await`.
+        assert_eq!(
+            chain_at(20, "process").steps,
+            vec![ReceiverStep::Method("fetch".into()), ReceiverStep::Await]
+        );
+        assert!(
+            syntax
+                .references
+                .iter()
+                .any(|r| r.line == 21 && r.kind == Kind::Call && r.path == ["handle"])
+        );
+        assert!(
+            !syntax
+                .references
+                .iter()
+                .any(|r| r.line == 24 && r.path == ["is_ready"]),
+            "arm-bound `is_ready` must shadow top-level `fn is_ready()`"
+        );
+        assert_eq!(
+            chain_at(24, "save").steps,
+            vec![ReceiverStep::Method("fetch".into()), ReceiverStep::Await]
+        );
+        assert_eq!(
+            syntax
+                .references
+                .iter()
+                .filter(|r| r.kind == Kind::Call && r.path == ["fallback"])
+                .count(),
+            2
+        );
+
+        // Diverging arm skipped: `let selected = tokio::select! { ... }` infers `svc.fetch().await`.
+        assert_eq!(
+            chain_at(32, "save").steps,
+            vec![ReceiverStep::Method("fetch".into()), ReceiverStep::Await]
+        );
+
+        // `futures::select!` strips `.fuse()` when inferring the arm pattern type.
+        assert_eq!(
+            chain_at(34, "process").steps,
+            vec![ReceiverStep::Method("fetch".into()), ReceiverStep::Await]
+        );
+
+        // `tokio::join!` infers awaited tuple element receivers.
+        assert_eq!(
+            chain_at(38, "process").steps,
+            vec![ReceiverStep::Method("fetch".into()), ReceiverStep::Await]
+        );
+        assert_eq!(
+            chain_at(39, "save").steps,
+            vec![ReceiverStep::Method("fetch".into()), ReceiverStep::Await]
+        );
+
+        // `tokio::try_join!(...)?` infers awaited + unwrapped tuple element receivers.
+        assert_eq!(
+            chain_at(41, "process").steps,
+            vec![
+                ReceiverStep::Method("try_fetch".into()),
+                ReceiverStep::Await,
+                ReceiverStep::Unwrap,
+            ]
+        );
+        assert_eq!(
+            chain_at(42, "save").steps,
+            vec![
+                ReceiverStep::Method("try_fetch".into()),
+                ReceiverStep::Await,
+                ReceiverStep::Unwrap,
+            ]
+        );
+
+        // `futures::join!` and `futures::try_join!` preserve local receivers.
+        assert!(direct_at(43, "Service", "run"));
+        assert!(direct_at(44, "Service", "try_fetch"));
+    }
+
+    #[test]
+    fn extracts_cfg_if_thread_local_and_lazy_static_items_and_calls() {
+        let src = concat!(
+            "use std::cell::{Cell, RefCell};\n",
+            "pub struct Cache;\n",
+            "pub struct Config;\n",
+            "pub struct Service;\n",
+            "impl Cache { fn new() -> Self { Cache } fn lookup(&self) {} }\n",
+            "fn build_cfg() -> Config { Config }\n",
+            "fn unix_helper() {}\n",
+            "fn win_helper() {}\n",
+            "cfg_if::cfg_if! {\n",
+            "    if #[cfg(unix)] {\n",
+            "        pub fn platform_init() { unix_helper(); }\n",
+            "    } else if #[cfg(windows)] {\n",
+            "        pub fn platform_init() { win_helper(); }\n",
+            "    } else {\n",
+            "        pub fn platform_init() {}\n",
+            "    }\n",
+            "}\n",
+            "impl Service {\n",
+            "    cfg_if::cfg_if! {\n",
+            "        if #[cfg(unix)] {\n",
+            "            pub fn poll(&self) { unix_helper(); }\n",
+            "        } else {\n",
+            "            pub fn poll(&self) { win_helper(); }\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+            "thread_local! {\n",
+            "    pub static CELL: RefCell<Cache> = RefCell::new(Cache::new());\n",
+            "    static FLAG: Cell<bool> = const { Cell::new(false) };\n",
+            "}\n",
+            "lazy_static::lazy_static! {\n",
+            "    pub static ref CFG: Config = build_cfg();\n",
+            "}\n",
+            "fn run_all(svc: &Service) {\n",
+            "    cfg_if::cfg_if! {\n",
+            "        if #[cfg(unix)] {\n",
+            "            svc.poll();\n",
+            "        } else {\n",
+            "            svc.poll();\n",
+            "        }\n",
+            "    }\n",
+            "    CELL.with(|c| c.borrow().lookup());\n",
+            "    CELL.with_borrow(|c| c.lookup());\n",
+            "    CFG.timeout();\n",
+            "}\n",
+        );
+        let syntax = parse(src).unwrap();
+
+        // `cfg_if!` emitted module-level `platform_init` symbols + `Service::poll` impl methods.
+        assert_eq!(
+            syntax
+                .symbols
+                .iter()
+                .filter(|s| s.kind == "function" && s.name == "platform_init")
+                .count(),
+            3
+        );
+        assert_eq!(
+            syntax
+                .symbols
+                .iter()
+                .filter(|s| s.kind == "method" && s.path == ["Service", "poll"])
+                .count(),
+            2
+        );
+        assert_eq!(
+            syntax
+                .references
+                .iter()
+                .filter(|r| r.kind == Kind::Call && r.path == ["unix_helper"])
+                .count(),
+            2
+        );
+        assert_eq!(
+            syntax
+                .references
+                .iter()
+                .filter(|r| r.kind == Kind::Call && r.path == ["win_helper"])
+                .count(),
+            2
+        );
+
+        // Block-level `cfg_if!` preserves local variable `svc: &Service`.
+        assert_eq!(
+            syntax
+                .references
+                .iter()
+                .filter(|r| r.kind == Kind::Method
+                    && !r.inferred_receiver
+                    && r.path == ["Service", "poll"])
+                .count(),
+            2
+        );
+
+        // `thread_local!` emits `CELL` & `FLAG` static symbols with exact byte spans,
+        // references `Cache`, calls `Cache::new()`, and does NOT emit a misleading `SymbolType`.
+        let cell_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.kind == "static" && s.name == "CELL")
+            .unwrap();
+        assert!(src[syntax.symbols[cell_idx].bytes.clone()].starts_with("pub static CELL"));
+        assert!(syntax.references.iter().any(|r| r.from == Some(cell_idx)
+            && r.kind == Kind::Call
+            && r.path == ["Cache", "new"]));
+        assert!(
+            !syntax.symbol_types.iter().any(|st| st.symbol == cell_idx),
+            "thread_local! LocalKey must not record raw inner type as direct SymbolType"
+        );
+
+        // `CELL.with(|c| c.borrow().lookup())` and `CELL.with_borrow(|c| c.lookup())`.
+        let with_lookup_ref = syntax
+            .references
+            .iter()
+            .position(|r| r.line == 42 && r.kind == Kind::Method && r.path == ["lookup"])
+            .unwrap();
+        let with_lookup_chain = syntax
+            .receivers
+            .iter()
+            .find(|rc| rc.reference == with_lookup_ref)
+            .unwrap();
+        assert_eq!(
+            with_lookup_chain.root,
+            ReceiverRoot::Type(TypeRef {
+                path: vec!["Cache".into()],
+                wrappers: vec![Wrapper::RefCell],
+                key: None,
+                err: None,
+                bounds: vec![],
+                is_async: false,
+            })
+        );
+        assert_eq!(
+            with_lookup_chain.steps,
+            vec![ReceiverStep::Method("borrow".into())]
+        );
+        assert!(syntax.references.iter().any(|r| {
+            r.line == 43
+                && r.kind == Kind::Method
+                && !r.inferred_receiver
+                && r.path == ["Cache", "lookup"]
+        }));
+
+        // `lazy_static!` emits `CFG` static symbol + `SymbolType(Config)` + `build_cfg()` call.
+        let cfg_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.kind == "static" && s.name == "CFG")
+            .unwrap();
+        assert!(src[syntax.symbols[cfg_idx].bytes.clone()].starts_with("pub static ref CFG"));
+        assert!(syntax.symbol_types.iter().any(|st| {
+            st.symbol == cfg_idx
+                && st.ty.path == ["Config"]
+                && st.ty.wrappers.is_empty()
+                && !st.ty.is_async
+        }));
+        assert!(
+            syntax.references.iter().any(|r| r.from == Some(cfg_idx)
+                && r.kind == Kind::Call
+                && r.path == ["build_cfg"])
+        );
+        let cfg_timeout_ref = syntax
+            .references
+            .iter()
+            .position(|r| r.line == 44 && r.kind == Kind::Method && r.path == ["timeout"])
+            .unwrap();
+        assert_eq!(
+            syntax
+                .receivers
+                .iter()
+                .find(|rc| rc.reference == cfg_timeout_ref)
+                .unwrap()
+                .root,
+            ReceiverRoot::Value(vec!["CFG".into()])
+        );
+    }
+
+    #[test]
+    fn extracts_serde_json_tracing_log_and_named_format_args_without_false_edges() {
+        let src = concat!(
+            "pub struct Order;\n",
+            "pub struct User;\n",
+            "pub struct Status;\n",
+            "fn compute_total(_o: &Order) -> u64 { 0 }\n",
+            "fn count_items(_list: &[Order]) -> usize { 0 }\n",
+            "fn compute() -> i32 { 1 }\n",
+            "fn make_key() -> String { String::new() }\n",
+            "fn detail(_o: &Order) -> &'static str { \"\" }\n",
+            "// Decoy top-level items matching JSON `null`, tracing field keys, and format arg names.\n",
+            "fn null() {}\n",
+            "fn order_id() {}\n",
+            "fn count() {}\n",
+            "fn target() {}\n",
+            "fn x() {}\n",
+            "fn exercise(order: &Order, user: &User, status: &Status, list: &[Order], buf: &mut String) -> Result<(), ()> {\n",
+            "    let _payload = serde_json::json!({\n",
+            "        \"total\": compute_total(order),\n",
+            "        \"user\": user.name(),\n",
+            "        \"nested\": { \"items\": [order.code(), null], \"empty\": {} },\n",
+            "        (make_key()): status.label(),\n",
+            "    });\n",
+            "    tracing::info!(order_id = %order.id(), count = count_items(list), \"processed\");\n",
+            "    tracing::warn!(target: \"orders\", http.status = status.code(), \"http.method\" = %user.role(), \"warn\");\n",
+            "    tracing::error!(?order, %user.name(), \"err\");\n",
+            "    log::info!(target: \"orders\", order_id:% = order.id(), count:serde = count_items(list); \"done {}\", detail(order));\n",
+            "    let _ = write!(buf, \"{x}\", x = compute());\n",
+            "    let _ = writeln!(buf, \"{x}\", x = compute());\n",
+            "    let _ = format_args!(\"{x}\", x = compute());\n",
+            "    anyhow::ensure!(compute() > 0, \"{x}\", x = compute());\n",
+            "    if false { anyhow::bail!(\"{x}\", x = compute()); }\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        let syntax = parse(src).unwrap();
+
+        let has_direct = |line: usize, owner: &str, method: &str| {
+            syntax.references.iter().any(|r| {
+                r.line == line
+                    && r.kind == Kind::Method
+                    && !r.inferred_receiver
+                    && r.path == [owner, method]
+            })
+        };
+        let has_call = |line: usize, name: &str| {
+            syntax
+                .references
+                .iter()
+                .any(|r| r.line == line && r.kind == Kind::Call && r.path == [name])
+        };
+
+        // `serde_json::json!` calls, direct local methods, and dynamic key expression.
+        assert!(has_call(17, "compute_total"));
+        assert!(has_direct(18, "User", "name"));
+        assert!(has_direct(19, "Order", "code"));
+        assert!(has_call(20, "make_key"));
+        assert!(has_direct(20, "Status", "label"));
+
+        // `tracing::*!` and `log::*!` structured fields preserve local receivers and calls.
+        assert!(has_direct(22, "Order", "id"));
+        assert!(has_call(22, "count_items"));
+        assert!(has_direct(23, "Status", "code"));
+        assert!(has_direct(23, "User", "role"));
+        assert!(has_direct(24, "User", "name"));
+        assert!(has_direct(25, "Order", "id"));
+        assert!(has_call(25, "count_items"));
+        assert!(has_call(25, "detail"));
+
+        // `write!`, `writeln!`, `format_args!`, `anyhow::ensure!`, `anyhow::bail!` named args.
+        assert!(has_call(26, "compute"));
+        assert!(has_call(27, "compute"));
+        assert!(has_call(28, "compute"));
+        assert_eq!(
+            syntax
+                .references
+                .iter()
+                .filter(|r| r.line == 29 && r.kind == Kind::Call && r.path == ["compute"])
+                .count(),
+            2
+        );
+        assert!(has_call(30, "compute"));
+
+        // Soundness: NO false references to `null`, `order_id`, `count`, `target`, or `x`!
+        for decoy in ["null", "order_id", "count", "target", "x"] {
+            assert!(
+                !syntax.references.iter().any(|r| r.path == [decoy]),
+                "unexpected false reference to decoy `{decoy}`: {:?}",
+                syntax
+                    .references
+                    .iter()
+                    .filter(|r| r.path == [decoy])
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn infers_async_move_tokio_spawn_and_future_output_receivers() {
+        let src = concat!(
+            "use std::future::Future;\n",
+            "use std::pin::Pin;\n",
+            "use std::sync::Arc;\n",
+            "pub struct Order;\n",
+            "pub struct MyErr;\n",
+            "pub struct OrderService;\n",
+            "impl OrderService {\n",
+            "    pub async fn run(&self) -> Result<Order, MyErr> { Err(MyErr) }\n",
+            "    pub fn fetch_impl(&self) -> impl Future<Output = Result<Order, MyErr>> + Send + '_ {\n",
+            "        async { Err(MyErr) }\n",
+            "    }\n",
+            "    pub fn fetch_boxed(&self) -> Pin<Box<dyn Future<Output = Result<Order, MyErr>> + Send>> {\n",
+            "        Box::pin(async { Err(MyErr) })\n",
+            "    }\n",
+            "    pub fn fetch_boxfut(&self) -> futures::future::BoxFuture<'_, Order> {\n",
+            "        Box::pin(async { Order })\n",
+            "    }\n",
+            "}\n",
+            "fn spawn_tokio(svc: Arc<OrderService>) -> tokio::task::JoinHandle<Order> {\n",
+            "    tokio::spawn(async move { svc.run().await.unwrap() })\n",
+            "}\n",
+            "fn spawn_std_thread() -> std::thread::JoinHandle<Order> {\n",
+            "    std::thread::spawn(|| Order)\n",
+            "}\n",
+            "async fn exercise(svc: Arc<OrderService>, fut: impl Future<Output = Result<Order, MyErr>>) -> Result<(), MyErr> {\n",
+            "    let svc_cloned = svc.clone();\n",
+            "    let handle = tokio::spawn(async move {\n",
+            "        let order = svc_cloned.run().await?;\n",
+            "        order.save();\n",
+            "        Ok::<_, MyErr>(order)\n",
+            "    });\n",
+            "    let spawned = handle.await.unwrap()?;\n",
+            "    spawned.audit();\n",
+            "    let impl_res = svc.fetch_impl().await?;\n",
+            "    impl_res.save();\n",
+            "    let param_order = fut.await?;\n",
+            "    param_order.save();\n",
+            "    if let Err(err) = svc.fetch_impl().await {\n",
+            "        err.log();\n",
+            "    }\n",
+            "    let unawaited = async move { svc.run().await };\n",
+            "    unawaited.save();\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        let syntax = parse(src).unwrap();
+
+        let sym_ty = |qualified: &str| {
+            let idx = syntax
+                .symbols
+                .iter()
+                .position(|s| s.path.join("::") == qualified)
+                .unwrap();
+            syntax
+                .symbol_types
+                .iter()
+                .find(|st| st.symbol == idx)
+                .map(|st| &st.ty)
+        };
+
+        let expected_async_result = TypeRef {
+            path: vec!["Order".into()],
+            wrappers: vec![Wrapper::Fallible],
+            key: None,
+            err: Some(Box::new(TypeRef {
+                path: vec!["MyErr".into()],
+                wrappers: vec![],
+                key: None,
+                err: None,
+                bounds: vec![],
+                is_async: false,
+            })),
+            bounds: vec![],
+            is_async: true,
+        };
+        assert_eq!(
+            sym_ty("OrderService::fetch_impl"),
+            Some(&expected_async_result)
+        );
+        assert_eq!(
+            sym_ty("OrderService::fetch_boxed"),
+            Some(&expected_async_result)
+        );
+        assert_eq!(
+            sym_ty("OrderService::fetch_boxfut"),
+            Some(&TypeRef {
+                path: vec!["Order".into()],
+                wrappers: vec![],
+                key: None,
+                err: None,
+                bounds: vec![],
+                is_async: true,
+            })
+        );
+        assert_eq!(
+            sym_ty("spawn_tokio"),
+            Some(&TypeRef {
+                path: vec!["Order".into()],
+                wrappers: vec![Wrapper::Fallible],
+                key: None,
+                err: None,
+                bounds: vec![],
+                is_async: true,
+            })
+        );
+        // Soundness: `std::thread::JoinHandle<Order>` is NOT async!
+        assert!(
+            !sym_ty("spawn_std_thread").is_some_and(|t| t.is_async),
+            "std::thread::JoinHandle must not be marked is_async"
+        );
+
+        let chain_at = |line: usize, method: &str| {
+            let ref_idx = syntax
+                .references
+                .iter()
+                .position(|r| r.line == line && r.kind == Kind::Method && r.path == [method])
+                .unwrap();
+            syntax.receivers.iter().find(|rc| rc.reference == ref_idx)
+        };
+
+        // Line 20: `tokio::spawn(async move { svc.run().await.unwrap() })` keeps `Arc<OrderService>`.
+        let line20 = chain_at(20, "run").unwrap();
+        assert_eq!(
+            line20.root,
+            ReceiverRoot::Type(TypeRef {
+                path: vec!["OrderService".into()],
+                wrappers: vec![Wrapper::Arc],
+                key: None,
+                err: None,
+                bounds: vec![],
+                is_async: false,
+            })
+        );
+        assert!(line20.steps.is_empty());
+
+        // Line 28 & 29: `svc_cloned` inside `tokio::spawn(async move { ... })` retains `Arc<OrderService>.clone()`.
+        let line28 = chain_at(28, "run").unwrap();
+        assert_eq!(line28.steps, vec![ReceiverStep::Method("clone".into())]);
+        let line29 = chain_at(29, "save").unwrap();
+        assert_eq!(
+            line29.steps,
+            vec![
+                ReceiverStep::Method("clone".into()),
+                ReceiverStep::Method("run".into()),
+                ReceiverStep::Await,
+                ReceiverStep::Unwrap,
+            ]
+        );
+
+        // Line 33: `handle.await.unwrap()?` unwraps JoinHandle + inner `Ok(order)`.
+        let line33 = chain_at(33, "audit").unwrap();
+        assert_eq!(
+            line33.steps,
+            vec![
+                ReceiverStep::Method("clone".into()),
+                ReceiverStep::Method("run".into()),
+                ReceiverStep::Await,
+                ReceiverStep::Unwrap,
+                ReceiverStep::Wrap(Wrapper::Fallible),
+                ReceiverStep::Wrap(Wrapper::Fallible),
+                ReceiverStep::Method("unwrap".into()),
+                ReceiverStep::Unwrap,
+            ]
+        );
+
+        // Line 35: `svc.fetch_impl().await?` chains `[Method("fetch_impl"), Await, Unwrap]`.
+        let line35 = chain_at(35, "save").unwrap();
+        assert_eq!(
+            line35.steps,
+            vec![
+                ReceiverStep::Method("fetch_impl".into()),
+                ReceiverStep::Await,
+                ReceiverStep::Unwrap,
+            ]
+        );
+
+        // Line 37: `fut: impl Future<Output = Result<Order, MyErr>>` -> `fut.await?` resolves directly to `Order::save`.
+        assert!(syntax.references.iter().any(|r| {
+            r.line == 37
+                && r.kind == Kind::Method
+                && !r.inferred_receiver
+                && r.path == ["Order", "save"]
+        }));
+
+        // Line 39: `if let Err(err) = svc.fetch_impl().await` preserves `UnwrapErr` on `fetch_impl`.
+        let line39 = chain_at(39, "log").unwrap();
+        assert_eq!(
+            line39.steps,
+            vec![
+                ReceiverStep::Method("fetch_impl".into()),
+                ReceiverStep::Await,
+                ReceiverStep::UnwrapErr,
+            ]
+        );
+
+        // Soundness: line 42 `unawaited.save()` must NOT receive a bogus receiver chain.
+        assert!(
+            chain_at(42, "save").is_none(),
+            "unawaited async block must not expose output methods"
+        );
+    }
+
+    #[test]
+    fn extracts_modern_axum_actix_and_rocket_routes_and_nested_prefixes() {
+        let src = concat!(
+            "// Axum 0.7/0.8 + local variable & helper function `.nest` / `.merge`.\n",
+            "fn axum_app() {\n",
+            "    let local_orders = Router::new()\n",
+            "        .route(\"/orders/{id}\", get(get_order).post(update_order))\n",
+            "        .route(\"/files/{*rest}\", get(serve_file));\n",
+            "    let v1 = Router::new().nest(\"/v1\", local_orders);\n",
+            "    let _app = Router::new()\n",
+            "        .nest(\"/api\", v1)\n",
+            "        .nest(\"/api/v2\", helper_orders_router());\n",
+            "}\n",
+            "fn helper_orders_router() {\n",
+            "    let _r = Router::new().route(\"/orders/:id\", patch(patch_order));\n",
+            "}\n",
+            "// Actix-web attributes, `web::scope`, and `web::resource`.\n",
+            "#[get(\"/api/actix/{id:\\\\d+}\")]\n",
+            "async fn actix_get() {}\n",
+            "#[put(\"/api/actix/{id}\")]\n",
+            "async fn actix_put() {}\n",
+            "#[patch(\"/api/actix/{id}\")]\n",
+            "async fn actix_patch() {}\n",
+            "#[delete(\"/api/actix/{id}\")]\n",
+            "async fn actix_delete() {}\n",
+            "#[post(\"/submit\")]\n",
+            "async fn scoped_submit() {}\n",
+            "fn actix_app() {\n",
+            "    let _app = App::new()\n",
+            "        .service(\n",
+            "            web::scope(\"/api/v1\")\n",
+            "                .route(\"/orders\", web::get().to(list_orders))\n",
+            "                .service(\n",
+            "                    web::resource(\"/orders/{id}\")\n",
+            "                        .route(web::get().to(get_order))\n",
+            "                        .route(web::route().guard(guard::Delete()).to(delete_order)),\n",
+            "                )\n",
+            "                .service(scoped_submit),\n",
+            "        );\n",
+            "}\n",
+            "// Rocket attributes & `.mount(\"/prefix\", routes![...])`.\n",
+            "#[get(\"/api/rocket/<id>\")]\n",
+            "fn rocket_get() {}\n",
+            "#[post(\"/api/rocket\", data = \"<order>\", format = \"json\")]\n",
+            "fn rocket_post() {}\n",
+            "#[rocket::route(GET, uri = \"/api/search/<q>?<limit>\")]\n",
+            "fn rocket_search() {}\n",
+            "#[get(\"/items/<id>\")]\n",
+            "fn mounted_item() {}\n",
+            "fn rocket_app() {\n",
+            "    let _r = rocket::build().mount(\"/api/v3\", routes![mounted_item]);\n",
+            "}\n",
+        );
+        let syntax = parse(src).unwrap();
+
+        let summary: Vec<(Option<HttpMethod>, String, String)> = syntax
+            .routes
+            .iter()
+            .map(|r| {
+                let handler = match &r.handler {
+                    RouteHandler::Symbol(idx) => syntax.symbols[*idx].name.clone(),
+                    RouteHandler::Path { path, .. } => path.join("::"),
+                };
+                (r.method, r.path.clone(), handler)
+            })
+            .collect();
+
+        let expect = [
+            // Axum chained local `.nest("/api", v1)` + Axum 0.8 `{id}` & `{*rest}`.
+            (
+                Some(HttpMethod::Get),
+                "/api/v1/orders/:param".into(),
+                "get_order".into(),
+            ),
+            (
+                Some(HttpMethod::Post),
+                "/api/v1/orders/:param".into(),
+                "update_order".into(),
+            ),
+            (
+                Some(HttpMethod::Get),
+                "/api/v1/files/:param".into(),
+                "serve_file".into(),
+            ),
+            // Axum same-file helper function `.nest("/api/v2", helper_orders_router())`.
+            (
+                Some(HttpMethod::Patch),
+                "/api/v2/orders/:param".into(),
+                "patch_order".into(),
+            ),
+            // Actix attributes (including regex param `{id:\d+}`).
+            (
+                Some(HttpMethod::Get),
+                "/api/actix/:param".into(),
+                "actix_get".into(),
+            ),
+            (
+                Some(HttpMethod::Put),
+                "/api/actix/:param".into(),
+                "actix_put".into(),
+            ),
+            (
+                Some(HttpMethod::Patch),
+                "/api/actix/:param".into(),
+                "actix_patch".into(),
+            ),
+            (
+                Some(HttpMethod::Delete),
+                "/api/actix/:param".into(),
+                "actix_delete".into(),
+            ),
+            // Actix `web::scope` + `.route` + `web::resource` + `.service(scoped_submit)`.
+            (
+                Some(HttpMethod::Get),
+                "/api/v1/orders".into(),
+                "list_orders".into(),
+            ),
+            (
+                Some(HttpMethod::Delete),
+                "/api/v1/orders/:param".into(),
+                "delete_order".into(),
+            ),
+            (
+                Some(HttpMethod::Post),
+                "/api/v1/submit".into(),
+                "scoped_submit".into(),
+            ),
+            // Rocket attributes & `.mount("/api/v3", routes![mounted_item])`.
+            (
+                Some(HttpMethod::Get),
+                "/api/rocket/:param".into(),
+                "rocket_get".into(),
+            ),
+            (
+                Some(HttpMethod::Post),
+                "/api/rocket".into(),
+                "rocket_post".into(),
+            ),
+            (
+                Some(HttpMethod::Get),
+                "/api/search/:param".into(),
+                "rocket_search".into(),
+            ),
+            (
+                Some(HttpMethod::Get),
+                "/api/v3/items/:param".into(),
+                "mounted_item".into(),
+            ),
+        ];
+
+        for expected in &expect {
+            assert!(
+                summary.contains(expected),
+                "missing expected route {expected:?} in {summary:#?}"
+            );
+        }
+        // Unprefixed bare routes of nested/mounted sub-routers must be superseded (not duplicated).
+        for unexpected in [
+            "/orders/:param",
+            "/v1/orders/:param",
+            "/files/:param",
+            "/submit",
+            "/items/:param",
+        ] {
+            assert!(
+                !summary.iter().any(|(_, path, _)| path == unexpected),
+                "bare unprefixed route `{unexpected}` should have been superseded: {summary:#?}"
+            );
+        }
     }
 }
