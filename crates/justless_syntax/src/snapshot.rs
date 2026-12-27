@@ -230,7 +230,9 @@ impl Snapshot {
                 // A page's first line is its label, unless it could show a credential.
                 let label = self.text.get(begin..first_line_end).unwrap_or_default();
                 let in_key = keys.get(page * 80) == Some(&true);
-                let header_end = if in_key || crate::config_outline::line_may_show_credential(label)
+                let header_end = if in_key
+                    || crate::config_outline::is_env_file(file)
+                    || crate::config_outline::line_may_show_credential(label)
                 {
                     begin
                 } else {
@@ -265,7 +267,13 @@ impl Snapshot {
                     text.strip_suffix('\n').unwrap_or(text)
                 })
                 .collect();
-            let entries: Vec<Entry> = justless_core::markdown::outline_blocks(&lines)
+            let blocks = if ext.as_deref() == Some("mdx") {
+                let masked = mask_mdx_lines(&lines);
+                justless_core::markdown::outline_blocks(&masked)
+            } else {
+                justless_core::markdown::outline_blocks(&lines)
+            };
+            let entries: Vec<Entry> = blocks
                 .into_iter()
                 .map(|block| Entry {
                     name: block.name,
@@ -2052,9 +2060,652 @@ fn is_structured_config_file(file: &str) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "json" | "jsonc" | "yaml" | "yml" | "toml" | "hcl" | "tf" | "tofu" | "tfvars"
+                "json"
+                    | "jsonc"
+                    | "json5"
+                    | "yaml"
+                    | "yml"
+                    | "toml"
+                    | "hcl"
+                    | "tf"
+                    | "tofu"
+                    | "tfvars"
             )
         })
+}
+
+/// Mask MDX-only ESM `import`/`export` statements, JSX comments `{/* ... */}`,
+/// multi-line JSX expression blocks, multi-line JSX opening tags, and matched
+/// JSX component blocks to blank lines while preserving 1-to-1 line indices so
+/// `justless_core::markdown::outline_blocks` extracts frontmatter, headings,
+/// fenced code blocks, and tables without false headings or corrupted spans.
+fn mask_mdx_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let mut masked = lines.to_vec();
+    let fm_end = mdx_front_matter_end(lines);
+    let mut fence: Option<(u8, usize)> = None;
+    let mut idx = fm_end;
+
+    while idx < lines.len() {
+        let raw = lines[idx].strip_suffix('\r').unwrap_or(lines[idx]);
+        if let Some((marker, width)) = fence {
+            if mdx_closes_fence(raw, marker, width) {
+                fence = None;
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(opened) = mdx_opens_fence(raw) {
+            fence = Some(opened);
+            idx += 1;
+            continue;
+        }
+        let indent = raw.bytes().take_while(|&b| b == b' ').count();
+        if indent > 3 {
+            idx += 1;
+            continue;
+        }
+        let rest = &raw[indent..];
+
+        if is_mdx_esm_start(rest) {
+            let end = mdx_scan_esm_end(lines, idx);
+            for slot in &mut masked[idx..=end] {
+                *slot = "";
+            }
+            idx = end + 1;
+            continue;
+        }
+
+        if rest.starts_with('{') {
+            if let Some((end, after_close)) = mdx_scan_brace_block(lines, idx, indent) {
+                if rest.starts_with("{/*") || end > idx || after_close.trim().is_empty() {
+                    for slot in &mut masked[idx..=end] {
+                        *slot = "";
+                    }
+                    idx = end + 1;
+                    continue;
+                }
+            } else if rest.starts_with("{/*") {
+                masked[idx] = "";
+                idx += 1;
+                continue;
+            }
+        }
+
+        if rest.starts_with('<')
+            && !rest.starts_with("<!--")
+            && !rest.starts_with("<!")
+            && !rest.starts_with("<?")
+            && let Some(tag_name) = mdx_open_tag_name(rest)
+            && let Some((tag_end_line, tag_end_col, self_closing)) =
+                mdx_scan_jsx_open_tag(lines, idx, indent)
+        {
+            let tail = lines[tag_end_line]
+                .strip_suffix('\r')
+                .unwrap_or(lines[tag_end_line])
+                .get(tag_end_col..)
+                .unwrap_or_default();
+            if self_closing || is_mdx_html_void(tag_name) {
+                if tag_end_line > idx || tail.trim().is_empty() {
+                    for slot in &mut masked[idx..=tag_end_line] {
+                        *slot = "";
+                    }
+                    idx = tag_end_line + 1;
+                    continue;
+                }
+            } else if let Some(after_same_line_close) = mdx_closes_tag_on_line(tail, tag_name) {
+                if tag_end_line > idx || after_same_line_close.trim().is_empty() {
+                    for slot in &mut masked[idx..=tag_end_line] {
+                        *slot = "";
+                    }
+                    idx = tag_end_line + 1;
+                    continue;
+                }
+            } else if let Some(close_line) =
+                mdx_find_matching_close_tag(lines, tag_end_line + 1, tag_name)
+            {
+                for slot in &mut masked[idx..=close_line] {
+                    *slot = "";
+                }
+                idx = close_line + 1;
+                continue;
+            } else if tag_end_line > idx {
+                for slot in &mut masked[idx..=tag_end_line] {
+                    *slot = "";
+                }
+                idx = tag_end_line + 1;
+                continue;
+            }
+        }
+
+        idx += 1;
+    }
+    masked
+}
+
+fn mdx_front_matter_end(lines: &[&str]) -> usize {
+    fn trimmed(s: &str) -> &str {
+        s.trim_end_matches([' ', '\t', '\r'])
+    }
+    let opens = lines
+        .first()
+        .is_some_and(|first| trimmed(first).trim_start_matches('\u{feff}') == "---")
+        && lines.get(1).is_some_and(|next| !trimmed(next).is_empty());
+    if !opens {
+        return 0;
+    }
+    lines[1..]
+        .iter()
+        .position(|line| matches!(trimmed(line), "---" | "..."))
+        .map_or(0, |closing| closing + 2)
+}
+
+fn mdx_opens_fence(raw: &str) -> Option<(u8, usize)> {
+    let indent = raw.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &raw[indent..];
+    let marker = *rest.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let width = rest.bytes().take_while(|&b| b == marker).count();
+    (width >= 3 && !(marker == b'`' && rest[width..].contains('`'))).then_some((marker, width))
+}
+
+fn mdx_closes_fence(raw: &str, marker: u8, width: usize) -> bool {
+    let indent = raw.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let rest = &raw[indent..];
+    let run = rest.bytes().take_while(|&b| b == marker).count();
+    run >= width && rest[run..].bytes().all(|b| matches!(b, b' ' | b'\t'))
+}
+
+fn is_mdx_esm_start(rest: &str) -> bool {
+    if let Some(after) = rest.strip_prefix("import") {
+        let trimmed = after.trim_start_matches([' ', '\t']);
+        if trimmed.len() == after.len()
+            && !matches!(after.as_bytes().first(), Some(b'{' | b'*' | b'"' | b'\''))
+        {
+            return false;
+        }
+        if trimmed.starts_with(['{', '*', '"', '\'']) {
+            return true;
+        }
+        if trimmed
+            .strip_prefix("type")
+            .is_some_and(|r| r.starts_with([' ', '\t', '{', '*']))
+        {
+            return true;
+        }
+        let ident_len = trimmed
+            .bytes()
+            .take_while(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+            .count();
+        if ident_len > 0 {
+            let tail = trimmed[ident_len..].trim_start_matches([' ', '\t']);
+            return tail.starts_with(',')
+                || tail
+                    .strip_prefix("from")
+                    .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t', '"', '\'']));
+        }
+        return false;
+    }
+    if let Some(after) = rest.strip_prefix("export") {
+        let trimmed = after.trim_start_matches([' ', '\t']);
+        if trimmed.len() == after.len() && !matches!(after.as_bytes().first(), Some(b'{' | b'*')) {
+            return false;
+        }
+        if trimmed.starts_with(['{', '*']) {
+            return true;
+        }
+        return [
+            "default",
+            "const",
+            "let",
+            "var",
+            "function",
+            "async",
+            "class",
+            "type",
+            "interface",
+        ]
+        .iter()
+        .any(|kw| {
+            trimmed
+                .strip_prefix(kw)
+                .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t', '(', '{', '<']))
+        });
+    }
+    false
+}
+
+fn mdx_scan_esm_end(lines: &[&str], start: usize) -> usize {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut in_block_comment = false;
+    let mut in_template = false;
+
+    for (line_idx, raw_line) in lines.iter().enumerate().skip(start) {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let b = line.as_bytes();
+        let mut i = 0;
+        let mut code_end = b.len();
+
+        while i < b.len() {
+            if in_block_comment {
+                if b[i..].starts_with(b"*/") {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_template {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'`' {
+                    in_template = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b[i] {
+                b'/' if b.get(i + 1) == Some(&b'/') => {
+                    code_end = i;
+                    break;
+                }
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    in_block_comment = true;
+                    i += 2;
+                }
+                b'"' | b'\'' => {
+                    let q = b[i];
+                    i += 1;
+                    while i < b.len() {
+                        if b[i] == b'\\' {
+                            i += 2;
+                        } else if b[i] == q {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'`' => {
+                    in_template = true;
+                    i += 1;
+                }
+                b'(' => {
+                    paren += 1;
+                    i += 1;
+                }
+                b')' => {
+                    paren = paren.saturating_sub(1);
+                    i += 1;
+                }
+                b'[' => {
+                    bracket += 1;
+                    i += 1;
+                }
+                b']' => {
+                    bracket = bracket.saturating_sub(1);
+                    i += 1;
+                }
+                b'{' => {
+                    brace += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    brace = brace.saturating_sub(1);
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+
+        if paren == 0 && bracket == 0 && brace == 0 && !in_block_comment && !in_template {
+            let trimmed = line[..code_end].trim_end();
+            let continues = trimmed.ends_with(['=', ',', '\\'])
+                || trimmed.ends_with("=>")
+                || trimmed.ends_with(" from")
+                || trimmed == "import"
+                || trimmed == "export"
+                || trimmed == "export default";
+            if !continues {
+                return line_idx;
+            }
+        }
+    }
+    // Fail open if an ESM block is unclosed by EOF: mask only the opening line.
+    start
+}
+
+fn mdx_scan_brace_block<'a>(
+    lines: &[&'a str],
+    start: usize,
+    start_col: usize,
+) -> Option<(usize, &'a str)> {
+    let mut depth = 0usize;
+    let mut in_block_comment = false;
+    let mut in_template = false;
+
+    for (line_idx, raw_line) in lines.iter().enumerate().skip(start) {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let b = line.as_bytes();
+        let mut i = if line_idx == start { start_col } else { 0 };
+        while i < b.len() {
+            if in_block_comment {
+                if b[i..].starts_with(b"*/") {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_template {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'`' {
+                    in_template = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b[i] {
+                b'/' if b.get(i + 1) == Some(&b'/') => break,
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    in_block_comment = true;
+                    i += 2;
+                }
+                b'"' | b'\'' => {
+                    let q = b[i];
+                    i += 1;
+                    while i < b.len() {
+                        if b[i] == b'\\' {
+                            i += 2;
+                        } else if b[i] == q {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'`' => {
+                    in_template = true;
+                    i += 1;
+                }
+                b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    if depth == 0 {
+                        return Some((line_idx, &line[i..]));
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    None
+}
+
+fn mdx_open_tag_name(rest: &str) -> Option<&str> {
+    let after = rest.strip_prefix('<')?;
+    if after.starts_with('>') {
+        return Some("");
+    }
+    let first = *after.as_bytes().first()?;
+    if !(first.is_ascii_alphabetic() || matches!(first, b'_' | b'$')) {
+        return None;
+    }
+    let end = after
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b'-' | b':')))
+        .unwrap_or(after.len());
+    let next = after.as_bytes().get(end).copied();
+    if next.is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/')) {
+        Some(&after[..end])
+    } else {
+        None
+    }
+}
+
+fn mdx_scan_jsx_open_tag(
+    lines: &[&str],
+    start: usize,
+    start_col: usize,
+) -> Option<(usize, usize, bool)> {
+    let mut brace_depth = 0usize;
+    let mut in_block_comment = false;
+    let mut in_template = false;
+    let mut quote: Option<u8> = None;
+    let mut prev_slash = false;
+
+    for (line_idx, raw_line) in lines.iter().enumerate().skip(start) {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let b = line.as_bytes();
+        let mut i = if line_idx == start { start_col + 1 } else { 0 };
+        while i < b.len() {
+            if let Some(q) = quote {
+                if b[i] == b'\\' && brace_depth > 0 {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if in_block_comment {
+                if b[i..].starts_with(b"*/") {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_template {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'`' {
+                    in_template = false;
+                }
+                i += 1;
+                continue;
+            }
+            if brace_depth > 0 {
+                match b[i] {
+                    b'/' if b.get(i + 1) == Some(&b'/') => break,
+                    b'/' if b.get(i + 1) == Some(&b'*') => {
+                        in_block_comment = true;
+                        i += 2;
+                    }
+                    b'"' | b'\'' => {
+                        quote = Some(b[i]);
+                        i += 1;
+                    }
+                    b'`' => {
+                        in_template = true;
+                        i += 1;
+                    }
+                    b'{' => {
+                        brace_depth += 1;
+                        i += 1;
+                    }
+                    b'}' => {
+                        brace_depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+                continue;
+            }
+            match b[i] {
+                b'"' | b'\'' => {
+                    quote = Some(b[i]);
+                    prev_slash = false;
+                    i += 1;
+                }
+                b'{' => {
+                    brace_depth = 1;
+                    prev_slash = false;
+                    i += 1;
+                }
+                b'/' => {
+                    prev_slash = true;
+                    i += 1;
+                }
+                b'>' => {
+                    return Some((line_idx, i + 1, prev_slash));
+                }
+                b if b.is_ascii_whitespace() => {
+                    i += 1;
+                }
+                _ => {
+                    prev_slash = false;
+                    i += 1;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_mdx_html_void(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn mdx_closes_tag_on_line<'a>(tail: &'a str, tag_name: &str) -> Option<&'a str> {
+    let close_pat = format!("</{tag_name}>");
+    let open_prefix = if tag_name.is_empty() {
+        "<>".to_owned()
+    } else {
+        format!("<{tag_name}")
+    };
+    let mut depth = 1usize;
+    let mut pos = 0;
+    let b = tail.as_bytes();
+    while pos < b.len() {
+        if tail[pos..].starts_with(&close_pat) {
+            depth -= 1;
+            pos += close_pat.len();
+            if depth == 0 {
+                return Some(&tail[pos..]);
+            }
+        } else if tail[pos..].starts_with(&open_prefix) {
+            let after = pos + open_prefix.len();
+            let valid_open = tag_name.is_empty()
+                || b.get(after)
+                    .is_none_or(|&c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'));
+            if valid_open {
+                let rest = &tail[after..];
+                let self_closed = rest
+                    .find('>')
+                    .is_some_and(|gt| rest[..gt].trim_end().ends_with('/'));
+                if !self_closed {
+                    depth += 1;
+                }
+                pos = after;
+            } else {
+                pos += 1;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    None
+}
+
+fn mdx_find_matching_close_tag(lines: &[&str], start: usize, tag_name: &str) -> Option<usize> {
+    let close_pat = format!("</{tag_name}>");
+    let open_prefix = if tag_name.is_empty() {
+        "<>".to_owned()
+    } else {
+        format!("<{tag_name}")
+    };
+    let mut depth = 1usize;
+    let mut fence: Option<(u8, usize)> = None;
+
+    for (line_idx, raw_line) in lines.iter().enumerate().skip(start) {
+        let raw = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((marker, width)) = fence {
+            if mdx_closes_fence(raw, marker, width) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = mdx_opens_fence(raw) {
+            fence = Some(opened);
+            continue;
+        }
+        let mut pos = 0;
+        let b = raw.as_bytes();
+        while pos < b.len() {
+            if raw[pos..].starts_with(&close_pat) {
+                depth -= 1;
+                pos += close_pat.len();
+                if depth == 0 {
+                    return Some(line_idx);
+                }
+            } else if raw[pos..].starts_with(&open_prefix) {
+                let after = pos + open_prefix.len();
+                let valid_open = tag_name.is_empty()
+                    || b.get(after)
+                        .is_none_or(|&c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'));
+                if valid_open {
+                    // Skip self-closing `<Tag ... />` on the same line.
+                    let rest = &raw[after..];
+                    let self_closed = rest
+                        .find('>')
+                        .is_some_and(|gt| rest[..gt].trim_end().ends_with('/'));
+                    if !self_closed {
+                        depth += 1;
+                    }
+                    pos = after;
+                } else {
+                    pos += 1;
+                }
+            } else {
+                pos += 1;
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2485,7 +3136,8 @@ mod tests {
         // (JSON, JSONC, YAML, TOML, HCL): multi-line bare `{`/`[` are stripped while
         // empty `{}`/`[]`, inline objects, scalars, and single-line entries stay intact.
         for file in [
-            "a.json", "a.jsonc", "a.yaml", "a.yml", "a.toml", "a.hcl", "a.tf", "a.tfvars",
+            "a.json", "a.jsonc", "a.json5", "a.yaml", "a.yml", "a.toml", "a.hcl", "a.tf",
+            "a.tfvars",
         ] {
             let mut snap = Snapshot::from_text(file, "{\n  \"a\": 1\n}\n".into());
             snap.is_structured_config = is_structured_config_file(file);
@@ -2582,5 +3234,200 @@ mod tests {
             broken_page.contains("#1 L1-2 text lines-1  {\n"),
             "{broken_page}"
         );
+
+        // JSON5 root array strips lone `{` / `[` delimiters while preserving exact spans.
+        let json5 = concat!(
+            "[\n",
+            "  {\n",
+            "    name: 'first',\n",
+            "    retries: +3,\n",
+            "  },\n",
+            "  [\n",
+            "    'a',\n",
+            "    'b',\n",
+            "  ],\n",
+            "  {},\n",
+            "]\n",
+        );
+        let mut json5_snap = Snapshot::from_text("items.json5", json5.into());
+        json5_snap.index("items.json5").unwrap();
+        let json5_rev = json5_snap.revision.clone();
+        let json5_page = json5_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(json5_page.contains("#1 L2-5 item first\n"), "{json5_page}");
+        assert!(json5_page.contains("#2 L6-9 item [1]\n"), "{json5_page}");
+        assert!(
+            json5_page.contains("#3 L10-10 item [2]  {},\n"),
+            "{json5_page}"
+        );
+        assert!(!json5_page.contains("  {\n"), "{json5_page}");
+        assert!(!json5_page.contains("  [\n"), "{json5_page}");
+        let j5_span = json5_snap
+            .resolve(&format!("{json5_rev}#1"), None, true)
+            .unwrap();
+        assert_eq!(
+            &json5_snap.text[j5_span],
+            "  {\n    name: 'first',\n    retries: +3,\n  },\n"
+        );
+    }
+
+    #[test]
+    fn mdx_outline_handles_frontmatter_esm_jsx_fences_and_tables_without_false_headings() {
+        let mut mdx = String::from(concat!(
+            "---\n",
+            "title: API Guide\n",
+            "sidebar_position: 2\n",
+            "---\n\n",
+            "import { Callout } from '@/components/Callout';\n",
+            "import {\n",
+            "  Tabs,\n",
+            "  Tab,\n",
+            "} from '@/components/Tabs';\n\n",
+            "export const meta = {\n",
+            "  version: '2.0',\n",
+            "};\n",
+            "---\n\n",
+            "export const LiveDemo = () => (\n",
+            "  <div>\n",
+            "# Not a heading inside export\n",
+            "  </div>\n",
+            ");\n\n",
+            "# API Guide\n\n",
+            "{/*\n",
+            "# Not a heading inside JSX comment\n",
+            "*/}\n\n",
+            "<Callout type=\"info\" meta={{ level: 1 }}>\n",
+            "# Not a heading inside Callout JSX\n",
+            "</Callout>\n\n",
+            "<CodeBlock\n",
+            "  title=\"demo\"\n",
+            "  code={`\n",
+            "# Not a heading inside JSX prop\n",
+            "echo ok\n",
+            "`}\n",
+            "/>\n\n",
+            "## Examples\n\n",
+            "```ts\n",
+            "# Not a heading inside code fence\n",
+        ));
+        for i in 1..=14 {
+            mdx.push_str(&format!("const step{i} = {i};\n"));
+        }
+        mdx.push_str("```\n\n## Endpoints\n\n| Method | Path |\n| --- | --- |\n");
+        for i in 1..=8 {
+            mdx.push_str(&format!("| GET | /v1/item-{i} |\n"));
+        }
+
+        let mut snap = Snapshot::from_text("docs/api.mdx", mdx.clone());
+        snap.index("docs/api.mdx").unwrap();
+        assert!(snap.is_markdown);
+        let rev = snap.revision.clone();
+        let syms = snap.symbols();
+        assert_eq!(
+            syms.iter()
+                .map(|(n, k, ..)| (k.as_str(), n.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("frontmatter", "keys: title, sidebar_position"),
+                ("h1", "API Guide"),
+                ("h2", "Examples"),
+                ("code", "ts"),
+                ("h2", "Endpoints"),
+                ("table", "Method | Path (8 rows)"),
+            ]
+        );
+        let page = snap.page("", None, 40, 8192).unwrap().display();
+        // Slimmed signatures: no duplicated `# API Guide` or `---` signatures.
+        assert!(
+            page.contains("frontmatter keys: title, sidebar_position\n"),
+            "{page}"
+        );
+        assert!(page.contains("h1 API Guide\n"), "{page}");
+        assert!(page.contains("h2 Examples\n"), "{page}");
+        assert!(page.contains("code ts\n"), "{page}");
+        assert!(page.contains("h2 Endpoints\n"), "{page}");
+        assert!(page.contains("table Method | Path (8 rows)\n"), "{page}");
+        assert!(!page.contains("Not a heading"), "{page}");
+
+        // Exact `expand` bytes include original JSX inside `# API Guide`!
+        let h1_span = snap.resolve(&format!("{rev}#2"), None, true).unwrap();
+        assert!(snap.text[h1_span.clone()].starts_with("# API Guide\n"));
+        assert!(snap.text[h1_span].contains("<Callout type=\"info\""));
+    }
+
+    #[test]
+    fn bazel_cmake_and_env_snapshot_folding_expand_and_match_safety() {
+        // Bazel `load(...)` folds cleanly in both `page` and `window`.
+        let build = concat!(
+            "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n",
+            "load(\"@rules_python//python:defs.bzl\", \"py_test\")\n",
+            "load(\"@rules_go//go:def.bzl\", \"go_library\")\n\n",
+            "rust_library(\n",
+            "    name = \"core\",\n",
+            "    srcs = [\"lib.rs\"],\n",
+            ")\n\n",
+            "py_test(\n",
+            "    name = \"checkout_test\",\n",
+            "    srcs = [\"checkout_test.py\"],\n",
+            ")\n",
+        );
+        let mut bsnap = Snapshot::from_text("BUILD.bazel", build.into());
+        bsnap.index("BUILD.bazel").unwrap();
+        let brev = bsnap.revision.clone();
+        let bpage = bsnap.page("", None, 40, 4096).unwrap().display();
+        assert!(bpage.contains("#1..#3 L1-3 imports (3 items)\n"), "{bpage}");
+        assert!(
+            bpage.contains("#4 L5-8 target core  rust_library\n"),
+            "{bpage}"
+        );
+        assert!(
+            bpage.contains("#5 L10-13 target checkout_test  py_test\n"),
+            "{bpage}"
+        );
+        let bwin = bsnap.window(1, 13).expect("bazel window").display(true);
+        assert!(bwin.contains("#1..#3 L1-3 imports (3 items)\n"), "{bwin}");
+        let core_span = bsnap.resolve(&format!("{brev}#4"), None, true).unwrap();
+        assert_eq!(
+            &bsnap.text[core_span],
+            "rust_library(\n    name = \"core\",\n    srcs = [\"lib.rs\"],\n)\n"
+        );
+
+        // CMake `find_package`/`include` fold cleanly when 3+ contiguous imports appear.
+        let cmake = concat!(
+            "cmake_minimum_required(VERSION 3.22)\n",
+            "project(demo)\n",
+            "find_package(Threads REQUIRED)\n",
+            "find_package(OpenSSL REQUIRED)\n",
+            "include(GNUInstallDirs)\n",
+            "add_executable(app main.cpp)\n",
+        );
+        let mut csnap = Snapshot::from_text("CMakeLists.txt", cmake.into());
+        csnap.index("CMakeLists.txt").unwrap();
+        let cpage = csnap.page("", None, 40, 4096).unwrap().display();
+        assert!(cpage.contains("#3..#5 L3-5 imports (3 items)\n"), "{cpage}");
+        assert!(
+            cpage.contains("#6 L6-6 target app  add_executable(app main.cpp)\n"),
+            "{cpage}"
+        );
+
+        // `.env`: `--match` CANNOT probe secret values, only key names and section headers.
+        let secret = concat!("sk-proj-", "secretvalue123456");
+        let db = concat!("postgres://user:", "pass@host/db");
+        let env = format!("# Secrets\nOPENAI_API_KEY={secret}\nDATABASE_URL={db}\n");
+        let mut esnap = Snapshot::from_text(".env", env);
+        esnap.index(".env").unwrap();
+        let epage = esnap.page("", None, 40, 4096).unwrap().display();
+        assert!(!epage.contains(secret) && !epage.contains(db), "{epage}");
+        assert!(epage.contains("var OPENAI_API_KEY\n"), "{epage}");
+        assert!(epage.contains("var DATABASE_URL\n"), "{epage}");
+        let probe = esnap
+            .page("secretvalue123456", None, 40, 4096)
+            .unwrap()
+            .display();
+        assert!(
+            !probe.contains("OPENAI_API_KEY"),
+            "--match must not act as a side-channel on .env values:\n{probe}"
+        );
+        let key_match = esnap.page("OPENAI", None, 40, 4096).unwrap().display();
+        assert!(key_match.contains("var OPENAI_API_KEY\n"), "{key_match}");
     }
 }

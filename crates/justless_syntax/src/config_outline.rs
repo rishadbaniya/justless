@@ -1,11 +1,13 @@
-//! Structural outlines for config, DevOps, stylesheet, IDL, proxy, and markup files:
+//! Structural outlines for config, DevOps, build, stylesheet, IDL, proxy, and markup files:
 //! TOML, YAML (including GitHub Actions workflows, OpenAPI/Swagger specs,
 //! Docker Compose files, and multi-document Kubernetes manifests),
-//! JSON/JSONC (including OpenAPI/Swagger, root arrays, and large minified JSON),
+//! JSON/JSONC/JSON5 (including OpenAPI/Swagger, root arrays, and large minified JSON),
 //! Terraform/OpenTofu/Terragrunt HCL (`*.tf`, `*.tofu`, `*.hcl`, `*.tfvars`),
-//! Nix (`*.nix`), Makefile/Justfile, Dockerfile/Containerfile,
+//! Nix (`*.nix`), Makefile/Justfile, Bazel/Buck2 Starlark (`BUILD`, `*.bzl`, etc.),
+//! CMake (`CMakeLists.txt`, `*.cmake`), Dockerfile/Containerfile,
 //! Nginx/Caddy/HAProxy configs, INI/Conf/EditorConfig/Properties,
-//! CSS/SCSS/Less, Proto/GraphQL/Prisma IDL schemas, and XML/HTML/MSBuild files.
+//! secret-safe `.env*` files (key names and section headers only, never values),
+//! CSS/SCSS/Less, Proto/GraphQL/Prisma IDL schemas, and XML/HTML/MSBuild/plist/SVG files.
 //!
 //! Each section carries exact byte ranges in the original text so `expand`
 //! reproduces the exact source bytes and `edit` replaces verified sections.
@@ -34,6 +36,22 @@ pub struct Section {
     pub header_end: usize,
 }
 
+/// Whether `file` is a dotenv file (`.env`, `.env.*`, or `*.env`).
+pub(crate) fn is_env_file(file: &str) -> bool {
+    let path = Path::new(file);
+    let lower_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    lower_name == ".env"
+        || lower_name.starts_with(".env.")
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("env"))
+}
+
 /// Extract structural sections for supported config, build, schema, stylesheet,
 /// proxy, and markup files. `line_starts` holds the 0-based byte offset of each line.
 pub fn sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> {
@@ -48,6 +66,19 @@ pub fn sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
 
+    if lower_name == ".env" || lower_name.starts_with(".env.") || ext.as_deref() == Some("env") {
+        return env_sections(text, line_starts);
+    }
+    if matches!(
+        lower_name.as_str(),
+        "build" | "build.bazel" | "workspace" | "workspace.bazel" | "module.bazel" | "buck"
+    ) || ext.as_deref() == Some("bzl")
+    {
+        return hide_sensitive_signatures(text, starlark_sections(text, line_starts));
+    }
+    if lower_name == "cmakelists.txt" || ext.as_deref() == Some("cmake") {
+        return hide_sensitive_signatures(text, cmake_sections(text, line_starts));
+    }
     if matches!(lower_name.as_str(), "makefile" | "gnumakefile")
         || lower_name.starts_with("makefile.")
         || ext.as_deref() == Some("mk")
@@ -89,7 +120,8 @@ pub fn sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> {
     match ext.as_deref() {
         Some("toml") => toml_sections(text, line_starts),
         Some("yaml" | "yml") => yaml_sections(file, text, line_starts),
-        Some("json" | "jsonc") => json_sections(text, line_starts),
+        Some("json" | "jsonc") => json_sections(text, line_starts, false),
+        Some("json5") => json_sections(text, line_starts, true),
         Some("tf" | "tofu" | "hcl" | "tfvars") => {
             hcl_sections(text, line_starts, ext.as_deref() == Some("tfvars"))
         }
@@ -116,7 +148,7 @@ pub fn sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> {
         Some("proto") => idl_sections(text, line_starts, IdlKind::Proto),
         Some("graphql" | "gql") => idl_sections(text, line_starts, IdlKind::GraphQl),
         Some("prisma") => idl_sections(text, line_starts, IdlKind::Prisma),
-        Some("xml" | "csproj" | "fsproj" | "props" | "targets") => {
+        Some("xml" | "csproj" | "fsproj" | "props" | "targets" | "plist" | "svg") => {
             hide_sensitive_signatures(text, xml_sections(text, line_starts, false))
         }
         Some("html" | "htm") => {
@@ -3431,13 +3463,13 @@ enum JsonRoot {
     Array(Vec<JsonElement>),
 }
 
-fn json_sections(text: &str, line_starts: &[usize]) -> Vec<Section> {
-    let mut parser = JsonScanner::new(text);
+fn json_sections(text: &str, line_starts: &[usize], json5: bool) -> Vec<Section> {
+    let mut parser = JsonScanner::new(text, json5);
     let Some(root) = parser.parse_root() else {
         return Vec::new();
     };
     let mut sections = match root {
-        JsonRoot::Object(members) => json_object_sections(text, line_starts, &members),
+        JsonRoot::Object(members) => json_object_sections(text, line_starts, &members, json5),
         JsonRoot::Array(elements) => json_array_sections(text, line_starts, &elements),
     };
     for section in &mut sections {
@@ -3451,7 +3483,12 @@ fn json_sections(text: &str, line_starts: &[usize]) -> Vec<Section> {
     sections
 }
 
-fn json_object_sections(text: &str, line_starts: &[usize], members: &[JsonMember]) -> Vec<Section> {
+fn json_object_sections(
+    text: &str,
+    line_starts: &[usize],
+    members: &[JsonMember],
+    json5: bool,
+) -> Vec<Section> {
     if members.is_empty() {
         return Vec::new();
     }
@@ -3474,7 +3511,7 @@ fn json_object_sections(text: &str, line_starts: &[usize], members: &[JsonMember
         return Vec::new();
     }
 
-    if let Some(openapi) = openapi_json_sections(text, line_starts, members, minified) {
+    if let Some(openapi) = openapi_json_sections(text, line_starts, members, minified, json5) {
         return openapi;
     }
 
@@ -3538,12 +3575,17 @@ fn json_object_sections(text: &str, line_starts: &[usize], members: &[JsonMember
     out
 }
 
-fn parse_json_object_at(text: &str, start: usize, end: usize) -> Option<Vec<JsonMember>> {
+fn parse_json_object_at(
+    text: &str,
+    start: usize,
+    end: usize,
+    json5: bool,
+) -> Option<Vec<JsonMember>> {
     let slice = text.get(start..end)?;
     if !slice.starts_with('{') {
         return None;
     }
-    let mut scanner = JsonScanner::new(slice);
+    let mut scanner = JsonScanner::new(slice, json5);
     let mut members = scanner.parse_object(0)?;
     fn shift(members: &mut [JsonMember], delta: usize) {
         for member in members {
@@ -3585,10 +3627,14 @@ fn openapi_json_sections(
     line_starts: &[usize],
     members: &[JsonMember],
     minified: bool,
+    json5: bool,
 ) -> Option<Vec<Section>> {
     let has_spec_version = members.iter().any(|m| {
         matches!(m.name.as_str(), "openapi" | "swagger")
-            && text.as_bytes().get(m.val_start) == Some(&b'"')
+            && matches!(
+                text.as_bytes().get(m.val_start),
+                Some(&b'"') | Some(&b'\'') if json5 || text.as_bytes().get(m.val_start) == Some(&b'"')
+            )
     });
     let has_api_body = members.iter().any(|m| {
         matches!(
@@ -3628,7 +3674,9 @@ fn openapi_json_sections(
                 };
                 for (cidx, child) in member.children.iter().enumerate() {
                     let mut methods = Vec::new();
-                    if let Some(ops) = parse_json_object_at(text, child.val_start, child.val_end) {
+                    if let Some(ops) =
+                        parse_json_object_at(text, child.val_start, child.val_end, json5)
+                    {
                         for op in ops {
                             if let Some(m) = openapi_http_method(&op.name)
                                 && !methods.contains(&m)
@@ -3664,7 +3712,8 @@ fn openapi_json_sections(
                         signature_start: group.key_start,
                         header_end: group.key_start,
                     });
-                    if let Some(items) = parse_json_object_at(text, group.val_start, group.val_end)
+                    if let Some(items) =
+                        parse_json_object_at(text, group.val_start, group.val_end, json5)
                     {
                         for (iidx, item) in items.iter().enumerate() {
                             let ibytes =
@@ -3820,14 +3869,16 @@ struct JsonScanner<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    json5: bool,
 }
 
 impl<'a> JsonScanner<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(src: &'a str, json5: bool) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            json5,
         }
     }
 
@@ -3896,7 +3947,7 @@ impl<'a> JsonScanner<'a> {
                 self.pos += 1;
                 return Some(best.map(|(_, v)| v));
             }
-            let key = self.parse_string()?;
+            let key = self.parse_key()?;
             self.skip_ws_and_comments()?;
             if self.peek() != Some(b':') {
                 return None;
@@ -3910,9 +3961,10 @@ impl<'a> JsonScanner<'a> {
                 "type" => Some(3),
                 _ => None,
             };
+            let is_string = self.peek() == Some(b'"') || (self.json5 && self.peek() == Some(b'\''));
             if let Some(p) = priority
                 && best.as_ref().is_none_or(|(cur, _)| p < *cur)
-                && self.peek() == Some(b'"')
+                && is_string
             {
                 let value = self.parse_string()?;
                 if !value.is_empty() && value.len() <= 80 && !value.contains('\n') {
@@ -3959,6 +4011,33 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
+    fn parse_key(&mut self) -> Option<String> {
+        match self.peek()? {
+            b'"' => self.parse_string(),
+            b'\'' if self.json5 => self.parse_string(),
+            _ if self.json5 => self.parse_unquoted_key(),
+            _ => None,
+        }
+    }
+
+    fn parse_unquoted_key(&mut self) -> Option<String> {
+        let start = self.pos;
+        let first = self.src[self.pos..].chars().next()?;
+        if !(first.is_alphabetic() || matches!(first, '_' | '$')) {
+            return None;
+        }
+        self.pos += first.len_utf8();
+        while self.pos < self.bytes.len() {
+            let ch = self.src[self.pos..].chars().next()?;
+            if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        Some(self.src[start..self.pos].to_owned())
+    }
+
     fn parse_object(&mut self, depth: usize) -> Option<Vec<JsonMember>> {
         if depth > 128 || self.peek() != Some(b'{') {
             return None;
@@ -3972,7 +4051,7 @@ impl<'a> JsonScanner<'a> {
                 return Some(members);
             }
             let key_start = self.pos;
-            let name = self.parse_string()?;
+            let name = self.parse_key()?;
             self.skip_ws_and_comments()?;
             if self.peek() != Some(b':') {
                 return None;
@@ -4044,6 +4123,10 @@ impl<'a> JsonScanner<'a> {
                 self.skip_string()?;
                 Some(())
             }
+            b'\'' if self.json5 => {
+                self.skip_string()?;
+                Some(())
+            }
             b't' if self.bytes[self.pos..].starts_with(b"true") => {
                 self.pos += 4;
                 Some(())
@@ -4056,51 +4139,85 @@ impl<'a> JsonScanner<'a> {
                 self.pos += 4;
                 Some(())
             }
-            b'-' | b'0'..=b'9' => {
-                let start = self.pos;
-                if self.peek() == Some(b'-') {
-                    self.pos += 1;
-                }
-                let digits_start = self.pos;
-                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    self.pos += 1;
-                }
-                if self.pos == digits_start {
-                    return None;
-                }
-                if self.peek() == Some(b'.') {
-                    self.pos += 1;
-                    let frac = self.pos;
-                    while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                        self.pos += 1;
-                    }
-                    if self.pos == frac {
-                        return None;
-                    }
-                }
-                if matches!(self.peek(), Some(b'e' | b'E')) {
-                    self.pos += 1;
-                    if matches!(self.peek(), Some(b'+' | b'-')) {
-                        self.pos += 1;
-                    }
-                    let exp = self.pos;
-                    while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                        self.pos += 1;
-                    }
-                    if self.pos == exp {
-                        return None;
-                    }
-                }
-                (self.pos > start).then_some(())
+            b'I' if self.json5 && self.bytes[self.pos..].starts_with(b"Infinity") => {
+                self.pos += 8;
+                Some(())
             }
+            b'N' if self.json5 && self.bytes[self.pos..].starts_with(b"NaN") => {
+                self.pos += 3;
+                Some(())
+            }
+            b'-' | b'0'..=b'9' => self.skip_number(),
+            b'+' | b'.' if self.json5 => self.skip_number(),
             _ => None,
         }
     }
 
-    fn skip_string(&mut self) -> Option<Range<usize>> {
-        if self.peek() != Some(b'"') {
+    fn skip_number(&mut self) -> Option<()> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') || (self.json5 && self.peek() == Some(b'+')) {
+            self.pos += 1;
+        }
+        if self.json5 {
+            if self.bytes[self.pos..].starts_with(b"Infinity") {
+                self.pos += 8;
+                return Some(());
+            }
+            if self.bytes[self.pos..].starts_with(b"NaN") {
+                self.pos += 3;
+                return Some(());
+            }
+            if self.bytes[self.pos..].starts_with(b"0x")
+                || self.bytes[self.pos..].starts_with(b"0X")
+            {
+                self.pos += 2;
+                let hex_start = self.pos;
+                while self.peek().is_some_and(|b| b.is_ascii_hexdigit()) {
+                    self.pos += 1;
+                }
+                return (self.pos > hex_start).then_some(());
+            }
+        }
+        let digits_start = self.pos;
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        let has_int = self.pos > digits_start;
+        if !(has_int || self.json5 && self.peek() == Some(b'.')) {
             return None;
         }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let frac = self.pos;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == frac && !(self.json5 && has_int) {
+                return None;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp = self.pos;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == exp {
+                return None;
+            }
+        }
+        (self.pos > start).then_some(())
+    }
+
+    fn skip_string(&mut self) -> Option<Range<usize>> {
+        let quote = match self.peek()? {
+            b'"' => b'"',
+            b'\'' if self.json5 => b'\'',
+            _ => return None,
+        };
         let start = self.pos;
         self.pos += 1;
         while self.pos < self.bytes.len() {
@@ -4110,9 +4227,19 @@ impl<'a> JsonScanner<'a> {
                     if self.pos >= self.bytes.len() {
                         return None;
                     }
-                    self.pos += 1;
+                    if self.json5
+                        && self.bytes[self.pos] == b'\r'
+                        && self.bytes.get(self.pos + 1) == Some(&b'\n')
+                    {
+                        self.pos += 2;
+                    } else if self.json5 && matches!(self.bytes[self.pos], b'\n' | b'\r') {
+                        self.pos += 1;
+                    } else {
+                        let ch = self.src[self.pos..].chars().next()?;
+                        self.pos += ch.len_utf8();
+                    }
                 }
-                b'"' => {
+                b if b == quote => {
                     self.pos += 1;
                     return Some(start..self.pos);
                 }
@@ -4126,8 +4253,89 @@ impl<'a> JsonScanner<'a> {
     fn parse_string(&mut self) -> Option<String> {
         let range = self.skip_string()?;
         let raw = &self.src[range];
-        serde_json::from_str::<String>(raw).ok()
+        if !self.json5 {
+            serde_json::from_str::<String>(raw).ok()
+        } else {
+            decode_json5_string(raw)
+        }
     }
+}
+
+fn decode_json5_string(raw: &str) -> Option<String> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                return None;
+            }
+            match bytes[i] {
+                b'\r' => {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\n') {
+                        i += 1;
+                    }
+                }
+                b'\n' => i += 1,
+                b'n' => {
+                    out.push('\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 1;
+                }
+                b'b' => {
+                    out.push('\u{0008}');
+                    i += 1;
+                }
+                b'f' => {
+                    out.push('\u{000c}');
+                    i += 1;
+                }
+                b'v' => {
+                    out.push('\u{000b}');
+                    i += 1;
+                }
+                b'0' => {
+                    out.push('\0');
+                    i += 1;
+                }
+                b'x' => {
+                    let hex = inner.get(i + 1..i + 3)?;
+                    let val = u8::from_str_radix(hex, 16).ok()?;
+                    out.push(val as char);
+                    i += 3;
+                }
+                b'u' => {
+                    let hex = inner.get(i + 1..i + 5)?;
+                    let val = u32::from_str_radix(hex, 16).ok()?;
+                    out.push(char::from_u32(val).unwrap_or('\u{fffd}'));
+                    i += 5;
+                }
+                _ => {
+                    let ch = inner[i..].chars().next()?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        } else {
+            let ch = inner[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -5622,7 +5830,25 @@ fn xml_sections(text: &str, line_starts: &[usize], is_html: bool) -> Vec<Section
     if roots.is_empty() {
         return Vec::new();
     }
-    if roots.len() == 1 && children_of[roots[0]].len() < 2 {
+    if !is_html
+        && roots.len() == 1
+        && elems[roots[0]].tag == "plist"
+        && children_of[roots[0]].len() == 1
+    {
+        return plist_xml_sections(
+            text,
+            line_starts,
+            &elems,
+            &children_of,
+            children_of[roots[0]][0],
+        );
+    }
+    let single_svg_wrapper = !is_html
+        && roots.len() == 1
+        && elems[roots[0]].tag == "svg"
+        && children_of[roots[0]].len() == 1
+        && children_of[children_of[roots[0]][0]].len() >= 2;
+    if roots.len() == 1 && children_of[roots[0]].len() < 2 && !single_svg_wrapper {
         return Vec::new();
     }
 
@@ -5636,7 +5862,9 @@ fn xml_sections(text: &str, line_starts: &[usize], is_html: bool) -> Vec<Section
                 .saturating_sub(line_of(line_starts, d1.start))
                 + 1;
             let kids = &children_of[d1_idx];
-            if d1_span >= 10 && should_expand_xml_children(d1, kids, &elems, line_starts) {
+            if (d1_span >= 10 || single_svg_wrapper)
+                && should_expand_xml_children(d1, kids, &elems, line_starts)
+            {
                 for &d2_idx in kids {
                     chosen.push((d2_idx, format!("{}.{}", d1.label, elems[d2_idx].label)));
                 }
@@ -5680,6 +5908,100 @@ fn xml_sections(text: &str, line_starts: &[usize], is_html: bool) -> Vec<Section
         });
     }
     out
+}
+
+fn plist_xml_sections(
+    text: &str,
+    line_starts: &[usize],
+    elems: &[XmlElem],
+    children_of: &[Vec<usize>],
+    body_idx: usize,
+) -> Vec<Section> {
+    let body = &elems[body_idx];
+    let kids = &children_of[body_idx];
+    let offset = |line: usize| line_offset(line_starts, text.len(), line);
+
+    if body.tag == "dict" {
+        if kids.len() < 4 || !kids.len().is_multiple_of(2) {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(kids.len() / 2);
+        for pair in kids.chunks_exact(2) {
+            let key_elem = &elems[pair[0]];
+            let val_elem = &elems[pair[1]];
+            if key_elem.tag != "key" || key_elem.open_tag_end >= key_elem.end {
+                return Vec::new();
+            }
+            let inner = &text[key_elem.open_tag_end..key_elem.end];
+            let Some(close_rel) = inner.rfind("</") else {
+                return Vec::new();
+            };
+            let key_name = compact_ws(&inner[..close_rel]);
+            if key_name.is_empty() {
+                return Vec::new();
+            }
+            let bytes = whole_line_or_exact(text, line_starts, key_elem.start, val_elem.end);
+            let val_first = line_of(line_starts, val_elem.start);
+            let val_last = line_of(line_starts, val_elem.end.saturating_sub(1));
+            let (signature_start, header_end) = if val_first == val_last {
+                let sig_end = text
+                    .floor_char_boundary(val_elem.start + 120)
+                    .min(val_elem.end)
+                    .min(bytes.end);
+                let sig = text.get(val_elem.start..sig_end).unwrap_or_default();
+                if assignment_is_sensitive(&key_name, sig) {
+                    (key_elem.start, key_elem.start)
+                } else {
+                    (val_elem.start, sig_end)
+                }
+            } else if assignment_is_sensitive(&key_name, "") {
+                (key_elem.start, key_elem.start)
+            } else {
+                (
+                    val_elem.start,
+                    val_elem
+                        .open_tag_end
+                        .min(offset(val_first + 1))
+                        .min(bytes.end),
+                )
+            };
+            out.push(Section {
+                name: clip_label(&key_name, 80),
+                kind: "key",
+                bytes,
+                signature_start,
+                header_end,
+            });
+        }
+        return if out.len() >= 2 { out } else { Vec::new() };
+    }
+
+    if body.tag == "array" && kids.len() >= 2 {
+        let mut out = Vec::with_capacity(kids.len());
+        for (idx, &kid_idx) in kids.iter().enumerate() {
+            let elem = &elems[kid_idx];
+            let bytes = whole_line_or_exact(text, line_starts, elem.start, elem.end);
+            let first = line_of(line_starts, elem.start);
+            let last = line_of(line_starts, elem.end.saturating_sub(1));
+            let header_end = if first == last {
+                text.floor_char_boundary(elem.start + 120)
+                    .min(offset(first + 1))
+                    .min(bytes.end)
+            } else {
+                elem.open_tag_end.min(offset(first + 1)).min(bytes.end)
+            };
+            out.push(Section {
+                name: format!("[{idx}] {}", elem.label),
+                kind: "element",
+                bytes,
+                signature_start: elem.start,
+                header_end,
+            });
+        }
+        return out;
+    }
+
+    Vec::new()
 }
 
 fn should_expand_xml_children(
@@ -7931,6 +8253,1118 @@ fn hcl_sections(text: &str, line_starts: &[usize], is_tfvars: bool) -> Vec<Secti
     if out.len() < 2 {
         return Vec::new();
     }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bazel / Buck2 Starlark (BUILD, BUILD.bazel, WORKSPACE, MODULE.bazel, BUCK, *.bzl)
+// ---------------------------------------------------------------------------
+
+fn is_starlark_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_starlark_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn starlark_after_newline(bytes: &[u8], i: usize) -> usize {
+    let end = line_end(bytes, i);
+    if end < bytes.len() { end + 1 } else { end }
+}
+
+/// If `bytes[pos..]` starts a Starlark string literal (`"..."`, `'...'`,
+/// `"""..."""`, `'''...'''`, or `r`/`b`-prefixed), return `(quote_start, after_end)`.
+fn starlark_string_span(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let mut i = pos;
+    let first = *bytes.get(i)?;
+    let quote_start = if matches!(first, b'"' | b'\'') {
+        i
+    } else if matches!(first, b'r' | b'R' | b'b' | b'B') {
+        if pos > 0 && is_starlark_ident_cont(bytes[pos - 1]) {
+            return None;
+        }
+        i += 1;
+        if let Some(&second) = bytes.get(i) {
+            if matches!(second, b'"' | b'\'') {
+                i
+            } else if matches!(second, b'r' | b'R' | b'b' | b'B')
+                && !first.eq_ignore_ascii_case(&second)
+                && matches!(bytes.get(i + 1), Some(b'"' | b'\''))
+            {
+                i + 1
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let q = bytes[quote_start];
+    let triple = bytes.get(quote_start + 1) == Some(&q) && bytes.get(quote_start + 2) == Some(&q);
+    if triple {
+        let delim = [q, q, q];
+        let mut j = quote_start + 3;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                if j + 1 >= bytes.len() {
+                    return None;
+                }
+                j += 2;
+                continue;
+            }
+            if bytes[j..].starts_with(&delim) {
+                return Some((quote_start, j + 3));
+            }
+            j += 1;
+        }
+        None
+    } else {
+        let mut j = quote_start + 1;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\\' => {
+                    if j + 1 >= bytes.len() {
+                        return None;
+                    }
+                    if bytes[j + 1] == b'\r' && bytes.get(j + 2) == Some(&b'\n') {
+                        j += 3;
+                    } else {
+                        j += 2;
+                    }
+                }
+                b if b == q => return Some((quote_start, j + 1)),
+                b'\n' | b'\r' => return None,
+                _ => j += 1,
+            }
+        }
+        None
+    }
+}
+
+fn starlark_scan_balanced(bytes: &[u8], open_pos: usize) -> Option<usize> {
+    let close = match *bytes.get(open_pos)? {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return None,
+    };
+    let mut stack = vec![close];
+    let mut i = open_pos + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => i = line_end(bytes, i + 1),
+            b'"' | b'\'' => {
+                let (_, end) = starlark_string_span(bytes, i)?;
+                i = end;
+            }
+            b'r' | b'R' | b'b' | b'B'
+                if (i == 0 || !is_starlark_ident_cont(bytes[i - 1]))
+                    && starlark_string_span(bytes, i).is_some() =>
+            {
+                let (_, end) = starlark_string_span(bytes, i)?;
+                i = end;
+            }
+            b'(' => {
+                stack.push(b')');
+                i += 1;
+            }
+            b'[' => {
+                stack.push(b']');
+                i += 1;
+            }
+            b'{' => {
+                stack.push(b'}');
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                if stack.pop() != Some(bytes[i]) {
+                    return None;
+                }
+                i += 1;
+                if stack.is_empty() {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn starlark_skip_logical_line(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut stack: Vec<u8> = Vec::new();
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                i = line_end(bytes, i + 1);
+                if stack.is_empty() {
+                    return Some(if i < bytes.len() { i + 1 } else { i });
+                }
+            }
+            b'\n' if stack.is_empty() => return Some(i + 1),
+            b'\\' if stack.is_empty() => {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            b'"' | b'\'' => {
+                let (_, end) = starlark_string_span(bytes, i)?;
+                i = end;
+            }
+            b'r' | b'R' | b'b' | b'B'
+                if (i == 0 || !is_starlark_ident_cont(bytes[i - 1]))
+                    && starlark_string_span(bytes, i).is_some() =>
+            {
+                let (_, end) = starlark_string_span(bytes, i)?;
+                i = end;
+            }
+            b'(' => {
+                stack.push(b')');
+                i += 1;
+            }
+            b'[' => {
+                stack.push(b']');
+                i += 1;
+            }
+            b'{' => {
+                stack.push(b'}');
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                if stack.pop() != Some(bytes[i]) {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    stack.is_empty().then_some(bytes.len())
+}
+
+fn starlark_extract_name_arg(text: &str, open_paren: usize, close_after: usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    let limit = close_after.saturating_sub(1);
+    let mut i = open_paren + 1;
+
+    while i < limit {
+        // Skip whitespace and `#` comments before an argument.
+        loop {
+            while i < limit && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < limit && bytes[i] == b'#' {
+                i = line_end(bytes, i + 1).min(limit);
+                continue;
+            }
+            break;
+        }
+        if i >= limit {
+            break;
+        }
+
+        // Check for `name = "..."` keyword argument at depth 0 of this call.
+        if bytes[i..limit].starts_with(b"name")
+            && (i + 4 >= limit || !is_starlark_ident_cont(bytes[i + 4]))
+        {
+            let mut j = i + 4;
+            while j < limit && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'=') && bytes.get(j + 1) != Some(&b'=') {
+                j += 1;
+                loop {
+                    while j < limit && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < limit && bytes[j] == b'#' {
+                        j = line_end(bytes, j + 1).min(limit);
+                        continue;
+                    }
+                    break;
+                }
+                if let Some((q_start, s_end)) = starlark_string_span(bytes, j)
+                    && s_end <= limit
+                {
+                    let q = bytes[q_start];
+                    let triple =
+                        bytes.get(q_start + 1) == Some(&q) && bytes.get(q_start + 2) == Some(&q);
+                    if !triple {
+                        let inner = &text[q_start + 1..s_end - 1];
+                        if !inner.is_empty() && inner.len() <= 100 && !inner.contains(['\n', '\r'])
+                        {
+                            return Some(inner.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Skip to the next top-level comma inside this argument list.
+        while i < limit {
+            match bytes[i] {
+                b',' => {
+                    i += 1;
+                    break;
+                }
+                b'#' => i = line_end(bytes, i + 1).min(limit),
+                b'"' | b'\'' => {
+                    let (_, end) = starlark_string_span(bytes, i)?;
+                    i = end.min(limit);
+                }
+                b'r' | b'R' | b'b' | b'B'
+                    if (i == 0 || !is_starlark_ident_cont(bytes[i - 1]))
+                        && starlark_string_span(bytes, i).is_some() =>
+                {
+                    let (_, end) = starlark_string_span(bytes, i)?;
+                    i = end.min(limit);
+                }
+                b'(' | b'[' | b'{' => {
+                    i = starlark_scan_balanced(bytes, i)?.min(limit);
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    None
+}
+
+fn starlark_line_tail_is_trivia(bytes: &[u8], mut i: usize) -> bool {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r') {
+        i += 1;
+    }
+    i >= bytes.len() || matches!(bytes[i], b'\n' | b'#')
+}
+
+fn starlark_sections(text: &str, line_starts: &[usize]) -> Vec<Section> {
+    let bytes = text.as_bytes();
+    let mut i = bom_len(text);
+    let mut out = Vec::new();
+
+    while i < bytes.len() {
+        let line_start = i;
+        let mut p = i;
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        if p >= bytes.len() {
+            break;
+        }
+        if matches!(bytes[p], b'\n' | b'\r' | b'#') {
+            i = starlark_after_newline(bytes, p);
+            continue;
+        }
+        if p > line_start {
+            let Some(next) = starlark_skip_logical_line(bytes, line_start) else {
+                return Vec::new();
+            };
+            i = next;
+            continue;
+        }
+
+        // Top-level `def <name>(...):`
+        if bytes[i..].starts_with(b"def")
+            && bytes.get(i + 3).is_some_and(|b| matches!(b, b' ' | b'\t'))
+        {
+            let mut j = i + 3;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if !bytes.get(j).copied().is_some_and(is_starlark_ident_start) {
+                return Vec::new();
+            }
+            let name_start = j;
+            j += 1;
+            while j < bytes.len() && is_starlark_ident_cont(bytes[j]) {
+                j += 1;
+            }
+            let fn_name = text[name_start..j].to_owned();
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if bytes.get(j) != Some(&b'(') {
+                return Vec::new();
+            }
+            let Some(close_paren_after) = starlark_scan_balanced(bytes, j) else {
+                return Vec::new();
+            };
+            let mut colon = close_paren_after;
+            while colon < bytes.len() && matches!(bytes[colon], b' ' | b'\t') {
+                colon += 1;
+            }
+            if bytes.get(colon) != Some(&b':') {
+                return Vec::new();
+            }
+            let after_colon = colon + 1;
+            let (def_end, next_i) = if !starlark_line_tail_is_trivia(bytes, after_colon) {
+                // Single-line `def f(x): return x`
+                let Some(end_after) = starlark_skip_logical_line(bytes, after_colon) else {
+                    return Vec::new();
+                };
+                (end_after, end_after)
+            } else {
+                let header_next = starlark_after_newline(bytes, after_colon);
+                let mut scan = header_next;
+                let mut last_body_end = header_next;
+                let mut has_body = false;
+                while scan < bytes.len() {
+                    let mut bp = scan;
+                    while bp < bytes.len() && matches!(bytes[bp], b' ' | b'\t') {
+                        bp += 1;
+                    }
+                    if bp >= bytes.len() {
+                        break;
+                    }
+                    if matches!(bytes[bp], b'\n' | b'\r') {
+                        scan = starlark_after_newline(bytes, bp);
+                        continue;
+                    }
+                    if bp == scan {
+                        if bytes[bp] == b'#' {
+                            scan = starlark_after_newline(bytes, bp);
+                            continue;
+                        }
+                        break;
+                    }
+                    let Some(next) = starlark_skip_logical_line(bytes, scan) else {
+                        return Vec::new();
+                    };
+                    has_body = true;
+                    last_body_end = next;
+                    scan = next;
+                }
+                if !has_body {
+                    return Vec::new();
+                }
+                (last_body_end, scan)
+            };
+
+            out.push(Section {
+                name: fn_name,
+                kind: "function",
+                bytes: line_start..def_end,
+                signature_start: line_start,
+                header_end: close_paren_after.min(def_end),
+            });
+            i = next_i;
+            continue;
+        }
+
+        // Top-level identifier: direct call `callee(...)` or rule assignment `x = rule(...)`
+        if is_starlark_ident_start(bytes[i]) {
+            let ident_start = i;
+            let mut j = i + 1;
+            while j < bytes.len() && is_starlark_ident_cont(bytes[j]) {
+                j += 1;
+            }
+            let first_ident_end = j;
+            while bytes.get(j) == Some(&b'.')
+                && bytes
+                    .get(j + 1)
+                    .copied()
+                    .is_some_and(is_starlark_ident_start)
+            {
+                j += 2;
+                while j < bytes.len() && is_starlark_ident_cont(bytes[j]) {
+                    j += 1;
+                }
+            }
+            let callee_end = j;
+            let mut k = callee_end;
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                k += 1;
+            }
+
+            if bytes.get(k) == Some(&b'(') {
+                let Some(close_after) = starlark_scan_balanced(bytes, k) else {
+                    return Vec::new();
+                };
+                if starlark_line_tail_is_trivia(bytes, close_after) {
+                    let callee = &text[ident_start..callee_end];
+                    let first_line = line_of(line_starts, ident_start);
+                    let last_line = line_of(line_starts, close_after.saturating_sub(1));
+                    let span = whole_line_or_exact(text, line_starts, ident_start, close_after);
+                    if callee == "load" {
+                        out.push(Section {
+                            name: "import".to_owned(),
+                            kind: "import",
+                            bytes: span,
+                            signature_start: ident_start,
+                            header_end: close_after,
+                        });
+                    } else {
+                        let target_name = starlark_extract_name_arg(text, k, close_after);
+                        let base = callee.rsplit('.').next().unwrap_or(callee);
+                        let is_dep = matches!(
+                            base,
+                            "bazel_dep"
+                                | "http_archive"
+                                | "http_file"
+                                | "http_jar"
+                                | "git_repository"
+                                | "local_repository"
+                                | "new_local_repository"
+                                | "archive_override"
+                                | "git_override"
+                                | "local_path_override"
+                                | "single_version_override"
+                                | "multiple_version_override"
+                                | "use_extension"
+                                | "use_repo"
+                                | "maven_install"
+                        );
+                        let (kind, name) = match &target_name {
+                            Some(tname) => (if is_dep { "dep" } else { "target" }, tname.clone()),
+                            None => (if is_dep { "dep" } else { "rule" }, callee.to_owned()),
+                        };
+                        let header_end = if first_line == last_line {
+                            close_after
+                        } else if target_name.is_some() {
+                            callee_end
+                        } else {
+                            ident_start
+                        };
+                        out.push(Section {
+                            name,
+                            kind,
+                            bytes: span,
+                            signature_start: ident_start,
+                            header_end,
+                        });
+                    }
+                    i = starlark_after_newline(bytes, close_after);
+                    continue;
+                }
+            } else if callee_end == first_ident_end
+                && bytes.get(k) == Some(&b'=')
+                && bytes.get(k + 1) != Some(&b'=')
+            {
+                let mut rhs = k + 1;
+                while rhs < bytes.len() && matches!(bytes[rhs], b' ' | b'\t') {
+                    rhs += 1;
+                }
+                if bytes.get(rhs).copied().is_some_and(is_starlark_ident_start) {
+                    let rhs_start = rhs;
+                    rhs += 1;
+                    while rhs < bytes.len() && is_starlark_ident_cont(bytes[rhs]) {
+                        rhs += 1;
+                    }
+                    let rhs_end = rhs;
+                    let rhs_callee = &text[rhs_start..rhs_end];
+                    while rhs < bytes.len() && matches!(bytes[rhs], b' ' | b'\t') {
+                        rhs += 1;
+                    }
+                    if matches!(
+                        rhs_callee,
+                        "rule"
+                            | "aspect"
+                            | "repository_rule"
+                            | "provider"
+                            | "module_extension"
+                            | "tag_class"
+                            | "use_extension"
+                    ) && bytes.get(rhs) == Some(&b'(')
+                    {
+                        let Some(close_after) = starlark_scan_balanced(bytes, rhs) else {
+                            return Vec::new();
+                        };
+                        if starlark_line_tail_is_trivia(bytes, close_after) {
+                            let first_line = line_of(line_starts, ident_start);
+                            let last_line = line_of(line_starts, close_after.saturating_sub(1));
+                            let span =
+                                whole_line_or_exact(text, line_starts, ident_start, close_after);
+                            out.push(Section {
+                                name: text[ident_start..first_ident_end].to_owned(),
+                                kind: if rhs_callee == "use_extension" {
+                                    "dep"
+                                } else {
+                                    "rule"
+                                },
+                                bytes: span,
+                                signature_start: ident_start,
+                                header_end: if first_line == last_line {
+                                    close_after
+                                } else {
+                                    rhs_end
+                                },
+                            });
+                            i = starlark_after_newline(bytes, close_after);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(next) = starlark_skip_logical_line(bytes, line_start) else {
+            return Vec::new();
+        };
+        i = next;
+    }
+
+    if out.len() < 2 {
+        return Vec::new();
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// CMake (CMakeLists.txt, *.cmake)
+// ---------------------------------------------------------------------------
+
+fn cmake_bracket_open(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if bytes.get(pos) != Some(&b'[') {
+        return None;
+    }
+    let mut eq = 0usize;
+    while bytes.get(pos + 1 + eq) == Some(&b'=') {
+        eq += 1;
+    }
+    (bytes.get(pos + 1 + eq) == Some(&b'[')).then_some((eq, pos + 2 + eq))
+}
+
+fn cmake_skip_bracket(bytes: &[u8], pos: usize) -> Option<usize> {
+    let (eq, mut i) = cmake_bracket_open(bytes, pos)?;
+    while i < bytes.len() {
+        if bytes[i] == b']' {
+            let mut matched = 0usize;
+            while matched < eq && bytes.get(i + 1 + matched) == Some(&b'=') {
+                matched += 1;
+            }
+            if matched == eq && bytes.get(i + 1 + eq) == Some(&b']') {
+                return Some(i + 2 + eq);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn cmake_skip_ws_and_comments(bytes: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'#') {
+            if cmake_bracket_open(bytes, i + 1).is_some() {
+                i = cmake_skip_bracket(bytes, i + 1)?;
+            } else {
+                i = line_end(bytes, i + 1);
+            }
+            continue;
+        }
+        return Some(i);
+    }
+}
+
+fn cmake_scan_args(text: &str, bytes: &[u8], open_paren: usize) -> Option<(usize, Vec<String>)> {
+    let mut i = open_paren + 1;
+    let mut depth = 1usize;
+    let mut args = Vec::new();
+
+    while i < bytes.len() {
+        i = cmake_skip_ws_and_comments(bytes, i)?;
+        if i >= bytes.len() {
+            return None;
+        }
+        match bytes[i] {
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some((i, args));
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i >= bytes.len() {
+                            return None;
+                        }
+                        i += 1;
+                    } else if bytes[i] == b'"' {
+                        if depth == 1 && args.len() < 4 {
+                            args.push(text[start..i].replace("\\\"", "\"").replace("\\\\", "\\"));
+                        }
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b'[' if cmake_bracket_open(bytes, i).is_some() => {
+                let (_, content_start) = cmake_bracket_open(bytes, i)?;
+                let delim_len = content_start - i;
+                let after = cmake_skip_bracket(bytes, i)?;
+                if depth == 1 && args.len() < 4 {
+                    args.push(text[content_start..after - delim_len].to_owned());
+                }
+                i = after;
+            }
+            _ => {
+                let arg_start = i;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b if b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'#') => break,
+                        b'\\' => {
+                            i += 1;
+                            if i >= bytes.len() {
+                                return None;
+                            }
+                            i += 1;
+                        }
+                        b'"' => {
+                            i += 1;
+                            let mut closed = false;
+                            while i < bytes.len() {
+                                if bytes[i] == b'\\' {
+                                    i += 1;
+                                    if i >= bytes.len() {
+                                        return None;
+                                    }
+                                    i += 1;
+                                } else if bytes[i] == b'"' {
+                                    i += 1;
+                                    closed = true;
+                                    break;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            if !closed {
+                                return None;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if depth == 1 && args.len() < 4 {
+                    args.push(text[arg_start..i].to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn clean_cmake_name(arg: Option<&String>) -> Option<String> {
+    let raw = arg?.trim();
+    if raw.is_empty() || raw.contains(['\n', '\r']) {
+        return None;
+    }
+    Some(clip_label(raw, 80))
+}
+
+struct CmakeBlock {
+    is_macro: bool,
+    name: String,
+    start: usize,
+    header_end: usize,
+}
+
+fn cmake_sections(text: &str, line_starts: &[usize]) -> Vec<Section> {
+    let bytes = text.as_bytes();
+    let mut i = bom_len(text);
+    let mut fn_stack: Vec<CmakeBlock> = Vec::new();
+    let mut out = Vec::new();
+
+    loop {
+        let Some(next) = cmake_skip_ws_and_comments(bytes, i) else {
+            return Vec::new();
+        };
+        i = next;
+        if i >= bytes.len() {
+            break;
+        }
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            return Vec::new();
+        }
+        let cmd_start = i;
+        i += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let cmd_name_end = i;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'(') {
+            return Vec::new();
+        }
+        let Some((cmd_end, args)) = cmake_scan_args(text, bytes, i) else {
+            return Vec::new();
+        };
+        i = cmd_end;
+
+        let lower_cmd = text[cmd_start..cmd_name_end].to_ascii_lowercase();
+        match lower_cmd.as_str() {
+            "function" | "macro" => {
+                let is_macro = lower_cmd == "macro";
+                let name = clean_cmake_name(args.first()).unwrap_or(lower_cmd);
+                fn_stack.push(CmakeBlock {
+                    is_macro,
+                    name,
+                    start: cmd_start,
+                    header_end: cmd_end,
+                });
+            }
+            "endfunction" | "endmacro" => {
+                let is_macro = lower_cmd == "endmacro";
+                let Some(top) = fn_stack.pop() else {
+                    return Vec::new();
+                };
+                if top.is_macro != is_macro {
+                    return Vec::new();
+                }
+                if fn_stack.is_empty() {
+                    let span = whole_line_or_exact(text, line_starts, top.start, cmd_end);
+                    out.push(Section {
+                        name: top.name,
+                        kind: if is_macro { "macro" } else { "function" },
+                        bytes: span.clone(),
+                        signature_start: top.start,
+                        header_end: top.header_end.min(span.end),
+                    });
+                }
+            }
+            _ if fn_stack.is_empty() => {
+                let first_line = line_of(line_starts, cmd_start);
+                let last_line = line_of(line_starts, cmd_end.saturating_sub(1));
+                let short_sig = if first_line == last_line || cmd_end - cmd_start <= 120 {
+                    cmd_end
+                } else {
+                    cmd_name_end
+                };
+                let target_sig = if first_line == last_line {
+                    cmd_end
+                } else {
+                    cmd_name_end
+                };
+                let emitted = match lower_cmd.as_str() {
+                    "cmake_minimum_required" => {
+                        Some(("config", "cmake_minimum_required".to_owned(), short_sig))
+                    }
+                    "project" => Some((
+                        "project",
+                        clean_cmake_name(args.first()).unwrap_or_else(|| "project".to_owned()),
+                        short_sig,
+                    )),
+                    "option" => Some((
+                        "option",
+                        clean_cmake_name(args.first()).unwrap_or_else(|| "option".to_owned()),
+                        short_sig,
+                    )),
+                    "find_package" => Some((
+                        "import",
+                        clean_cmake_name(args.first()).unwrap_or_else(|| "find_package".to_owned()),
+                        short_sig,
+                    )),
+                    "include" => Some((
+                        "import",
+                        clean_cmake_name(args.first()).unwrap_or_else(|| "include".to_owned()),
+                        short_sig,
+                    )),
+                    "add_subdirectory" => Some((
+                        "module",
+                        clean_cmake_name(args.first())
+                            .unwrap_or_else(|| "add_subdirectory".to_owned()),
+                        short_sig,
+                    )),
+                    "add_library" => Some((
+                        "target",
+                        clean_cmake_name(args.first()).unwrap_or_else(|| "add_library".to_owned()),
+                        target_sig,
+                    )),
+                    "add_executable" => Some((
+                        "target",
+                        clean_cmake_name(args.first())
+                            .unwrap_or_else(|| "add_executable".to_owned()),
+                        target_sig,
+                    )),
+                    "add_custom_target" => Some((
+                        "target",
+                        clean_cmake_name(args.first())
+                            .unwrap_or_else(|| "add_custom_target".to_owned()),
+                        target_sig,
+                    )),
+                    "add_test" => {
+                        let name =
+                            if args.first().is_some_and(|a| a.eq_ignore_ascii_case("NAME")) {
+                                clean_cmake_name(args.get(1))
+                            } else {
+                                clean_cmake_name(args.first())
+                            }
+                            .unwrap_or_else(|| "add_test".to_owned());
+                        Some(("test", name, target_sig))
+                    }
+                    _ => None,
+                };
+                if let Some((kind, name, header_end)) = emitted {
+                    let span = whole_line_or_exact(text, line_starts, cmd_start, cmd_end);
+                    out.push(Section {
+                        name,
+                        kind,
+                        bytes: span.clone(),
+                        signature_start: cmd_start,
+                        header_end: header_end.min(span.end),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !fn_stack.is_empty() || out.len() < 2 {
+        return Vec::new();
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Secret-safe .env / .env.* / *.env
+// ---------------------------------------------------------------------------
+
+fn is_env_border_comment(trimmed: &str) -> bool {
+    trimmed.starts_with('#')
+        && trimmed
+            .bytes()
+            .all(|b| matches!(b, b'#' | b'=' | b'-' | b'*' | b'_' | b'~' | b' ' | b'\t'))
+}
+
+fn parse_env_section_header(trimmed: &str, framed: bool) -> Option<String> {
+    let raw = trimmed.strip_prefix('#')?;
+    let has_heading_marker = raw.starts_with('#')
+        || raw.trim_start().starts_with("---")
+        || raw.trim_start().starts_with("===")
+        || raw.trim_start().starts_with("***");
+    let body = raw.trim();
+    if body.is_empty()
+        || body.contains('=')
+        || body.contains("://")
+        || body.contains(['"', '\'', '`', ';', '{', '}'])
+    {
+        return None;
+    }
+    let lower_body = body.to_ascii_lowercase();
+    if lower_body.starts_with("export ") || lower_body.starts_with("export\t") {
+        return None;
+    }
+    if YAML_SECRET_TOKEN.is_match(trimmed)
+        || justless_core::redact::finds_secret(trimmed)
+        || line_may_show_credential(body)
+    {
+        return None;
+    }
+    let title = body
+        .trim_matches(|c: char| matches!(c, '#' | '=' | '-' | '*' | '_' | '~' | ' ' | '\t'))
+        .trim();
+    if title.is_empty() || title.len() > 64 {
+        return None;
+    }
+    if !framed
+        && !has_heading_marker
+        && (title.ends_with('.') || title.split_whitespace().count() > 6)
+    {
+        return None;
+    }
+    Some(title.to_owned())
+}
+
+fn env_is_valid_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 80
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && !YAML_SECRET_TOKEN.is_match(key)
+}
+
+/// Scan a quoted `.env` value starting at `quote_offset` (within `text`) through
+/// its closing quote, returning the 0-based line index of the closing quote.
+fn env_quoted_value_end_line(
+    text: &str,
+    line_starts: &[usize],
+    quote_offset: usize,
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let quote = *bytes.get(quote_offset)?;
+    let allow_escape = quote != b'\'';
+    let mut i = quote_offset + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if allow_escape && b == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == quote {
+            return Some(line_of(line_starts, i));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Secret-safe structural outline for `.env` / `.env.*` / `*.env`.
+///
+/// SECURITY CONTRACT: NEVER emits ANY variable value in any section name or
+/// signature. Every emitted `Section` sets `signature_start == header_end == bytes.start`
+/// so neither `--outline` nor `--match` can ever surface or probe secret values.
+fn env_sections(text: &str, line_starts: &[usize]) -> Vec<Section> {
+    let mut headers: Vec<(usize, String)> = Vec::new();
+    let mut vars: Vec<(usize, usize, String)> = Vec::new();
+    let mut after_blank_or_start = true;
+    let mut pending_banner_start: Option<usize> = None;
+    let mut header_in_comment_block = false;
+    let mut idx = 0usize;
+
+    while idx < line_starts.len() {
+        let line_start_byte = line_offset(line_starts, text.len(), idx);
+        let raw_full = line_text(text, line_starts, idx);
+        let bom_skip = if idx == 0 && raw_full.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            0
+        };
+        let raw = &raw_full[bom_skip..];
+        let trimmed = raw.trim();
+
+        if trimmed.is_empty() {
+            after_blank_or_start = true;
+            pending_banner_start = None;
+            header_in_comment_block = false;
+            idx += 1;
+            continue;
+        }
+
+        if trimmed.starts_with('#') {
+            if is_env_border_comment(trimmed) {
+                if after_blank_or_start {
+                    pending_banner_start.get_or_insert(idx);
+                }
+            } else if !raw.starts_with([' ', '\t'])
+                && !header_in_comment_block
+                && (after_blank_or_start || pending_banner_start.is_some())
+                && let Some(title) =
+                    parse_env_section_header(trimmed, pending_banner_start.is_some())
+            {
+                let start_line = pending_banner_start.take().unwrap_or(idx);
+                headers.push((start_line, title));
+                header_in_comment_block = true;
+            }
+            after_blank_or_start = false;
+            idx += 1;
+            continue;
+        }
+
+        after_blank_or_start = false;
+        pending_banner_start = None;
+        header_in_comment_block = false;
+
+        let lead_ws = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        let after_lead = &raw[lead_ws..];
+        let (export_skip, assign) = if let Some(rest) = after_lead
+            .strip_prefix("export")
+            .filter(|r| r.starts_with([' ', '\t']))
+        {
+            let trimmed_rest = rest.trim_start_matches([' ', '\t']);
+            (after_lead.len() - trimmed_rest.len(), trimmed_rest)
+        } else {
+            (0, after_lead)
+        };
+        let Some(eq_rel) = assign.find('=') else {
+            return Vec::new();
+        };
+        let key = assign[..eq_rel].trim_end_matches([' ', '\t']);
+        if !env_is_valid_key(key) {
+            return Vec::new();
+        }
+        let rhs = &assign[eq_rel + 1..];
+        let rhs_ws = rhs.len() - rhs.trim_start_matches([' ', '\t']).len();
+        let rhs_trimmed = &rhs[rhs_ws..];
+        let end_line = if rhs_trimmed.starts_with(['"', '\'', '`']) {
+            let quote_offset =
+                line_start_byte + bom_skip + lead_ws + export_skip + eq_rel + 1 + rhs_ws;
+            let Some(end_l) = env_quoted_value_end_line(text, line_starts, quote_offset) else {
+                return Vec::new();
+            };
+            end_l
+        } else {
+            idx
+        };
+
+        vars.push((idx, end_line, key.to_owned()));
+        idx = end_line + 1;
+    }
+
+    if vars.len() < 2 {
+        return Vec::new();
+    }
+
+    let offset = |line: usize| line_offset(line_starts, text.len(), line);
+    let mut out = Vec::with_capacity(headers.len() + vars.len());
+
+    // Only keep `# Section` headers that precede at least one variable before the next header.
+    for (h_pos, (h_start, title)) in headers.iter().enumerate() {
+        let next_h = headers
+            .get(h_pos + 1)
+            .map_or(line_starts.len(), |next| next.0);
+        if let Some((_, last_var_end, _)) = vars
+            .iter()
+            .rfind(|&&(v_first, _, _)| v_first >= *h_start && v_first < next_h)
+        {
+            let start = offset(*h_start);
+            let end = offset(*last_var_end + 1);
+            out.push(Section {
+                name: title.clone(),
+                kind: "section",
+                bytes: start..end,
+                signature_start: start,
+                header_end: start,
+            });
+        }
+    }
+
+    for (first, last, key) in vars {
+        let start = offset(first);
+        let end = offset(last + 1);
+        out.push(Section {
+            name: key,
+            kind: "var",
+            bytes: start..end,
+            signature_start: start,
+            header_end: start,
+        });
+    }
+
+    out.sort_by_key(|s| (s.bytes.start, std::cmp::Reverse(s.bytes.end)));
     out
 }
 
@@ -10329,7 +11763,8 @@ mod tests {
         let token = concat!("gh", "p_", "mYbMOCjhPQfIpGuLh", "bJrKCdAVItnFFNRPFVw");
         let pass = concat!("Zq9xK2", "mW7pL4");
         for (file, text) in [
-            (".env", format!("API_TOKEN={token}\nREGION=us\n")),
+            (".env", format!("API_TOKEN={token}\n")),
+            ("env.txt", format!("API_TOKEN={token}\nREGION=us\n")),
             ("server.conf", format!("db_password={pass}\nport=8080\n")),
             ("notes.txt", format!("release {token}\nmore\n")),
         ] {
@@ -10528,5 +11963,551 @@ mod tests {
         }
         let page = outline_page("items.yaml", &items);
         assert!(page.contains("lines-81  - item 80"), "{page}");
+    }
+
+    #[test]
+    fn starlark_bazel_and_buck2_outlines_extract_loads_defs_targets_and_exact_spans() {
+        let build = concat!(
+            "# Top-level build file\n",
+            "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\", \"rust_test\")\n",
+            "load(\"@rules_python//python:defs.bzl\", \"py_test\")\n",
+            "load(\n",
+            "    \"@rules_go//go:def.bzl\",\n",
+            "    \"go_library\",\n",
+            ")\n\n",
+            "package(default_visibility = [\"//visibility:public\"])\n",
+            "exports_files([\"README.md\", \"LICENSE\"])\n\n",
+            "rust_library(\n",
+            "    name = \"core\",\n",
+            "    srcs = glob([\"src/**/*.rs\"]),\n",
+            "    crate_features = [\"serde\"], # inline comment with )\n",
+            "    deps = [\n",
+            "        \"//crates/util\",\n",
+            "    ],\n",
+            ")\n\n",
+            "py_test(\n",
+            "    name = 'checkout_test',\n",
+            "    srcs = [\"checkout_test.py\"],\n",
+            "    data = [r\"fixtures/raw\\\"quote\"],\n",
+            ")\n\n",
+            "go_library(\n",
+            "    name = \"api\",\n",
+            "    srcs = [\"api.go\"],\n",
+            ")\n",
+        );
+        for path in ["BUILD", "BUILD.bazel", "BUCK"] {
+            let found = sections(path, build, &line_starts(build));
+            assert_section_invariants(build, &found);
+            let summary: Vec<_> = found.iter().map(|s| (s.kind, s.name.as_str())).collect();
+            assert_eq!(
+                summary,
+                [
+                    ("import", "import"),
+                    ("import", "import"),
+                    ("import", "import"),
+                    ("rule", "package"),
+                    ("rule", "exports_files"),
+                    ("target", "core"),
+                    ("target", "checkout_test"),
+                    ("target", "api"),
+                ],
+                "{path}"
+            );
+            assert_eq!(
+                &build[found[5].bytes.clone()],
+                concat!(
+                    "rust_library(\n",
+                    "    name = \"core\",\n",
+                    "    srcs = glob([\"src/**/*.rs\"]),\n",
+                    "    crate_features = [\"serde\"], # inline comment with )\n",
+                    "    deps = [\n",
+                    "        \"//crates/util\",\n",
+                    "    ],\n",
+                    ")\n",
+                )
+            );
+            assert_eq!(
+                &build[found[5].signature_start..found[5].header_end],
+                "rust_library"
+            );
+        }
+
+        // MODULE.bazel + WORKSPACE.bazel dependency calls.
+        let module = concat!(
+            "module(\n",
+            "    name = \"acme\",\n",
+            "    version = \"1.0.0\",\n",
+            ")\n\n",
+            "bazel_dep(name = \"rules_rust\", version = \"0.56.0\")\n",
+            "bazel_dep(name = \"rules_python\", version = \"1.0.0\")\n",
+            "rust = use_extension(\"@rules_rust//rust:extensions.bzl\", \"rust\")\n",
+        );
+        let mod_secs = sections("MODULE.bazel", module, &line_starts(module));
+        assert_section_invariants(module, &mod_secs);
+        assert_eq!(
+            mod_secs
+                .iter()
+                .map(|s| (s.kind, s.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("target", "acme"),
+                ("dep", "rules_rust"),
+                ("dep", "rules_python"),
+                ("dep", "rust"),
+            ]
+        );
+
+        // `.bzl` macro/function definitions with triple-quoted docstrings containing
+        // column-0 text, multi-line params, and rule assignments.
+        let bzl = concat!(
+            "load(\"@bazel_skylib//lib:paths.bzl\", \"paths\")\n\n",
+            "def rust_service(\n",
+            "    name,\n",
+            "    srcs,\n",
+            "    deps = [],\n",
+            "):\n",
+            "    \"\"\"Builds a service binary.\n",
+            "Unindented docstring line should not break def!\n",
+            "    \"\"\"\n",
+            "    native.rust_binary(\n",
+            "        name = name,\n",
+            "        srcs = srcs,\n",
+            "        deps = deps,\n",
+            "    )\n\n",
+            "# Next rule\n",
+            "my_rule = rule(\n",
+            "    implementation = _impl,\n",
+            "    attrs = {},\n",
+            ")\n",
+        );
+        let bzl_secs = sections("defs/rust.bzl", bzl, &line_starts(bzl));
+        assert_section_invariants(bzl, &bzl_secs);
+        assert_eq!(
+            bzl_secs
+                .iter()
+                .map(|s| (s.kind, s.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("import", "import"),
+                ("function", "rust_service"),
+                ("rule", "my_rule"),
+            ]
+        );
+        assert!(bzl[bzl_secs[1].bytes.clone()].contains("native.rust_binary("));
+        assert!(!bzl[bzl_secs[1].bytes.clone()].contains("# Next rule"));
+        assert_eq!(
+            &bzl[bzl_secs[2].bytes.clone()],
+            "my_rule = rule(\n    implementation = _impl,\n    attrs = {},\n)\n"
+        );
+
+        // Sensitive signature values in Starlark are hidden.
+        let token = concat!("gh", "p_", "mYbMOCjhPQfIpGuLh", "bJrKCdAVItnFFNRPFVw");
+        let secret_bzl = format!(
+            "genrule(name = \"fetch\", cmd = \"curl -H 'Bearer {token}' https://x\")\ngenrule(name = \"ok\", cmd = \"echo hi\")\n"
+        );
+        let page = outline_page("BUILD.bazel", &secret_bzl);
+        assert!(!page.contains(token), "{page}");
+        assert!(page.contains("target fetch\n"), "{page}");
+        assert!(page.contains("echo hi"), "{page}");
+
+        // Fail closed on unbalanced parens, unterminated triple strings, or <2 sections.
+        let unclosed = "rust_library(\n    name = \"core\",\n";
+        assert!(sections("BUILD.bazel", unclosed, &line_starts(unclosed)).is_empty());
+        let bad_str = "load(\"a.bzl\", \"x\")\ndef f():\n    \"\"\"unterminated\n";
+        assert!(sections("rules.bzl", bad_str, &line_starts(bad_str)).is_empty());
+        let single = "package(default_visibility = [\"//visibility:public\"])\n";
+        assert!(sections("BUILD", single, &line_starts(single)).is_empty());
+    }
+
+    #[test]
+    fn cmake_outlines_directives_targets_tests_functions_macros_and_bracket_comments() {
+        let secret = concat!("gh", "p_", "mYbMOCjhPQfIpGuLh", "bJrKCdAVItnFFNRPFVw");
+        let cmake = format!(
+            concat!(
+                "#[=[\n",
+                "  Fake project(ignored) and add_library(ignored) inside bracket comment!\n",
+                "  Nested ]] does not close [=[!\n",
+                "]=]\n",
+                "cmake_minimum_required(VERSION 3.22)\n",
+                "project(order_engine VERSION 1.4.0 LANGUAGES CXX)\n",
+                "option(ENABLE_LTO \"Enable LTO\" ON)\n",
+                "option(API_TOKEN \"Auth token\" \"{secret}\")\n\n",
+                "find_package(Threads REQUIRED)\n",
+                "find_package(OpenSSL 3.0 REQUIRED)\n",
+                "include(GNUInstallDirs)\n\n",
+                "add_subdirectory(crates/ffi)\n\n",
+                "add_library(engine STATIC\n",
+                "  src/engine.cpp\n",
+                "  src/parser.cpp # comment with )\n",
+                ")\n\n",
+                "add_executable(cli src/main.cpp)\n",
+                "add_custom_target(docs COMMAND doxygen \"Doxyfile (v2)\")\n\n",
+                "if((BUILD_TESTING) AND (NOT SKIP_TESTS))\n",
+                "  add_test(NAME engine_unit COMMAND cli --test)\n",
+                "endif()\n\n",
+                "function(register_module target_name)\n",
+                "  add_library(${{target_name}} OBJECT src/a.cpp)\n",
+                "endfunction()\n\n",
+                "MACRO(ENABLE_WARNINGS target)\n",
+                "  target_compile_options(${{target}} PRIVATE -Wall)\n",
+                "ENDMACRO()\n",
+            ),
+            secret = secret
+        );
+        for file in ["CMakeLists.txt", "cmake/BuildHelpers.cmake"] {
+            let found = sections(file, &cmake, &line_starts(&cmake));
+            assert_section_invariants(&cmake, &found);
+            let summary: Vec<_> = found.iter().map(|s| (s.kind, s.name.as_str())).collect();
+            assert_eq!(
+                summary,
+                [
+                    ("config", "cmake_minimum_required"),
+                    ("project", "order_engine"),
+                    ("option", "ENABLE_LTO"),
+                    ("option", "API_TOKEN"),
+                    ("import", "Threads"),
+                    ("import", "OpenSSL"),
+                    ("import", "GNUInstallDirs"),
+                    ("module", "crates/ffi"),
+                    ("target", "engine"),
+                    ("target", "cli"),
+                    ("target", "docs"),
+                    ("test", "engine_unit"),
+                    ("function", "register_module"),
+                    ("macro", "ENABLE_WARNINGS"),
+                ],
+                "{file}"
+            );
+            // Exact byte spans for multi-line library, function, and macro blocks.
+            assert_eq!(
+                &cmake[found[8].bytes.clone()],
+                "add_library(engine STATIC\n  src/engine.cpp\n  src/parser.cpp # comment with )\n)\n"
+            );
+            assert_eq!(
+                &cmake[found[12].bytes.clone()],
+                "function(register_module target_name)\n  add_library(${target_name} OBJECT src/a.cpp)\nendfunction()\n"
+            );
+            assert_eq!(
+                &cmake[found[13].bytes.clone()],
+                "MACRO(ENABLE_WARNINGS target)\n  target_compile_options(${target} PRIVATE -Wall)\nENDMACRO()\n"
+            );
+            // Secret value in option signature is hidden; benign option keeps signature.
+            let page = outline_page(file, &cmake);
+            assert!(!page.contains(secret), "{file} leaked secret:\n{page}");
+            assert!(
+                page.contains("option ENABLE_LTO  option(ENABLE_LTO \"Enable LTO\" ON)\n"),
+                "{page}"
+            );
+            assert!(page.contains("option API_TOKEN\n"), "{page}");
+            assert!(!page.contains("ignored"), "{page}");
+        }
+
+        // Fail closed on unclosed function, unclosed bracket comment, or unbalanced parens.
+        let unclosed_fn = "project(a)\nfunction(foo)\n  message(STATUS hi)\n";
+        assert!(sections("CMakeLists.txt", unclosed_fn, &line_starts(unclosed_fn)).is_empty());
+        let unclosed_bc = "#[=[\nproject(a)\nadd_executable(b b.cpp)\n";
+        assert!(sections("CMakeLists.txt", unclosed_bc, &line_starts(unclosed_bc)).is_empty());
+        let bad_paren = "project(a)\nadd_executable(b b.cpp\n";
+        assert!(sections("CMakeLists.txt", bad_paren, &line_starts(bad_paren)).is_empty());
+    }
+
+    #[test]
+    fn json5_outlines_unquoted_keys_single_quotes_comments_and_trailing_commas() {
+        let secret = concat!("Zq9xK2", "mW7pL4");
+        let json5 = format!(
+            concat!(
+                "{{\n",
+                "  // Line comment\n",
+                "  unquoted: 'single-quoted value',\n",
+                "  $hexVal: 0xDEADBEEF,\n",
+                "  leadingDot: .5,\n",
+                "  trailingDot: 5.,\n",
+                "  positiveNum: +42,\n",
+                "  inf: Infinity,\n",
+                "  nanVal: -NaN,\n",
+                "  multiline: 'line1\\\nline2',\n",
+                "  api_password: '{secret}',\n",
+                "  /* Multi-line nested object */\n",
+                "  server: {{\n",
+                "    host: '127.0.0.1',\n",
+                "    port: 8080,\n",
+                "  }},\n",
+                "}}\n",
+            ),
+            secret = secret
+        );
+        let found = sections("config.json5", &json5, &line_starts(&json5));
+        assert_section_invariants(&json5, &found);
+        let names: Vec<_> = found.iter().map(|s| (s.kind, s.name.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                ("key", "unquoted"),
+                ("key", "$hexVal"),
+                ("key", "leadingDot"),
+                ("key", "trailingDot"),
+                ("key", "positiveNum"),
+                ("key", "inf"),
+                ("key", "nanVal"),
+                ("key", "multiline"),
+                ("key", "api_password"),
+                ("key", "server"),
+            ]
+        );
+        // Secret hidden, benign single-quoted value visible, exact span preserved.
+        let page = outline_page("config.json5", &json5);
+        assert!(!page.contains(secret), "{page}");
+        assert!(page.contains("'single-quoted value'"), "{page}");
+        assert_eq!(
+            &json5[found[9].bytes.clone()],
+            "  server: {\n    host: '127.0.0.1',\n    port: 8080,\n  },\n"
+        );
+
+        // Strict `.json` still rejects JSON5 unquoted keys and single quotes!
+        assert!(sections("strict.json", &json5, &line_starts(&json5)).is_empty());
+
+        // JSON5 root array with unquoted keys and single-quoted labels.
+        let arr = concat!(
+            "[\n",
+            "  {\n",
+            "    name: 'alpha',\n",
+            "    weight: +.5,\n",
+            "  },\n",
+            "  {\n",
+            "    name: 'beta',\n",
+            "    weight: 0x10,\n",
+            "  },\n",
+            "]\n",
+        );
+        let arr_secs = sections("rules.json5", arr, &line_starts(arr));
+        assert_section_invariants(arr, &arr_secs);
+        assert_eq!(
+            arr_secs
+                .iter()
+                .map(|s| (s.kind, s.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("item", "alpha"), ("item", "beta")]
+        );
+    }
+
+    #[test]
+    fn plist_and_svg_outlines_preserve_exact_spans_and_hide_secrets() {
+        let secret = concat!("Zq9xK2", "mW7pL4");
+        let plist = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+                "<plist version=\"1.0\">\n",
+                "<dict>\n",
+                "  <key>Label</key>\n",
+                "  <string>com.example.daemon</string>\n",
+                "  <key>ProgramArguments</key>\n",
+                "  <array>\n",
+                "    <string>/usr/local/bin/daemon</string>\n",
+                "    <string>--serve</string>\n",
+                "  </array>\n",
+                "  <key>API_TOKEN</key>\n",
+                "  <string>{secret}</string>\n",
+                "  <key>RunAtLoad</key>\n",
+                "  <true/>\n",
+                "</dict>\n",
+                "</plist>\n",
+            ),
+            secret = secret
+        );
+        let plist_secs = sections("Info.plist", &plist, &line_starts(&plist));
+        assert_section_invariants(&plist, &plist_secs);
+        assert_eq!(
+            plist_secs
+                .iter()
+                .map(|s| (s.kind, s.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("key", "Label"),
+                ("key", "ProgramArguments"),
+                ("key", "API_TOKEN"),
+                ("key", "RunAtLoad"),
+            ]
+        );
+        assert_eq!(
+            &plist[plist_secs[1].bytes.clone()],
+            "  <key>ProgramArguments</key>\n  <array>\n    <string>/usr/local/bin/daemon</string>\n    <string>--serve</string>\n  </array>\n"
+        );
+        let plist_page = outline_page("Info.plist", &plist);
+        assert!(!plist_page.contains(secret), "{plist_page}");
+        assert!(
+            plist_page.contains("<string>com.example.daemon</string>"),
+            "{plist_page}"
+        );
+        assert!(plist_page.contains("key API_TOKEN\n"), "{plist_page}");
+
+        // SVG with defs, labeled groups, and single-`<g>` wrapper.
+        let svg = concat!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 400\">\n",
+            "  <title>Architecture</title>\n",
+            "  <defs>\n",
+            "    <clipPath id=\"stage\"><rect x=\"0\" y=\"0\" width=\"800\" height=\"400\"/></clipPath>\n",
+            "  </defs>\n",
+            "  <g id=\"nodes\">\n",
+            "    <rect id=\"box1\" x=\"10\" y=\"10\" width=\"100\" height=\"50\"/>\n",
+            "    <rect id=\"box2\" x=\"150\" y=\"10\" width=\"100\" height=\"50\"/>\n",
+            "  </g>\n",
+            "</svg>\n",
+        );
+        let svg_secs = sections("diagram.svg", svg, &line_starts(svg));
+        assert_section_invariants(svg, &svg_secs);
+        assert_eq!(
+            svg_secs
+                .iter()
+                .map(|s| (s.kind, s.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("element", "svg"),
+                ("element", "title"),
+                ("element", "defs"),
+                ("element", "g:nodes"),
+            ]
+        );
+        assert_eq!(
+            &svg[svg_secs[3].bytes.clone()],
+            "  <g id=\"nodes\">\n    <rect id=\"box1\" x=\"10\" y=\"10\" width=\"100\" height=\"50\"/>\n    <rect id=\"box2\" x=\"150\" y=\"10\" width=\"100\" height=\"50\"/>\n  </g>\n"
+        );
+
+        let wrapped_svg = concat!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\">\n",
+            "  <g id=\"root\">\n",
+            "    <g id=\"bg\">\n",
+            "      <rect width=\"100\" height=\"100\"/>\n",
+            "    </g>\n",
+            "    <g id=\"fg\">\n",
+            "      <circle r=\"20\"/>\n",
+            "    </g>\n",
+            "  </g>\n",
+            "</svg>\n",
+        );
+        let wrapped_secs = sections("icon.svg", wrapped_svg, &line_starts(wrapped_svg));
+        assert_section_invariants(wrapped_svg, &wrapped_secs);
+        assert_eq!(
+            wrapped_secs
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["svg", "g:root", "g:root.g:bg", "g:root.g:fg"]
+        );
+    }
+
+    #[test]
+    fn env_outlines_group_sections_and_never_leak_any_value() {
+        let openai = concat!("sk-proj-", "secretvalue123456");
+        let db_url = concat!("postgres://user:", "pass@host/db");
+        let pem_body = concat!("MIIEvQIBADANBgkqhkiG9w0BAQEF", "AASCBK=");
+        let plain_val = "us-east-1-production-canary";
+        let commented_secret = concat!("old_secret_", "value_9999");
+
+        let env = format!(
+            concat!(
+                "# Copy this file to .env.local\n\n",
+                "# ============================\n",
+                "# Database\n",
+                "# ============================\n",
+                "DATABASE_URL={db_url}\n",
+                "DATABASE_POOL_SIZE=16\n\n",
+                "# OpenAI & Auth\n",
+                "# OLD_TOKEN={commented_secret}\n",
+                "OPENAI_API_KEY={openai}\n",
+                "export APP_REGION=\"{plain_val}\"\n",
+                "TLS_PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\n",
+                "{pem_body}\n",
+                "-----END PRIVATE KEY-----\"\n",
+            ),
+            db_url = db_url,
+            commented_secret = commented_secret,
+            openai = openai,
+            plain_val = plain_val,
+            pem_body = pem_body,
+        );
+
+        for file in [
+            ".env",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            ".env.local",
+            ".env.development",
+            ".env.production",
+            ".env.test",
+            "deploy/prod.env",
+        ] {
+            let found = sections(file, &env, &line_starts(&env));
+            assert_section_invariants(&env, &found);
+            let summary: Vec<_> = found.iter().map(|s| (s.kind, s.name.as_str())).collect();
+            assert_eq!(
+                summary,
+                [
+                    ("section", "Database"),
+                    ("var", "DATABASE_URL"),
+                    ("var", "DATABASE_POOL_SIZE"),
+                    ("section", "OpenAI & Auth"),
+                    ("var", "OPENAI_API_KEY"),
+                    ("var", "APP_REGION"),
+                    ("var", "TLS_PRIVATE_KEY"),
+                ],
+                "{file}"
+            );
+            // EVERY section MUST have an empty signature slice (signature_start == header_end).
+            for sec in &found {
+                assert_eq!(
+                    sec.signature_start, sec.header_end,
+                    "{file} section {:?} has non-empty signature!",
+                    sec.name
+                );
+            }
+            // Rendered outline MUST NEVER contain a single character of any value!
+            let page = outline_page(file, &env);
+            for forbidden in [
+                openai,
+                "secretvalue123456",
+                db_url,
+                "pass@host",
+                pem_body,
+                plain_val,
+                commented_secret,
+                "16",
+                "BEGIN PRIVATE KEY",
+            ] {
+                assert!(
+                    !page.contains(forbidden),
+                    "{file} leaked {forbidden:?} in outline:\n{page}"
+                );
+            }
+            assert!(page.contains("var OPENAI_API_KEY\n"), "{page}");
+            assert!(page.contains("var DATABASE_URL\n"), "{page}");
+            assert!(page.contains("section Database\n"), "{page}");
+            assert!(page.contains("section OpenAI & Auth\n"), "{page}");
+
+            // Exact byte spans for `expand` on both section groups and multi-line vars.
+            assert_eq!(
+                &env[found[1].bytes.clone()],
+                format!("DATABASE_URL={db_url}\n")
+            );
+            assert_eq!(
+                &env[found[6].bytes.clone()],
+                format!(
+                    "TLS_PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\n{pem_body}\n-----END PRIVATE KEY-----\"\n"
+                )
+            );
+        }
+
+        // Fail closed on malformed/non-env lines, unclosed quotes, or <2 vars.
+        let prose = "not an env line\nALSO_NOT_ENV\n";
+        assert!(sections(".env", prose, &line_starts(prose)).is_empty());
+        let unclosed = "A=\"unterminated\nB=2\n";
+        assert!(sections(".env", unclosed, &line_starts(unclosed)).is_empty());
+        let one_var = "ONLY_ONE=secret123\n";
+        assert!(sections(".env", one_var, &line_starts(one_var)).is_empty());
+        // Even 1-var `.env` fallback to text pages NEVER leaks its value!
+        let one_page = outline_page(".env", one_var);
+        assert!(!one_page.contains("secret123"), "{one_page}");
+        assert!(one_page.contains("lines-1\n"), "{one_page}");
     }
 }
