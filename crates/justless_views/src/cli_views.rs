@@ -3,7 +3,8 @@
 //! - `docker stats --no-stream` / `podman stats --no-stream`
 //! - `gh` / `glab` human views (`gh pr checks`, `gh run view`, `gh pr/issue view`,
 //!   `glab mr/issue view`, `pr`/`issue`/`run`/`mr`/`pipeline` lists)
-//! - Security audits (`npm audit`, `pnpm audit`, `yarn audit`, `cargo audit`)
+//! - Security audits (`npm audit`, `pnpm audit`, `yarn audit`, `cargo audit`,
+//!   `pip-audit`, `bundle-audit`)
 //! - Package & state inventories (`terraform`/`tofu state list`, `npm`/`pnpm`/`yarn`/`cargo` `outdated`,
 //!   `pip list`/`freeze`, `uv pip list`)
 //!
@@ -85,7 +86,7 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
         ViewKind::ContainerStats(label) => {
             format_container_stats(&lines, text.len(), label, max_bytes)
         }
-        ViewKind::GhPrChecks => format_gh_pr_checks(&lines, max_bytes),
+        ViewKind::GhPrChecks => format_gh_pr_checks(&lines, text.len(), max_bytes),
         ViewKind::GhRunView => format_gh_run_view(&lines, max_bytes),
         ViewKind::ForgeView(label) => format_forge_view(&lines, text.len(), label, max_bytes),
         ViewKind::ForgeList(label, prioritize_failures) => {
@@ -357,6 +358,17 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
             _ => None,
         },
         "pip" | "pip3" => classify_pip(args),
+        "pip-audit" => {
+            if has_flag(args, &["--fix", "-f", "--format", "-o", "--output"]) {
+                return None;
+            }
+            Some(ViewKind::SecurityAudit("pip-audit"))
+        }
+        "bundle-audit" | "bundler-audit" => classify_bundle_audit(args),
+        "bundle" | "bundler" => match args {
+            ["audit", rest @ ..] => classify_bundle_audit(rest),
+            _ => None,
+        },
         "uv" => match args {
             ["pip", rest @ ..] => classify_pip(rest),
             _ => None,
@@ -399,6 +411,32 @@ fn classify_pip(args: &[&str]) -> Option<ViewKind> {
         }
         _ => None,
     }
+}
+
+fn classify_bundle_audit(args: &[&str]) -> Option<ViewKind> {
+    let tail = match args {
+        ["check", rest @ ..] => rest,
+        [sub, ..] if matches!(*sub, "update" | "stats" | "version" | "help") => return None,
+        rest => rest,
+    };
+    if has_flag(
+        tail,
+        &[
+            "-u",
+            "--update",
+            "-F",
+            "--format",
+            "-o",
+            "--output",
+            "-h",
+            "--help",
+            "-V",
+            "--version",
+        ],
+    ) {
+        return None;
+    }
+    Some(ViewKind::SecurityAudit("bundle-audit"))
 }
 
 #[inline]
@@ -1335,10 +1373,12 @@ fn classify_check_line(line: &str) -> Option<(CheckState, Cow<'_, str>)> {
     // Format A: TTY icon prefix (`✓  name  34s  url`, `X  name  2m  url`, `*  ...`, `-  ...`).
     if let Some((icon, rest)) = trimmed.split_once(char::is_whitespace) {
         let state = match icon {
-            "✓" | "✔" => Some(CheckState::Pass),
-            "X" | "✗" | "×" | "!" => Some(CheckState::Fail),
-            "*" | "○" | "●" | "⏳" => Some(CheckState::Pending),
-            "-" => Some(CheckState::Skipped),
+            "✓" | "✔" | "✅" => Some(CheckState::Pass),
+            "X" | "✗" | "✘" | "✕" | "✖" | "×" | "!" | "❌" => Some(CheckState::Fail),
+            "*" | "○" | "●" | "⏳" | "◐" | "◑" | "◒" | "◓" | "◌" => {
+                Some(CheckState::Pending)
+            }
+            "-" | "⊘" | "–" => Some(CheckState::Skipped),
             _ => None,
         };
         if let Some(state) = state
@@ -1409,7 +1449,7 @@ fn split_multi_space(line: &str) -> Vec<&str> {
     cols
 }
 
-fn format_gh_pr_checks(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<String> {
+fn format_gh_pr_checks(lines: &[Cow<'_, str>], raw_len: usize, max_bytes: usize) -> Option<String> {
     let mut header_lines: Vec<&str> = Vec::new();
     let mut passed_count = 0usize;
     let mut passed_first = 0usize;
@@ -1442,7 +1482,7 @@ fn format_gh_pr_checks(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<Strin
         }
     }
 
-    if parsed == 0 || passed_count == 0 {
+    if parsed == 0 || (passed_count == 0 && raw_len <= max_bytes) {
         return None;
     }
 
@@ -1463,10 +1503,14 @@ fn format_gh_pr_checks(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<Strin
         return (out.len() <= max_bytes).then_some(out);
     }
 
-    let pass_line = format!(
-        "{passed_count} passed {}\n",
-        stdout_tag(passed_first, passed_last)
-    );
+    let pass_line = if passed_count > 0 {
+        format!(
+            "{passed_count} passed {}\n",
+            stdout_tag(passed_first, passed_last)
+        )
+    } else {
+        String::new()
+    };
     let mut kept = 0usize;
     let reserve = pass_line.len() + 64;
     let mut line_buf = String::with_capacity(128);
@@ -1491,7 +1535,7 @@ fn format_gh_pr_checks(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<Strin
         );
     }
     out.push_str(&pass_line);
-    (out.len() <= max_bytes).then_some(out)
+    (kept > 0 && out.len() <= max_bytes).then_some(out)
 }
 
 fn classify_status_icon_line(trimmed: &str) -> Option<CheckState> {
@@ -1500,10 +1544,12 @@ fn classify_status_icon_line(trimmed: &str) -> Option<CheckState> {
         return None;
     }
     match icon {
-        "✓" | "✔" => Some(CheckState::Pass),
-        "X" | "✗" | "×" | "!" => Some(CheckState::Fail),
-        "*" | "○" | "●" | "⏳" => Some(CheckState::Pending),
-        "-" => Some(CheckState::Skipped),
+        "✓" | "✔" | "✅" => Some(CheckState::Pass),
+        "X" | "✗" | "✘" | "✕" | "✖" | "×" | "!" | "❌" => Some(CheckState::Fail),
+        "*" | "○" | "●" | "⏳" | "◐" | "◑" | "◒" | "◓" | "◌" => {
+            Some(CheckState::Pending)
+        }
+        "-" | "⊘" | "–" => Some(CheckState::Skipped),
         _ => None,
     }
 }
@@ -1737,13 +1783,45 @@ fn format_gh_run_view(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<String
     (trimmed.len() <= max_bytes).then_some(trimmed)
 }
 
-fn is_forge_failure_row(row: &str) -> bool {
-    let first = row.split_whitespace().next().unwrap_or("");
-    matches!(first, "X" | "✗" | "×" | "!" | "*" | "failure" | "failed")
-        || row.contains("  failure  ")
+fn forge_row_priority(row: &str) -> u8 {
+    let first = row
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(['(', ')']);
+    if matches!(
+        first,
+        "X" | "✗"
+            | "✘"
+            | "✕"
+            | "✖"
+            | "×"
+            | "!"
+            | "❌"
+            | "failure"
+            | "failed"
+            | "timed_out"
+            | "action_required"
+            | "startup_failure"
+    ) || row.contains("  failure  ")
         || row.contains("  failed  ")
-        || row.contains("  in_progress  ")
+        || row.contains("  timed_out  ")
+        || row.contains("  action_required  ")
+        || row.contains("  startup_failure  ")
+    {
+        return 0;
+    }
+    if matches!(
+        first,
+        "*" | "○" | "●" | "⏳" | "in_progress" | "running" | "queued" | "pending" | "waiting"
+    ) || row.contains("  in_progress  ")
         || row.contains("  running  ")
+        || row.contains("  queued  ")
+        || row.contains("  pending  ")
+    {
+        return 1;
+    }
+    2
 }
 
 fn format_forge_list(
@@ -1821,16 +1899,18 @@ fn format_forge_list(
     let mut line_buf = String::with_capacity(128);
 
     if prioritize_failures {
-        for (i, (line_no, row)) in rows.iter().enumerate() {
-            if !is_forge_failure_row(row) {
-                continue;
-            }
-            line_buf.clear();
-            let _ = writeln!(line_buf, "{row} {}", stdout_tag(*line_no, *line_no));
-            if out.len() + line_buf.len() + reserve <= max_bytes {
-                out.push_str(&line_buf);
-                kept_indices[i] = true;
-                kept_count += 1;
+        for tier in [0u8, 1] {
+            for (i, (line_no, row)) in rows.iter().enumerate() {
+                if kept_indices[i] || forge_row_priority(row) != tier {
+                    continue;
+                }
+                line_buf.clear();
+                let _ = writeln!(line_buf, "{row} {}", stdout_tag(*line_no, *line_no));
+                if out.len() + line_buf.len() + reserve <= max_bytes {
+                    out.push_str(&line_buf);
+                    kept_indices[i] = true;
+                    kept_count += 1;
+                }
             }
         }
     }
@@ -3316,7 +3396,7 @@ struct Advisory {
 
 static ADVISORY_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|CVE-\d{4}-\d{4,}|RUSTSEC-\d{4}-\d{4})\b",
+        r"\b(GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|CVE-\d{4}-\d{4,}|RUSTSEC-\d{4}-\d{4}|PYSEC-\d{4}-\d+|OSV-\d{4}-\d+|OSVDB-\d+)\b",
     )
     .unwrap()
 });
@@ -3326,14 +3406,17 @@ fn extract_advisory_id(text: &str) -> Option<&str> {
 }
 
 fn format_security_audit(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Option<String> {
-    let (advisories, summary_tail) = if label == "cargo audit" {
-        parse_cargo_audit(lines)
-    } else {
-        let box_parsed = parse_box_audit(lines);
-        if !box_parsed.0.is_empty() {
-            box_parsed
-        } else {
-            parse_npm_v7_audit(lines)
+    let (advisories, summary_tail) = match label {
+        "cargo audit" => parse_cargo_audit(lines),
+        "pip-audit" => parse_pip_audit(lines),
+        "bundle-audit" => parse_bundle_audit(lines),
+        _ => {
+            let box_parsed = parse_box_audit(lines);
+            if !box_parsed.0.is_empty() {
+                box_parsed
+            } else {
+                parse_npm_v7_audit(lines)
+            }
         }
     };
 
@@ -3892,6 +3975,311 @@ fn parse_cargo_audit(lines: &[Cow<'_, str>]) -> (Vec<Advisory>, Vec<String>) {
         &mut title,
         &mut severity,
         &mut warning_kind,
+        &mut solution,
+    );
+    (advisories, tail)
+}
+
+fn parse_pip_audit(lines: &[Cow<'_, str>]) -> (Vec<Advisory>, Vec<String>) {
+    let mut advisories: Vec<Advisory> = Vec::new();
+    let mut tail: Vec<String> = Vec::new();
+    let mut header: Vec<(String, usize)> = Vec::new();
+    let mut in_table = false;
+
+    let col = |hdr: &[(String, usize)], names: &[&str]| {
+        hdr.iter()
+            .position(|(h, _)| names.iter().any(|n| h.eq_ignore_ascii_case(n)))
+    };
+
+    for (idx, cow) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let raw = cow.as_ref().trim_end();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if (trimmed.starts_with("Found ") && trimmed.contains("vulnerabilit"))
+            || trimmed.starts_with("No known vulnerabilities")
+        {
+            if trimmed.starts_with("Found ") {
+                tail.push(trimmed.to_owned());
+            }
+            continue;
+        }
+        if trimmed.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t')) {
+            continue;
+        }
+        // Detect table headers (`Name  Version  ID  Fix Versions ...` vs trailing `Name  Skip Reason`).
+        let parsed_hdr = parse_stats_header(raw);
+        if let (Some(_), Some(_)) = (
+            col(&parsed_hdr, &["Name"]),
+            col(&parsed_hdr, &["Skip Reason"]),
+        ) {
+            in_table = false;
+            continue;
+        }
+        if col(&parsed_hdr, &["Name"]).is_some()
+            && col(&parsed_hdr, &["Version"]).is_some()
+            && col(&parsed_hdr, &["ID"]).is_some()
+        {
+            header = parsed_hdr;
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        let Some(name_i) = col(&header, &["Name"]) else {
+            continue;
+        };
+        let Some(ver_i) = col(&header, &["Version"]) else {
+            continue;
+        };
+        let Some(id_i) = col(&header, &["ID"]) else {
+            continue;
+        };
+        let fix_i = col(&header, &["Fix Versions", "Fix Version"]);
+        let alias_i = col(&header, &["Aliases", "Alias"]);
+        let desc_i = col(&header, &["Description"]);
+        let sev_i = col(&header, &["Severity"]);
+
+        let slice_opt = |ci: Option<usize>| -> Option<&str> {
+            let i = ci?;
+            slice_stats_col(raw, &header, i)
+        };
+        let name = slice_opt(Some(name_i)).unwrap_or("");
+        let version = slice_opt(Some(ver_i)).unwrap_or("");
+        let id = slice_opt(Some(id_i)).unwrap_or("");
+
+        // Wrapped continuation line (empty Name/Version/ID, text in Fix/Aliases/Description).
+        if name.is_empty() && version.is_empty() && id.is_empty() {
+            if let Some(last) = advisories.last_mut() {
+                if let Some(d) = slice_opt(desc_i).filter(|s| !s.is_empty()) {
+                    if !last.title.is_empty() {
+                        last.title.push(' ');
+                    }
+                    last.title.push_str(d);
+                    last.last_line = line_no;
+                } else if let Some(f) = slice_opt(fix_i).filter(|s| !s.is_empty()) {
+                    if !last.patched.is_empty() {
+                        last.patched.push_str(", ");
+                    }
+                    last.patched.push_str(f);
+                    last.last_line = line_no;
+                }
+            }
+            continue;
+        }
+
+        let (name, version, id, fix, aliases, desc, sev_raw) =
+            if !name.is_empty() && !version.is_empty() && !id.is_empty() {
+                (
+                    name,
+                    version,
+                    id,
+                    slice_opt(fix_i).unwrap_or(""),
+                    slice_opt(alias_i).unwrap_or(""),
+                    slice_opt(desc_i).unwrap_or(""),
+                    slice_opt(sev_i).unwrap_or(""),
+                )
+            } else {
+                let toks: Vec<&str> = trimmed.split_whitespace().collect();
+                if toks.len() < 3 {
+                    continue;
+                }
+                let fix = if fix_i.is_some() {
+                    toks.get(3).copied().unwrap_or("")
+                } else {
+                    ""
+                };
+                (toks[0], toks[1], toks[2], fix, "", "", "")
+            };
+
+        let mut combined_id = id.to_owned();
+        if let Some(cve) = extract_advisory_id(aliases)
+            && !combined_id.contains(cve)
+        {
+            combined_id.push_str(", ");
+            combined_id.push_str(cve);
+        }
+        let (severity, severity_tag) = if let Some(s) = Severity::parse_exact(sev_raw) {
+            (s, s.label().to_owned())
+        } else {
+            (Severity::High, "vulnerability".to_owned())
+        };
+        advisories.push(Advisory {
+            severity,
+            severity_tag,
+            package: format!("{name} {version}"),
+            id: combined_id,
+            title: desc.to_owned(),
+            patched: fix.to_owned(),
+            first_line: line_no,
+            last_line: line_no,
+        });
+    }
+    (advisories, tail)
+}
+
+fn parse_bundle_audit(lines: &[Cow<'_, str>]) -> (Vec<Advisory>, Vec<String>) {
+    let mut advisories: Vec<Advisory> = Vec::new();
+    let mut tail: Vec<String> = Vec::new();
+
+    let mut active = false;
+    let mut first_line = 0usize;
+    let mut last_line = 0usize;
+    let mut name = String::new();
+    let mut version = String::new();
+    let mut ids: Vec<String> = Vec::new();
+    let mut title = String::new();
+    let mut severity: Option<Severity> = None;
+    let mut solution = String::new();
+
+    let flush = |advisories: &mut Vec<Advisory>,
+                 active: &mut bool,
+                 first: usize,
+                 last: usize,
+                 name: &mut String,
+                 version: &mut String,
+                 ids: &mut Vec<String>,
+                 title: &mut String,
+                 severity: &mut Option<Severity>,
+                 solution: &mut String| {
+        if *active && !name.is_empty() {
+            let pkg = if version.is_empty() {
+                std::mem::take(name)
+            } else {
+                format!("{} {}", std::mem::take(name), std::mem::take(version))
+            };
+            let (sev, sev_tag) = match severity.take() {
+                Some(s) => (s, s.label().to_owned()),
+                None => (Severity::High, "vulnerability".to_owned()),
+            };
+            advisories.push(Advisory {
+                severity: sev,
+                severity_tag: sev_tag,
+                package: pkg,
+                id: ids.join(", "),
+                title: std::mem::take(title),
+                patched: std::mem::take(solution),
+                first_line: first,
+                last_line: last,
+            });
+        }
+        *active = false;
+        name.clear();
+        version.clear();
+        ids.clear();
+        title.clear();
+        *severity = None;
+        solution.clear();
+    };
+
+    for (idx, cow) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = cow.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Name:") {
+            flush(
+                &mut advisories,
+                &mut active,
+                first_line,
+                last_line,
+                &mut name,
+                &mut version,
+                &mut ids,
+                &mut title,
+                &mut severity,
+                &mut solution,
+            );
+            active = true;
+            first_line = line_no;
+            last_line = line_no;
+            name = rest.trim().to_owned();
+            continue;
+        }
+        if let Some(uri) = trimmed.strip_prefix("Insecure Source URI found:") {
+            flush(
+                &mut advisories,
+                &mut active,
+                first_line,
+                last_line,
+                &mut name,
+                &mut version,
+                &mut ids,
+                &mut title,
+                &mut severity,
+                &mut solution,
+            );
+            advisories.push(Advisory {
+                severity: Severity::High,
+                severity_tag: "insecure-source".to_owned(),
+                package: uri.trim().to_owned(),
+                id: String::new(),
+                title: "Insecure Source URI".to_owned(),
+                patched: "use https://".to_owned(),
+                first_line: line_no,
+                last_line: line_no,
+            });
+            continue;
+        }
+        if trimmed == "Vulnerabilities found!" || trimmed == "Unpatched versions found!" {
+            flush(
+                &mut advisories,
+                &mut active,
+                first_line,
+                last_line,
+                &mut name,
+                &mut version,
+                &mut ids,
+                &mut title,
+                &mut severity,
+                &mut solution,
+            );
+            tail.push(trimmed.to_owned());
+            continue;
+        }
+        if !active {
+            continue;
+        }
+        last_line = line_no;
+        if let Some(rest) = trimmed.strip_prefix("Version:") {
+            version = rest.trim().to_owned();
+        } else if let Some(rest) = trimmed
+            .strip_prefix("Advisory:")
+            .or_else(|| trimmed.strip_prefix("CVE:"))
+            .or_else(|| trimmed.strip_prefix("GHSA:"))
+            .or_else(|| trimmed.strip_prefix("OSVDB:"))
+        {
+            let val = rest.trim();
+            if !val.is_empty() && !ids.iter().any(|existing| existing == val) {
+                ids.push(val.to_owned());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Criticality:") {
+            severity = Severity::parse_exact(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("Title:") {
+            title = rest.trim().to_owned();
+        } else if let Some(rest) = trimmed.strip_prefix("Solution:") {
+            solution = rest.trim().to_owned();
+        } else if let Some(rest) = trimmed.strip_prefix("URL:")
+            && ids.is_empty()
+            && let Some(found) = extract_advisory_id(rest)
+        {
+            ids.push(found.to_owned());
+        }
+    }
+    flush(
+        &mut advisories,
+        &mut active,
+        first_line,
+        last_line,
+        &mut name,
+        &mut version,
+        &mut ids,
+        &mut title,
+        &mut severity,
         &mut solution,
     );
     (advisories, tail)
@@ -4727,9 +5115,11 @@ fn format_kube_top(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Opt
         cpu_raw: &'a str,
         cpu_m: Option<u64>,
         cpu_pct: Option<&'a str>,
+        cpu_pct_val: Option<f64>,
         mem_raw: &'a str,
         mem_bytes: Option<u64>,
         mem_pct: Option<&'a str>,
+        mem_pct_val: Option<f64>,
     }
 
     let mut rows: Vec<TopRow<'_>> = Vec::with_capacity(lines.len().saturating_sub(header_idx + 1));
@@ -4752,19 +5142,13 @@ fn format_kube_top(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Opt
         let mem_raw = cols[mem_idx];
         let cpu_m = parse_kube_cpu_millicores(cpu_raw).ok()?;
         let mem_bytes = parse_kube_mem_bytes(mem_raw).ok()?;
-        let cpu_pct = match cpu_pct_idx {
-            Some(i) => {
-                parse_pct_token(cols[i]).ok()?;
-                Some(cols[i])
-            }
-            None => None,
+        let (cpu_pct, cpu_pct_val) = match cpu_pct_idx {
+            Some(i) => (Some(cols[i]), parse_pct_token(cols[i]).ok()?),
+            None => (None, None),
         };
-        let mem_pct = match mem_pct_idx {
-            Some(i) => {
-                parse_pct_token(cols[i]).ok()?;
-                Some(cols[i])
-            }
-            None => None,
+        let (mem_pct, mem_pct_val) = match mem_pct_idx {
+            Some(i) => (Some(cols[i]), parse_pct_token(cols[i]).ok()?),
+            None => (None, None),
         };
         if let Some(m) = cpu_m {
             total_cpu_m = total_cpu_m.saturating_add(m);
@@ -4783,9 +5167,11 @@ fn format_kube_top(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Opt
             cpu_raw,
             cpu_m,
             cpu_pct,
+            cpu_pct_val,
             mem_raw,
             mem_bytes,
             mem_pct,
+            mem_pct_val,
         });
     }
 
@@ -4795,8 +5181,19 @@ fn format_kube_top(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Opt
 
     let ordered = dual_top_order(
         rows.len(),
-        |i| rows[i].cpu_m.unwrap_or(0),
-        |i| rows[i].mem_bytes.unwrap_or(0),
+        |i| match rows[i].cpu_pct_val {
+            Some(pct) => {
+                (pct * 100.0).round().max(0.0) as u64 * 1_000_000 + rows[i].cpu_m.unwrap_or(0)
+            }
+            None => rows[i].cpu_m.unwrap_or(0),
+        },
+        |i| match rows[i].mem_pct_val {
+            Some(pct) => {
+                (pct * 100.0).round().max(0.0) as u64 * 1_000_000
+                    + rows[i].mem_bytes.unwrap_or(0) / (1024 * 1024)
+            }
+            None => rows[i].mem_bytes.unwrap_or(0),
+        },
         |i| rows[i].cpu_m.is_none() || rows[i].mem_bytes.is_none(),
         |i| rows[i].line,
     );
@@ -6629,5 +7026,196 @@ b2c3d4e5f6a7  acme-stopped-1      --      --                  --      --        
 
         // Streaming invocation without `--no-stream` is declined.
         assert!(format(&["docker", "stats"], &raw, 640).is_none());
+    }
+
+    #[test]
+    fn pip_audit_and_bundle_audit_pin_critical_cves_and_decline_machine_flags() {
+        for (cmd, expected) in [
+            ("pip-audit", Some("security_audit")),
+            ("pip-audit -r requirements.txt", Some("security_audit")),
+            ("uvx pip-audit --desc", Some("security_audit")),
+            ("bundle-audit", Some("security_audit")),
+            ("bundle-audit check", Some("security_audit")),
+            ("bundler-audit check --local", Some("security_audit")),
+            ("bundle audit", Some("security_audit")),
+            ("bundle audit check", Some("security_audit")),
+            // Mutating / machine-formatted forms must bypass.
+            ("pip-audit --fix", None),
+            ("pip-audit -f json", None),
+            ("pip-audit --format=cyclonedx-json", None),
+            ("pip-audit -o report.json", None),
+            ("bundle-audit update", None),
+            ("bundle-audit check --update", None),
+            ("bundle-audit check -F json", None),
+            ("bundle audit check --format=json", None),
+            ("bundle audit stats", None),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(kind_tag(&words), expected, "{cmd}");
+        }
+
+        // 1. `pip-audit --desc --aliases` with wrapped description lines + Skipped table.
+        let mut pip_raw = String::from(
+            "\
+Found 8 known vulnerabilities in 6 packages
+Name           Version  ID                  Fix Versions  Aliases         Description
+-------------- -------- ------------------- ------------- --------------- --------------------------------------------------------------------
+cryptography   41.0.3   PYSEC-2023-254      41.0.6        CVE-2023-49083  NULL-dereference when loading PKCS7 certificates
+                                                                          using malformed ASN.1 input
+requests       2.31.0   GHSA-9wx4-h78v-vm56 2.32.0        CVE-2024-35195  Session verifies cert only on first request
+",
+        );
+        for i in 0..6 {
+            let _ = writeln!(
+                pip_raw,
+                "urllib3        1.26.{i}   GHSA-aaaa-bbbb-000{i} 1.26.19       CVE-2024-0000{i}  Proxy-Authorization header leak across cross-origin redirects in urllib3"
+            );
+        }
+        pip_raw.push_str(
+            "\nName      Skip Reason\n--------  ----------------------------------------------\nlocalpkg  Dependency not found on PyPI\n",
+        );
+
+        let pip_view = format(&["pip-audit", "--desc", "--aliases"], &pip_raw, 1024)
+            .expect("pip-audit compacted");
+        assert!(
+            pip_view.len() <= 1024 && pip_view.len() < pip_raw.len(),
+            "{pip_view}"
+        );
+        assert!(
+            pip_view.contains("cryptography 41.0.3 (PYSEC-2023-254, CVE-2023-49083)"),
+            "{pip_view}"
+        );
+        assert!(
+            pip_view.contains("malformed ASN.1 input") && pip_view.contains("[stdout:4-5]"),
+            "{pip_view}"
+        );
+        assert!(pip_view.contains("fix: 41.0.6"), "{pip_view}");
+        assert!(
+            pip_view.contains("Found 8 known vulnerabilities in 6 packages"),
+            "{pip_view}"
+        );
+        assert!(format(&["pip-audit"], "No known vulnerabilities found\n", 1024).is_none());
+
+        // 2. `bundle-audit check` pins Critical & High CVEs and Insecure Source URI ahead of Low/Medium.
+        let mut bundle_raw = String::new();
+        for i in 0..8 {
+            let _ = write!(
+                bundle_raw,
+                "Name: lowgem-{i:02}\nVersion: 1.0.{i}\nAdvisory: CVE-2024-100{i}\nCriticality: Low\nURL: https://example.test/adv/{i}\nTitle: Minor low-impact disclosure in lowgem-{i:02}\nSolution: upgrade to >= 1.0.99\n\n"
+            );
+        }
+        bundle_raw.push_str(
+            "\
+Name: rack
+Version: 2.2.6
+CVE: CVE-2024-99999
+GHSA: GHSA-2222-3333-4444
+Criticality: Critical
+URL: https://github.com/advisories/GHSA-2222-3333-4444
+Title: Remote code execution in Rack multipart parser
+Solution: upgrade to >= 2.2.9
+
+Name: actionpack
+Version: 7.0.4
+Advisory: CVE-2023-22795
+Criticality: High
+URL: https://github.com/advisories/GHSA-5555-6666-7777
+Title: Possible ReDoS in Action Dispatch
+Solution: upgrade to >= 7.0.4.1
+
+Insecure Source URI found: http://rubygems.org/
+Vulnerabilities found!
+",
+        );
+
+        let ba_view =
+            format(&["bundle-audit", "check"], &bundle_raw, 640).expect("bundle-audit compacted");
+        assert!(
+            ba_view.len() <= 640 && ba_view.len() < bundle_raw.len(),
+            "{ba_view}"
+        );
+        let crit_pos = ba_view
+            .find("[critical] rack 2.2.6 (CVE-2024-99999, GHSA-2222-3333-4444)")
+            .expect("critical pinned");
+        let high_pos = ba_view
+            .find("[high] actionpack 7.0.4 (CVE-2023-22795)")
+            .expect("high pinned");
+        let insec_pos = ba_view
+            .find("[insecure-source] http://rubygems.org/")
+            .expect("insecure source pinned");
+        assert!(crit_pos < high_pos && crit_pos < insec_pos, "{ba_view}");
+        assert!(
+            ba_view.contains("lower-severity advisories [stdout:"),
+            "{ba_view}"
+        );
+        assert!(format(&["bundle", "audit"], "No vulnerabilities found\n", 1024).is_none());
+    }
+
+    #[test]
+    fn heterogeneous_kube_top_nodes_and_unicode_forge_checks_pin_critical_signals() {
+        // 1. Heterogeneous `kubectl top nodes`: 4-core node at 95% CPU / 97% MEM MUST pin ahead of
+        // a 64-core node using more absolute cores/Gi at only 6% CPU / 12% MEM!
+        let nodes = "\
+NAME                CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+node-huge-01        4000m        6%     32768Mi         12%
+node-huge-02        3900m        6%     30000Mi         11%
+node-huge-03        3850m        6%     28000Mi         10%
+node-small-oom      3800m        95%    7900Mi          97%
+";
+        let top_view = format(&["kubectl", "top", "nodes"], nodes, 1024).expect("kube top nodes");
+        let hot_pos = top_view
+            .find("node-small-oom  3800m (95%)  7900Mi (97%) [stdout:5]")
+            .expect("high-pressure small node pinned");
+        let huge_pos = top_view
+            .find("node-huge-01  4000m (6%)  32768Mi (12%) [stdout:2]")
+            .expect("low-pressure large node follows");
+        assert!(
+            hot_pos < huge_pos,
+            "95%/97% pressure node must pin ahead of 6%/12% node:\n{top_view}"
+        );
+
+        // 2. `gh pr checks` with 0 passing checks (all pending/skipped/failing) + Unicode icons under tight budget.
+        let mut checks = String::new();
+        for i in 1..=25 {
+            let _ = writeln!(
+                checks,
+                "⊘  optional-job-{i:02}  0s  https://example.test/job/{i}"
+            );
+        }
+        checks.push_str("✘  unit-tests  3m12s  https://example.test/job/26\n");
+        checks.push_str("◐  integration-tests  1m05s  https://example.test/job/27\n");
+
+        let chk_view =
+            format(&["gh", "pr", "checks", "55"], &checks, 320).expect("0-pass checks compacted");
+        assert!(chk_view.len() <= 320, "{chk_view}");
+        let fail_pos = chk_view.find("✘  unit-tests").expect("fail pinned");
+        let pend_pos = chk_view
+            .find("◐  integration-tests")
+            .expect("pending pinned");
+        assert!(fail_pos < pend_pos, "{chk_view}");
+        assert!(
+            chk_view.contains("more non-passing checks [stdout:"),
+            "{chk_view}"
+        );
+
+        // 3. `glab ci list` with `(running)` ahead of `(failed)` under tight budget: `(failed)` pins first!
+        let mut ci = String::new();
+        for i in 1..=15 {
+            let _ = writeln!(ci, "(running)\t#10{i:02}\tmain\t2m ago\tPipeline step {i}");
+        }
+        ci.push_str("(failed)\t#1099\tmain\t1m ago\tDeploy production\n");
+        for i in 16..=30 {
+            let _ = writeln!(ci, "(passed)\t#10{i:02}\tmain\t10m ago\tRoutine build {i}");
+        }
+        let ci_view = format(&["glab", "ci", "list"], &ci, 400).expect("glab ci list compacted");
+        assert!(ci_view.len() <= 400, "{ci_view}");
+        let failed_pos = ci_view
+            .find("(failed)  #1099")
+            .expect("failed pipeline pinned");
+        let running_pos = ci_view
+            .find("(running)  #1001")
+            .expect("running pipeline follows");
+        assert!(failed_pos < running_pos, "{ci_view}");
+        assert!(ci_view.contains("[stdout:16]"), "{ci_view}");
     }
 }

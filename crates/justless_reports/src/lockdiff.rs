@@ -3,8 +3,8 @@
 //! `go.sum`, `go.work.sum`, `poetry.lock`, `Gemfile.lock`, `composer.lock`,
 //! `flake.lock`, `Package.resolved`, `mix.lock`, `pubspec.lock`,
 //! `gradle.lockfile`, `Podfile.lock`, `packages.lock.json`, `Pipfile.lock`,
-//! `deno.lock`, `pdm.lock`, `pixi.lock`, and `.terraform.lock.hcl`) plus
-//! generated/snapshot file folding.
+//! `deno.lock`, `pdm.lock`, `pixi.lock`, `.terraform.lock.hcl`, `conan.lock`,
+//! and `renv.lock`) plus generated/snapshot file folding.
 //!
 //! A lockfile hunk says where lines changed, not which packages did. For each
 //! supported lockfile section of a `git diff`, `git show`, `git log -p`,
@@ -177,6 +177,8 @@ enum LockFormat {
     Pdm,
     Pixi,
     Terraform,
+    Conan,
+    Renv,
 }
 
 impl LockFormat {
@@ -203,6 +205,8 @@ impl LockFormat {
             "pdm.lock" => Some(Self::Pdm),
             "pixi.lock" => Some(Self::Pixi),
             ".terraform.lock.hcl" => Some(Self::Terraform),
+            "conan.lock" => Some(Self::Conan),
+            "renv.lock" => Some(Self::Renv),
             name if name == "gradle.lockfile" || name.ends_with("-gradle.lockfile") => {
                 Some(Self::Gradle)
             }
@@ -650,10 +654,13 @@ fn unmodeled_changed(format: LockFormat, old: &str, new: &str) -> Option<bool> {
         LockFormat::Npm => npm_unmodeled,
         LockFormat::Pnpm => pnpm_unmodeled,
         LockFormat::Yarn => return yarn_unmodeled_changed(old, new),
+        LockFormat::NuGet => nuget_unmodeled,
         LockFormat::Deno => deno_unmodeled,
         LockFormat::Pdm => pdm_unmodeled,
         LockFormat::Pixi => pixi_unmodeled,
         LockFormat::Terraform => terraform_unmodeled,
+        LockFormat::Conan => conan_unmodeled,
+        LockFormat::Renv => renv_unmodeled,
         _ => return Some(false),
     };
     let (old, new) = (read(old)?, read(new)?);
@@ -2605,6 +2612,9 @@ fn podfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                     if pod.is_empty() {
                         return None;
                     }
+                    if repos.get(pod).is_some_and(|prev| prev != repo) {
+                        return None;
+                    }
                     repos.insert(pod.to_owned(), repo.clone());
                 }
                 _ => return None,
@@ -2638,6 +2648,9 @@ fn podfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             },
             Section::SpecChecksums if indent == 2 => {
                 let (pod, hash) = split_nonempty_kv(trimmed)?;
+                if checksums.get(pod).is_some_and(|prev| prev != hash) {
+                    return None;
+                }
                 checksums.insert(pod.to_owned(), hash.to_owned());
             }
             Section::CocoaPodsPlugins if indent == 2 => {
@@ -2793,14 +2806,22 @@ fn json_str_set<'a>(
 /// The locked packages of a .NET NuGet `packages.lock.json`.
 fn nuget_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     let root: serde_json::Value = serde_json::from_str(text).ok()?;
-    root.get("version")?.as_u64()?;
-    let tfms = root.get("dependencies")?.as_object()?;
+    let root_obj = root.as_object()?;
+    root_obj.get("version")?.as_u64()?;
+    let tfms = root_obj.get("dependencies")?.as_object()?;
     let mut packages = BTreeMap::new();
     for tfm_val in tfms.values() {
         for (name, pkg_val) in tfm_val.as_object()? {
             let pkg = pkg_val.as_object()?;
             let pkg_type = obj_str(pkg, "type")?;
-            let (version, source) = match obj_nonempty(pkg, "resolved") {
+            let resolved = match pkg.get("resolved") {
+                Some(v) => {
+                    let s = v.as_str()?;
+                    (!s.is_empty()).then_some(s)
+                }
+                None => None,
+            };
+            let (version, source) = match resolved {
                 Some(ver) => (
                     ver.to_owned(),
                     (pkg_type == "Project").then(|| "project".to_owned()),
@@ -2808,12 +2829,58 @@ fn nuget_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                 None if pkg_type == "Project" => ("project".to_owned(), Some("project".to_owned())),
                 None => return None,
             };
-            let checksum = obj_nonempty(pkg, "contentHash").map(str::to_owned);
-            let deps = json_dep_keys(pkg_val, &["dependencies"]);
+            let checksum = match pkg.get("contentHash") {
+                Some(v) => {
+                    let s = v.as_str()?;
+                    (!s.is_empty()).then(|| s.to_owned())
+                }
+                None => None,
+            };
+            let deps = match pkg.get("dependencies") {
+                Some(v) => v.as_object()?.keys().cloned().collect(),
+                None => BTreeSet::new(),
+            };
             insert_merged(&mut packages, name.clone(), version, source, checksum, deps)?;
         }
     }
     Some(packages)
+}
+
+/// Everything in a `packages.lock.json` outside the modeled package fields:
+/// top-level `"version"` and unknown top-level keys, plus per-package `"type"`,
+/// `"requested"`, and unknown fields on kept `(tfm, name, resolved, contentHash)`
+/// entries (including `contentHash` in the entry identity so checksum tampering
+/// is always flagged rather than hidden as an unmodeled change).
+fn nuget_unmodeled(text: &str) -> Option<Unmodeled> {
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let root_obj = root.as_object()?;
+    root_obj.get("version")?.as_u64()?;
+    let tfms = root_obj.get("dependencies")?.as_object()?;
+    let mut unmodeled = Unmodeled::default();
+    for (key, value) in root_obj {
+        if key != "dependencies" {
+            unmodeled.fixed.insert(key.clone(), value.clone());
+        }
+    }
+    for (tfm, tfm_val) in tfms {
+        for (name, pkg_val) in tfm_val.as_object()? {
+            let mut rest = pkg_val.as_object()?.clone();
+            let resolved = rest
+                .remove("resolved")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let content_hash = rest
+                .remove("contentHash")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            rest.remove("dependencies");
+            unmodeled.entries.insert(
+                format!("{tfm}:{name} {resolved} {content_hash}"),
+                serde_json::Value::Object(rest),
+            );
+        }
+    }
+    Some(unmodeled)
 }
 
 /// The locked packages of a Python Pipenv `Pipfile.lock`.
@@ -4173,6 +4240,291 @@ fn terraform_unmodeled(text: &str) -> Option<Unmodeled> {
     Some(unmodeled)
 }
 
+const CONAN_REQ_SECTIONS: &[&str] = &[
+    "requires",
+    "build_requires",
+    "python_requires",
+    "config_requires",
+];
+
+struct ConanRef<'a> {
+    name: &'a str,
+    version: &'a str,
+    user_channel: Option<&'a str>,
+    rrev: Option<&'a str>,
+    timestamp: Option<&'a str>,
+}
+
+/// Parse a Conan 2 lockfile reference `name/version[@user/channel][#rrev][%timestamp]`.
+fn parse_conan_ref(raw: &str) -> Option<ConanRef<'_>> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (without_ts, timestamp) = match s.rsplit_once('%') {
+        Some((head, ts)) => {
+            if ts.is_empty() || ts.contains(['/', '#', '@']) {
+                return None;
+            }
+            (head, Some(ts))
+        }
+        None => (s, None),
+    };
+    let (without_rev, rrev) = match without_ts.rsplit_once('#') {
+        Some((head, rev)) => {
+            if rev.is_empty() || rev.contains(['/', '@']) {
+                return None;
+            }
+            (head, Some(rev))
+        }
+        None => (without_ts, None),
+    };
+    let (name_ver, user_channel) = match without_rev.split_once('@') {
+        Some((nv, uc)) => {
+            let (user, chan) = uc.split_once('/')?;
+            if user.is_empty() || chan.is_empty() || uc.contains('@') || chan.contains('/') {
+                return None;
+            }
+            (nv, Some(uc))
+        }
+        None => (without_rev, None),
+    };
+    let (name, version) = name_ver.split_once('/')?;
+    if name.is_empty() || version.is_empty() || version.contains('/') {
+        return None;
+    }
+    Some(ConanRef {
+        name,
+        version,
+        user_channel,
+        rrev,
+        timestamp,
+    })
+}
+
+fn conan_source(scope: &str, user_channel: Option<&str>) -> Option<String> {
+    match (scope, user_channel) {
+        ("requires", None) => None,
+        ("requires", Some(uc)) => Some(format!("@{uc}")),
+        (scope, None) => Some(scope.to_owned()),
+        (scope, Some(uc)) => Some(format!("{scope}@{uc}")),
+    }
+}
+
+/// The locked requirements of a C/C++ Conan 2 `conan.lock`.
+fn conan_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let root_obj = root.as_object()?;
+    obj_nonempty(root_obj, "version")?;
+    let mut saw_section = false;
+    let mut packages = BTreeMap::new();
+    for &scope in CONAN_REQ_SECTIONS {
+        let Some(val) = root_obj.get(scope) else {
+            continue;
+        };
+        saw_section = true;
+        for item in val.as_array()? {
+            let parsed = parse_conan_ref(item.as_str()?)?;
+            insert_merged(
+                &mut packages,
+                parsed.name.to_owned(),
+                parsed.version.to_owned(),
+                conan_source(scope, parsed.user_channel),
+                parsed.rrev.map(str::to_owned),
+                BTreeSet::new(),
+            )?;
+        }
+    }
+    saw_section.then_some(packages)
+}
+
+/// Everything in a Conan 2 `conan.lock` outside the modeled requirement lists:
+/// `"version"`, `"overrides"`, any unknown top-level keys, and `%timestamp`
+/// deltas on kept `(scope, name, version, user_channel, rrev)` entries.
+fn conan_unmodeled(text: &str) -> Option<Unmodeled> {
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let root_obj = root.as_object()?;
+    obj_nonempty(root_obj, "version")?;
+    let mut saw_section = false;
+    let mut unmodeled = Unmodeled::default();
+    for (key, value) in root_obj {
+        if !CONAN_REQ_SECTIONS.contains(&key.as_str()) {
+            unmodeled.fixed.insert(key.clone(), value.clone());
+        }
+    }
+    for &scope in CONAN_REQ_SECTIONS {
+        let Some(val) = root_obj.get(scope) else {
+            continue;
+        };
+        saw_section = true;
+        for item in val.as_array()? {
+            let parsed = parse_conan_ref(item.as_str()?)?;
+            let id = format!(
+                "{scope}:{}/{}@{}#{}",
+                parsed.name,
+                parsed.version,
+                parsed.user_channel.unwrap_or(""),
+                parsed.rrev.unwrap_or("")
+            );
+            let ts = serde_json::Value::String(parsed.timestamp.unwrap_or("").to_owned());
+            if unmodeled.entries.get(&id).is_some_and(|prev| prev != &ts) {
+                return None;
+            }
+            unmodeled.entries.insert(id, ts);
+        }
+    }
+    saw_section.then_some(unmodeled)
+}
+
+fn renv_pkg_source(pkg: &serde_json::Map<String, serde_json::Value>) -> Option<Option<String>> {
+    let str_field = |k: &str| -> Option<Option<&str>> {
+        match pkg.get(k) {
+            Some(v) => {
+                let s = v.as_str()?;
+                Some((!s.is_empty()).then_some(s))
+            }
+            None => Some(None),
+        }
+    };
+    let src = str_field("Source")?;
+    let repo = str_field("Repository")?;
+    let remote_type = str_field("RemoteType")?;
+    let remote_host = str_field("RemoteHost")?;
+    let remote_user = str_field("RemoteUsername")?;
+    let remote_repo = str_field("RemoteRepo")?;
+    let remote_subdir = str_field("RemoteSubdir")?;
+    let remote_ref = str_field("RemoteRef")?;
+    let remote_url = str_field("RemoteUrl")?;
+    let remote_pkg_ref = str_field("RemotePkgRef")?;
+    let mut parts: Vec<String> = Vec::new();
+    match (src, repo) {
+        (Some(s), Some(r)) => parts.push(format!("{s}:{r}")),
+        (Some(s), None) => parts.push(s.to_owned()),
+        (None, Some(r)) => parts.push(format!("repo:{r}")),
+        (None, None) => {}
+    }
+    for (label, val) in [
+        ("remote", remote_type),
+        ("host", remote_host),
+        ("user", remote_user),
+        ("repo", remote_repo),
+        ("subdir", remote_subdir),
+        ("ref", remote_ref),
+        ("url", remote_url),
+        ("pkgref", remote_pkg_ref),
+    ] {
+        if let Some(v) = val {
+            parts.push(format!("{label}={v}"));
+        }
+    }
+    Some(join_nonempty(parts, " "))
+}
+
+fn renv_pkg_checksum(pkg: &serde_json::Map<String, serde_json::Value>) -> Option<Option<String>> {
+    let hash = match pkg.get("Hash") {
+        Some(v) => {
+            let s = v.as_str()?;
+            (!s.is_empty()).then_some(s)
+        }
+        None => None,
+    };
+    let remote_sha = match pkg.get("RemoteSha") {
+        Some(v) => {
+            let s = v.as_str()?;
+            (!s.is_empty()).then_some(s)
+        }
+        None => None,
+    };
+    Some(match (hash, remote_sha) {
+        (Some(h), Some(sha)) => Some(format!("{h} (sha:{sha})")),
+        (Some(h), None) => Some(h.to_owned()),
+        (None, Some(sha)) => Some(format!("sha:{sha}")),
+        (None, None) => None,
+    })
+}
+
+/// The locked packages of an R `renv.lock`.
+fn renv_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let root_obj = root.as_object()?;
+    let r_meta = root_obj.get("R")?.as_object()?;
+    obj_nonempty(r_meta, "Version")?;
+    let pkgs = root_obj.get("Packages")?.as_object()?;
+    let mut packages = BTreeMap::new();
+    for (key, pkg_val) in pkgs {
+        let pkg = pkg_val.as_object()?;
+        if let Some(pkg_name_val) = pkg.get("Package") {
+            let pkg_name = pkg_name_val.as_str()?;
+            if pkg_name != key {
+                return None;
+            }
+        }
+        let version = obj_nonempty(pkg, "Version")?.to_owned();
+        let source = renv_pkg_source(pkg)?;
+        let checksum = renv_pkg_checksum(pkg)?;
+        let mut deps = BTreeSet::new();
+        if let Some(req_val) = pkg.get("Requirements") {
+            for req in req_val.as_array()? {
+                let dep = req.as_str()?;
+                if !dep.is_empty() {
+                    deps.insert(dep.to_owned());
+                }
+            }
+        }
+        insert_merged(&mut packages, key.clone(), version, source, checksum, deps)?;
+    }
+    Some(packages)
+}
+
+/// Everything in an R `renv.lock` outside the modeled package entries: `"R"`,
+/// `"Bioconductor"`, `"Python"`, any unknown top-level keys, and any unmodeled
+/// per-package fields on kept `(name, version, source, checksum)` entries.
+fn renv_unmodeled(text: &str) -> Option<Unmodeled> {
+    const MODELED_PKG_KEYS: &[&str] = &[
+        "Package",
+        "Version",
+        "Source",
+        "Repository",
+        "Hash",
+        "RemoteType",
+        "RemoteHost",
+        "RemoteUsername",
+        "RemoteRepo",
+        "RemoteSubdir",
+        "RemoteRef",
+        "RemoteSha",
+        "RemoteUrl",
+        "RemotePkgRef",
+        "Requirements",
+    ];
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let root_obj = root.as_object()?;
+    let r_meta = root_obj.get("R")?.as_object()?;
+    obj_nonempty(r_meta, "Version")?;
+    let pkgs = root_obj.get("Packages")?.as_object()?;
+    let mut unmodeled = Unmodeled::default();
+    for (key, value) in root_obj {
+        if key != "Packages" {
+            unmodeled.fixed.insert(key.clone(), value.clone());
+        }
+    }
+    for (key, pkg_val) in pkgs {
+        let pkg = pkg_val.as_object()?;
+        let version = obj_nonempty(pkg, "Version")?;
+        let source = renv_pkg_source(pkg)?.unwrap_or_default();
+        let checksum = renv_pkg_checksum(pkg)?.unwrap_or_default();
+        let mut rest = pkg.clone();
+        for &field in MODELED_PKG_KEYS {
+            rest.remove(field);
+        }
+        unmodeled.entries.insert(
+            format!("{key} {version} {source} {checksum}"),
+            serde_json::Value::Object(rest),
+        );
+    }
+    Some(unmodeled)
+}
+
 fn parse_format(format: LockFormat, text: &str) -> Option<BTreeMap<Key, Package>> {
     if text.is_empty() {
         return Some(BTreeMap::new());
@@ -4200,6 +4552,8 @@ fn parse_format(format: LockFormat, text: &str) -> Option<BTreeMap<Key, Package>
         LockFormat::Pdm => pdm_packages(text),
         LockFormat::Pixi => pixi_packages(text),
         LockFormat::Terraform => terraform_packages(text),
+        LockFormat::Conan => conan_packages(text),
+        LockFormat::Renv => renv_packages(text),
     }
 }
 
@@ -5593,13 +5947,15 @@ fn compare_podfile_hunks(
         flush_pod(old_cur.take(), old_pkgs)?;
         flush_pod(new_cur.take(), new_pkgs)?;
     }
+    let pod_matches =
+        |pkg_name: &str, pod: &str| pkg_name == pod || pkg_name.split('/').next() == Some(pod);
     for (checksums, pkgs) in [
         (&old_checksums, &mut *old_pkgs),
         (&new_checksums, &mut *new_pkgs),
     ] {
         for (pod, hash) in checksums {
             for pkg in pkgs.values_mut() {
-                if pkg.name == *pod {
+                if pod_matches(&pkg.name, pod) {
                     pkg.checksum = Some(hash.clone());
                 }
             }
@@ -5608,8 +5964,8 @@ fn compare_podfile_hunks(
     // Fail closed if a changed SPEC CHECKSUMS entry belongs to a pod absent from PODS hunks.
     for pod in old_checksums.keys().chain(new_checksums.keys()) {
         if old_checksums.get(pod) != new_checksums.get(pod)
-            && !old_pkgs.values().any(|p| p.name == *pod)
-            && !new_pkgs.values().any(|p| p.name == *pod)
+            && !old_pkgs.values().any(|p| pod_matches(&p.name, pod))
+            && !new_pkgs.values().any(|p| pod_matches(&p.name, pod))
         {
             return None;
         }
@@ -5744,15 +6100,20 @@ fn compare_json_map_hunks(
                             }
                             let pkg_section = match format {
                                 LockFormat::NuGet => {
+                                    let is_pkg_field = |s: &str| {
+                                        s.starts_with("\"type\"")
+                                            || s.starts_with("\"resolved\"")
+                                            || s.starts_with("\"requested\"")
+                                            || s.starts_with("\"contentHash\"")
+                                    };
                                     let is_pkg = !name.is_empty()
                                         && name != "dependencies"
                                         && (rest_t.contains("\"type\"")
+                                            || rest_t.contains("\"resolved\"")
                                             || side[idx + 1..]
                                                 .iter()
                                                 .find(|(_, l)| !l.trim().is_empty())
-                                                .is_some_and(|(_, l)| {
-                                                    l.trim().starts_with("\"type\"")
-                                                }));
+                                                .is_some_and(|(_, l)| is_pkg_field(l.trim())));
                                     is_pkg.then_some(None)
                                 }
                                 LockFormat::Pipfile => match pipfile_section {
@@ -6300,6 +6661,276 @@ fn compare_terraform_hunks(
     Some(())
 }
 
+fn compare_conan_hunks(
+    hunks: &[Vec<(char, &str)>],
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ConanSec {
+        Unknown,
+        Req(&'static str),
+        FailClosed,
+    }
+    compare_hunks_with_side(
+        hunks,
+        |r| !r.trim().is_empty(),
+        |side, out, touched| {
+            let mut sec = ConanSec::Unknown;
+            for &(changed, raw) in side {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((k, rest)) = trimmed.split_once(':') {
+                    let key = unquote_lock_scalar(k);
+                    let rest_t = rest.trim();
+                    if let Some(&scope) = CONAN_REQ_SECTIONS.iter().find(|&&s| s == key) {
+                        if rest_t == "[" {
+                            sec = ConanSec::Req(scope);
+                            continue;
+                        }
+                        if rest_t.strip_suffix(',').unwrap_or(rest_t) == "[]" {
+                            sec = ConanSec::Unknown;
+                            continue;
+                        }
+                    }
+                    if changed {
+                        return None;
+                    }
+                    if rest_t.ends_with('[') || rest_t.ends_with('{') {
+                        sec = ConanSec::FailClosed;
+                    }
+                    continue;
+                }
+                if matches!(trimmed, "]" | "]," | "{" | "}" | "},") {
+                    if trimmed.starts_with(']') {
+                        sec = ConanSec::Unknown;
+                    }
+                    continue;
+                }
+                if sec == ConanSec::FailClosed {
+                    if changed {
+                        return None;
+                    }
+                    continue;
+                }
+                let item = trimmed.strip_suffix(',').unwrap_or(trimmed).trim();
+                if item.len() >= 2 && item.starts_with('"') && item.ends_with('"') {
+                    let scope = match sec {
+                        ConanSec::Req(s) => Some(s),
+                        // Mid-array hunk without header: only accept standard top-level array
+                        // indentation (<=4 spaces) so deeper `"overrides"` entries fail closed.
+                        ConanSec::Unknown
+                            if raw.bytes().take_while(|&b| b == b' ').count() <= 4 =>
+                        {
+                            Some("requires")
+                        }
+                        _ => None,
+                    };
+                    if let (Some(scope), Ok(ref_str)) =
+                        (scope, serde_json::from_str::<String>(item))
+                        && let Some(parsed) = parse_conan_ref(&ref_str)
+                    {
+                        let source = conan_source(scope, parsed.user_channel);
+                        let key = (
+                            parsed.name.to_owned(),
+                            parsed.version.to_owned(),
+                            source.clone(),
+                        );
+                        if changed {
+                            touched.insert(key);
+                        }
+                        insert_merged(
+                            out,
+                            parsed.name.to_owned(),
+                            parsed.version.to_owned(),
+                            source,
+                            parsed.rrev.map(str::to_owned),
+                            BTreeSet::new(),
+                        )?;
+                        continue;
+                    }
+                }
+                if changed {
+                    return None;
+                }
+            }
+            Some(())
+        },
+        old_pkgs,
+        new_pkgs,
+    )
+}
+
+fn compare_renv_hunks(
+    hunks: &[Vec<(char, &str)>],
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RenvSec {
+        Unknown,
+        Packages,
+        FailClosed(isize),
+    }
+    let parse_side = |side: &[(bool, &str)],
+                      out: &mut BTreeMap<Key, Package>,
+                      touched: &mut BTreeSet<Key>,
+                      unmodeled_entries: &mut BTreeMap<String, serde_json::Value>|
+     -> Option<()> {
+        let mut sec = RenvSec::Unknown;
+        let mut key: Option<String> = None;
+        let mut buf = String::new();
+        let mut depth = 0isize;
+        let mut obj_changed = false;
+        let finish_pkg = |key: Option<String>,
+                          buf: &str,
+                          obj_changed: bool,
+                          out: &mut BTreeMap<Key, Package>,
+                          touched: &mut BTreeSet<Key>,
+                          unmodeled_entries: &mut BTreeMap<String, serde_json::Value>|
+         -> Option<()> {
+            let obj_str = buf.trim_end_matches(',');
+            if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(obj_str).is_err()
+            {
+                return (!obj_changed).then_some(());
+            }
+            let k = serde_json::to_string(&key?).ok()?;
+            let wrapped = format!("{{\"R\":{{\"Version\":\"0\"}},\"Packages\":{{{k}:{obj_str}}}}}");
+            if let Some(unmod) = renv_unmodeled(&wrapped) {
+                unmodeled_entries.extend(unmod.entries);
+            }
+            commit_parsed_block(renv_packages(&wrapped), obj_changed, out, touched)
+        };
+        for &(changed, raw) in side {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let RenvSec::FailClosed(fc_depth) = sec {
+                if changed {
+                    return None;
+                }
+                let next = fc_depth + json_brace_delta(trimmed);
+                sec = if next <= 0 {
+                    RenvSec::Unknown
+                } else {
+                    RenvSec::FailClosed(next)
+                };
+                continue;
+            }
+            if depth == 0 {
+                if let Some((k, rest)) = trimmed.split_once(':') {
+                    let name = unquote_lock_scalar(k);
+                    let rest_t = rest.trim();
+                    if name == "Packages" && rest_t == "{" {
+                        if changed {
+                            return None;
+                        }
+                        sec = RenvSec::Packages;
+                        continue;
+                    }
+                    if matches!(name, "R" | "Bioconductor" | "Python" | "Repositories") {
+                        if changed {
+                            return None;
+                        }
+                        let delta = json_brace_delta(rest_t);
+                        if delta > 0 {
+                            sec = RenvSec::FailClosed(delta);
+                        }
+                        continue;
+                    }
+                    if rest_t.starts_with('{') && !name.is_empty() {
+                        key = Some(name.to_owned());
+                        buf.clear();
+                        buf.push_str(rest_t);
+                        obj_changed = changed;
+                        depth = json_brace_delta(rest_t);
+                        if depth < 0 {
+                            return None;
+                        }
+                        if depth == 0 {
+                            finish_pkg(
+                                key.take(),
+                                &buf,
+                                obj_changed,
+                                out,
+                                touched,
+                                unmodeled_entries,
+                            )?;
+                            buf.clear();
+                            obj_changed = false;
+                        }
+                        continue;
+                    }
+                }
+                if matches!(trimmed, "}" | "},") {
+                    sec = RenvSec::Unknown;
+                    continue;
+                }
+                if changed && !matches!(trimmed, "{" | "]" | "]," | ",") {
+                    return None;
+                }
+            } else {
+                buf.push('\n');
+                buf.push_str(trimmed);
+                let delta = json_brace_delta(trimmed);
+                let closing_only = matches!(trimmed, "}" | "},") && depth + delta <= 0;
+                if !closing_only {
+                    obj_changed |= changed;
+                }
+                depth += delta;
+                if depth < 0 {
+                    return None;
+                }
+                if depth == 0 {
+                    finish_pkg(
+                        key.take(),
+                        &buf,
+                        obj_changed,
+                        out,
+                        touched,
+                        unmodeled_entries,
+                    )?;
+                    buf.clear();
+                    obj_changed = false;
+                }
+            }
+        }
+        if depth > 0 && obj_changed {
+            return None;
+        }
+        Some(())
+    };
+    for hunk in hunks {
+        let hunk_changed = hunk.iter().any(|&(k, r)| k != ' ' && !r.trim().is_empty());
+        let old_side = hunk_side(hunk, '-');
+        let new_side = hunk_side(hunk, '+');
+        let mut hunk_old = BTreeMap::new();
+        let mut hunk_new = BTreeMap::new();
+        let mut touched = BTreeSet::new();
+        let mut old_unmod = BTreeMap::new();
+        let mut new_unmod = BTreeMap::new();
+        parse_side(&old_side, &mut hunk_old, &mut touched, &mut old_unmod)?;
+        parse_side(&new_side, &mut hunk_new, &mut touched, &mut new_unmod)?;
+        for (ek, ov) in &old_unmod {
+            if new_unmod.get(ek).is_some_and(|nv| nv != ov) {
+                return None;
+            }
+        }
+        merge_hunk_diff(
+            hunk_old,
+            hunk_new,
+            &touched,
+            hunk_changed,
+            old_pkgs,
+            new_pkgs,
+        )?;
+    }
+    Some(())
+}
+
 /// Fallback hunk-based dependency diff when git blobs are absent locally (such as
 /// remote `gh pr diff` / `glab mr diff` patches). Conservative: returns `None` if
 /// changed lines cannot be confidently attributed to parsed packages.
@@ -6383,6 +7014,8 @@ fn compare_hunks(format: LockFormat, hunk_lines: &[&str]) -> Option<Changes> {
         LockFormat::Terraform => {
             compare_terraform_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?;
         }
+        LockFormat::Conan => compare_conan_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?,
+        LockFormat::Renv => compare_renv_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?,
     }
     if old_pkgs.is_empty() && new_pkgs.is_empty() {
         return None;
@@ -7750,6 +8383,10 @@ mod tests {
             ("pixi.lock", LockFormat::Pixi),
             (".terraform.lock.hcl", LockFormat::Terraform),
             ("infra/prod/.terraform.lock.hcl", LockFormat::Terraform),
+            ("conan.lock", LockFormat::Conan),
+            ("native/conan.lock", LockFormat::Conan),
+            ("renv.lock", LockFormat::Renv),
+            ("analytics/renv.lock", LockFormat::Renv),
         ];
         let mut distinct = BTreeSet::new();
         for (path, expected) in cases {
@@ -7757,7 +8394,7 @@ mod tests {
             assert!(is_lockfile_path(path), "{path}");
             distinct.insert(format!("{expected:?}"));
         }
-        assert_eq!(distinct.len(), 22);
+        assert_eq!(distinct.len(), 24);
         assert!(!is_lockfile_path("src/lib.rs"));
         assert!(!is_lockfile_path("gradle.lockfile.bak"));
     }
@@ -10923,5 +11560,390 @@ github.com/pkg/errors v0.9.1 h1:POISONED=
         ] {
             assert!(!is_generated_path(hand), "must not match generated: {hand}");
         }
+    }
+
+    #[test]
+    fn conan_lock_full_blob_hunk_and_revision_tamper_detection() {
+        let old = r#"{
+  "version": "0.5",
+  "requires": [
+    "zlib/1.3.0#11111111111111111111111111111111%1700000001.1",
+    "openssl/3.2.1#22222222222222222222222222222222%1700000002.2",
+    "fmt/10.2.1@acme/stable#33333333333333333333333333333333",
+    "legacy/0.9.0#44444444444444444444444444444444"
+  ],
+  "build_requires": [
+    "cmake/3.29.2#55555555555555555555555555555555%1700000005.5"
+  ],
+  "python_requires": [
+    "buildtools/1.0.0@org/prod#66666666666666666666666666666666"
+  ]
+}
+"#;
+        let new = r#"{
+  "version": "0.5",
+  "requires": [
+    "zlib/1.3.1#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa%1700000101.1",
+    "openssl/3.2.1#deadbeefdeadbeefdeadbeefdeadbeef%1700000999.9",
+    "fmt/10.2.1@evil/stable#33333333333333333333333333333333",
+    "spdlog/1.14.1#77777777777777777777777777777777"
+  ],
+  "build_requires": [
+    "cmake/3.29.3#88888888888888888888888888888888%1700000105.5"
+  ],
+  "python_requires": [
+    "buildtools/1.0.0@org/prod#66666666666666666666666666666666"
+  ]
+}
+"#;
+        let found = blob_sections("conan.lock", old, new);
+        assert_eq!(found.len(), 1);
+        let text = found[0].text();
+        assert!(text.contains("added: spdlog 1.14.1"), "{text}");
+        assert!(text.contains("removed: legacy 0.9.0"), "{text}");
+        assert!(
+            text.contains("updated: cmake 3.29.2 -> 3.29.3, zlib 1.3.0 -> 1.3.1"),
+            "{text}"
+        );
+        // Same version with changed #rrev (even alongside changed %timestamp) MUST flag checksum tamper!
+        assert!(
+            found[0].flags.iter().any(|f| f.contains(
+                "checksum changed on existing version openssl 3.2.1: 22222222222222222222222222222222 -> deadbeefdeadbeefdeadbeefdeadbeef"
+            )),
+            "{:?}",
+            found[0].flags
+        );
+        // Same version with changed @user/channel MUST flag source tamper!
+        assert!(
+            found[0].flags.iter().any(|f| f.contains(
+                "source changed on existing version fmt 10.2.1: @acme/stable -> @evil/stable"
+            )),
+            "{:?}",
+            found[0].flags
+        );
+
+        // Unmodeled `"overrides"` edit fails closed rather than hiding override changes.
+        let with_override = old.replace(
+            "\"python_requires\":",
+            "\"overrides\": { \"zlib/1.3\": [\"zlib/1.3.0#11111111111111111111111111111111\"] },\n  \"python_requires\":",
+        );
+        assert!(blob_sections("conan.lock", old, &with_override).is_empty());
+
+        // Conan 1 `graph_lock` format is rejected cleanly.
+        assert!(conan_packages(r#"{"graph_lock":{"nodes":{}},"version":"0.4"}"#).is_none());
+
+        // Remote hunk fallback (no local git blobs): version updates + tamper detection + overrides fail-closed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut hunk = String::from(concat!(
+            "diff --git a/native/conan.lock b/native/conan.lock\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/native/conan.lock\n",
+            "+++ a/native/conan.lock\n",
+            "@@ -2,16 +2,16 @@\n",
+            "   \"requires\": [\n",
+            "-    \"openssl/3.2.1#22222222222222222222222222222222%1700000002.2\",\n",
+            "+    \"openssl/3.2.1#99999999999999999999999999999999%1700000999.9\",\n",
+        ));
+        for i in 0..10 {
+            hunk.push_str(&format!(
+                "-    \"libpkg{i:02}/1.{i}.0#aaaa0000aaaa0000aaaa0000aaaa00{i:02}%17000000{i:02}.1\",\n\
+                 +    \"libpkg{i:02}/1.{i}.1#bbbb0000bbbb0000bbbb0000bbbb00{i:02}%17000001{i:02}.1\",\n"
+            ));
+        }
+        hunk.push_str(concat!(
+            "   ],\n",
+            "   \"build_requires\": [\n",
+            "-    \"ninja/1.11.1#cccc1111cccc1111cccc1111cccc1111\"\n",
+            "+    \"ninja/1.12.1#dddd2222dddd2222dddd2222dddd2222\"\n",
+            "   ]\n",
+        ));
+        let remote = sections(&hunk, dir.path());
+        assert_eq!(remote.len(), 1);
+        let rendered = remote[0].text();
+        assert!(rendered.contains("11 updated"), "{rendered}");
+        assert!(rendered.contains("ninja 1.11.1 -> 1.12.1"), "{rendered}");
+        assert!(
+            remote[0]
+                .flags
+                .iter()
+                .any(|f| f.contains("checksum changed on existing version openssl 3.2.1")),
+            "{:?}",
+            remote[0].flags
+        );
+        assert!(
+            rendered.len() * 2 < hunk.len(),
+            "expected >50% cut ({} -> {}):\n{rendered}",
+            hunk.len(),
+            rendered.len()
+        );
+
+        let override_hunk = "\
+diff --git a/conan.lock b/conan.lock
+index 1111111..2222222 100644
+--- a/conan.lock
++++ a/conan.lock
+@@ -12,4 +12,4 @@
+   \"overrides\": {
+     \"zlib/1.3\": [
+-      \"zlib/1.3.0#11111111111111111111111111111111\"
++      \"zlib/1.3.1#22222222222222222222222222222222\"
+     ]
+   }
+";
+        assert!(sections(override_hunk, dir.path()).is_empty());
+    }
+
+    #[test]
+    fn renv_lock_full_blob_hunk_and_hash_tamper_detection() {
+        let old = r#"{
+  "R": {
+    "Version": "4.4.1",
+    "Repositories": [
+      { "Name": "CRAN", "URL": "https://cloud.r-project.org" }
+    ]
+  },
+  "Packages": {
+    "ggplot2": {
+      "Package": "ggplot2",
+      "Version": "3.5.0",
+      "Source": "Repository",
+      "Repository": "CRAN",
+      "Requirements": ["R", "cli", "rlang"],
+      "Hash": "11111111111111111111111111111111"
+    },
+    "dplyr": {
+      "Package": "dplyr",
+      "Version": "1.1.4",
+      "Source": "Repository",
+      "Repository": "CRAN",
+      "Requirements": ["R", "cli", "rlang"],
+      "Hash": "22222222222222222222222222222222"
+    },
+    "internalpkg": {
+      "Package": "internalpkg",
+      "Version": "0.4.0",
+      "Source": "GitHub",
+      "RemoteType": "github",
+      "RemoteHost": "api.github.com",
+      "RemoteUsername": "acme",
+      "RemoteRepo": "internalpkg",
+      "RemoteSha": "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+      "Hash": "33333333333333333333333333333333"
+    },
+    "retired": {
+      "Package": "retired",
+      "Version": "0.1.0",
+      "Source": "Repository",
+      "Repository": "CRAN",
+      "Hash": "44444444444444444444444444444444"
+    }
+  }
+}
+"#;
+        let new = r#"{
+  "R": {
+    "Version": "4.4.1",
+    "Repositories": [
+      { "Name": "CRAN", "URL": "https://cloud.r-project.org" }
+    ]
+  },
+  "Packages": {
+    "ggplot2": {
+      "Package": "ggplot2",
+      "Version": "3.5.1",
+      "Source": "Repository",
+      "Repository": "CRAN",
+      "Requirements": ["R", "cli", "rlang", "scales"],
+      "Hash": "55555555555555555555555555555555"
+    },
+    "dplyr": {
+      "Package": "dplyr",
+      "Version": "1.1.4",
+      "Source": "Repository",
+      "Repository": "CRAN",
+      "Requirements": ["R", "cli", "rlang"],
+      "Hash": "deadbeefdeadbeefdeadbeefdeadbeef"
+    },
+    "internalpkg": {
+      "Package": "internalpkg",
+      "Version": "0.4.0",
+      "Source": "GitHub",
+      "RemoteType": "github",
+      "RemoteHost": "api.github.com",
+      "RemoteUsername": "evil",
+      "RemoteRepo": "internalpkg",
+      "RemoteSha": "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+      "Hash": "33333333333333333333333333333333"
+    },
+    "scales": {
+      "Package": "scales",
+      "Version": "1.3.0",
+      "Source": "Repository",
+      "Repository": "CRAN",
+      "Hash": "66666666666666666666666666666666"
+    }
+  }
+}
+"#;
+        let found = blob_sections("renv.lock", old, new);
+        assert_eq!(found.len(), 1);
+        let text = found[0].text();
+        assert!(text.contains("added: scales 1.3.0"), "{text}");
+        assert!(text.contains("removed: retired 0.1.0"), "{text}");
+        assert!(text.contains("updated: ggplot2 3.5.0 -> 3.5.1"), "{text}");
+        assert!(text.contains("dependencies: ggplot2 +scales"), "{text}");
+        // Hash-only edit on existing version MUST flag checksum tamper!
+        assert!(
+            found[0].flags.iter().any(|f| f.contains(
+                "checksum changed on existing version dplyr 1.1.4: 22222222222222222222222222222222 -> deadbeefdeadbeefdeadbeefdeadbeef"
+            )),
+            "{:?}",
+            found[0].flags
+        );
+        // RemoteUsername swap on existing version MUST flag source tamper!
+        assert!(
+            found[0]
+                .flags
+                .iter()
+                .any(|f| f.contains("source changed on existing version internalpkg 0.4.0")),
+            "{:?}",
+            found[0].flags
+        );
+
+        // Editing R version / CRAN mirror URL fails closed so it is never hidden.
+        let r_bump = old.replace("\"4.4.1\"", "\"4.4.2\"");
+        assert!(blob_sections("renv.lock", old, &r_bump).is_empty());
+
+        // Remote hunk fallback compacts multi-package updates and flags hash tampering.
+        let dir = tempfile::tempdir().unwrap();
+        let mut patch = String::from(concat!(
+            "diff --git a/analytics/renv.lock b/analytics/renv.lock\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/analytics/renv.lock\n",
+            "+++ a/analytics/renv.lock\n",
+            "@@ -8,40 +8,40 @@\n",
+            "   \"Packages\": {\n",
+            "     \"dplyr\": {\n",
+            "       \"Package\": \"dplyr\",\n",
+            "       \"Version\": \"1.1.4\",\n",
+            "       \"Source\": \"Repository\",\n",
+            "       \"Repository\": \"CRAN\",\n",
+            "-      \"Hash\": \"22222222222222222222222222222222\"\n",
+            "+      \"Hash\": \"tampered222222222222222222222222\"\n",
+            "     },\n",
+        ));
+        for i in 0..8 {
+            patch.push_str(&format!(
+                concat!(
+                    "     \"rpkg{i:02}\": {{\n",
+                    "       \"Package\": \"rpkg{i:02}\",\n",
+                    "-      \"Version\": \"1.{i}.0\",\n",
+                    "+      \"Version\": \"1.{i}.1\",\n",
+                    "       \"Source\": \"Repository\",\n",
+                    "       \"Repository\": \"CRAN\",\n",
+                    "-      \"Hash\": \"oldhash00000000000000000000000{i:02}\"\n",
+                    "+      \"Hash\": \"newhash00000000000000000000000{i:02}\"\n",
+                    "     }},\n",
+                ),
+                i = i
+            ));
+        }
+        let remote = sections(&patch, dir.path());
+        assert_eq!(remote.len(), 1);
+        let rendered = remote[0].text();
+        assert!(rendered.contains("8 updated"), "{rendered}");
+        assert!(
+            remote[0]
+                .flags
+                .iter()
+                .any(|f| f.contains("checksum changed on existing version dplyr 1.1.4")),
+            "{:?}",
+            remote[0].flags
+        );
+        assert!(
+            rendered.len() * 4 < patch.len(),
+            "expected >75% cut ({} -> {}):\n{rendered}",
+            patch.len(),
+            rendered.len()
+        );
+    }
+
+    #[test]
+    fn podfile_subspec_hunk_checksum_and_nuget_sorted_key_hardening() {
+        // 1. Podfile.lock remote hunk: subspec `Firebase/Core` matches root `Firebase:` in SPEC CHECKSUMS.
+        let dir = tempfile::tempdir().unwrap();
+        let pod_subspec_patch = "\
+diff --git a/ios/Podfile.lock b/ios/Podfile.lock
+index 1111111..2222222 100644
+--- a/ios/Podfile.lock
++++ b/ios/Podfile.lock
+@@ -1,5 +1,5 @@
+ PODS:
+-  - Firebase/Auth (10.22.0)
++  - Firebase/Auth (10.23.0)
+   - Firebase/Core (10.22.0)
+@@ -20,2 +20,2 @@
+ SPEC CHECKSUMS:
+-  Firebase: 1111111111111111111111111111111111111111
++  Firebase: 9999999999999999999999999999999999999999
+";
+        let found = sections(pod_subspec_patch, dir.path());
+        assert_eq!(found.len(), 1);
+        assert!(
+            found[0]
+                .text()
+                .contains("updated: Firebase/Auth 10.22.0 -> 10.23.0"),
+            "{}",
+            found[0].text()
+        );
+        assert!(
+            found[0]
+                .flags
+                .iter()
+                .any(|f| f.contains("checksum changed on existing version Firebase/Core 10.22.0")),
+            "{:?}",
+            found[0].flags
+        );
+
+        // Duplicate conflicting SPEC CHECKSUMS in Podfile.lock fail closed.
+        let dup_pod = "\
+PODS:
+  - Alamofire (5.9.0)
+SPEC CHECKSUMS:
+  Alamofire: 1111111111111111111111111111111111111111
+  Alamofire: 2222222222222222222222222222222222222222
+";
+        assert!(podfile_packages(dup_pod).is_none());
+
+        // 2. NuGet packages.lock.json: alphabetically-sorted keys (contentHash before type) parse in remote hunks
+        // and flag contentHash-only tampering cleanly.
+        let nuget_sorted_patch = "\
+diff --git a/src/App/packages.lock.json b/src/App/packages.lock.json
+index 1111111..2222222 100644
+--- a/src/App/packages.lock.json
++++ b/src/App/packages.lock.json
+@@ -4,12 +4,12 @@
+       \"Serilog\": {
+-        \"contentHash\": \"goodHash==\",
++        \"contentHash\": \"tamperedHash==\",
+         \"requested\": \"[3.1.1, )\",
+         \"resolved\": \"3.1.1\",
+         \"type\": \"Direct\"
+       },
+";
+        let nuget_found = sections(nuget_sorted_patch, dir.path());
+        assert_eq!(nuget_found.len(), 1);
+        assert!(
+            nuget_found[0].flags.iter().any(|f| f.contains(
+                "checksum changed on existing version Serilog 3.1.1: goodHash== -> tamperedHash=="
+            )),
+            "{:?}",
+            nuget_found[0].flags
+        );
+
+        // NuGet unmodeled `version` bump fails closed in blob mode.
+        let nuget_v1 = r#"{"version":1,"dependencies":{"net8.0":{"Serilog":{"type":"Direct","resolved":"3.1.1","contentHash":"aaa=="}}}}"#;
+        let nuget_v2 = r#"{"version":2,"dependencies":{"net8.0":{"Serilog":{"type":"Direct","resolved":"3.1.1","contentHash":"aaa=="}}}}"#;
+        assert!(blob_sections("packages.lock.json", nuget_v1, nuget_v2).is_empty());
     }
 }

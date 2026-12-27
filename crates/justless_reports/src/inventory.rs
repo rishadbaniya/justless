@@ -180,12 +180,18 @@ fn issue_severity_tier(detail: &str) -> u8 {
             "crashloopbackoff",
             "imagepullbackoff",
             "errimagepull",
+            "errimageneverpull",
             "oomkilled",
             "oomkilling",
+            "outofmemory",
+            "outofcpu",
+            "evicted",
             "createcontainerconfigerror",
             "createcontainererror",
+            "containercannotrun",
             "invalidimagename",
             "runcontainererror",
+            "deadlineexceeded",
             "unhealthy",
             "error",
             "failed",
@@ -595,7 +601,7 @@ impl Inventory {
     }
 
     pub fn finish(mut self) -> Summary {
-        if self.header.is_empty() {
+        if self.header.is_empty() || self.count == 0 {
             return Summary::default();
         }
         // Pin critical CrashLoopBackOff/ImagePullBackOff/OOMKilled/Error/Unhealthy rows first,
@@ -903,6 +909,12 @@ pub fn events(text: &str, max_bytes: usize) -> Option<String> {
                     "imagepullbackoff",
                     "errimagepull",
                     "oomkill",
+                    "outofmemory",
+                    "outofcpu",
+                    "evicted",
+                    "memorypressure",
+                    "diskpressure",
+                    "pidpressure",
                     "backoff",
                     "unhealthy",
                     "failed",
@@ -911,7 +923,12 @@ pub fn events(text: &str, max_bytes: usize) -> Option<String> {
             )
             || any_contains_ascii_ci(
                 key.message,
-                &["oomkill", "crashloopbackoff", "imagepullbackoff"],
+                &[
+                    "oomkill",
+                    "out of memory",
+                    "crashloopbackoff",
+                    "imagepullbackoff",
+                ],
             )
         {
             0
@@ -991,30 +1008,34 @@ pub fn events(text: &str, max_bytes: usize) -> Option<String> {
     // Pin critical Error/OOM/CrashLoop/ImagePull/BackOff/Unhealthy/Failed warnings first.
     warnings.sort_by_key(|w| event_warning_tier(&w.key));
 
-    let mut head = String::with_capacity(96 + warnings.len().saturating_mul(112));
-    if warn_total > warnings.len() {
-        let _ = writeln!(
-            head,
-            "kubectl get events: {total} listed, {warn_total} warning/non-normal ({} unique), {normal_total} normal",
+    let title = if warn_total > warnings.len() {
+        format!(
+            "kubectl get events: {total} listed, {warn_total} warning/non-normal ({} unique), {normal_total} normal\n",
             warnings.len()
-        );
+        )
     } else {
-        let _ = writeln!(
-            head,
-            "kubectl get events: {total} listed, {warn_total} warning/non-normal, {normal_total} normal"
-        );
-    }
-    for w in &warnings {
-        let _ = write!(head, "{} {} ", w.key.kind, w.key.reason);
+        format!(
+            "kubectl get events: {total} listed, {warn_total} warning/non-normal, {normal_total} normal\n"
+        )
+    };
+    let format_warning = |w: &WarnGroup<'_>| -> String {
+        let mut line = String::with_capacity(96);
+        let _ = write!(line, "{} {} ", w.key.kind, w.key.reason);
         if !w.key.namespace.is_empty() {
-            head.push_str(w.key.namespace);
-            head.push(' ');
+            line.push_str(w.key.namespace);
+            line.push(' ');
         }
-        head.push_str(w.key.object);
+        line.push_str(w.key.object);
         if w.count > 1 {
-            let _ = write!(head, " ×{}", w.count);
+            let _ = write!(line, " ×{}", w.count);
         }
-        let _ = writeln!(head, ": {} {}", w.key.message, stdout_tag(w.first, w.last));
+        let _ = writeln!(line, ": {} {}", w.key.message, stdout_tag(w.first, w.last));
+        line
+    };
+    let mut head = String::with_capacity(title.len() + warnings.len().saturating_mul(112));
+    head.push_str(&title);
+    for w in &warnings {
+        head.push_str(&format_warning(w));
     }
 
     let mut normal_list: Vec<(&str, &NormalGroup)> = normals.iter().map(|(&r, g)| (r, g)).collect();
@@ -1038,9 +1059,7 @@ pub fn events(text: &str, max_bytes: usize) -> Option<String> {
         return Some(out);
     }
 
-    // Fallback when tight on `max_bytes`: fold Normal reasons onto one compact line
-    // while preserving 100% of warnings verbatim.
-    if !normal_list.is_empty() {
+    let minimal_normal = if !normal_list.is_empty() {
         let n_first = normal_list.iter().map(|(_, g)| g.first).min().unwrap_or(1);
         let n_last = normal_list
             .iter()
@@ -1062,13 +1081,55 @@ pub fn events(text: &str, max_bytes: usize) -> Option<String> {
             return Some(out);
         }
 
-        let mut minimal = head;
-        let _ = writeln!(
-            minimal,
-            "Normal events: {normal_total} across {} reason(s) {range}",
+        let min_line = format!(
+            "Normal events: {normal_total} across {} reason(s) {range}\n",
             normal_list.len()
         );
-        return fit_smaller(minimal, text.len(), max_bytes);
+        let mut minimal = String::with_capacity(head.len() + min_line.len());
+        minimal.push_str(&head);
+        minimal.push_str(&min_line);
+        if let Some(out) = fit_smaller(minimal, text.len(), max_bytes) {
+            return Some(out);
+        }
+        min_line
+    } else {
+        String::new()
+    };
+
+    // Final bounded fallback when warnings alone exceed `max_bytes`: pin the
+    // highest-severity warnings first and fold excess warnings behind `[stdout:A-B]`.
+    if !warnings.is_empty() && title.len() < max_bytes {
+        let mut bounded = String::with_capacity(max_bytes.min(text.len()));
+        bounded.push_str(&title);
+        let mut kept = 0usize;
+        let normal_reserve = minimal_normal.len();
+        for (idx, w) in warnings.iter().enumerate() {
+            let line = format_warning(w);
+            let tail_reserve = if idx + 1 < warnings.len() { 64 } else { 0 };
+            if bounded.len() + line.len() + tail_reserve + normal_reserve <= max_bytes {
+                bounded.push_str(&line);
+                kept += 1;
+            } else {
+                break;
+            }
+        }
+        if kept > 0 {
+            if kept < warnings.len() {
+                let rest = &warnings[kept..];
+                let first = rest.iter().map(|w| w.first).min().unwrap_or(1);
+                let last = rest.iter().map(|w| w.last).max().unwrap_or(first);
+                let _ = writeln!(
+                    bounded,
+                    "+{} more warning/non-normal event(s) {}",
+                    rest.len(),
+                    stdout_tag(first, last)
+                );
+            }
+            if bounded.len() + minimal_normal.len() <= max_bytes {
+                bounded.push_str(&minimal_normal);
+            }
+            return fit_smaller(bounded, text.len(), max_bytes);
+        }
     }
 
     None
@@ -1281,91 +1342,154 @@ pub fn helm_list(text: &str, max_bytes: usize) -> Option<String> {
         return None;
     }
 
-    let mut head = String::with_capacity(64 + attention.len().saturating_mul(84));
-    if attention.is_empty() {
-        let _ = writeln!(head, "helm list: {total} listed, all deployed");
+    // Pin `failed` releases ahead of `pending-*`/`uninstalling` and `superseded`/other.
+    attention.sort_by_key(|item| {
+        let tier = if item.status.eq_ignore_ascii_case("failed") {
+            0u8
+        } else if starts_with_ascii_icase(item.status, "pending-")
+            || item.status.eq_ignore_ascii_case("uninstalling")
+        {
+            1
+        } else {
+            2
+        };
+        (tier, item.line)
+    });
+
+    let title = if attention.is_empty() {
+        format!("helm list: {total} listed, all deployed\n")
     } else {
-        let _ = writeln!(
-            head,
-            "helm list: {total} listed, {} need attention",
+        format!(
+            "helm list: {total} listed, {} need attention\n",
             attention.len()
-        );
-    }
-    for item in &attention {
+        )
+    };
+    let format_attention = |item: &AttentionRelease<'_>| -> String {
+        let mut line = String::with_capacity(84);
         let _ = write!(
-            head,
+            line,
             "{}/{} {} rev={} chart={}",
             item.namespace, item.name, item.status, item.revision, item.chart
         );
         if !item.app_version.is_empty() {
-            let _ = write!(head, " app={}", item.app_version);
+            let _ = write!(line, " app={}", item.app_version);
         }
-        let _ = writeln!(head, " {}", stdout_tag(item.line, item.line));
+        let _ = writeln!(line, " {}", stdout_tag(item.line, item.line));
+        line
+    };
+    let mut head = String::with_capacity(title.len() + attention.len().saturating_mul(84));
+    head.push_str(&title);
+    for item in &attention {
+        head.push_str(&format_attention(item));
     }
 
     let deployed_total: usize = deployed_by_ns.values().map(|g| g.count).sum();
-    if deployed_total == 0 {
-        return fit_smaller(head, text.len(), max_bytes);
-    }
-
     let mut ns_list: Vec<(&str, &NsDeployed<'_>)> =
         deployed_by_ns.iter().map(|(&ns, g)| (ns, g)).collect();
     ns_list.sort_by(|(na, ga), (nb, gb)| gb.count.cmp(&ga.count).then_with(|| na.cmp(nb)));
 
-    let mut full = String::with_capacity(head.len() + ns_list.len().saturating_mul(80) + 24);
-    full.push_str(&head);
-    full.push_str("Deployed releases:\n");
-    for &(ns, g) in &ns_list {
-        let mut charts: Vec<(&str, usize)> = g.charts.iter().map(|(&c, &n)| (c, n)).collect();
-        charts.sort_by(|(ca, na), (cb, nb)| nb.cmp(na).then_with(|| ca.cmp(cb)));
-        let _ = write!(full, "  {ns} ({} deployed): ", g.count);
-        for (idx, &(chart, count)) in charts.iter().take(4).enumerate() {
+    let minimal_deployed = if deployed_total == 0 {
+        if let Some(out) = fit_smaller(head, text.len(), max_bytes) {
+            return Some(out);
+        }
+        String::new()
+    } else {
+        let mut full = String::with_capacity(head.len() + ns_list.len().saturating_mul(80) + 24);
+        full.push_str(&head);
+        full.push_str("Deployed releases:\n");
+        for &(ns, g) in &ns_list {
+            let mut charts: Vec<(&str, usize)> = g.charts.iter().map(|(&c, &n)| (c, n)).collect();
+            charts.sort_by(|(ca, na), (cb, nb)| nb.cmp(na).then_with(|| ca.cmp(cb)));
+            let _ = write!(full, "  {ns} ({} deployed): ", g.count);
+            for (idx, &(chart, count)) in charts.iter().take(4).enumerate() {
+                if idx > 0 {
+                    full.push_str(", ");
+                }
+                if count > 1 {
+                    let _ = write!(full, "{chart} ×{count}");
+                } else {
+                    full.push_str(chart);
+                }
+            }
+            if charts.len() > 4 {
+                let _ = write!(full, " +{} more", charts.len() - 4);
+            }
+            let _ = writeln!(full, " {}", stdout_tag(g.first, g.last));
+        }
+        if let Some(out) = fit_smaller(full, text.len(), max_bytes) {
+            return Some(out);
+        }
+
+        // Compact fallback for tight `max_bytes`: one line summarizing all deployed namespaces.
+        let first = ns_list.iter().map(|(_, g)| g.first).min().unwrap_or(1);
+        let last = ns_list.iter().map(|(_, g)| g.last).max().unwrap_or(first);
+        let mut compact = String::with_capacity(head.len() + 128);
+        compact.push_str(&head);
+        let _ = write!(compact, "Deployed ({deployed_total}): ");
+        for (idx, &(ns, g)) in ns_list.iter().take(6).enumerate() {
             if idx > 0 {
-                full.push_str(", ");
+                compact.push_str(", ");
             }
-            if count > 1 {
-                let _ = write!(full, "{chart} ×{count}");
+            let _ = write!(compact, "{ns} ×{}", g.count);
+        }
+        if ns_list.len() > 6 {
+            let _ = write!(compact, " +{} more ns", ns_list.len() - 6);
+        }
+        let _ = writeln!(compact, " {}", stdout_tag(first, last));
+        if let Some(out) = fit_smaller(compact, text.len(), max_bytes) {
+            return Some(out);
+        }
+
+        let min_line = format!(
+            "Deployed: {deployed_total} release(s) across {} namespace(s) {}\n",
+            ns_list.len(),
+            stdout_tag(first, last)
+        );
+        let mut minimal = String::with_capacity(head.len() + min_line.len());
+        minimal.push_str(&head);
+        minimal.push_str(&min_line);
+        if let Some(out) = fit_smaller(minimal, text.len(), max_bytes) {
+            return Some(out);
+        }
+        min_line
+    };
+
+    // Bounded fallback when attention releases alone exceed `max_bytes`: keep
+    // highest-severity (`failed`, then `pending-*`) releases first with `[stdout:A-B]`.
+    if !attention.is_empty() && title.len() < max_bytes {
+        let mut bounded = String::with_capacity(max_bytes.min(text.len()));
+        bounded.push_str(&title);
+        let mut kept = 0usize;
+        let dep_reserve = minimal_deployed.len();
+        for (idx, item) in attention.iter().enumerate() {
+            let line = format_attention(item);
+            let tail_reserve = if idx + 1 < attention.len() { 64 } else { 0 };
+            if bounded.len() + line.len() + tail_reserve + dep_reserve <= max_bytes {
+                bounded.push_str(&line);
+                kept += 1;
             } else {
-                full.push_str(chart);
+                break;
             }
         }
-        if charts.len() > 4 {
-            let _ = write!(full, " +{} more", charts.len() - 4);
+        if kept > 0 {
+            if kept < attention.len() {
+                let rest = &attention[kept..];
+                let first = rest.iter().map(|i| i.line).min().unwrap_or(1);
+                let last = rest.iter().map(|i| i.line).max().unwrap_or(first);
+                let _ = writeln!(
+                    bounded,
+                    "+{} more release(s) needing attention {}",
+                    rest.len(),
+                    stdout_tag(first, last)
+                );
+            }
+            if bounded.len() + minimal_deployed.len() <= max_bytes {
+                bounded.push_str(&minimal_deployed);
+            }
+            return fit_smaller(bounded, text.len(), max_bytes);
         }
-        let _ = writeln!(full, " {}", stdout_tag(g.first, g.last));
     }
-    if let Some(out) = fit_smaller(full, text.len(), max_bytes) {
-        return Some(out);
-    }
-
-    // Compact fallback for tight `max_bytes`: one line summarizing all deployed namespaces.
-    let first = ns_list.iter().map(|(_, g)| g.first).min().unwrap_or(1);
-    let last = ns_list.iter().map(|(_, g)| g.last).max().unwrap_or(first);
-    let mut compact = String::with_capacity(head.len() + 128);
-    compact.push_str(&head);
-    let _ = write!(compact, "Deployed ({deployed_total}): ");
-    for (idx, &(ns, g)) in ns_list.iter().take(6).enumerate() {
-        if idx > 0 {
-            compact.push_str(", ");
-        }
-        let _ = write!(compact, "{ns} ×{}", g.count);
-    }
-    if ns_list.len() > 6 {
-        let _ = write!(compact, " +{} more ns", ns_list.len() - 6);
-    }
-    let _ = writeln!(compact, " {}", stdout_tag(first, last));
-    if let Some(out) = fit_smaller(compact, text.len(), max_bytes) {
-        return Some(out);
-    }
-
-    let mut minimal = head;
-    let _ = writeln!(
-        minimal,
-        "Deployed: {deployed_total} release(s) across {} namespace(s) {}",
-        ns_list.len(),
-        stdout_tag(first, last)
-    );
-    fit_smaller(minimal, text.len(), max_bytes)
+    None
 }
 
 struct HelmRow<'a> {
@@ -2494,79 +2618,138 @@ fn pvcs_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String> {
         return None;
     }
 
-    let mut head = String::with_capacity(64 + attention.len().saturating_mul(84));
-    let _ = writeln!(
-        head,
-        "kubectl get pvc: {total} listed, {} need attention",
+    // Pin Lost/Failed PVCs ahead of Pending and Terminating.
+    attention.sort_by_key(|pvc| {
+        let tier = if any_eq_ascii_ci(pvc.status, &["lost", "failed"]) {
+            0u8
+        } else if pvc.status.eq_ignore_ascii_case("pending") {
+            1
+        } else {
+            2
+        };
+        (tier, pvc.line)
+    });
+
+    let title = format!(
+        "kubectl get pvc: {total} listed, {} need attention\n",
         attention.len()
     );
-    for pvc in &attention {
+    let format_pvc = |pvc: &AttentionPvc<'_>| -> String {
+        let mut line = String::with_capacity(84);
         if !pvc.ns.is_empty() {
-            head.push_str(pvc.ns);
-            head.push('/');
+            line.push_str(pvc.ns);
+            line.push('/');
         }
-        let _ = write!(head, "{} {}", pvc.name, pvc.status);
+        let _ = write!(line, "{} {}", pvc.name, pvc.status);
         if !pvc.capacity.is_empty() {
-            let _ = write!(head, " capacity={}", pvc.capacity);
+            let _ = write!(line, " capacity={}", pvc.capacity);
         }
         if !pvc.storage_class.is_empty() {
-            let _ = write!(head, " class={}", pvc.storage_class);
+            let _ = write!(line, " class={}", pvc.storage_class);
         }
         if !pvc.volume.is_empty() {
-            let _ = write!(head, " vol={}", pvc.volume);
+            let _ = write!(line, " vol={}", pvc.volume);
         }
-        let _ = writeln!(head, " {}", stdout_tag(pvc.line, pvc.line));
+        let _ = writeln!(line, " {}", stdout_tag(pvc.line, pvc.line));
+        line
+    };
+    let mut head = String::with_capacity(title.len() + attention.len().saturating_mul(84));
+    head.push_str(&title);
+    for pvc in &attention {
+        head.push_str(&format_pvc(pvc));
     }
 
-    if bound.is_empty() {
-        return fit_smaller(head, raw_len, max_bytes);
-    }
-
-    let mut groups: Vec<(BoundKey<'_>, &BoundGroup<'_>)> =
-        bound.iter().map(|(&k, g)| (k, g)).collect();
-    groups.sort_by(|(ka, ga), (kb, gb)| gb.count.cmp(&ga.count).then_with(|| ka.cmp(kb)));
-
-    let mut full = String::with_capacity(head.len() + groups.len().saturating_mul(84) + 24);
-    full.push_str(&head);
-    full.push_str("Bound PVCs:\n");
-    for &(key, g) in &groups {
-        full.push_str("  ");
-        if !key.ns.is_empty() {
-            full.push_str(key.ns);
-            full.push_str(": ");
+    let minimal_bound = if bound.is_empty() {
+        if let Some(out) = fit_smaller(head, raw_len, max_bytes) {
+            return Some(out);
         }
-        full.push_str(key.storage_class);
-        if !key.access_modes.is_empty() {
-            full.push(' ');
-            full.push_str(key.access_modes);
-        }
-        if !g.mixed_cap {
-            if let Some(c) = g.uniform_cap.filter(|c| !c.is_empty()) {
-                full.push(' ');
-                full.push_str(c);
+        String::new()
+    } else {
+        let mut groups: Vec<(BoundKey<'_>, &BoundGroup<'_>)> =
+            bound.iter().map(|(&k, g)| (k, g)).collect();
+        groups.sort_by(|(ka, ga), (kb, gb)| gb.count.cmp(&ga.count).then_with(|| ka.cmp(kb)));
+
+        let mut full = String::with_capacity(head.len() + groups.len().saturating_mul(84) + 24);
+        full.push_str(&head);
+        full.push_str("Bound PVCs:\n");
+        for &(key, g) in &groups {
+            full.push_str("  ");
+            if !key.ns.is_empty() {
+                full.push_str(key.ns);
+                full.push_str(": ");
             }
-        } else if g.all_parsed_bytes && g.total_bytes > 0 {
-            let _ = write!(full, " (total {})", format_k8s_quantity(g.total_bytes));
+            full.push_str(key.storage_class);
+            if !key.access_modes.is_empty() {
+                full.push(' ');
+                full.push_str(key.access_modes);
+            }
+            if !g.mixed_cap {
+                if let Some(c) = g.uniform_cap.filter(|c| !c.is_empty()) {
+                    full.push(' ');
+                    full.push_str(c);
+                }
+            } else if g.all_parsed_bytes && g.total_bytes > 0 {
+                let _ = write!(full, " (total {})", format_k8s_quantity(g.total_bytes));
+            }
+            let _ = write!(full, " ×{} (", g.count);
+            push_samples(&mut full, &g.samples, g.count);
+            let _ = writeln!(full, ") {}", stdout_tag(g.first, g.last));
         }
-        let _ = write!(full, " ×{} (", g.count);
-        push_samples(&mut full, &g.samples, g.count);
-        let _ = writeln!(full, ") {}", stdout_tag(g.first, g.last));
-    }
-    if let Some(out) = fit_smaller(full, raw_len, max_bytes) {
-        return Some(out);
-    }
+        if let Some(out) = fit_smaller(full, raw_len, max_bytes) {
+            return Some(out);
+        }
 
-    let bound_total: usize = groups.iter().map(|(_, g)| g.count).sum();
-    let first = groups.iter().map(|(_, g)| g.first).min().unwrap_or(1);
-    let last = groups.iter().map(|(_, g)| g.last).max().unwrap_or(first);
-    let mut compact = head;
-    let _ = writeln!(
-        compact,
-        "Bound PVCs: {bound_total} across {} group(s) {}",
-        groups.len(),
-        stdout_tag(first, last)
-    );
-    fit_smaller(compact, raw_len, max_bytes)
+        let bound_total: usize = groups.iter().map(|(_, g)| g.count).sum();
+        let first = groups.iter().map(|(_, g)| g.first).min().unwrap_or(1);
+        let last = groups.iter().map(|(_, g)| g.last).max().unwrap_or(first);
+        let min_line = format!(
+            "Bound PVCs: {bound_total} across {} group(s) {}\n",
+            groups.len(),
+            stdout_tag(first, last)
+        );
+        let mut compact = String::with_capacity(head.len() + min_line.len());
+        compact.push_str(&head);
+        compact.push_str(&min_line);
+        if let Some(out) = fit_smaller(compact, raw_len, max_bytes) {
+            return Some(out);
+        }
+        min_line
+    };
+
+    if !attention.is_empty() && title.len() < max_bytes {
+        let mut bounded = String::with_capacity(max_bytes.min(raw_len));
+        bounded.push_str(&title);
+        let mut kept = 0usize;
+        let bound_reserve = minimal_bound.len();
+        for (idx, pvc) in attention.iter().enumerate() {
+            let line = format_pvc(pvc);
+            let tail_reserve = if idx + 1 < attention.len() { 64 } else { 0 };
+            if bounded.len() + line.len() + tail_reserve + bound_reserve <= max_bytes {
+                bounded.push_str(&line);
+                kept += 1;
+            } else {
+                break;
+            }
+        }
+        if kept > 0 {
+            if kept < attention.len() {
+                let rest = &attention[kept..];
+                let first = rest.iter().map(|p| p.line).min().unwrap_or(1);
+                let last = rest.iter().map(|p| p.line).max().unwrap_or(first);
+                let _ = writeln!(
+                    bounded,
+                    "+{} more PVC(s) needing attention {}",
+                    rest.len(),
+                    stdout_tag(first, last)
+                );
+            }
+            if bounded.len() + minimal_bound.len() <= max_bytes {
+                bounded.push_str(&minimal_bound);
+            }
+            return fit_smaller(bounded, raw_len, max_bytes);
+        }
+    }
+    None
 }
 
 struct PvcRow<'a> {
@@ -4398,6 +4581,119 @@ mod tests {
             "expected >87% savings ({} -> {}):\n{vol_out}",
             vol_raw.len(),
             vol_out.len()
+        );
+    }
+
+    #[test]
+    fn empty_tables_and_bounded_warning_overflow_preserve_critical_pinning() {
+        // 1. Header-only empty tables for Inventory & extra formatters return default/None cleanly.
+        let mut empty_pods = Inventory::new(Profile::Pods);
+        assert!(empty_pods.observe("NAMESPACE   NAME   READY   STATUS   RESTARTS   AGE", 1));
+        assert!(empty_pods.finish().outcomes.is_empty());
+
+        let mut empty_ps = Inventory::new(Profile::Containers);
+        assert!(empty_ps.observe(
+            "CONTAINER ID   IMAGE   COMMAND   CREATED   STATUS   PORTS   NAMES",
+            1
+        ));
+        assert!(empty_ps.finish().outcomes.is_empty());
+
+        assert!(
+            events(
+                "NAMESPACE   LAST SEEN   TYPE   REASON   OBJECT   MESSAGE\n",
+                1024
+            )
+            .is_none()
+        );
+        assert!(
+            helm_list(
+                "NAME\tNAMESPACE\tREVISION\tUPDATED\tSTATUS\tCHART\tAPP VERSION\n",
+                1024
+            )
+            .is_none()
+        );
+
+        // 2. Evicted pod pins alongside CrashLoopBackOff/OOMKilled ahead of Pending and Restarting-Running.
+        let pods = [
+            "NAMESPACE   NAME             READY   STATUS    RESTARTS   AGE",
+            "prod        restart-ok-0     1/1     Running   2          1d",
+            "prod        pending-job-0    0/1     Pending   0          3m",
+            "prod        evicted-pod-0    0/1     Evicted   0          10m",
+        ];
+        let mut inv = Inventory::new(Profile::Pods);
+        for (i, line) in pods.iter().enumerate() {
+            assert!(inv.observe(line, i + 1));
+        }
+        let summary = inv.finish();
+        let names: Vec<&str> = summary.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "prod/evicted-pod-0",
+                "prod/pending-job-0",
+                "prod/restart-ok-0"
+            ]
+        );
+
+        // 3. `kubectl get events -A` with 30 unique warnings exceeding max_bytes pins OOMKilling/Evicted
+        // first and folds excess warnings with exact `[stdout:A-B]` instead of returning None!
+        let mut ev = String::from(
+            "NAMESPACE   LAST SEEN   TYPE      REASON            OBJECT         MESSAGE\n",
+        );
+        for i in 1..=25 {
+            ev.push_str(&format!(
+                "staging     5m          Warning   DNSConfigForming  pod/web-{i:02}     Search line limits exceeded on cluster node {i:02}\n"
+            ));
+        }
+        ev.push_str("prod        30s         Warning   OOMKilling        node/node-4    Memory cgroup out of memory: Killed process 8812\n");
+        ev.push_str("prod        20s         Warning   Evicted           pod/pay-0      The node was low on resource: memory\n");
+        ev.push_str("prod        10m         Normal    Scheduled         pod/api-0      Successfully assigned prod/api-0\n");
+
+        let ev_tight = events(&ev, 500).expect("overflowing warnings must still compact cleanly");
+        assert!(ev_tight.len() <= 500, "len={}: {ev_tight}", ev_tight.len());
+        assert!(
+            ev_tight.contains("Warning OOMKilling prod node/node-4:"),
+            "{ev_tight}"
+        );
+        assert!(ev_tight.contains("[stdout:27]"), "{ev_tight}");
+        assert!(
+            ev_tight.contains("Warning Evicted prod pod/pay-0:"),
+            "{ev_tight}"
+        );
+        assert!(ev_tight.contains("[stdout:28]"), "{ev_tight}");
+        assert!(
+            ev_tight.contains("more warning/non-normal event(s) [stdout:"),
+            "{ev_tight}"
+        );
+
+        // 4. `helm list -A` pins `failed` ahead of `pending-upgrade` and `superseded`, even when attention overflows max_bytes.
+        let mut helm =
+            String::from("NAME\tNAMESPACE\tREVISION\tUPDATED\tSTATUS\tCHART\tAPP VERSION\n");
+        for i in 1..=12 {
+            helm.push_str(&format!(
+                "old-rel-{i:02}\tstaging\t{i}\t2026-10-12 09:00:00 +0000 UTC\tsuperseded\tapp-1.0.{i}\t1.0.{i}\n"
+            ));
+        }
+        helm.push_str("rollout-api\tprod\t5\t2026-10-12 09:05:00 +0000 UTC\tpending-upgrade\tapi-2.0.0\t2.0.0\n");
+        helm.push_str(
+            "broken-pay\tprod\t9\t2026-10-12 09:06:00 +0000 UTC\tfailed\tpay-3.1.0\t3.1.0\n",
+        );
+        let helm_tight = helm_list(&helm, 320).expect("overflowing helm attention compacts");
+        assert!(
+            helm_tight.len() <= 320,
+            "len={}: {helm_tight}",
+            helm_tight.len()
+        );
+        let f_pos = helm_tight
+            .find("prod/broken-pay failed rev=9 chart=pay-3.1.0 app=3.1.0 [stdout:15]")
+            .unwrap();
+        let p_pos = helm_tight
+            .find("prod/rollout-api pending-upgrade rev=5 chart=api-2.0.0 app=2.0.0 [stdout:14]")
+            .unwrap();
+        assert!(f_pos < p_pos, "{helm_tight}");
+        assert!(
+            helm_tight.contains("more release(s) needing attention [stdout:"),
+            "{helm_tight}"
         );
     }
 }

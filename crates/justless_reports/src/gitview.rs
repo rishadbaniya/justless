@@ -908,6 +908,16 @@ struct StatusEntry {
     note: Option<String>,
 }
 
+/// Compact per-directory statistics tracked directly by `Status` so large
+/// monorepo status reports always have exact `[stdout:A-B]` links even under
+/// heavy directory folding or overflow.
+struct StatusDirStats {
+    count: usize,
+    first: usize,
+    last: usize,
+    samples: Vec<String>,
+}
+
 /// A status grouped by state and directory, preserving all conflicts, renames,
 /// change kinds, and branch headers while stripping usage hints.
 pub struct Status {
@@ -921,7 +931,7 @@ pub struct Status {
     /// `Modified` (1), so large sections with renames count each entry once.
     non_rename_listings: [Listing; 2],
     counts: [usize; 5],
-    dir_counts: [BTreeMap<String, usize>; 5],
+    dir_stats: [BTreeMap<String, StatusDirStats>; 5],
     hints: usize,
     bytes: usize,
     unknown: bool,
@@ -957,7 +967,7 @@ impl Status {
                 .collect(),
             non_rename_listings: [Listing::of_paths(true), Listing::of_paths(true)],
             counts: [0; 5],
-            dir_counts: Default::default(),
+            dir_stats: Default::default(),
             hints: 0,
             bytes: 0,
             unknown: false,
@@ -1007,11 +1017,33 @@ impl Status {
                 _ => {}
             }
         }
-        let parent = status_parent(path);
-        if let Some(count) = self.dir_counts[idx].get_mut(parent) {
-            *count += 1;
-        } else {
-            self.dir_counts[idx].insert(parent.to_owned(), 1);
+        let is_dir = path.len() > 1 && path.ends_with('/');
+        let trimmed = path.trim_start_matches("./").trim_end_matches('/');
+        let (parent, leaf) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+        let make_sample = || {
+            if is_dir {
+                format!("{leaf}/")
+            } else {
+                leaf.to_owned()
+            }
+        };
+        if let Some(stats) = self.dir_stats[idx].get_mut(parent) {
+            stats.count += 1;
+            stats.first = stats.first.min(n);
+            stats.last = stats.last.max(n);
+            if stats.samples.len() < 4 {
+                stats.samples.push(make_sample());
+            }
+        } else if self.dir_stats[idx].len() < 100_000 {
+            self.dir_stats[idx].insert(
+                parent.to_owned(),
+                StatusDirStats {
+                    count: 1,
+                    first: n,
+                    last: n,
+                    samples: vec![make_sample()],
+                },
+            );
         }
         // Keep full entry metadata for conflicts (always), renames (always), and
         // sections that may render verbatim (cap non-conflict/non-rename entries
@@ -1135,9 +1167,10 @@ impl Status {
     }
 
     fn has_dense_dir(&self) -> bool {
-        self.dir_counts
-            .iter()
-            .any(|dirs| dirs.values().any(|&count| count >= DENSE_DIR_THRESHOLD))
+        self.dir_stats.iter().enumerate().any(|(idx, dirs)| {
+            dirs.values().any(|s| s.count >= DENSE_DIR_THRESHOLD)
+                || (self.counts[idx] >= 20 && dirs.len() >= 10)
+        })
     }
 
     fn finish(self, budget: usize) -> Option<String> {
@@ -1166,14 +1199,30 @@ impl Status {
         }
         head.push('\n');
 
-        // Always allocate conflicted paths first so they are never squeezed out,
-        // then smallest sections first so small sections stay verbatim and large
-        // untracked/modified pools fold cleanly into dense directory groups.
+        // Allocate conflicted paths first, then small verbatim sections, then
+        // tracked staged/modified sections, then untracked/ignored pools so
+        // large untracked directory dumps never squeeze out conflicts or tracked work.
         let mut order: Vec<State> = STATES
             .into_iter()
             .filter(|state| self.counts[state.index()] > 0)
             .collect();
-        order.sort_by_key(|state| (*state != State::Conflicted, self.counts[state.index()]));
+        order.sort_by_key(|&state| {
+            let count = self.counts[state.index()];
+            let tier = if state == State::Conflicted {
+                0u8
+            } else if count <= SMALL_SECTION {
+                1
+            } else {
+                match state {
+                    State::Staged => 2,
+                    State::Modified => 3,
+                    State::Untracked => 4,
+                    State::Ignored => 5,
+                    State::Conflicted => 0,
+                }
+            };
+            (tier, state.index())
+        });
 
         let mut room = budget.checked_sub(head.len())?;
         let mut reports: [Option<String>; 5] = Default::default();
@@ -1181,12 +1230,29 @@ impl Status {
         let [staged_nr, modified_nr] = self.non_rename_listings;
         let mut non_rename: [Option<Listing>; 2] = [Some(staged_nr), Some(modified_nr)];
         let mut entries_by_state = self.entries;
+        let dir_stats_by_state = self.dir_stats;
 
         for (done, &state) in order.iter().enumerate() {
-            let remaining = order.len() - done;
+            let rest_states = &order[done + 1..];
+            let remaining = rest_states.len() + 1;
             let equal_share = room / remaining;
-            let reserved_for_others = (remaining - 1) * 140;
+            let reserved_for_others = rest_states.len() * 140;
             let priority_share = room.saturating_sub(reserved_for_others).max(equal_share);
+            let section_share = if matches!(state, State::Staged | State::Modified) {
+                let trailing_untracked = rest_states
+                    .iter()
+                    .filter(|s| matches!(s, State::Untracked | State::Ignored))
+                    .count();
+                let remaining_tracked = remaining - trailing_untracked;
+                if trailing_untracked > 0 {
+                    let tracked_pool = room.saturating_sub(trailing_untracked * 180);
+                    (tracked_pool / remaining_tracked).max(equal_share)
+                } else {
+                    equal_share
+                }
+            } else {
+                equal_share
+            };
             let idx = state.index();
             let count = self.counts[idx];
             let entries = std::mem::take(&mut entries_by_state[idx]);
@@ -1201,9 +1267,10 @@ impl Status {
                 state,
                 count,
                 &entries,
+                &dir_stats_by_state[idx],
                 listing,
                 nr_listing,
-                equal_share,
+                section_share,
                 priority_share,
             )?;
             room = room.checked_sub(report.len())?;
@@ -1241,9 +1308,33 @@ fn short_change_kind(code: u8) -> &'static str {
     }
 }
 
-fn status_parent(path: &str) -> &str {
-    let trimmed = path.trim_start_matches("./").trim_end_matches('/');
-    trimmed.rsplit_once('/').map_or("", |(parent, _)| parent)
+fn status_dir_depth(dir: &str) -> usize {
+    if dir.is_empty() {
+        0
+    } else {
+        dir.split('/').count()
+    }
+}
+
+fn status_dir_prefix(dir: &str, depth: usize) -> String {
+    if dir.is_empty() || depth == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (idx, part) in dir.split('/').take(depth).enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+fn listing_has_unlinked_overflow(report: &str) -> bool {
+    report
+        .lines()
+        .last()
+        .is_some_and(|l| l.starts_with('+') && !l.contains("[stdout:"))
 }
 
 fn write_verbatim_status_entry(out: &mut String, entry: &StatusEntry) {
@@ -1274,13 +1365,202 @@ fn write_verbatim_status_entry(out: &mut String, entry: &StatusEntry) {
     let _ = writeln!(out, " [stdout:{}]", entry.line);
 }
 
+fn render_prefix_grouped_status(
+    state: State,
+    count: usize,
+    dir_stats: &BTreeMap<String, StatusDirStats>,
+    budget: usize,
+) -> Option<String> {
+    if dir_stats.is_empty() {
+        return None;
+    }
+    let header = format!(
+        "{}: {} in {}\n",
+        state.name(),
+        plural(count, "entry", "entries"),
+        plural(dir_stats.len(), "directory", "directories")
+    );
+    if header.len() >= budget {
+        return None;
+    }
+
+    struct PrefixGroup {
+        prefix: String,
+        sole_dir: Option<String>,
+        count: usize,
+        dirs: usize,
+        first: usize,
+        last: usize,
+        samples: Vec<String>,
+    }
+
+    let build_groups = |depth: usize| -> Vec<PrefixGroup> {
+        let mut map: BTreeMap<String, PrefixGroup> = BTreeMap::new();
+        for (dir_key, stats) in dir_stats {
+            let target = status_dir_prefix(dir_key, depth);
+            let group = map.entry(target.clone()).or_insert_with(|| PrefixGroup {
+                prefix: target.clone(),
+                sole_dir: Some(dir_key.clone()),
+                count: 0,
+                dirs: 0,
+                first: stats.first,
+                last: stats.last,
+                samples: Vec::new(),
+            });
+            if group.dirs > 0 {
+                group.sole_dir = None;
+            }
+            group.count += stats.count;
+            group.dirs += 1;
+            group.first = group.first.min(stats.first);
+            group.last = group.last.max(stats.last);
+            if group.samples.len() < 4 {
+                let rel_sub = if dir_key == &target || target.is_empty() {
+                    dir_key.as_str()
+                } else {
+                    dir_key
+                        .strip_prefix(&target)
+                        .and_then(|s| s.strip_prefix('/'))
+                        .unwrap_or("")
+                };
+                for sample in &stats.samples {
+                    if group.samples.len() >= 4 {
+                        break;
+                    }
+                    if rel_sub.is_empty() || dir_key == &target {
+                        group.samples.push(sample.clone());
+                    } else {
+                        group.samples.push(format!("{rel_sub}/{sample}"));
+                    }
+                }
+            }
+        }
+        let mut groups: Vec<PrefixGroup> = map.into_values().collect();
+        for group in &mut groups {
+            if group.dirs == 1
+                && let Some(sole) = group.sole_dir.take()
+                && sole.len() > group.prefix.len()
+            {
+                let strip_sub = sole
+                    .strip_prefix(&group.prefix)
+                    .and_then(|s| s.strip_prefix('/'))
+                    .unwrap_or(&sole);
+                let strip_pfx = format!("{strip_sub}/");
+                for s in &mut group.samples {
+                    if let Some(rest) = s.strip_prefix(&strip_pfx) {
+                        *s = rest.to_owned();
+                    }
+                }
+                group.prefix = sole;
+            }
+        }
+        groups
+    };
+
+    let format_group = |g: &PrefixGroup, max_samples: usize| -> String {
+        let dir_label = if g.prefix.is_empty() {
+            "./".to_owned()
+        } else {
+            format!("{}/", g.prefix)
+        };
+        let take = g.samples.len().min(max_samples);
+        let more = g.count.saturating_sub(take);
+        let mut line = String::with_capacity(96);
+        if g.dirs > 1 {
+            let _ = write!(line, "{dir_label} {} ({} dirs): ", g.count, g.dirs);
+        } else {
+            let _ = write!(line, "{dir_label} {}: ", g.count);
+        }
+        for (i, s) in g.samples.iter().take(take).enumerate() {
+            if i > 0 {
+                line.push_str(", ");
+            }
+            line.push_str(s);
+        }
+        if more > 0 {
+            let _ = write!(line, " +{more} more");
+        }
+        let _ = writeln!(line, " {}", line_range_tag(g.first, g.last));
+        line
+    };
+
+    let max_depth = dir_stats
+        .keys()
+        .map(|k| status_dir_depth(k))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let start_depth = if matches!(state, State::Untracked | State::Ignored) && dir_stats.len() > 8 {
+        max_depth.min(2)
+    } else {
+        max_depth
+    };
+
+    let mut body = String::new();
+    for depth in (1..=start_depth).rev() {
+        let groups = build_groups(depth);
+        for k in [4usize, 2, 1] {
+            body.clear();
+            for group in &groups {
+                body.push_str(&format_group(group, k));
+                if header.len() + body.len() > budget {
+                    break;
+                }
+            }
+            if header.len() + body.len() <= budget {
+                return Some(format!("{header}{body}"));
+            }
+        }
+    }
+
+    // Even depth 1 has too many top-level directories: show the largest
+    // directories first and fold the rest with an exact `[stdout:A-B]` range.
+    let mut top_groups = build_groups(1);
+    top_groups.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.prefix.cmp(&b.prefix)));
+    body.clear();
+    let mut shown = 0usize;
+    let reserve = 72usize;
+    for (idx, group) in top_groups.iter().enumerate() {
+        let line = format_group(group, 2);
+        let has_more = idx + 1 < top_groups.len();
+        let need = if has_more { reserve } else { 0 };
+        if header.len() + body.len() + line.len() + need <= budget {
+            body.push_str(&line);
+            shown += 1;
+        } else {
+            break;
+        }
+    }
+    if shown < top_groups.len() {
+        let rest = &top_groups[shown..];
+        let rest_dirs: usize = rest.iter().map(|g| g.dirs).sum();
+        let rest_entries: usize = rest.iter().map(|g| g.count).sum();
+        let first = rest.iter().map(|g| g.first).min().unwrap_or(1);
+        let last = rest.iter().map(|g| g.last).max().unwrap_or(first);
+        let tail = format!(
+            "+{} ({}) {}\n",
+            plural(rest_dirs, "more directory", "more directories"),
+            plural(rest_entries, "entry", "entries"),
+            line_range_tag(first, last)
+        );
+        if header.len() + body.len() + tail.len() <= budget {
+            body.push_str(&tail);
+        } else {
+            return None;
+        }
+    }
+    Some(format!("{header}{body}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_status_section(
     state: State,
     count: usize,
     entries: &[StatusEntry],
+    dir_stats: &BTreeMap<String, StatusDirStats>,
     listing: Listing,
     non_rename_listing: Option<Listing>,
-    equal_share: usize,
+    section_share: usize,
     priority_share: usize,
 ) -> Option<String> {
     // Keep 100% of conflicted paths and small sections verbatim whenever they fit.
@@ -1299,6 +1579,52 @@ fn render_status_section(
         if out.len() <= priority_share {
             return Some(out);
         }
+        // For overflowing conflicts, keep as many verbatim conflict entries (with
+        // conflict kinds) as fit and fold the remainder with an exact `[stdout:A-B]`.
+        if state == State::Conflicted {
+            let mut bounded = format!("{}: {}\n", state.name(), plural(count, "entry", "entries"));
+            let mut kept = 0usize;
+            let mut line_buf = String::with_capacity(96);
+            for (idx, entry) in entries.iter().enumerate() {
+                line_buf.clear();
+                write_verbatim_status_entry(&mut line_buf, entry);
+                let reserve = if idx + 1 < entries.len() { 64 } else { 0 };
+                if bounded.len() + line_buf.len() + reserve <= priority_share {
+                    bounded.push_str(&line_buf);
+                    kept += 1;
+                } else {
+                    break;
+                }
+            }
+            if kept > 0 && kept < entries.len() {
+                let rest = &entries[kept..];
+                let first = rest.iter().map(|e| e.line).min().unwrap_or(1);
+                let last = rest.iter().map(|e| e.line).max().unwrap_or(first);
+                let tail = format!(
+                    "+{} {}\n",
+                    plural(
+                        rest.len(),
+                        "more conflicted entry",
+                        "more conflicted entries"
+                    ),
+                    line_range_tag(first, last)
+                );
+                if bounded.len() + tail.len() <= priority_share {
+                    bounded.push_str(&tail);
+                    return Some(bounded);
+                }
+            }
+        }
+    }
+
+    // Large untracked / ignored directory sprawl: fold cleanly by directory prefix
+    // with exact `[stdout:A-B]` links instead of emitting wide flat directory lists.
+    if matches!(state, State::Untracked | State::Ignored)
+        && count > SMALL_SECTION
+        && dir_stats.len() > 8
+        && let Some(grouped) = render_prefix_grouped_status(state, count, dir_stats, section_share)
+    {
+        return Some(grouped);
     }
 
     // In large staged/modified sections, keep any renames verbatim alongside
@@ -1326,6 +1652,7 @@ fn render_status_section(
         } else if rename_lines.len() + 64 < priority_share {
             let grouped_budget = priority_share.saturating_sub(rename_lines.len() + 48);
             if let Some((report, _)) = nr_listing.finish(state.name(), grouped_budget, None, true)
+                && !listing_has_unlinked_overflow(&report)
                 && let Some((group_header, body)) = report.split_once('\n')
             {
                 let suffix = group_header
@@ -1346,8 +1673,12 @@ fn render_status_section(
         }
     }
 
-    let (report, _) = listing.finish(state.name(), equal_share, None, true)?;
-    Some(report)
+    if let Some((report, _)) = listing.finish(state.name(), section_share, None, true)
+        && !listing_has_unlinked_overflow(&report)
+    {
+        return Some(report);
+    }
+    render_prefix_grouped_status(state, count, dir_stats, section_share)
 }
 
 /// Split a submodule's path and its trailing `git status` note, such as
@@ -1551,19 +1882,27 @@ impl Branch {
             .collect();
 
         let total_remote_bytes: usize = remote_lines.iter().map(|(l, ..)| l.len()).sum();
-        let remote_reserve = total_remote_bytes.min(budget / 3);
+        let min_plain_reserve = if plain_local.is_empty() {
+            0
+        } else {
+            format_plain_local_fold(&plain_local, 0).len()
+        };
+        let min_remote_reserve = if remote_lines.is_empty() { 0 } else { 64 };
+        let remote_reserve = total_remote_bytes.min(budget / 3).max(min_remote_reserve);
         let mut room = budget.saturating_sub(out.len());
 
         // Tier 1: Always emit current (`*`), worktree (`+`), `[ahead]`/`[behind]`, and `[gone]` first.
         let mut shown_priority = 0usize;
-        let priority_cap = room.saturating_sub(remote_reserve);
+        let priority_cap = room.saturating_sub(remote_reserve + min_plain_reserve);
         let mut used_priority = 0usize;
-        for entry in &priority {
+        for (idx, entry) in priority.iter().enumerate() {
             let line = format_branch_entry(entry);
-            if used_priority + line.len() > priority_cap && shown_priority > 0 {
-                break;
-            }
-            if out.len() + line.len() > budget {
+            let tail_reserve = if idx + 1 < priority.len() { 64 } else { 0 };
+            let fits_cap = used_priority + line.len() + tail_reserve <= priority_cap;
+            let fits_hard =
+                out.len() + line.len() + tail_reserve + min_plain_reserve + min_remote_reserve
+                    <= budget;
+            if (!fits_cap && shown_priority > 0) || !fits_hard {
                 break;
             }
             out.push_str(&line);
@@ -1587,7 +1926,7 @@ impl Branch {
 
         // Tier 2: Plain local branches.
         if !plain_local.is_empty() {
-            let local_room = room.saturating_sub(remote_reserve);
+            let local_room = room.saturating_sub(remote_reserve).max(min_plain_reserve);
             let inline: Option<String> = (plain_local.len() <= BRANCH_PLAIN_INLINE_MAX)
                 .then(|| {
                     let mut buf = String::new();
@@ -1800,12 +2139,15 @@ fn tracking_state_from_bracket(s: &str) -> TrackState {
         return TrackState::None;
     };
     let inside = &rest[..close];
-    let Some((upstream, status)) = inside.split_once(": ") else {
-        return TrackState::None;
+    let status = match inside.split_once(": ") {
+        Some((upstream, status)) => {
+            if upstream.is_empty() || upstream.chars().any(char::is_whitespace) {
+                return TrackState::None;
+            }
+            status
+        }
+        None => inside,
     };
-    if upstream.is_empty() || upstream.chars().any(char::is_whitespace) {
-        return TrackState::None;
-    }
     if status == "gone" {
         return TrackState::Gone;
     }
@@ -1834,7 +2176,7 @@ fn detect_tracking_state(detail: &str, marker: char) -> TrackState {
     {
         rest = rest[close + 1..].trim_start();
     }
-    if !starts_with_hex_id(rest, 7) {
+    if !starts_with_hex_id(rest, 4) {
         return TrackState::None;
     }
     let Some((_, after_hash)) = rest.split_once(' ') else {
@@ -4745,5 +5087,196 @@ mod tests {
         );
         assert!(view("git submodule status", "not a submodule line\n", 4096).is_none());
         assert!(view("git submodule status -q", raw, 4096).is_none());
+    }
+
+    #[test]
+    fn large_monorepo_git_status_pins_conflicts_and_tracked_while_folding_untracked_with_links() {
+        let mut status = String::from(concat!(
+            "On branch feat/monorepo-migration\n",
+            "You have unmerged paths.\n",
+            "  (fix conflicts and run \"git commit\")\n",
+            "\n",
+            "Unmerged paths:\n",
+            "  (use \"git add/rm <file>...\" as appropriate to mark resolution)\n",
+            "\tboth modified:   crates/core/src/auth.rs\n",
+            "\tdeleted by us:   crates/api/src/legacy.rs\n",
+            "\tboth added:      crates/web/src/routes.rs\n",
+            "\n",
+            "Changes to be committed:\n",
+            "  (use \"git restore --staged <file>...\" to unstage)\n",
+            "\trenamed:    crates/core/src/old.rs -> crates/core/src/new.rs\n",
+        ));
+        for i in 0..12 {
+            let _ = writeln!(status, "\tmodified:   crates/core/src/mod_{i:02}.rs");
+        }
+        status.push_str("\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n");
+        for d in 0..6 {
+            for i in 0..10 {
+                let _ = writeln!(
+                    status,
+                    "\tmodified:   services/svc_{d:02}/handlers/route_{i:02}.ts"
+                );
+            }
+        }
+        status.push_str("\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n");
+        for d in 0..15 {
+            for i in 0..5 {
+                let _ = writeln!(status, "\tgenerated/proto/v{d:02}/schema_{i:02}.pb.rs");
+            }
+        }
+        for d in 0..15 {
+            for i in 0..4 {
+                let _ = writeln!(status, "\ttmp/runs/run_{d:02}/trace_{i:02}.log");
+            }
+        }
+
+        // 3 conflicts + 13 staged + 60 modified + 135 untracked across 30 untracked dirs = 211 files!
+        let report = view("git status", &status, 2048).expect("monorepo status compacted");
+        assert!(report.len() <= 2048, "len={}: {report}", report.len());
+        let pct = (status.len() - report.len()) * 100 / status.len();
+        assert!(
+            pct >= 75,
+            "expected >=75% reduction on 211-file monorepo status, got {pct}% ({} -> {})\n{report}",
+            status.len(),
+            report.len()
+        );
+        assert!(
+            report.contains("3 conflicted · 13 staged · 60 modified · 135 untracked\n"),
+            "{report}"
+        );
+        // Conflicts pinned first with exact conflict kinds & line pointers.
+        let c_pos = report.find("conflicted: 3 entries").unwrap();
+        let s_pos = report.find("staged: 13 entries").unwrap();
+        let m_pos = report.find("modified: 60 entries").unwrap();
+        let u_pos = report.find("untracked: 135 entries").unwrap();
+        assert!(c_pos < s_pos && s_pos < m_pos && m_pos < u_pos, "{report}");
+        assert!(
+            report.contains("auth.rs (both modified) [stdout:7]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("legacy.rs (deleted by us) [stdout:8]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("routes.rs (both added) [stdout:9]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("new.rs (renamed from crates/core/src/old.rs) [stdout:13]"),
+            "{report}"
+        );
+        // Untracked trees fold cleanly by directory prefix with exact `[stdout:A-B]`.
+        assert!(
+            report.contains("generated/proto/ 75 (15 dirs):"),
+            "{report}"
+        );
+        assert!(report.contains("tmp/runs/ 60 (15 dirs):"), "{report}");
+        // Every single `+N more` overflow line (if any) MUST carry an exact `[stdout:A-B]` link.
+        for line in report.lines().filter(|l| l.starts_with('+')) {
+            assert!(
+                line.contains("[stdout:"),
+                "overflow line missing stdout range: {line}\n{report}"
+            );
+        }
+
+        // Tight budget with 35 distinct top-level untracked dirs + 12 conflicts:
+        // conflicts keep verbatim conflict kinds + overflow link, and untracked overflow carries `[stdout:A-B]`.
+        let mut tight_raw = String::from("## main\n");
+        for i in 0..12 {
+            let _ = writeln!(tight_raw, "UU src/conflict_{i:02}.rs");
+        }
+        for i in 0..35 {
+            let _ = writeln!(tight_raw, "?? topdir_{i:02}/file_a.txt");
+            let _ = writeln!(tight_raw, "?? topdir_{i:02}/file_b.txt");
+        }
+        let tight = view("git status -sb", &tight_raw, 650).expect("tight monorepo status");
+        assert!(tight.len() <= 650, "len={}: {tight}", tight.len());
+        assert!(tight.contains("(both modified) [stdout:2]"), "{tight}");
+        for line in tight.lines().filter(|l| l.starts_with('+')) {
+            assert!(
+                line.contains("[stdout:"),
+                "overflow line missing stdout range: {line}\n{tight}"
+            );
+        }
+    }
+
+    #[test]
+    fn huge_git_branch_avv_150_branches_pins_current_diverged_gone_and_never_drops_groups() {
+        let mut raw = String::new();
+        for i in 0..30 {
+            let _ = writeln!(
+                raw,
+                "  feat/plain-local-{i:02}          {:06x} [origin/feat/plain-local-{i:02}] plain {i}",
+                0x100000 + i
+            );
+        }
+        // Short 6-char SHA (--abbrev=6) tracking states must still be detected & pinned!
+        raw.push_str(
+            "  fix/stale-gone-1           abcdef [origin/fix/stale-gone-1: gone] old pr\n",
+        );
+        raw.push_str(
+            "  fix/stale-gone-2           abcde0 [origin/fix/stale-gone-2: gone] merged\n",
+        );
+        raw.push_str(
+            "  feat/behind-main           abcde1 [origin/feat/behind-main: behind 7] needs rebase\n",
+        );
+        raw.push_str(
+            "  feat/ahead-main            abcde2 [origin/feat/ahead-main: ahead 4] ready\n",
+        );
+        raw.push_str("* main                       abcde3 [origin/main: ahead 1] latest\n");
+        raw.push_str("  remotes/origin/HEAD        -> origin/main\n");
+        raw.push_str("  remotes/origin/main        abcde3 latest\n");
+        for i in 0..115 {
+            let _ = writeln!(
+                raw,
+                "  remotes/origin/feat/r-{i:03}  {:06x} remote work {i}",
+                0x200000 + i
+            );
+        }
+
+        // Generous budget: pins current, ahead/behind, gone ahead of plain local and 117 origin remotes.
+        let report = view("git branch -avv", &raw, 2048).expect("152-branch view");
+        assert!(report.len() <= 2048, "{report}");
+        let pct = (raw.len() - report.len()) * 100 / raw.len();
+        assert!(
+            pct >= 85,
+            "expected >=85% cut on 152 branches, got {pct}% ({} -> {})\n{report}",
+            raw.len(),
+            report.len()
+        );
+        let p_main = report.find("* main abcde3 [origin/main: ahead 1]").unwrap();
+        let p_behind = report
+            .find("feat/behind-main abcde1 [origin/feat/behind-main: behind 7]")
+            .unwrap();
+        let p_ahead = report
+            .find("feat/ahead-main abcde2 [origin/feat/ahead-main: ahead 4]")
+            .unwrap();
+        let p_gone = report
+            .find("fix/stale-gone-1 abcdef [origin/fix/stale-gone-1: gone]")
+            .unwrap();
+        let p_local = report.find("local (30 other):").unwrap();
+        let p_origin = report.find("remotes/origin/ (117 branches):").unwrap();
+        assert!(
+            p_main < p_behind
+                && p_behind < p_ahead
+                && p_ahead < p_gone
+                && p_gone < p_local
+                && p_local < p_origin,
+            "{report}"
+        );
+        assert!(report.contains("[stdout:36-152]"), "{report}");
+
+        // Very tight budget (360 B): must STILL retain `* main`, tracked overflow link,
+        // local fold link, AND remotes/origin summary without silently dropping any tier!
+        let tight = view("git branch -avv", &raw, 360).expect("tight 152-branch view");
+        assert!(tight.len() <= 360, "len={}: {tight}", tight.len());
+        assert!(tight.contains("* main abcde3"), "{tight}");
+        assert!(tight.contains("more tracked branch"), "{tight}");
+        assert!(tight.contains("local (30 other)"), "{tight}");
+        assert!(
+            tight.contains("remotes/origin/") || tight.contains("more remote"),
+            "{tight}"
+        );
     }
 }
