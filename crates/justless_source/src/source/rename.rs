@@ -185,12 +185,14 @@ pub fn plan_symbol_rename(
     );
 
     check_rename_collisions(
+        workspace,
         index,
         target_id,
         scope,
         new_name,
         &discovery.candidates,
         &discovery.importing_target,
+        discovery.go_package.as_deref(),
     )?;
 
     let has_competing_method = def_is_rust
@@ -231,6 +233,7 @@ pub fn plan_symbol_rename(
             index,
             def,
             old_name,
+            new_name,
             &mut ts_parser,
             &mut ts_lang,
         )?)
@@ -1000,7 +1003,7 @@ pub fn go_module_import_path(workspace: &Workspace, def_file: &str) -> Option<St
             continue;
         };
         for line in contents.lines() {
-            let trimmed = line.trim();
+            let trimmed = line.trim().trim_start_matches('\u{feff}');
             let Some(rest) = trimmed.strip_prefix("module") else {
                 continue;
             };
@@ -1036,19 +1039,48 @@ pub struct JsTsConfig {
     paths: Vec<(String, Option<String>, Vec<String>)>,
 }
 
-const JS_TS_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
+const JS_TS_EXTENSIONS: &[&str] = &[
+    "ts", "tsx", "d.ts", "js", "jsx", "mts", "d.mts", "cts", "d.cts", "mjs", "cjs",
+];
+
+/// Splits a JS/TS module specifier into its path part and optional
+/// `?query`/`#hash` suffix, preserving a leading `#` (Node subpath imports).
+fn split_js_spec_suffix(spec: &str) -> (&str, &str) {
+    let q = spec.find('?');
+    let h = spec.find('#').filter(|&at| at > 0);
+    match (q, h) {
+        (Some(a), Some(b)) => spec.split_at(a.min(b)),
+        (Some(at), None) | (None, Some(at)) => spec.split_at(at),
+        (None, None) => (spec, ""),
+    }
+}
+
+/// Splits a JS/TS path into `(stem, extension)`, handling compound declaration
+/// extensions (`d.ts`, `d.mts`, `d.cts`) as well as single extensions.
+fn split_js_ts_extension(path: &str) -> Option<(&str, &str)> {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    for compound in ["d.ts", "d.mts", "d.cts"] {
+        if let Some(stem) = file_name.strip_suffix(compound)
+            && let Some(stem) = stem.strip_suffix('.')
+            && !stem.is_empty()
+        {
+            return Some((&path[..path.len() - compound.len() - 1], compound));
+        }
+    }
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if !stem.is_empty() && JS_TS_EXTENSIONS.contains(&ext) {
+        Some((&path[..path.len() - ext.len() - 1], ext))
+    } else {
+        None
+    }
+}
 
 fn js_module_stem(path: &str) -> String {
-    let norm = path.replace('\\', "/");
-    let p = Path::new(&norm);
-    let has_js_ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| JS_TS_EXTENSIONS.contains(&e));
-    let no_ext = if has_js_ext {
-        p.with_extension("").to_string_lossy().replace('\\', "/")
-    } else {
-        norm
+    let (path_only, _) = split_js_spec_suffix(path);
+    let norm = path_only.replace('\\', "/");
+    let no_ext = match split_js_ts_extension(&norm) {
+        Some((stem, _)) => stem.to_owned(),
+        None => norm,
     };
     no_ext
         .strip_suffix("/index")
@@ -1353,6 +1385,7 @@ impl JsTsConfig {
     }
 
     fn matches_def_stem(&self, spec: &str, def_stem: &str) -> bool {
+        let (spec, _) = split_js_spec_suffix(spec);
         let base = self.base_url.as_deref().unwrap_or("");
         let matches_target = |candidate: &str| -> bool {
             let joined = if base.is_empty() {
@@ -1387,7 +1420,11 @@ impl JsTsConfig {
                 }
             }
         }
-        if self.base_url.is_some() && !spec.starts_with('@') && spec.contains('/') {
+        if let Some(base_dir) = &self.base_url
+            && !spec.starts_with('@')
+            && !spec.starts_with('.')
+            && (spec.contains('/') || !base_dir.is_empty())
+        {
             return matches_target(spec);
         }
         false
@@ -1433,33 +1470,51 @@ fn import_spec_matches_def_file(
     let file_norm = file.replace('\\', "/");
     match family {
         Grammar::JavaScript => {
+            let (spec, _) = split_js_spec_suffix(spec);
+            if spec.is_empty() {
+                return false;
+            }
             if spec.starts_with('.') {
+                let directory_only = spec.len() > 1 && spec.ends_with('/');
                 let parent = Path::new(&file_norm)
                     .parent()
                     .unwrap_or_else(|| Path::new(""));
                 let Some(joined) = normalize_rel_path(&parent.join(spec)) else {
                     return false;
                 };
-                if joined == def_norm {
-                    return true;
-                }
-                let p = Path::new(&joined);
-                let ext = p.extension().and_then(|e| e.to_str());
-                let has_js_ext = ext.is_some_and(|e| JS_TS_EXTENSIONS.contains(&e));
-                for candidate_ext in JS_TS_EXTENSIONS {
-                    if !has_js_ext {
-                        if format!("{joined}.{candidate_ext}") == def_norm
-                            || format!("{joined}/index.{candidate_ext}") == def_norm
-                        {
-                            return true;
-                        }
-                    } else if matches!(ext, Some("js" | "jsx" | "mjs" | "cjs"))
-                        && p.with_extension(candidate_ext).to_str() == Some(def_norm.as_str())
-                    {
+                if !directory_only && !joined.is_empty() {
+                    if joined == def_norm {
                         return true;
                     }
+                    if let Some((stem, ext)) = split_js_ts_extension(&joined) {
+                        if env.index.is_some_and(|idx| idx.files.contains_key(&joined)) {
+                            return false;
+                        }
+                        let substitutes: &[&str] = match ext {
+                            "js" => &["ts", "tsx", "d.ts"],
+                            "jsx" => &["tsx"],
+                            "mjs" => &["mts", "d.mts"],
+                            "cjs" => &["cts", "d.cts"],
+                            _ => &[],
+                        };
+                        return substitutes
+                            .iter()
+                            .any(|sub| format!("{stem}.{sub}") == def_norm);
+                    }
+                    for candidate_ext in JS_TS_EXTENSIONS {
+                        if format!("{joined}.{candidate_ext}") == def_norm {
+                            return true;
+                        }
+                    }
                 }
-                false
+                let index_prefix = if joined.is_empty() {
+                    String::new()
+                } else {
+                    format!("{joined}/")
+                };
+                JS_TS_EXTENSIONS
+                    .iter()
+                    .any(|ext| format!("{index_prefix}index.{ext}") == def_norm)
             } else {
                 let def_stem = js_module_stem(&def_norm);
                 if env
@@ -1722,6 +1777,7 @@ fn polyglot_file_import_status(
     let parse_input = masked.as_deref().unwrap_or(text);
     let family = grammar.family();
     let mut status = PolyglotImportStatus::default();
+    let mut js_local_reexport = false;
     // Whether an import or export statement names the definition's module.
     let from_source = |node: tree_sitter::Node<'_>| {
         node.child_by_field_name("source").is_some_and(|src| {
@@ -1799,16 +1855,41 @@ fn polyglot_file_import_status(
                     }
                 }
                 "export_statement" => {
-                    let matches_source = from_source(node);
-                    if matches_source {
+                    if node.child_by_field_name("source").is_some() {
+                        if from_source(node) {
+                            for i in 0..node.child_count() {
+                                let Some(child) = node.child(i as u32) else {
+                                    continue;
+                                };
+                                if child.kind() == "*" {
+                                    status.relevant = true;
+                                    status.reexports = true;
+                                } else if child.kind() == "export_clause" {
+                                    for k in 0..child.named_child_count() {
+                                        if let Some(spec) = child.named_child(k as u32)
+                                            && spec.kind() == "export_specifier"
+                                            && spec.child_by_field_name("name").is_some_and(|n| {
+                                                node_text(n, parse_input) == old_name
+                                            })
+                                        {
+                                            status.relevant = true;
+                                            let aliased_other =
+                                                spec.child_by_field_name("alias").is_some_and(
+                                                    |a| node_text(a, parse_input) != old_name,
+                                                );
+                                            if !aliased_other {
+                                                status.reexports = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
                         for i in 0..node.child_count() {
-                            let Some(child) = node.child(i as u32) else {
-                                continue;
-                            };
-                            if child.kind() == "*" {
-                                status.relevant = true;
-                                status.reexports = true;
-                            } else if child.kind() == "export_clause" {
+                            if let Some(child) = node.child(i as u32)
+                                && child.kind() == "export_clause"
+                            {
                                 for k in 0..child.named_child_count() {
                                     if let Some(spec) = child.named_child(k as u32)
                                         && spec.kind() == "export_specifier"
@@ -1816,12 +1897,11 @@ fn polyglot_file_import_status(
                                             .child_by_field_name("name")
                                             .is_some_and(|n| node_text(n, parse_input) == old_name)
                                     {
-                                        status.relevant = true;
                                         let aliased_other = spec
                                             .child_by_field_name("alias")
                                             .is_some_and(|a| node_text(a, parse_input) != old_name);
                                         if !aliased_other {
-                                            status.reexports = true;
+                                            js_local_reexport = true;
                                         }
                                     }
                                 }
@@ -1953,7 +2033,11 @@ fn polyglot_file_import_status(
                         if wildcard {
                             status.wildcard_import = true;
                         }
-                        if file.ends_with("__init__.py") && (unaliased_old || wildcard) {
+                        if (file.ends_with("__init__.py")
+                            || file.ends_with("__init__.pyi")
+                            || !py_all_entries(&tree, parse_input, old_name).is_empty())
+                            && (unaliased_old || wildcard)
+                        {
                             status.reexports = true;
                         }
                     } else if !mod_matches && wildcard {
@@ -2003,6 +2087,9 @@ fn polyglot_file_import_status(
         }
         true
     });
+    if family == Grammar::JavaScript && js_local_reexport && status.direct_import {
+        status.reexports = true;
+    }
     status
 }
 
@@ -3461,7 +3548,8 @@ fn discover_rename_files(
                                     (snap.text.contains("import")
                                         || snap.text.contains("export")
                                         || snap.text.contains("require"))
-                                        && (stem.is_empty()
+                                        && (ts_config.is_some()
+                                            || stem.is_empty()
                                             || snap.text.contains(&stem)
                                             || snap.text.contains("\".")
                                             || snap.text.contains("'."))
@@ -3599,15 +3687,22 @@ fn discover_rename_files(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_rename_collisions(
+    workspace: &Workspace,
     index: &Index,
     target_id: usize,
     scope: Option<&str>,
     new_name: &str,
     candidate_files: &BTreeSet<String>,
     importing_target: &BTreeSet<String>,
+    go_package: Option<&str>,
 ) -> Result<()> {
     let def = &index.definitions[target_id];
+    let def_go_dir = go_package.map(|_| go_dir(&def.location.file));
+    let def_is_go_top_level = go_package.is_some()
+        && !matches!(def.kind.as_str(), "method" | "field" | "variant")
+        && scope == Some(def.location.file.as_str());
     let expected_qualified = scope.map_or_else(
         || new_name.to_owned(),
         |prefix| format!("{prefix}::{new_name}"),
@@ -3632,6 +3727,23 @@ fn check_rename_collisions(
             bail!(
                 "name collision: `{new_name}` is already defined in {} at {}",
                 other.location.file,
+                other.location
+            );
+        }
+        if def_is_go_top_level
+            && other.location.file.ends_with(".go")
+            && !matches!(other.kind.as_str(), "method" | "field" | "variant")
+            && other_scope == Some(other.location.file.as_str())
+            && def_go_dir.as_deref() == Some(go_dir(&other.location.file).as_str())
+            && Snapshot::open(workspace, &other.location.file)
+                .ok()
+                .and_then(|snap| go_package_name(&snap.text))
+                .as_deref()
+                == go_package
+        {
+            bail!(
+                "name collision: `{new_name}` is already defined in Go package `{}` at {}",
+                go_package.unwrap_or_default(),
                 other.location
             );
         }
@@ -8334,7 +8446,7 @@ fn collect_treesitter_shadow_map(
                             }
                         }
                     }
-                    "class_declaration" | "abstract_class_declaration" => {
+                    "class_declaration" | "abstract_class_declaration" | "enum_declaration" => {
                         if let Some(cls_name) =
                             node.child_by_field_name("name").map(|n| node_text(n, text))
                             && tracked.contains(cls_name)
@@ -8924,9 +9036,11 @@ fn find_treesitter_identifier_spans(
 
                     // 2. Property / field identifiers across all languages.
                     if matches!(kind, "property_identifier" | "field_identifier") {
-                        include = if is_member_def || ns_key {
+                        include = if pkind == "jsx_attribute" {
+                            false
+                        } else if is_member_def || ns_key {
                             true
-                        } else if pkind == "member_expression"
+                        } else if matches!(pkind, "member_expression" | "nested_identifier")
                             && parent.and_then(|p| p.child_by_field_name("property")) == Some(node)
                         {
                             parent
@@ -8969,8 +9083,25 @@ fn find_treesitter_identifier_spans(
 
                     // 3. JS/TS AST-role filtering.
                     if include && family == Grammar::JavaScript {
-                        let is_member_prop = pkind == "member_expression"
-                            && parent.and_then(|p| p.child_by_field_name("property")) == Some(node);
+                        let is_member_prop =
+                            matches!(pkind, "member_expression" | "nested_identifier")
+                                && parent.and_then(|p| p.child_by_field_name("property"))
+                                    == Some(node);
+                        let is_nested_type_name = pkind == "nested_type_identifier"
+                            && parent.and_then(|p| p.child_by_field_name("name")) == Some(node);
+                        let is_jsx_tag_name =
+                            matches!(
+                                pkind,
+                                "jsx_opening_element"
+                                    | "jsx_closing_element"
+                                    | "jsx_self_closing_element"
+                            ) && parent.and_then(|p| p.child_by_field_name("name")) == Some(node);
+                        let is_jsx_intrinsic_tag = is_jsx_tag_name
+                            && old_name
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_lowercase());
+                        let is_jsx_namespace = pkind == "jsx_namespace_name";
                         let import_export_src = js_import_export_source(node, parse_input);
                         let is_import_or_export_alias =
                             matches!(pkind, "import_specifier" | "export_specifier")
@@ -9001,7 +9132,13 @@ fn find_treesitter_identifier_spans(
                                         == Some(node)));
                         if let Some(src) = import_export_src {
                             include = ctx.spec_matches_allowed(family, src);
-                        } else if is_import_or_export_alias
+                        } else if is_nested_type_name {
+                            include = parent
+                                .and_then(|p| p.child_by_field_name("module"))
+                                .is_some_and(ns_active);
+                        } else if is_jsx_intrinsic_tag
+                            || is_jsx_namespace
+                            || is_import_or_export_alias
                             || is_ns_alias
                             || is_param_binding
                             || (is_shadowed && kind == "identifier")
@@ -9009,6 +9146,16 @@ fn find_treesitter_identifier_spans(
                             || (!is_member_def && !is_member_prop && !ns_key && !ctx.allow_bare)
                         {
                             include = false;
+                        } else if is_jsx_tag_name
+                            && new_name
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_lowercase())
+                        {
+                            let line = syntax_check::line_column(text, range.start).0;
+                            bail!(
+                                "cannot rename JSX component `{old_name}` in {file}:{line} to lowercase `{new_name}`: JSX treats lowercase tag names as intrinsic HTML elements"
+                            );
                         }
                     }
 
@@ -9359,26 +9506,87 @@ fn py_all_entries(tree: &tree_sitter::Tree, text: &str, old_name: &str) -> Vec<R
     found
 }
 
+const GO_BUILTIN_TYPES: &[&str] = &[
+    "bool",
+    "byte",
+    "complex64",
+    "complex128",
+    "error",
+    "float32",
+    "float64",
+    "int",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "rune",
+    "string",
+    "uint",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "uintptr",
+];
+
+/// Identifies a Go package in the workspace by `(directory, package_name)` so
+/// `package server` and `package server_test` in the same directory stay distinct.
+type GoPkg = (String, String);
+
+/// Resolved type of a Go expression, field, return value, or embedded type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GoTypeRef {
+    Workspace(GoPkg, String),
+    External,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GoMethodTarget {
+    /// Provably dispatches to the renamed method on `(facts.pkg, facts.receiver)`.
+    Target,
+    /// Provably belongs to a different type or is shadowed by the type's own member.
+    Other,
+    /// Cannot prove safely (ambiguous/external embed shadowing or unknown type).
+    Ambiguous,
+}
+
 /// What a Go method rename knows about the workspace's types.
 #[derive(Default)]
 struct GoMethodFacts {
-    /// Package directory and name of the renamed method's receiver type.
-    dir: String,
+    /// Package `(dir, pkg_name)` and receiver type name of the renamed method.
+    pkg: GoPkg,
     receiver: String,
-    /// Package-level types by package directory and name.
-    declared: BTreeSet<(String, String)>,
-    /// Types that can reach other types' methods: aliases, and structs and
-    /// interfaces that embed a type.
-    promoting: BTreeSet<(String, String)>,
-    /// Package-level variables by package directory and name, with the
-    /// package-local type their declaration names, when it names one.
-    vars: BTreeMap<(String, String), Option<String>>,
+    /// Package-level types by `(pkg, type_name)`.
+    declared: BTreeSet<(GoPkg, String)>,
+    /// Type aliases (`type Alias = Target`) by `(pkg, alias_name)`.
+    aliases: BTreeMap<(GoPkg, String), GoTypeRef>,
+    /// Types that directly declare a method or struct field named `old_name`.
+    own_members: BTreeSet<(GoPkg, String)>,
+    /// Struct fields (including implicit embedded field names) by `(pkg, type_name)`.
+    fields: BTreeMap<(GoPkg, String), BTreeMap<String, GoTypeRef>>,
+    /// Anonymous embedded field types for each struct type by `(pkg, type_name)`.
+    embeds: BTreeMap<(GoPkg, String), Vec<GoTypeRef>>,
+    /// Top-level workspace function return types by `(pkg, fn_name)`.
+    func_returns: BTreeMap<(GoPkg, String), Vec<GoTypeRef>>,
+    /// Method return types by `(pkg, receiver_type, method_name)`.
+    method_returns: BTreeMap<(GoPkg, String, String), Vec<GoTypeRef>>,
+    /// Package-level variables by `(pkg, var_name)` with their resolved type.
+    vars: BTreeMap<(GoPkg, String), GoTypeRef>,
+    /// Module import path (e.g. `"example.com/app/server"`) -> workspace package `(dir, pkg)`.
+    pkg_by_import: BTreeMap<String, GoPkg>,
+    /// Workspace directory -> non-`_test` package name for suffix fallback when no `go.mod`.
+    dir_default_pkg: BTreeMap<String, String>,
 }
 
 fn go_dir(file: &str) -> String {
     file.replace('\\', "/")
         .rsplit_once('/')
         .map_or_else(String::new, |(dir, _)| dir.to_owned())
+}
+
+fn go_file_pkg(file: &str, text: &str) -> GoPkg {
+    (go_dir(file), go_package_name(text).unwrap_or_default())
 }
 
 /// The name of the type a Go method's receiver names, `T` in `func (t *T[K])`.
@@ -9398,21 +9606,17 @@ fn go_receiver_type(method: tree_sitter::Node<'_>, text: &str) -> Option<String>
     }
 }
 
-/// Whether a declared Go type reaches methods of another type: a struct or
-/// interface that embeds one.
-fn go_type_promotes(ty: tree_sitter::Node<'_>) -> bool {
-    match ty.kind() {
-        "struct_type" => ts_named_children(ty)
-            .into_iter()
-            .filter(|list| list.kind() == "field_declaration_list")
-            .flat_map(ts_named_children)
-            .any(|field| {
-                field.kind() == "field_declaration" && field.child_by_field_name("name").is_none()
-            }),
-        "interface_type" => ts_named_children(ty)
-            .iter()
-            .any(|elem| elem.kind() == "type_elem"),
-        _ => false,
+/// The implicit field name Go assigns to an embedded field (`Server` in
+/// `*server.Server`, `Server[T]`, or `*Server`).
+fn go_embedded_field_name<'a>(mut ty: tree_sitter::Node<'_>, text: &'a str) -> Option<&'a str> {
+    loop {
+        match ty.kind() {
+            "pointer_type" | "parenthesized_type" => ty = ty.named_child(0)?,
+            "generic_type" => ty = ty.child_by_field_name("type")?,
+            "type_identifier" => return Some(node_text(ty, text)),
+            "qualified_type" => return ty.child_by_field_name("name").map(|n| node_text(n, text)),
+            _ => return None,
+        }
     }
 }
 
@@ -9422,30 +9626,353 @@ fn ts_named_children(node: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> 
         .collect()
 }
 
-/// The package-local type a Go type expression names, `T` in `*T`.
-fn go_local_type_name(ty: tree_sitter::Node<'_>, text: &str) -> Option<String> {
+/// Maps local imported package identifiers in a Go file to `Some(GoPkg)` when
+/// the import targets a workspace package, or `None` when it is external.
+fn go_collect_file_imports(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    facts: &GoMethodFacts,
+) -> BTreeMap<String, Option<GoPkg>> {
+    let mut imports = BTreeMap::new();
+    walk_nodes(tree, |node| {
+        if node.kind() == "import_spec"
+            && let Some(path_node) = node.child_by_field_name("path")
+        {
+            let spec = strip_string_quotes(node_text(path_node, text));
+            let resolved = facts.pkg_by_import.get(spec).cloned().or_else(|| {
+                facts
+                    .dir_default_pkg
+                    .iter()
+                    .find(|(dir, _)| {
+                        !dir.is_empty()
+                            && (spec == dir.as_str()
+                                || spec
+                                    .strip_suffix(dir.as_str())
+                                    .is_some_and(|prefix| prefix.ends_with('/')))
+                    })
+                    .map(|(dir, pkg)| (dir.clone(), pkg.clone()))
+            });
+            let alias = node.child_by_field_name("name").map(|n| node_text(n, text));
+            match alias {
+                Some("_" | ".") => {}
+                Some(name) if !name.is_empty() => {
+                    imports.insert(name.to_owned(), resolved);
+                }
+                _ => {
+                    if let Some(pkg) = resolved {
+                        let local = if !pkg.1.is_empty() {
+                            pkg.1.clone()
+                        } else {
+                            spec.rsplit('/').next().unwrap_or(spec).to_owned()
+                        };
+                        imports.insert(local, Some(pkg));
+                    } else {
+                        let mut parts = spec.rsplit('/');
+                        let last = parts.next().unwrap_or("");
+                        let last = if last.starts_with('v')
+                            && last[1..].chars().all(|c| c.is_ascii_digit())
+                        {
+                            parts.next().unwrap_or(last)
+                        } else {
+                            last
+                        };
+                        let base = last.split('.').next().unwrap_or(last);
+                        if !base.is_empty() {
+                            imports.insert(base.to_owned(), None);
+                            let trimmed = base.trim_start_matches("go-").trim_end_matches("-go");
+                            if !trimmed.is_empty() && trimmed != base {
+                                imports.insert(trimmed.to_owned(), None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        !matches!(node.kind(), "function_declaration" | "method_declaration")
+    });
+    imports
+}
+
+fn go_resolve_type_node(
+    ty: tree_sitter::Node<'_>,
+    text: &str,
+    pkg: &GoPkg,
+    imports: &BTreeMap<String, Option<GoPkg>>,
+    declared: &BTreeSet<(GoPkg, String)>,
+) -> GoTypeRef {
     match ty.kind() {
-        "type_identifier" => Some(node_text(ty, text).to_owned()),
-        "pointer_type" | "parenthesized_type" => go_local_type_name(ty.named_child(0)?, text),
-        "generic_type" => go_local_type_name(ty.child_by_field_name("type")?, text),
-        _ => None,
+        "type_identifier" => {
+            let name = node_text(ty, text);
+            if GO_BUILTIN_TYPES.contains(&name) {
+                GoTypeRef::External
+            } else if declared.contains(&(pkg.clone(), name.to_owned())) {
+                GoTypeRef::Workspace(pkg.clone(), name.to_owned())
+            } else {
+                GoTypeRef::Unknown
+            }
+        }
+        "pointer_type" | "parenthesized_type" => {
+            ty.named_child(0).map_or(GoTypeRef::Unknown, |inner| {
+                go_resolve_type_node(inner, text, pkg, imports, declared)
+            })
+        }
+        "generic_type" => ty
+            .child_by_field_name("type")
+            .map_or(GoTypeRef::Unknown, |inner| {
+                go_resolve_type_node(inner, text, pkg, imports, declared)
+            }),
+        "qualified_type" => {
+            let package = ty
+                .child_by_field_name("package")
+                .map_or("", |p| node_text(p, text));
+            let name = ty
+                .child_by_field_name("name")
+                .map_or("", |n| node_text(n, text));
+            match imports.get(package) {
+                Some(Some(target_pkg)) => {
+                    if declared.contains(&(target_pkg.clone(), name.to_owned())) {
+                        GoTypeRef::Workspace(target_pkg.clone(), name.to_owned())
+                    } else {
+                        GoTypeRef::Unknown
+                    }
+                }
+                Some(None) => GoTypeRef::External,
+                None => GoTypeRef::Unknown,
+            }
+        }
+        "slice_type" | "array_type" | "map_type" | "channel_type" | "function_type" => {
+            GoTypeRef::External
+        }
+        "struct_type" => {
+            // Anonymous inline structs without embeds have no promoted methods.
+            let has_embed = ts_named_children(ty)
+                .into_iter()
+                .filter(|list| list.kind() == "field_declaration_list")
+                .flat_map(ts_named_children)
+                .any(|f| {
+                    f.kind() == "field_declaration" && f.child_by_field_name("name").is_none()
+                });
+            if has_embed {
+                GoTypeRef::Unknown
+            } else {
+                GoTypeRef::External
+            }
+        }
+        _ => GoTypeRef::Unknown,
+    }
+}
+
+fn go_extract_result_types(
+    result: tree_sitter::Node<'_>,
+    text: &str,
+    pkg: &GoPkg,
+    imports: &BTreeMap<String, Option<GoPkg>>,
+    declared: &BTreeSet<(GoPkg, String)>,
+) -> Vec<GoTypeRef> {
+    if result.kind() == "parameter_list" {
+        let mut out = Vec::new();
+        for param in ts_named_children(result) {
+            if param.kind() != "parameter_declaration" {
+                out.push(GoTypeRef::Unknown);
+                continue;
+            }
+            let ty = param
+                .child_by_field_name("type")
+                .map_or(GoTypeRef::Unknown, |t| {
+                    go_resolve_type_node(t, text, pkg, imports, declared)
+                });
+            let mut cursor = param.walk();
+            let count = param
+                .children_by_field_name("name", &mut cursor)
+                .count()
+                .max(1);
+            for _ in 0..count {
+                out.push(ty.clone());
+            }
+        }
+        out
+    } else {
+        vec![go_resolve_type_node(result, text, pkg, imports, declared)]
+    }
+}
+
+impl GoMethodFacts {
+    fn resolve_alias(&self, pkg: GoPkg, name: String) -> GoTypeRef {
+        let mut cur = GoTypeRef::Workspace(pkg, name);
+        let mut seen = BTreeSet::new();
+        for _ in 0..8 {
+            let GoTypeRef::Workspace(ref p, ref n) = cur else {
+                return cur;
+            };
+            let key = (p.clone(), n.clone());
+            if !seen.insert(key.clone()) {
+                return GoTypeRef::Unknown;
+            }
+            let Some(next) = self.aliases.get(&key) else {
+                return cur;
+            };
+            cur = next.clone();
+        }
+        GoTypeRef::Unknown
+    }
+
+    /// Resolves whether a selector `.old_name` on a value of workspace type
+    /// `(pkg, name)` dispatches to `(self.pkg, self.receiver)::old_name`
+    /// directly or through Go struct embedding promotion.
+    fn resolve_method_target(&self, pkg: &GoPkg, name: &str) -> GoMethodTarget {
+        let (cur_pkg, cur_name) = match self.resolve_alias(pkg.clone(), name.to_owned()) {
+            GoTypeRef::Workspace(p, n) => (p, n),
+            GoTypeRef::External => return GoMethodTarget::Other,
+            GoTypeRef::Unknown => return GoMethodTarget::Ambiguous,
+        };
+        if cur_pkg == self.pkg && cur_name == self.receiver {
+            return GoMethodTarget::Target;
+        }
+        let root_key = (cur_pkg, cur_name);
+        if self.own_members.contains(&root_key) {
+            return GoMethodTarget::Other;
+        }
+        if !self.declared.contains(&root_key) {
+            return GoMethodTarget::Ambiguous;
+        }
+        // BFS by embedding depth, following Go's shallowest-depth selector rules.
+        let mut frontier = vec![root_key.clone()];
+        let mut visited = BTreeSet::from([root_key]);
+        let mut saw_shallower_external = false;
+        while !frontier.is_empty() {
+            let mut next_frontier = Vec::new();
+            let mut hit_target = false;
+            let mut hit_other_member = false;
+            let mut hit_unknown = false;
+            let mut saw_external_here = false;
+            for ty_key in frontier {
+                let Some(embeds) = self.embeds.get(&ty_key) else {
+                    continue;
+                };
+                for emb in embeds {
+                    let resolved = match emb {
+                        GoTypeRef::Workspace(ep, en) => self.resolve_alias(ep.clone(), en.clone()),
+                        other => other.clone(),
+                    };
+                    match resolved {
+                        GoTypeRef::Workspace(ep, en) => {
+                            if ep == self.pkg && en == self.receiver {
+                                hit_target = true;
+                            } else {
+                                let key = (ep, en);
+                                if self.own_members.contains(&key) {
+                                    hit_other_member = true;
+                                } else if !self.declared.contains(&key) {
+                                    hit_unknown = true;
+                                } else if visited.insert(key.clone()) {
+                                    next_frontier.push(key);
+                                }
+                            }
+                        }
+                        GoTypeRef::External => saw_external_here = true,
+                        GoTypeRef::Unknown => hit_unknown = true,
+                    }
+                }
+            }
+            if hit_target {
+                if hit_other_member || hit_unknown || saw_shallower_external {
+                    return GoMethodTarget::Ambiguous;
+                }
+                return GoMethodTarget::Target;
+            }
+            if hit_other_member {
+                return GoMethodTarget::Other;
+            }
+            if hit_unknown {
+                return GoMethodTarget::Ambiguous;
+            }
+            if saw_external_here {
+                saw_shallower_external = true;
+            }
+            frontier = next_frontier;
+        }
+        GoMethodTarget::Other
+    }
+
+    /// Resolves a field (direct or promoted through struct embedding) on a
+    /// workspace type `(pkg, name)` to its type.
+    fn resolve_field_type(&self, pkg: &GoPkg, name: &str, field: &str) -> GoTypeRef {
+        let (cur_pkg, cur_name) = match self.resolve_alias(pkg.clone(), name.to_owned()) {
+            GoTypeRef::Workspace(p, n) => (p, n),
+            GoTypeRef::External => return GoTypeRef::External,
+            GoTypeRef::Unknown => return GoTypeRef::Unknown,
+        };
+        let root_key = (cur_pkg, cur_name);
+        if let Some(ty) = self.fields.get(&root_key).and_then(|m| m.get(field)) {
+            return ty.clone();
+        }
+        let mut frontier = vec![root_key.clone()];
+        let mut visited = BTreeSet::from([root_key]);
+        let mut saw_shallower_external = false;
+        while !frontier.is_empty() {
+            let mut next_frontier = Vec::new();
+            let mut found: Vec<GoTypeRef> = Vec::new();
+            let mut saw_external_here = false;
+            let mut saw_unknown = false;
+            for ty_key in frontier {
+                let Some(embeds) = self.embeds.get(&ty_key) else {
+                    continue;
+                };
+                for emb in embeds {
+                    let resolved = match emb {
+                        GoTypeRef::Workspace(ep, en) => self.resolve_alias(ep.clone(), en.clone()),
+                        other => other.clone(),
+                    };
+                    match resolved {
+                        GoTypeRef::Workspace(ep, en) => {
+                            let key = (ep, en);
+                            if let Some(ty) = self.fields.get(&key).and_then(|m| m.get(field)) {
+                                found.push(ty.clone());
+                            } else if visited.insert(key.clone()) {
+                                next_frontier.push(key);
+                            }
+                        }
+                        GoTypeRef::External => saw_external_here = true,
+                        GoTypeRef::Unknown => saw_unknown = true,
+                    }
+                }
+            }
+            if !found.is_empty() {
+                if found.len() == 1 && !saw_shallower_external && !saw_unknown {
+                    return found.into_iter().next().unwrap_or(GoTypeRef::Unknown);
+                }
+                return GoTypeRef::Unknown;
+            }
+            if saw_unknown {
+                return GoTypeRef::Unknown;
+            }
+            if saw_external_here {
+                saw_shallower_external = true;
+            }
+            frontier = next_frontier;
+        }
+        GoTypeRef::Unknown
     }
 }
 
 /// Reads every Go file for what renaming the method `old_name` defined at
-/// `def` must check: its receiver type and the types and package variables a
-/// call could go through. Fails when an interface declares a method of that
-/// name, since renaming one implementation could stop it satisfying it.
+/// `def` must check: its receiver type, struct fields/embeds, function/method
+/// returns, and package variables. Fails when an interface declares `old_name`
+/// or when the receiver already declares a member named `new_name`.
 fn go_method_facts(
     workspace: &Workspace,
     index: &Index,
     def: &justless_graph::index::Definition,
     old_name: &str,
+    new_name: &str,
     parser_slot: &mut Option<tree_sitter::Parser>,
     cached_lang: &mut Option<Grammar>,
 ) -> Result<GoMethodFacts> {
     let mut facts = GoMethodFacts::default();
     let mut receivers = Vec::new();
+    let mut go_files: Vec<(String, String, GoPkg)> = Vec::new();
+
+    // Pass 1: collect package directory/import-path mappings, declared types, and target receiver.
     for file in index.files.keys() {
         let Some(grammar) = index.grammar(file).or_else(|| Grammar::for_file(file)) else {
             continue;
@@ -9457,11 +9984,23 @@ fn go_method_facts(
             continue;
         };
         let text = snap.text.as_str();
+        let pkg = go_file_pkg(file, text);
+        if !pkg.1.is_empty() && !pkg.1.ends_with("_test") {
+            facts
+                .dir_default_pkg
+                .entry(pkg.0.clone())
+                .or_insert_with(|| pkg.1.clone());
+            if let Some(import_path) = go_module_import_path(workspace, file) {
+                facts
+                    .pkg_by_import
+                    .entry(import_path)
+                    .or_insert_with(|| pkg.clone());
+            }
+        }
         let Some((_, _, tree)) = parse_polyglot_for_rename(parser_slot, cached_lang, grammar, text)
         else {
             continue;
         };
-        let dir = go_dir(file);
         let top = |node: tree_sitter::Node<'_>| {
             std::iter::successors(node.parent(), tree_sitter::Node::parent)
                 .find(|anc| {
@@ -9472,7 +10011,6 @@ fn go_method_facts(
                 })
                 .is_some_and(|anc| anc.kind() == "source_file")
         };
-        let mut interface = None;
         walk_nodes(&tree, |node| {
             match node.kind() {
                 "method_declaration"
@@ -9487,24 +10025,200 @@ fn go_method_facts(
                 }
                 "type_spec" | "type_alias" if top(node) => {
                     if let Some(name) = node.child_by_field_name("name") {
-                        let key = (dir.clone(), node_text(name, text).to_owned());
-                        if node.kind() == "type_alias"
-                            || node
-                                .child_by_field_name("type")
-                                .is_some_and(go_type_promotes)
-                        {
-                            facts.promoting.insert(key.clone());
+                        facts
+                            .declared
+                            .insert((pkg.clone(), node_text(name, text).to_owned()));
+                    }
+                }
+                _ => {}
+            }
+            !node.kind().contains("comment")
+        });
+        go_files.push((file.clone(), snap.text, pkg));
+    }
+
+    let [receiver] = receivers.as_slice() else {
+        bail!(
+            "could not tell the receiver type of method `{old_name}` at {}",
+            def.location
+        );
+    };
+    let def_pkg = go_files
+        .iter()
+        .find(|(f, _, _)| f == &def.location.file)
+        .map(|(_, _, p)| p.clone())
+        .unwrap_or_else(|| (go_dir(&def.location.file), String::new()));
+    facts.pkg = def_pkg;
+    facts.receiver = receiver.clone();
+
+    // Pass 2: resolve struct fields/embeds, type aliases, methods, returns, and package vars.
+    for (file, text_owned, pkg) in &go_files {
+        let text = text_owned.as_str();
+        let Some((_, _, tree)) =
+            parse_polyglot_for_rename(parser_slot, cached_lang, Grammar::Go, text)
+        else {
+            continue;
+        };
+        let imports = go_collect_file_imports(&tree, text, &facts);
+        let top = |node: tree_sitter::Node<'_>| {
+            std::iter::successors(node.parent(), tree_sitter::Node::parent)
+                .find(|anc| {
+                    !matches!(
+                        anc.kind(),
+                        "type_declaration" | "var_declaration" | "var_spec_list"
+                    )
+                })
+                .is_some_and(|anc| anc.kind() == "source_file")
+        };
+        let mut interface_err: Option<usize> = None;
+        let mut collision_err: Option<String> = None;
+        walk_nodes(&tree, |node| {
+            if interface_err.is_some() || collision_err.is_some() {
+                return false;
+            }
+            match node.kind() {
+                "method_declaration" => {
+                    if let Some(recv) = go_receiver_type(node, text)
+                        && let Some(mname_node) = node.child_by_field_name("name")
+                    {
+                        let mname = node_text(mname_node, text);
+                        if mname == old_name {
+                            facts.own_members.insert((pkg.clone(), recv.clone()));
                         }
-                        facts.declared.insert(key);
+                        if *pkg == facts.pkg && recv == facts.receiver && mname == new_name {
+                            let line = mname_node.start_position().row + 1;
+                            collision_err = Some(format!(
+                                "name collision: `{}.{new_name}` is already defined at {file}:{line}",
+                                facts.receiver
+                            ));
+                            return false;
+                        }
+                        if let Some(res) = node.child_by_field_name("result") {
+                            let rets =
+                                go_extract_result_types(res, text, pkg, &imports, &facts.declared);
+                            facts
+                                .method_returns
+                                .insert((pkg.clone(), recv, mname.to_owned()), rets);
+                        }
+                    }
+                }
+                "function_declaration" => {
+                    if let Some(fname) = node.child_by_field_name("name")
+                        && let Some(res) = node.child_by_field_name("result")
+                    {
+                        let rets =
+                            go_extract_result_types(res, text, pkg, &imports, &facts.declared);
+                        facts
+                            .func_returns
+                            .insert((pkg.clone(), node_text(fname, text).to_owned()), rets);
+                    }
+                }
+                "type_alias" if top(node) => {
+                    if let Some(name) = node.child_by_field_name("name")
+                        && let Some(ty) = node.child_by_field_name("type")
+                    {
+                        let target = go_resolve_type_node(ty, text, pkg, &imports, &facts.declared);
+                        facts
+                            .aliases
+                            .insert((pkg.clone(), node_text(name, text).to_owned()), target);
+                    }
+                }
+                "type_spec" if top(node) => {
+                    if let Some(name_node) = node.child_by_field_name("name")
+                        && let Some(ty) = node.child_by_field_name("type")
+                        && ty.kind() == "struct_type"
+                    {
+                        let type_name = node_text(name_node, text).to_owned();
+                        let key = (pkg.clone(), type_name.clone());
+                        for list in ts_named_children(ty)
+                            .into_iter()
+                            .filter(|c| c.kind() == "field_declaration_list")
+                        {
+                            for field in ts_named_children(list)
+                                .into_iter()
+                                .filter(|c| c.kind() == "field_declaration")
+                            {
+                                let field_ty = field.child_by_field_name("type").map_or(
+                                    GoTypeRef::Unknown,
+                                    |t| {
+                                        go_resolve_type_node(
+                                            t,
+                                            text,
+                                            pkg,
+                                            &imports,
+                                            &facts.declared,
+                                        )
+                                    },
+                                );
+                                let mut fc = field.walk();
+                                let fnames: Vec<_> =
+                                    field.children_by_field_name("name", &mut fc).collect();
+                                if fnames.is_empty() {
+                                    // Embedded (anonymous) struct field.
+                                    facts
+                                        .embeds
+                                        .entry(key.clone())
+                                        .or_default()
+                                        .push(field_ty.clone());
+                                    if let Some(fty_node) = field.child_by_field_name("type")
+                                        && let Some(emb_name) =
+                                            go_embedded_field_name(fty_node, text)
+                                    {
+                                        facts
+                                            .fields
+                                            .entry(key.clone())
+                                            .or_default()
+                                            .insert(emb_name.to_owned(), field_ty);
+                                        if emb_name == old_name {
+                                            facts.own_members.insert(key.clone());
+                                        }
+                                        if *pkg == facts.pkg
+                                            && type_name == facts.receiver
+                                            && emb_name == new_name
+                                        {
+                                            let line = field.start_position().row + 1;
+                                            collision_err = Some(format!(
+                                                "name collision: struct `{}` already has embedded field `{new_name}` at {file}:{line}",
+                                                facts.receiver
+                                            ));
+                                            return false;
+                                        }
+                                    }
+                                } else {
+                                    for fname_node in fnames {
+                                        let fname = node_text(fname_node, text);
+                                        facts
+                                            .fields
+                                            .entry(key.clone())
+                                            .or_default()
+                                            .insert(fname.to_owned(), field_ty.clone());
+                                        if fname == old_name {
+                                            facts.own_members.insert(key.clone());
+                                        }
+                                        if *pkg == facts.pkg
+                                            && type_name == facts.receiver
+                                            && fname == new_name
+                                        {
+                                            let line = fname_node.start_position().row + 1;
+                                            collision_err = Some(format!(
+                                                "name collision: struct `{}` already has field `{new_name}` at {file}:{line}",
+                                                facts.receiver
+                                            ));
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 "method_elem"
-                    if interface.is_none()
+                    if interface_err.is_none()
                         && node
                             .child_by_field_name("name")
                             .is_some_and(|name| node_text(name, text) == old_name) =>
                 {
-                    interface = Some(node.start_position().row + 1);
+                    interface_err = Some(node.start_position().row + 1);
                 }
                 "var_spec" if top(node) => {
                     let mut cursor = node.walk();
@@ -9512,52 +10226,62 @@ fn go_method_facts(
                     let values = node.child_by_field_name("value");
                     for (at, name) in names.iter().enumerate() {
                         let ty = match node.child_by_field_name("type") {
-                            Some(ty) => go_local_type_name(ty, text),
+                            Some(ty) => {
+                                go_resolve_type_node(ty, text, pkg, &imports, &facts.declared)
+                            }
                             None => values
                                 .filter(|values| values.named_child_count() == names.len())
                                 .and_then(|values| values.named_child(at as u32))
-                                .and_then(|value| {
+                                .map_or(GoTypeRef::Unknown, |value| {
                                     let value = if value.kind() == "unary_expression" {
-                                        value.child_by_field_name("operand")?
+                                        value.child_by_field_name("operand").unwrap_or(value)
                                     } else {
                                         value
                                     };
-                                    (value.kind() == "composite_literal")
-                                        .then(|| value.child_by_field_name("type"))
-                                        .flatten()
-                                        .and_then(|ty| go_local_type_name(ty, text))
+                                    if value.kind() == "composite_literal" {
+                                        value.child_by_field_name("type").map_or(
+                                            GoTypeRef::Unknown,
+                                            |ty| {
+                                                go_resolve_type_node(
+                                                    ty,
+                                                    text,
+                                                    pkg,
+                                                    &imports,
+                                                    &facts.declared,
+                                                )
+                                            },
+                                        )
+                                    } else {
+                                        GoTypeRef::Unknown
+                                    }
                                 }),
                         };
                         facts
                             .vars
-                            .insert((dir.clone(), node_text(*name, text).to_owned()), ty);
+                            .insert((pkg.clone(), node_text(*name, text).to_owned()), ty);
                     }
                 }
                 _ => {}
             }
             !node.kind().contains("comment")
         });
-        if let Some(line) = interface {
+        if let Some(line) = interface_err {
             bail!(
                 "an interface in {file}:{line} declares `{old_name}`: renaming one type's method could stop it satisfying that interface; rename the interface method and its implementations together by hand"
             );
         }
+        if let Some(err) = collision_err {
+            bail!("{err}");
+        }
     }
-    let [receiver] = receivers.as_slice() else {
-        bail!(
-            "could not tell the receiver type of method `{old_name}` at {}",
-            def.location
-        );
-    };
-    facts.dir = go_dir(&def.location.file);
-    facts.receiver = receiver.clone();
+
     Ok(facts)
 }
 
 /// What a Go operand is, for a call of the renamed method on it.
 enum GoOperand {
-    /// A value or type of a workspace type, by package directory and name.
-    Type(String, String),
+    /// A value or type of a workspace type, by package `(dir, pkg_name)` and type name.
+    Type(GoPkg, String),
     /// A value of a type outside the workspace, or one that has no methods.
     External,
     /// An imported package.
@@ -9565,12 +10289,23 @@ enum GoOperand {
     Unknown,
 }
 
+impl From<GoTypeRef> for GoOperand {
+    fn from(ty: GoTypeRef) -> Self {
+        match ty {
+            GoTypeRef::Workspace(pkg, name) => Self::Type(pkg, name),
+            GoTypeRef::External => Self::External,
+            GoTypeRef::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// Resolves Go operands in one file to the types they hold.
 struct GoOperands<'a> {
     text: &'a str,
-    dir: String,
+    pkg: GoPkg,
     facts: &'a GoMethodFacts,
     namespaces: &'a BTreeSet<String>,
+    imports: BTreeMap<String, Option<GoPkg>>,
     packages: BTreeSet<String>,
     root: tree_sitter::Node<'a>,
 }
@@ -9579,7 +10314,12 @@ impl GoOperands<'_> {
     fn of_type(&self, ty: tree_sitter::Node<'_>) -> GoOperand {
         match ty.kind() {
             "type_identifier" => {
-                GoOperand::Type(self.dir.clone(), node_text(ty, self.text).to_owned())
+                let name = node_text(ty, self.text);
+                if GO_BUILTIN_TYPES.contains(&name) {
+                    GoOperand::External
+                } else {
+                    GoOperand::Type(self.pkg.clone(), name.to_owned())
+                }
             }
             "pointer_type" | "parenthesized_type" => ty
                 .named_child(0)
@@ -9594,12 +10334,13 @@ impl GoOperands<'_> {
                 let name = ty
                     .child_by_field_name("name")
                     .map_or("", |name| node_text(name, self.text));
-                if self.namespaces.contains(package) {
-                    GoOperand::Type(self.facts.dir.clone(), name.to_owned())
-                } else if self.facts.promoting.iter().any(|(_, other)| other == name) {
-                    GoOperand::Unknown
-                } else {
-                    GoOperand::External
+                match self.imports.get(package) {
+                    Some(Some(target_pkg)) => GoOperand::Type(target_pkg.clone(), name.to_owned()),
+                    Some(None) => GoOperand::External,
+                    None if self.namespaces.contains(package) => {
+                        GoOperand::Type(self.facts.pkg.clone(), name.to_owned())
+                    }
+                    None => GoOperand::Unknown,
                 }
             }
             "slice_type" | "array_type" | "map_type" | "channel_type" | "function_type" => {
@@ -9609,7 +10350,54 @@ impl GoOperands<'_> {
         }
     }
 
-    fn of_expr(&self, expr: tree_sitter::Node<'_>) -> GoOperand {
+    /// Resolves the return types of a workspace function or method call.
+    fn call_returns(&self, call: tree_sitter::Node<'_>, depth: usize) -> Option<&[GoTypeRef]> {
+        if depth > 8 {
+            return None;
+        }
+        let func = call.child_by_field_name("function")?;
+        match func.kind() {
+            "identifier" => {
+                if self.binding(func, depth + 1).is_some() {
+                    return None;
+                }
+                let name = node_text(func, self.text);
+                self.facts
+                    .func_returns
+                    .get(&(self.pkg.clone(), name.to_owned()))
+                    .map(Vec::as_slice)
+            }
+            "selector_expression" => {
+                let operand = func.child_by_field_name("operand")?;
+                let field = func.child_by_field_name("field")?;
+                let field_name = node_text(field, self.text);
+                if operand.kind() == "identifier" && self.binding(operand, depth + 1).is_none() {
+                    let op_name = node_text(operand, self.text);
+                    if let Some(Some(target_pkg)) = self.imports.get(op_name) {
+                        return self
+                            .facts
+                            .func_returns
+                            .get(&(target_pkg.clone(), field_name.to_owned()))
+                            .map(Vec::as_slice);
+                    }
+                }
+                if let GoOperand::Type(recv_pkg, recv_name) = self.of_expr(operand, depth + 1) {
+                    return self
+                        .facts
+                        .method_returns
+                        .get(&(recv_pkg, recv_name, field_name.to_owned()))
+                        .map(Vec::as_slice);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn of_expr(&self, expr: tree_sitter::Node<'_>, depth: usize) -> GoOperand {
+        if depth > 8 {
+            return GoOperand::Unknown;
+        }
         match expr.kind() {
             "composite_literal" | "type_assertion_expression" => expr
                 .child_by_field_name("type")
@@ -9619,46 +10407,110 @@ impl GoOperands<'_> {
                     .child_by_field_name("operator")
                     .map_or("", |operator| node_text(operator, self.text));
                 match expr.child_by_field_name("operand") {
-                    Some(operand) if matches!(operator, "&" | "*") => self.of_expr(operand),
+                    Some(operand) if matches!(operator, "&" | "*") => {
+                        self.of_expr(operand, depth + 1)
+                    }
                     _ => GoOperand::Unknown,
                 }
             }
             "parenthesized_expression" => expr
                 .named_child(0)
-                .map_or(GoOperand::Unknown, |inner| self.of_expr(inner)),
-            "identifier" => self.of_ident(expr),
+                .map_or(GoOperand::Unknown, |inner| self.of_expr(inner, depth + 1)),
+            "identifier" => self.of_ident(expr, depth + 1),
             // The type argument of `new(T)`.
             "type_identifier" | "pointer_type" | "qualified_type" | "generic_type" => {
                 self.of_type(expr)
             }
-            // `new(T)` and the conversion `T(x)` hold a `T`.
+            "selector_expression" => {
+                let Some(operand) = expr.child_by_field_name("operand") else {
+                    return GoOperand::Unknown;
+                };
+                let Some(field) = expr.child_by_field_name("field") else {
+                    return GoOperand::Unknown;
+                };
+                let field_name = node_text(field, self.text);
+                if operand.kind() == "identifier" && self.binding(operand, depth + 1).is_none() {
+                    let op_name = node_text(operand, self.text);
+                    if let Some(pkg_opt) = self.imports.get(op_name) {
+                        return match pkg_opt {
+                            Some(target_pkg) => {
+                                let key = (target_pkg.clone(), field_name.to_owned());
+                                if self.facts.declared.contains(&key) {
+                                    GoOperand::Type(target_pkg.clone(), field_name.to_owned())
+                                } else if let Some(var_ty) = self.facts.vars.get(&key) {
+                                    var_ty.clone().into()
+                                } else {
+                                    GoOperand::Unknown
+                                }
+                            }
+                            None => GoOperand::External,
+                        };
+                    }
+                }
+                match self.of_expr(operand, depth + 1) {
+                    GoOperand::Type(pkg, name) => self
+                        .facts
+                        .resolve_field_type(&pkg, &name, field_name)
+                        .into(),
+                    GoOperand::Package | GoOperand::External => GoOperand::External,
+                    GoOperand::Unknown => GoOperand::Unknown,
+                }
+            }
+            // `new(T)`, type conversions `T(x)` / `pkg.T(x)`, and workspace calls.
             "call_expression" => {
                 let Some(function) = expr.child_by_field_name("function") else {
                     return GoOperand::Unknown;
                 };
                 let name = node_text(function, self.text);
                 if function.kind() == "identifier" && name == "new" {
-                    expr.child_by_field_name("arguments")
+                    return expr
+                        .child_by_field_name("arguments")
                         .and_then(|args| args.named_child(0))
-                        .map_or(GoOperand::Unknown, |arg| self.of_expr(arg))
-                } else if function.kind() == "identifier"
-                    && self.binding(function).is_none()
+                        .map_or(GoOperand::Unknown, |arg| self.of_expr(arg, depth + 1));
+                }
+                if function.kind() == "identifier"
+                    && self.binding(function, depth + 1).is_none()
                     && self
                         .facts
                         .declared
-                        .contains(&(self.dir.clone(), name.to_owned()))
+                        .contains(&(self.pkg.clone(), name.to_owned()))
                 {
-                    GoOperand::Type(self.dir.clone(), name.to_owned())
-                } else {
-                    GoOperand::Unknown
+                    return GoOperand::Type(self.pkg.clone(), name.to_owned());
                 }
+                if function.kind() == "selector_expression"
+                    && let Some(op) = function.child_by_field_name("operand")
+                    && let Some(field) = function.child_by_field_name("field")
+                    && op.kind() == "identifier"
+                    && self.binding(op, depth + 1).is_none()
+                    && let Some(Some(target_pkg)) = self.imports.get(node_text(op, self.text))
+                {
+                    let fname = node_text(field, self.text);
+                    if self
+                        .facts
+                        .declared
+                        .contains(&(target_pkg.clone(), fname.to_owned()))
+                    {
+                        return GoOperand::Type(target_pkg.clone(), fname.to_owned());
+                    }
+                }
+                if let Some(returns) = self.call_returns(expr, depth + 1)
+                    && returns.len() == 1
+                {
+                    return returns[0].clone().into();
+                }
+                GoOperand::Unknown
             }
             _ => GoOperand::Unknown,
         }
     }
 
     /// What a declaration statement binds `name` to, if it binds it.
-    fn declared_in(&self, stmt: tree_sitter::Node<'_>, name: &str) -> Option<GoOperand> {
+    fn declared_in(
+        &self,
+        stmt: tree_sitter::Node<'_>,
+        name: &str,
+        depth: usize,
+    ) -> Option<GoOperand> {
         let named = ts_named_children;
         match stmt.kind() {
             "var_declaration" => {
@@ -9681,12 +10533,20 @@ impl GoOperands<'_> {
                         if let Some(ty) = spec.child_by_field_name("type") {
                             return Some(self.of_type(ty));
                         }
-                        return Some(
-                            spec.child_by_field_name("value")
-                                .filter(|values| values.named_child_count() == names.len())
-                                .and_then(|values| values.named_child(at as u32))
-                                .map_or(GoOperand::Unknown, |value| self.of_expr(value)),
-                        );
+                        if let Some(values) = spec.child_by_field_name("value") {
+                            let rhs = named(values);
+                            if rhs.len() == names.len() {
+                                return Some(self.of_expr(rhs[at], depth + 1));
+                            }
+                            if rhs.len() == 1
+                                && rhs[0].kind() == "call_expression"
+                                && let Some(returns) = self.call_returns(rhs[0], depth + 1)
+                                && returns.len() == names.len()
+                            {
+                                return Some(returns[at].clone().into());
+                            }
+                        }
+                        return Some(GoOperand::Unknown);
                     }
                 }
                 None
@@ -9696,12 +10556,20 @@ impl GoOperands<'_> {
                 let at = left
                     .iter()
                     .position(|id| node_text(*id, self.text) == name)?;
-                Some(
-                    stmt.child_by_field_name("right")
-                        .map(named)
-                        .filter(|right| right.len() == left.len())
-                        .map_or(GoOperand::Unknown, |right| self.of_expr(right[at])),
-                )
+                if let Some(right_node) = stmt.child_by_field_name("right") {
+                    let right = named(right_node);
+                    if right.len() == left.len() {
+                        return Some(self.of_expr(right[at], depth + 1));
+                    }
+                    if right.len() == 1
+                        && right[0].kind() == "call_expression"
+                        && let Some(returns) = self.call_returns(right[0], depth + 1)
+                        && returns.len() == left.len()
+                    {
+                        return Some(returns[at].clone().into());
+                    }
+                }
+                Some(GoOperand::Unknown)
             }
             "const_declaration" | "type_declaration" | "range_clause" => {
                 let text = node_text(stmt, self.text);
@@ -9712,7 +10580,10 @@ impl GoOperands<'_> {
     }
 
     /// What the nearest declaration of the identifier `ident` binds it to.
-    fn binding(&self, ident: tree_sitter::Node<'_>) -> Option<GoOperand> {
+    fn binding(&self, ident: tree_sitter::Node<'_>, depth: usize) -> Option<GoOperand> {
+        if depth > 8 {
+            return None;
+        }
         let name = node_text(ident, self.text);
         let mut child = ident;
         let mut cur = ident.parent();
@@ -9721,7 +10592,7 @@ impl GoOperands<'_> {
                 "statement_list" => {
                     let mut prev = child.prev_named_sibling();
                     while let Some(stmt) = prev {
-                        if let Some(found) = self.declared_in(stmt, name) {
+                        if let Some(found) = self.declared_in(stmt, name, depth + 1) {
                             return Some(found);
                         }
                         prev = stmt.prev_named_sibling();
@@ -9753,7 +10624,7 @@ impl GoOperands<'_> {
                             if contains_ident_word(node_text(init, self.text), name) {
                                 return Some(GoOperand::Unknown);
                             }
-                        } else if let Some(found) = self.declared_in(init, name) {
+                        } else if let Some(found) = self.declared_in(init, name, depth + 1) {
                             return Some(found);
                         }
                     }
@@ -9790,32 +10661,33 @@ impl GoOperands<'_> {
         for i in 0..self.root.named_child_count() {
             if let Some(stmt) = self.root.named_child(i as u32)
                 && matches!(stmt.kind(), "var_declaration" | "const_declaration")
-                && let Some(found) = self.declared_in(stmt, name)
+                && let Some(found) = self.declared_in(stmt, name, depth + 1)
             {
                 return Some(found);
             }
         }
         self.facts
             .vars
-            .get(&(self.dir.clone(), name.to_owned()))
-            .map(|ty| match ty {
-                Some(ty) => GoOperand::Type(self.dir.clone(), ty.clone()),
-                None => GoOperand::Unknown,
-            })
+            .get(&(self.pkg.clone(), name.to_owned()))
+            .cloned()
+            .map(Into::into)
     }
 
-    fn of_ident(&self, ident: tree_sitter::Node<'_>) -> GoOperand {
-        if let Some(found) = self.binding(ident) {
+    fn of_ident(&self, ident: tree_sitter::Node<'_>, depth: usize) -> GoOperand {
+        if let Some(found) = self.binding(ident, depth + 1) {
             return found;
         }
         let name = node_text(ident, self.text);
         if self
             .facts
             .declared
-            .contains(&(self.dir.clone(), name.to_owned()))
+            .contains(&(self.pkg.clone(), name.to_owned()))
         {
-            GoOperand::Type(self.dir.clone(), name.to_owned())
-        } else if self.packages.contains(name) || self.namespaces.contains(name) {
+            GoOperand::Type(self.pkg.clone(), name.to_owned())
+        } else if self.packages.contains(name)
+            || self.imports.contains_key(name)
+            || self.namespaces.contains(name)
+        {
             GoOperand::Package
         } else {
             GoOperand::Unknown
@@ -9824,9 +10696,10 @@ impl GoOperands<'_> {
 }
 
 /// Spans of a Go method rename in one file: the method declarations of the
-/// receiver type, and calls and selectors on operands known to hold that type.
-/// Other types' methods, struct fields and literal keys keep their names, and
-/// an operand whose type rename cannot tell fails the rename.
+/// receiver type, and calls and selectors on operands known to hold that type
+/// (directly or via unambiguous Go struct embedding promotion). Other types'
+/// methods, struct fields and literal keys keep their names, and an operand
+/// whose type rename cannot prove fails the rename.
 fn go_method_spans(
     tree: &tree_sitter::Tree,
     text: &str,
@@ -9835,42 +10708,14 @@ fn go_method_spans(
     namespaces: &BTreeSet<String>,
 ) -> Result<Vec<(Range<usize>, Option<String>)>> {
     let root = tree.root_node();
-    let mut packages = BTreeSet::new();
-    walk_nodes(tree, |node| {
-        if node.kind() == "import_spec" {
-            match node.child_by_field_name("name") {
-                Some(name) => {
-                    packages.insert(node_text(name, text).to_owned());
-                }
-                None => {
-                    let path = node
-                        .child_by_field_name("path")
-                        .map_or("", |path| strip_string_quotes(node_text(path, text)));
-                    let mut parts = path.rsplit('/');
-                    let last = parts.next().unwrap_or("");
-                    let last =
-                        if last.starts_with('v') && last[1..].chars().all(|c| c.is_ascii_digit()) {
-                            parts.next().unwrap_or(last)
-                        } else {
-                            last
-                        };
-                    let base = last.split('.').next().unwrap_or(last);
-                    packages.insert(base.to_owned());
-                    packages.insert(
-                        base.trim_start_matches("go-")
-                            .trim_end_matches("-go")
-                            .to_owned(),
-                    );
-                }
-            }
-        }
-        !matches!(node.kind(), "function_declaration" | "method_declaration")
-    });
+    let imports = go_collect_file_imports(tree, text, facts);
+    let packages: BTreeSet<String> = imports.keys().cloned().collect();
     let operands = GoOperands {
         text,
-        dir: go_dir(ctx.file),
+        pkg: go_file_pkg(ctx.file, text),
         facts,
         namespaces,
+        imports,
         packages,
         root,
     };
@@ -9888,7 +10733,7 @@ fn go_method_spans(
         };
         match parent.kind() {
             "method_declaration" if parent.child_by_field_name("name") == Some(node) => {
-                if operands.dir == facts.dir
+                if operands.pkg == facts.pkg
                     && go_receiver_type(parent, text).is_some_and(|ty| ty == facts.receiver)
                 {
                     spans.push((node.byte_range(), None));
@@ -9896,17 +10741,17 @@ fn go_method_spans(
             }
             "selector_expression" if parent.child_by_field_name("field") == Some(node) => {
                 let operand = parent.child_by_field_name("operand");
-                let held = operand.map_or(GoOperand::Unknown, |operand| operands.of_expr(operand));
+                let held =
+                    operand.map_or(GoOperand::Unknown, |operand| operands.of_expr(operand, 0));
                 let sure = match held {
-                    GoOperand::Type(dir, name) => {
-                        if dir == facts.dir && name == facts.receiver {
+                    GoOperand::Type(pkg, name) => match facts.resolve_method_target(&pkg, &name) {
+                        GoMethodTarget::Target => {
                             spans.push((node.byte_range(), None));
                             true
-                        } else {
-                            let key = (dir, name);
-                            facts.declared.contains(&key) && !facts.promoting.contains(&key)
                         }
-                    }
+                        GoMethodTarget::Other => true,
+                        GoMethodTarget::Ambiguous => false,
+                    },
                     GoOperand::External | GoOperand::Package => true,
                     GoOperand::Unknown => false,
                 };
@@ -11783,8 +12628,12 @@ struct PyMemberFacts {
     owner_sources: BTreeSet<String>,
     /// Workspace classes by `(file, name)`.
     declared_classes: BTreeSet<(String, String)>,
-    /// Subclasses of `owner` by `(file, name)`.
+    /// All subclasses (direct and transitive) of `owner` by `(file, name)`.
     subclasses: BTreeSet<(String, String)>,
+    /// Non-overriding single-inheritance subclasses of `owner` (directly or
+    /// through a single-inheritance chain) where `super()`, `self`, `cls`, and
+    /// instances provably dispatch to `owner`.
+    single_subclasses: BTreeSet<(String, String)>,
     /// Module-level type aliases referencing `owner` by `(file, name)`.
     owner_aliases: BTreeSet<(String, String)>,
 }
@@ -11901,40 +12750,73 @@ fn py_class_direct_member_exists(
     false
 }
 
-fn py_class_base_names<'a>(class_node: tree_sitter::Node<'_>, text: &'a str) -> Vec<&'a str> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PyBaseKind {
+    OwnerOrSingleSub,
+    MultiOrAmbiguousSub,
+    Other,
+    Unknown,
+}
+
+/// Extracts `(optional_module_prefix, base_name)` pairs for a Python class's
+/// base list, skipping keyword arguments like `metaclass=...`.
+fn py_class_base_specs<'a>(
+    class_node: tree_sitter::Node<'_>,
+    text: &'a str,
+) -> Vec<(Option<&'a str>, &'a str)> {
     let Some(supers) = class_node.child_by_field_name("superclasses") else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for arg in ts_named_children(supers) {
-        match arg.kind() {
-            "identifier" => out.push(node_text(arg, text)),
+        if arg.kind() == "keyword_argument" {
+            continue;
+        }
+        let target = if arg.kind() == "subscript" {
+            match arg.child_by_field_name("value") {
+                Some(v) => v,
+                None => {
+                    out.push((None, ""));
+                    continue;
+                }
+            }
+        } else {
+            arg
+        };
+        match target.kind() {
+            "identifier" => out.push((None, node_text(target, text))),
             "attribute" => {
-                if let Some(attr) = arg.child_by_field_name("attribute") {
-                    out.push(node_text(attr, text));
-                }
+                let obj = target
+                    .child_by_field_name("object")
+                    .map(|o| node_text(o, text));
+                let attr = target
+                    .child_by_field_name("attribute")
+                    .map_or("", |a| node_text(a, text));
+                out.push((obj, attr));
             }
-            "subscript" => {
-                if let Some(val) = arg.child_by_field_name("value") {
-                    if val.kind() == "identifier" {
-                        out.push(node_text(val, text));
-                    } else if val.kind() == "attribute"
-                        && let Some(attr) = val.child_by_field_name("attribute")
-                    {
-                        out.push(node_text(attr, text));
-                    }
-                }
-            }
-            _ => {}
+            _ => out.push((None, "")),
         }
     }
     out
+}
+
+fn py_class_base_names<'a>(class_node: tree_sitter::Node<'_>, text: &'a str) -> Vec<&'a str> {
+    py_class_base_specs(class_node, text)
+        .into_iter()
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(_, name)| name)
+        .collect()
 }
 
 #[derive(Default)]
 struct PyFileBindings {
     owner_locals: BTreeSet<String>,
     owner_namespaces: BTreeSet<String>,
+    single_subclass_locals: BTreeSet<String>,
+    /// Module local alias -> imported classes from that module in `single_subclasses`.
+    single_subclass_modules: BTreeMap<String, BTreeSet<String>>,
+    /// Module local alias -> imported classes from that module in `subclasses` (multi-inheritance).
+    multi_subclass_modules: BTreeMap<String, BTreeSet<String>>,
     other_modules: BTreeSet<String>,
     other_classes: BTreeSet<String>,
     ambiguous_locals: BTreeSet<String>,
@@ -11957,6 +12839,11 @@ fn py_collect_file_bindings(
             .iter()
             .any(|src| import_spec_matches_def_file(file, Grammar::Python, spec, src, env))
     };
+    let matches_single_subclass = |mod_spec: &str, sym: &str| {
+        facts.single_subclasses.iter().any(|(src, name)| {
+            name == sym && import_spec_matches_def_file(file, Grammar::Python, mod_spec, src, env)
+        })
+    };
     let matches_subclass_or_alias = |mod_spec: &str, sym: &str| {
         facts
             .subclasses
@@ -11966,6 +12853,28 @@ fn py_collect_file_bindings(
                 name == sym
                     && import_spec_matches_def_file(file, Grammar::Python, mod_spec, src, env)
             })
+    };
+    let record_module_subclasses = |spec: &str, local: &str, out: &mut PyFileBindings| {
+        for (src, name) in &facts.single_subclasses {
+            if import_spec_matches_def_file(file, Grammar::Python, spec, src, env) {
+                out.single_subclass_modules
+                    .entry(local.to_owned())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        }
+        for (src, name) in &facts.subclasses {
+            if !facts
+                .single_subclasses
+                .contains(&(src.clone(), name.clone()))
+                && import_spec_matches_def_file(file, Grammar::Python, spec, src, env)
+            {
+                out.multi_subclass_modules
+                    .entry(local.to_owned())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        }
     };
     let matches_other_class = |mod_spec: &str, sym: &str| {
         facts.declared_classes.iter().any(|(src, name)| {
@@ -11992,6 +12901,7 @@ fn py_collect_file_bindings(
                         out.other_modules
                             .insert(local.split('.').next().unwrap_or(local).to_owned());
                     }
+                    record_module_subclasses(spec, local, &mut out);
                 }
                 false
             }
@@ -12023,6 +12933,9 @@ fn py_collect_file_bindings(
                         out.owner_locals.insert(local.to_owned());
                     } else if matches_owner_source(&combined) {
                         out.owner_namespaces.insert(local.to_owned());
+                        record_module_subclasses(&combined, local, &mut out);
+                    } else if matches_single_subclass(mod_text, imported) {
+                        out.single_subclass_locals.insert(local.to_owned());
                     } else if matches_subclass_or_alias(mod_text, imported) {
                         out.ambiguous_locals.insert(local.to_owned());
                     } else if matches_other_class(mod_text, imported) {
@@ -12033,6 +12946,7 @@ fn py_collect_file_bindings(
                         })
                     }) {
                         out.other_modules.insert(local.to_owned());
+                        record_module_subclasses(&combined, local, &mut out);
                     }
                 }
                 false
@@ -12041,6 +12955,66 @@ fn py_collect_file_bindings(
         }
     });
     out
+}
+
+fn py_classify_base_spec(
+    file: &str,
+    mod_prefix: Option<&str>,
+    name: &str,
+    facts: &PyMemberFacts,
+    bindings: &PyFileBindings,
+) -> PyBaseKind {
+    if name.is_empty() {
+        return PyBaseKind::Unknown;
+    }
+    if let Some(module) = mod_prefix {
+        if bindings.owner_namespaces.contains(module) && name == facts.owner {
+            return PyBaseKind::OwnerOrSingleSub;
+        }
+        if bindings
+            .single_subclass_modules
+            .get(module)
+            .is_some_and(|set| set.contains(name))
+        {
+            return PyBaseKind::OwnerOrSingleSub;
+        }
+        if bindings
+            .multi_subclass_modules
+            .get(module)
+            .is_some_and(|set| set.contains(name))
+        {
+            return PyBaseKind::MultiOrAmbiguousSub;
+        }
+        if bindings.owner_namespaces.contains(module) || bindings.other_modules.contains(module) {
+            return PyBaseKind::Other;
+        }
+        return PyBaseKind::Unknown;
+    }
+    if bindings.owner_locals.contains(name)
+        || bindings.single_subclass_locals.contains(name)
+        || facts
+            .single_subclasses
+            .contains(&(file.to_owned(), name.to_owned()))
+    {
+        return PyBaseKind::OwnerOrSingleSub;
+    }
+    if bindings.ambiguous_locals.contains(name)
+        || facts
+            .subclasses
+            .contains(&(file.to_owned(), name.to_owned()))
+    {
+        return PyBaseKind::MultiOrAmbiguousSub;
+    }
+    if bindings.other_classes.contains(name)
+        || facts
+            .declared_classes
+            .contains(&(file.to_owned(), name.to_owned()))
+        || PY_KNOWN_BUILTIN_TYPES.contains(&name)
+        || matches!(name, "ABC" | "Generic" | "Protocol")
+    {
+        return PyBaseKind::Other;
+    }
+    PyBaseKind::Unknown
 }
 
 /// Collects workspace-wide facts for renaming a Python class member.
@@ -12185,98 +13159,127 @@ fn py_member_facts(
         }
     }
 
-    // 3. Scan Python files for subclasses/overrides and base classes declaring `old_name`.
-    for file in &py_files {
-        let Ok(snap) = Snapshot::open(workspace, file) else {
-            continue;
-        };
-        let mentions_owner = contains_ident_word(&snap.text, &owner);
-        let mentions_bases = owner_bases
-            .iter()
-            .any(|b| contains_ident_word(&snap.text, b));
-        if !mentions_owner && !mentions_bases {
-            continue;
-        }
-        let Some((_, _, tree)) =
-            parse_polyglot_for_rename(parser_slot, cached_lang, Grammar::Python, &snap.text)
-        else {
-            continue;
-        };
-        let text = snap.text.as_str();
-        let bindings = py_collect_file_bindings(&tree, text, file, &facts, import_env);
-        let mut hierarchy_err: Option<anyhow::Error> = None;
-        walk_nodes(&tree, |node| {
-            if hierarchy_err.is_some() || node.kind().contains("comment") {
-                return false;
+    // 3. Scan Python files iteratively for direct & transitive subclasses,
+    // overrides, base classes declaring `old_name`, and type aliases of `owner`.
+    let mut watched_names: BTreeSet<String> = BTreeSet::from([owner.clone()]);
+    watched_names.extend(owner_bases.iter().cloned());
+    for _pass in 0..8 {
+        let prev_sub_count = facts.subclasses.len();
+        let prev_single_count = facts.single_subclasses.len();
+        let prev_alias_count = facts.owner_aliases.len();
+        for file in &py_files {
+            let Ok(snap) = Snapshot::open(workspace, file) else {
+                continue;
+            };
+            if !watched_names
+                .iter()
+                .any(|name| contains_ident_word(&snap.text, name))
+            {
+                continue;
             }
-            match node.kind() {
-                "class_definition" => {
-                    let is_self = *file == facts.def_file && node.byte_range() == facts.owner_range;
-                    if is_self {
-                        return true;
-                    }
-                    let Some(cls_name) =
-                        node.child_by_field_name("name").map(|n| node_text(n, text))
-                    else {
-                        return true;
-                    };
-                    let bases = py_class_base_names(node, text);
-                    let inherits_owner = bases.iter().any(|b| {
-                        bindings.owner_locals.contains(*b)
-                            || (*b == facts.owner
-                                && !bindings.other_classes.contains(*b)
-                                && (*file == facts.def_file
-                                    || !bindings.owner_namespaces.is_empty()))
-                    });
-                    if inherits_owner {
-                        if py_class_direct_member_exists(node, text, old_name) {
+            let Some((_, _, tree)) =
+                parse_polyglot_for_rename(parser_slot, cached_lang, Grammar::Python, &snap.text)
+            else {
+                continue;
+            };
+            let text = snap.text.as_str();
+            let bindings = py_collect_file_bindings(&tree, text, file, &facts, import_env);
+            let mut hierarchy_err: Option<anyhow::Error> = None;
+            walk_nodes(&tree, |node| {
+                if hierarchy_err.is_some() || node.kind().contains("comment") {
+                    return false;
+                }
+                match node.kind() {
+                    "class_definition" => {
+                        let is_self =
+                            *file == facts.def_file && node.byte_range() == facts.owner_range;
+                        if is_self {
+                            return true;
+                        }
+                        let Some(cls_name) =
+                            node.child_by_field_name("name").map(|n| node_text(n, text))
+                        else {
+                            return true;
+                        };
+                        let base_specs = py_class_base_specs(node, text);
+                        let non_object: Vec<_> = base_specs
+                            .iter()
+                            .copied()
+                            .filter(|&(m, n)| !(m.is_none() && n == "object"))
+                            .collect();
+                        let classified: Vec<PyBaseKind> = non_object
+                            .iter()
+                            .map(|&(m, n)| py_classify_base_spec(file, m, n, &facts, &bindings))
+                            .collect();
+                        let inherits_owner = classified.iter().any(|k| {
+                            matches!(
+                                k,
+                                PyBaseKind::OwnerOrSingleSub | PyBaseKind::MultiOrAmbiguousSub
+                            )
+                        });
+                        if inherits_owner {
+                            if py_class_direct_member_exists(node, text, old_name) {
+                                let line = syntax_check::line_column(text, node.start_byte()).0;
+                                hierarchy_err = Some(anyhow::anyhow!(
+                                    "class `{cls_name}` in {file}:{line} inherits from `{owner}` and overrides `{old_name}`; rename them together by hand"
+                                ));
+                                return false;
+                            }
+                            let key = (file.clone(), cls_name.to_owned());
+                            facts.subclasses.insert(key.clone());
+                            if classified.as_slice() == [PyBaseKind::OwnerOrSingleSub] {
+                                facts.single_subclasses.insert(key);
+                            } else {
+                                facts.single_subclasses.remove(&key);
+                            }
+                            watched_names.insert(cls_name.to_owned());
+                        }
+                        if owner_bases.iter().any(|b| b == cls_name)
+                            && py_class_direct_member_exists(node, text, old_name)
+                        {
                             let line = syntax_check::line_column(text, node.start_byte()).0;
                             hierarchy_err = Some(anyhow::anyhow!(
-                                "class `{cls_name}` in {file}:{line} inherits from `{owner}` and overrides `{old_name}`; rename them together by hand"
+                                "class `{owner}` inherits from `{cls_name}` ({file}:{line}), which also defines `{old_name}`; rename them together by hand"
                             ));
                             return false;
                         }
-                        facts.subclasses.insert((file.clone(), cls_name.to_owned()));
                     }
-                    if owner_bases.iter().any(|b| b == cls_name)
-                        && py_class_direct_member_exists(node, text, old_name)
+                    "assignment"
+                        if py_enclosing_fn_body(node).is_none()
+                            && py_enclosing_class_body(node).is_none() =>
                     {
-                        let line = syntax_check::line_column(text, node.start_byte()).0;
-                        hierarchy_err = Some(anyhow::anyhow!(
-                            "class `{owner}` inherits from `{cls_name}` ({file}:{line}), which also defines `{old_name}`; rename them together by hand"
-                        ));
-                        return false;
-                    }
-                }
-                "assignment"
-                    if py_enclosing_fn_body(node).is_none()
-                        && py_enclosing_class_body(node).is_none() =>
-                {
-                    if let (Some(left), Some(right)) = (
-                        node.child_by_field_name("left"),
-                        node.child_by_field_name("right"),
-                    ) && left.kind() == "identifier"
-                    {
-                        let right_text = node_text(right, text);
-                        if bindings
-                            .owner_locals
-                            .iter()
-                            .any(|local| contains_ident_word(right_text, local))
-                            || (!bindings.owner_namespaces.is_empty()
-                                && contains_ident_word(right_text, &owner))
+                        if let (Some(left), Some(right)) = (
+                            node.child_by_field_name("left"),
+                            node.child_by_field_name("right"),
+                        ) && left.kind() == "identifier"
                         {
-                            facts
-                                .owner_aliases
-                                .insert((file.clone(), node_text(left, text).to_owned()));
+                            let right_text = node_text(right, text);
+                            if bindings
+                                .owner_locals
+                                .iter()
+                                .any(|local| contains_ident_word(right_text, local))
+                                || (!bindings.owner_namespaces.is_empty()
+                                    && contains_ident_word(right_text, &owner))
+                            {
+                                facts
+                                    .owner_aliases
+                                    .insert((file.clone(), node_text(left, text).to_owned()));
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
+                true
+            });
+            if let Some(err) = hierarchy_err {
+                return Err(err);
             }
-            true
-        });
-        if let Some(err) = hierarchy_err {
-            return Err(err);
+        }
+        if facts.subclasses.len() == prev_sub_count
+            && facts.single_subclasses.len() == prev_single_count
+            && facts.owner_aliases.len() == prev_alias_count
+        {
+            break;
         }
     }
 
@@ -12313,6 +13316,12 @@ struct PyReceivers<'a> {
 impl PyReceivers<'_> {
     fn is_target_owner_node(&self, class_node: tree_sitter::Node<'_>) -> bool {
         self.file == self.facts.def_file && class_node.byte_range() == self.facts.owner_range
+    }
+
+    fn is_single_subclass_name(&self, name: &str) -> bool {
+        self.facts
+            .single_subclasses
+            .contains(&(self.file.to_owned(), name.to_owned()))
     }
 
     fn is_known_subclass_name(&self, name: &str) -> bool {
@@ -12490,7 +13499,7 @@ impl PyReceivers<'_> {
                     .child_by_field_name("name")
                     .is_some_and(|n| node_text(n, self.text) == name)
             {
-                if self.is_target_owner_node(item) {
+                if self.is_target_owner_node(item) || self.is_single_subclass_name(name) {
                     return PyExprKind::OwnerInstance;
                 }
                 if self.is_known_subclass_name(name) {
@@ -12499,7 +13508,9 @@ impl PyReceivers<'_> {
                 return PyExprKind::OtherValue;
             }
         }
-        if self.bindings.owner_locals.contains(name) {
+        if self.bindings.owner_locals.contains(name)
+            || self.bindings.single_subclass_locals.contains(name)
+        {
             return PyExprKind::OwnerInstance;
         }
         if self.bindings.ambiguous_locals.contains(name) {
@@ -12515,7 +13526,11 @@ impl PyReceivers<'_> {
         let mut cur = at.parent();
         while let Some(anc) = cur {
             if anc.kind() == "class_definition" {
-                if self.is_target_owner_node(anc) {
+                if self.is_target_owner_node(anc)
+                    || anc
+                        .child_by_field_name("name")
+                        .is_some_and(|n| self.is_single_subclass_name(node_text(n, self.text)))
+                {
                     return PyExprKind::OwnerInstance;
                 }
                 if anc
@@ -12531,11 +13546,13 @@ impl PyReceivers<'_> {
         PyExprKind::Unknown
     }
 
-    /// Resolves `self.<attr>` inside a method of enclosing class `class_node`.
+    /// Resolves `self.<attr>` (and `cls.<attr>` for class-body attributes when
+    /// `class_only` is true) inside a method of enclosing class `class_node`.
     fn of_self_attr(
         &self,
         class_node: tree_sitter::Node<'_>,
         attr: &str,
+        class_only: bool,
         depth: usize,
     ) -> PyExprKind {
         let Some(body) = class_node.child_by_field_name("body") else {
@@ -12562,7 +13579,8 @@ impl PyReceivers<'_> {
                     return self.of_expr(rhs, depth + 1);
                 }
             }
-            if item.kind() == "function_definition"
+            if !class_only
+                && item.kind() == "function_definition"
                 && item
                     .child_by_field_name("name")
                     .is_some_and(|n| node_text(n, self.text) == "__init__")
@@ -12711,7 +13729,7 @@ impl PyReceivers<'_> {
                     .child_by_field_name("name")
                     .is_some_and(|n| node_text(n, self.text) == name)
                 {
-                    if self.is_target_owner_node(item) {
+                    if self.is_target_owner_node(item) || self.is_single_subclass_name(name) {
                         return Some(PyExprKind::OwnerClass);
                     }
                     if self.is_known_subclass_name(name) {
@@ -12858,7 +13876,11 @@ impl PyReceivers<'_> {
                                 if !decorators.iter().any(|d| d.ends_with("staticmethod")) {
                                     let is_cls =
                                         decorators.iter().any(|d| d.ends_with("classmethod"));
-                                    if self.is_target_owner_node(class_node) {
+                                    if self.is_target_owner_node(class_node)
+                                        || class_node.child_by_field_name("name").is_some_and(|n| {
+                                            self.is_single_subclass_name(node_text(n, self.text))
+                                        })
+                                    {
                                         return if is_cls {
                                             PyExprKind::OwnerClass
                                         } else {
@@ -12909,7 +13931,7 @@ impl PyReceivers<'_> {
                     .child_by_field_name("name")
                     .is_some_and(|n| node_text(n, self.text) == name)
             {
-                if self.is_target_owner_node(item) {
+                if self.is_target_owner_node(item) || self.is_single_subclass_name(name) {
                     return PyExprKind::OwnerClass;
                 }
                 if self.is_known_subclass_name(name) {
@@ -12918,7 +13940,9 @@ impl PyReceivers<'_> {
                 return PyExprKind::OtherClass;
             }
         }
-        if self.bindings.owner_locals.contains(name) {
+        if self.bindings.owner_locals.contains(name)
+            || self.bindings.single_subclass_locals.contains(name)
+        {
             return PyExprKind::OwnerClass;
         }
         if self.bindings.other_classes.contains(name) || PY_KNOWN_BUILTIN_TYPES.contains(&name) {
@@ -12995,15 +14019,29 @@ impl PyReceivers<'_> {
                 let attr_name = node_text(attr, self.text);
                 if obj.kind() == "identifier" {
                     let obj_name = node_text(obj, self.text);
-                    if let Some((cls, is_cls)) = self.method_self_class(obj)
-                        && !is_cls
-                    {
-                        return self.of_self_attr(cls, attr_name, depth + 1);
+                    if let Some((cls, is_cls)) = self.method_self_class(obj) {
+                        return self.of_self_attr(cls, attr_name, is_cls, depth + 1);
                     }
                     if self.bindings.owner_namespaces.contains(obj_name)
                         && attr_name == self.facts.owner
                     {
                         return PyExprKind::OwnerClass;
+                    }
+                    if self
+                        .bindings
+                        .single_subclass_modules
+                        .get(obj_name)
+                        .is_some_and(|set| set.contains(attr_name))
+                    {
+                        return PyExprKind::OwnerClass;
+                    }
+                    if self
+                        .bindings
+                        .multi_subclass_modules
+                        .get(obj_name)
+                        .is_some_and(|set| set.contains(attr_name))
+                    {
+                        return PyExprKind::Unknown;
                     }
                     if self.bindings.other_modules.contains(obj_name)
                         && self
@@ -13025,17 +14063,54 @@ impl PyReceivers<'_> {
                 if func.kind() == "identifier" {
                     let fname = node_text(func, self.text);
                     if fname == "super" {
+                        let args = expr
+                            .child_by_field_name("arguments")
+                            .map(ts_named_children)
+                            .unwrap_or_default();
                         let mut cur = expr.parent();
                         while let Some(anc) = cur {
                             if anc.kind() == "class_definition" {
-                                let inherits_owner = py_class_base_names(anc, self.text)
+                                let cls_name = anc
+                                    .child_by_field_name("name")
+                                    .map(|n| node_text(n, self.text));
+                                let valid_super_args = args.is_empty()
+                                    || (args.len() == 2
+                                        && args[0].kind() == "identifier"
+                                        && cls_name
+                                            .is_some_and(|n| node_text(args[0], self.text) == n));
+                                if !valid_super_args {
+                                    return PyExprKind::Unknown;
+                                }
+                                let non_object: Vec<_> = py_class_base_specs(anc, self.text)
+                                    .into_iter()
+                                    .filter(|&(m, n)| !(m.is_none() && n == "object"))
+                                    .collect();
+                                let classified: Vec<PyBaseKind> = non_object
                                     .iter()
-                                    .any(|b| self.bindings.owner_locals.contains(*b));
-                                return if inherits_owner {
-                                    PyExprKind::Unknown
-                                } else {
-                                    PyExprKind::OtherValue
-                                };
+                                    .map(|&(m, n)| {
+                                        py_classify_base_spec(
+                                            self.file,
+                                            m,
+                                            n,
+                                            self.facts,
+                                            &self.bindings,
+                                        )
+                                    })
+                                    .collect();
+                                if classified.as_slice() == [PyBaseKind::OwnerOrSingleSub] {
+                                    return PyExprKind::OwnerInstance;
+                                }
+                                if classified.iter().any(|k| {
+                                    matches!(
+                                        k,
+                                        PyBaseKind::OwnerOrSingleSub
+                                            | PyBaseKind::MultiOrAmbiguousSub
+                                            | PyBaseKind::Unknown
+                                    )
+                                }) {
+                                    return PyExprKind::Unknown;
+                                }
+                                return PyExprKind::OtherValue;
                             }
                             cur = anc.parent();
                         }
@@ -16701,6 +17776,882 @@ mod tests {
         assert!(
             app_after.contains("assert_eq!(human_size(7), \"7\");"),
             "{app_after}"
+        );
+    }
+
+    #[test]
+    fn rename_tsx_jsx_components_member_tags_intrinsic_html_and_props() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/cards.tsx"),
+            concat!(
+                "export function OrderCard(props: { title: string }) {\n",
+                "  return <div><span>{props.title}</span></div>;\n",
+                "}\n",
+                "export function div(a: number, b: number): number {\n",
+                "  return a / b;\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/other.tsx"),
+            "export function OrderCard(props: { title: string }) {\n  return <span>{props.title}</span>;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/page.tsx"),
+            concat!(
+                "import { OrderCard, div } from \"./cards\";\n",
+                "import * as Components from \"./cards\";\n",
+                "import * as Other from \"./other\";\n",
+                "\n",
+                "export function Page() {\n",
+                "  return (\n",
+                "    <div OrderCard={OrderCard} xml:OrderCard=\"keep\">\n",
+                "      <OrderCard title=\"self\" />\n",
+                "      <OrderCard title=\"pair\"><span>{div(8, 2)}</span></OrderCard>\n",
+                "      <Components.OrderCard title=\"ns-self\" />\n",
+                "      <Components.OrderCard title=\"ns-pair\"><div>ok</div></Components.OrderCard>\n",
+                "      <Other.OrderCard title=\"other\" />\n",
+                "      <svg:OrderCard />\n",
+                "    </div>\n",
+                "  );\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+        let plan = plan_symbol_rename(
+            &ws,
+            &idx,
+            "src/cards.tsx::OrderCard",
+            "InvoiceCard",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws, &plan).unwrap();
+
+        let cards_after = fs::read_to_string(root.join("src/cards.tsx")).unwrap();
+        let page_after = fs::read_to_string(root.join("src/page.tsx")).unwrap();
+        let other_after = fs::read_to_string(root.join("src/other.tsx")).unwrap();
+        assert!(
+            cards_after.contains("export function InvoiceCard(props: { title: string })"),
+            "{cards_after}"
+        );
+        assert_eq!(
+            page_after,
+            concat!(
+                "import { InvoiceCard, div } from \"./cards\";\n",
+                "import * as Components from \"./cards\";\n",
+                "import * as Other from \"./other\";\n",
+                "\n",
+                "export function Page() {\n",
+                "  return (\n",
+                "    <div OrderCard={InvoiceCard} xml:OrderCard=\"keep\">\n",
+                "      <InvoiceCard title=\"self\" />\n",
+                "      <InvoiceCard title=\"pair\"><span>{div(8, 2)}</span></InvoiceCard>\n",
+                "      <Components.InvoiceCard title=\"ns-self\" />\n",
+                "      <Components.InvoiceCard title=\"ns-pair\"><div>ok</div></Components.InvoiceCard>\n",
+                "      <Other.OrderCard title=\"other\" />\n",
+                "      <svg:OrderCard />\n",
+                "    </div>\n",
+                "  );\n",
+                "}\n",
+            )
+        );
+        assert!(
+            other_after.contains("export function OrderCard"),
+            "{other_after}"
+        );
+
+        // Guard: renaming a JSX component tag to lowercase must fail closed without touching files.
+        let idx = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(
+            &ws,
+            &idx,
+            "src/cards.tsx::InvoiceCard",
+            "invoiceCard",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("intrinsic HTML elements"), "{err}");
+        assert_eq!(
+            fs::read_to_string(root.join("src/page.tsx")).unwrap(),
+            page_after
+        );
+
+        // Renaming a lowercase helper `div` -> `divide` must NEVER touch intrinsic `<div>` tags.
+        let idx = Index::open(&ws).unwrap();
+        let div_plan =
+            plan_symbol_rename(&ws, &idx, "src/cards.tsx::div", "divide", None, true).unwrap();
+        apply_symbol_rename(&ws, &div_plan).unwrap();
+        let cards_div = fs::read_to_string(root.join("src/cards.tsx")).unwrap();
+        let page_div = fs::read_to_string(root.join("src/page.tsx")).unwrap();
+        assert!(
+            cards_div.contains("export function divide(a: number, b: number)"),
+            "{cards_div}"
+        );
+        assert!(
+            cards_div.contains("return <div><span>{props.title}</span></div>;"),
+            "{cards_div}"
+        );
+        assert!(
+            page_div.contains("import { InvoiceCard, divide } from \"./cards\";"),
+            "{page_div}"
+        );
+        assert!(
+            page_div.contains("<span>{divide(8, 2)}</span>"),
+            "{page_div}"
+        );
+        assert!(
+            page_div.contains("<div OrderCard={InvoiceCard}")
+                && page_div.contains("<div>ok</div>")
+                && page_div.contains("</div>"),
+            "{page_div}"
+        );
+    }
+
+    #[test]
+    fn rename_ts_import_type_barrels_aliases_local_exports_tsconfig_and_nodenext() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"],"@models":["src/types.ts"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/types.ts"),
+            concat!(
+                "export interface Order {\n",
+                "  id: string;\n",
+                "}\n",
+                "function formatOrder(order: Order): string {\n",
+                "  return order.id;\n",
+                "}\n",
+                "export { formatOrder };\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/other.ts"),
+            "export interface Order {\n  code: number;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/barrel.ts"),
+            concat!(
+                "export type { Order } from \"./types.js\";\n",
+                "export { Order as LegacyOrder } from \"./types.js\";\n",
+                "import { formatOrder } from \"@models\";\n",
+                "export { formatOrder };\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/consumer.ts"),
+            concat!(
+                "import type { Order } from \"./barrel.js\";\n",
+                "import { type Order as AliasedOrder, formatOrder } from \"@/barrel\";\n",
+                "import type * as Types from \"@/types.js\";\n",
+                "import type * as Other from \"./other\";\n",
+                "\n",
+                "export function render(a: Order, b: AliasedOrder, c: Types.Order, d: Other.Order): string {\n",
+                "  return formatOrder(a) + b.id + c.id + String(d.code);\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/alias_only.ts"),
+            concat!(
+                "import { Order as LegacyOrder } from \"@models\";\n",
+                "type Order = number;\n",
+                "export function check(a: LegacyOrder, b: Order): [LegacyOrder, Order] {\n",
+                "  return [a, b];\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        // 1. Rename interface `Order` -> `Invoice` across NodeNext `.js`, `import type`,
+        //    `export type`, `Types.Order` (`nested_type_identifier`), and `@models` fixed alias.
+        let idx = Index::open(&ws).unwrap();
+        let order_plan =
+            plan_symbol_rename(&ws, &idx, "src/types.ts::Order", "Invoice", None, true).unwrap();
+        apply_symbol_rename(&ws, &order_plan).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("src/types.ts")).unwrap(),
+            concat!(
+                "export interface Invoice {\n",
+                "  id: string;\n",
+                "}\n",
+                "function formatOrder(order: Invoice): string {\n",
+                "  return order.id;\n",
+                "}\n",
+                "export { formatOrder };\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/barrel.ts")).unwrap(),
+            concat!(
+                "export type { Invoice } from \"./types.js\";\n",
+                "export { Invoice as LegacyOrder } from \"./types.js\";\n",
+                "import { formatOrder } from \"@models\";\n",
+                "export { formatOrder };\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/consumer.ts")).unwrap(),
+            concat!(
+                "import type { Invoice } from \"./barrel.js\";\n",
+                "import { type Invoice as AliasedOrder, formatOrder } from \"@/barrel\";\n",
+                "import type * as Types from \"@/types.js\";\n",
+                "import type * as Other from \"./other\";\n",
+                "\n",
+                "export function render(a: Invoice, b: AliasedOrder, c: Types.Invoice, d: Other.Order): string {\n",
+                "  return formatOrder(a) + b.id + c.id + String(d.code);\n",
+                "}\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/alias_only.ts")).unwrap(),
+            concat!(
+                "import { Invoice as LegacyOrder } from \"@models\";\n",
+                "type Order = number;\n",
+                "export function check(a: LegacyOrder, b: Order): [LegacyOrder, Order] {\n",
+                "  return [a, b];\n",
+                "}\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/other.ts")).unwrap(),
+            "export interface Order {\n  code: number;\n}\n"
+        );
+
+        // 2. Rename `formatOrder` -> `renderOrder` through local `export { formatOrder }`
+        //    and two-step barrel `import { formatOrder } from "@models"; export { formatOrder };`.
+        let idx = Index::open(&ws).unwrap();
+        let fmt_plan = plan_symbol_rename(
+            &ws,
+            &idx,
+            "src/types.ts::formatOrder",
+            "renderOrder",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws, &fmt_plan).unwrap();
+
+        assert!(
+            fs::read_to_string(root.join("src/types.ts"))
+                .unwrap()
+                .contains("function renderOrder(order: Invoice): string {\n  return order.id;\n}\nexport { renderOrder };"),
+        );
+        assert!(
+            fs::read_to_string(root.join("src/barrel.ts"))
+                .unwrap()
+                .contains("import { renderOrder } from \"@models\";\nexport { renderOrder };"),
+        );
+        let consumer_after = fs::read_to_string(root.join("src/consumer.ts")).unwrap();
+        assert!(
+            consumer_after.contains(
+                "import { type Invoice as AliasedOrder, renderOrder } from \"@/barrel\";"
+            ),
+            "{consumer_after}"
+        );
+        assert!(
+            consumer_after.contains("return renderOrder(a) + b.id + c.id + String(d.code);"),
+            "{consumer_after}"
+        );
+    }
+
+    #[test]
+    fn rename_python_decorators_relative_imports_aliases_classmethod_and_super() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("pkg/sub")).unwrap();
+        fs::create_dir_all(root.join("models")).unwrap();
+
+        // Part A: Decorators, relative imports, and alias preservation.
+        fs::write(
+            root.join("pkg/__init__.py"),
+            "from .utils import my_decorator, helper\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/utils.py"),
+            concat!(
+                "def my_decorator(fn=None, *, arg=0):\n",
+                "    return fn\n",
+                "\n",
+                "\n",
+                "def helper(x):\n",
+                "    return x + 1\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/app.py"),
+            concat!(
+                "from . import my_decorator, helper\n",
+                "from .utils import helper as h\n",
+                "\n",
+                "\n",
+                "@my_decorator\n",
+                "def alpha():\n",
+                "    return helper(1) + h(2)\n",
+                "\n",
+                "\n",
+                "@my_decorator(arg=1)\n",
+                "def beta():\n",
+                "    return helper(3)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("pkg/sub/__init__.py"), "").unwrap();
+        fs::write(
+            root.join("pkg/sub/worker.py"),
+            concat!(
+                "import pkg\n",
+                "from ..utils import my_decorator as dec, helper\n",
+                "from .. import utils\n",
+                "\n",
+                "\n",
+                "@pkg.my_decorator\n",
+                "def one():\n",
+                "    return helper(1)\n",
+                "\n",
+                "\n",
+                "@utils.my_decorator(arg=2)\n",
+                "def two():\n",
+                "    return 2\n",
+                "\n",
+                "\n",
+                "@dec\n",
+                "def three():\n",
+                "    return 3\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/alias_shadow.py"),
+            concat!(
+                "from pkg import helper as h\n",
+                "\n",
+                "\n",
+                "def helper():\n",
+                "    return 99\n",
+                "\n",
+                "\n",
+                "def run():\n",
+                "    return h(1) + helper()\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+        let dec_plan = plan_symbol_rename(
+            &ws,
+            &idx,
+            "pkg/utils.py::my_decorator",
+            "audit_wrap",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws, &dec_plan).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/app.py")).unwrap(),
+            concat!(
+                "from . import audit_wrap, helper\n",
+                "from .utils import helper as h\n",
+                "\n",
+                "\n",
+                "@audit_wrap\n",
+                "def alpha():\n",
+                "    return helper(1) + h(2)\n",
+                "\n",
+                "\n",
+                "@audit_wrap(arg=1)\n",
+                "def beta():\n",
+                "    return helper(3)\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/sub/worker.py")).unwrap(),
+            concat!(
+                "import pkg\n",
+                "from ..utils import audit_wrap as dec, helper\n",
+                "from .. import utils\n",
+                "\n",
+                "\n",
+                "@pkg.audit_wrap\n",
+                "def one():\n",
+                "    return helper(1)\n",
+                "\n",
+                "\n",
+                "@utils.audit_wrap(arg=2)\n",
+                "def two():\n",
+                "    return 2\n",
+                "\n",
+                "\n",
+                "@dec\n",
+                "def three():\n",
+                "    return 3\n",
+            )
+        );
+
+        let idx = Index::open(&ws).unwrap();
+        let helper_plan =
+            plan_symbol_rename(&ws, &idx, "pkg/utils.py::helper", "compute", None, true).unwrap();
+        apply_symbol_rename(&ws, &helper_plan).unwrap();
+
+        assert!(
+            fs::read_to_string(root.join("pkg/app.py"))
+                .unwrap()
+                .contains("from . import audit_wrap, compute\nfrom .utils import compute as h\n"),
+        );
+        assert!(
+            fs::read_to_string(root.join("pkg/app.py"))
+                .unwrap()
+                .contains("return compute(1) + h(2)"),
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/alias_shadow.py")).unwrap(),
+            concat!(
+                "from pkg import compute as h\n",
+                "\n",
+                "\n",
+                "def helper():\n",
+                "    return 99\n",
+                "\n",
+                "\n",
+                "def run():\n",
+                "    return h(1) + helper()\n",
+            )
+        );
+
+        // Part B: `@classmethod` (`cls.validate()`) and `super().validate()` in subclasses.
+        fs::write(root.join("models/__init__.py"), "").unwrap();
+        fs::write(
+            root.join("models/base.py"),
+            concat!(
+                "class Base:\n",
+                "    @classmethod\n",
+                "    def validate(cls, x: int) -> bool:\n",
+                "        return x > 0\n",
+                "\n",
+                "    @classmethod\n",
+                "    def check_cls(cls, x: int) -> bool:\n",
+                "        return cls.validate(x)\n",
+                "\n",
+                "    def run(self, x: int) -> bool:\n",
+                "        return self.validate(x)\n",
+                "\n",
+                "\n",
+                "class Unrelated:\n",
+                "    def validate(self, x: int) -> bool:\n",
+                "        return False\n",
+                "\n",
+                "\n",
+                "class UnrelatedChild(Unrelated):\n",
+                "    def go(self, x: int) -> bool:\n",
+                "        return super().validate(x)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("models/sub.py"),
+            concat!(
+                "from .base import Base\n",
+                "\n",
+                "\n",
+                "class Child(Base):\n",
+                "    def check(self, x: int) -> bool:\n",
+                "        return super().validate(x) and super(Child, self).validate(x)\n",
+                "\n",
+                "    @classmethod\n",
+                "    def check_from_cls(cls, x: int) -> bool:\n",
+                "        return cls.validate(x) and super().validate(x)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("models/mod_sub.py"),
+            concat!(
+                "from . import base\n",
+                "\n",
+                "\n",
+                "class ModChild(base.Base):\n",
+                "    def check(self, x: int) -> bool:\n",
+                "        return super().validate(x)\n",
+            ),
+        )
+        .unwrap();
+
+        let idx = Index::open(&ws).unwrap();
+        let mplan = plan_symbol_rename(
+            &ws,
+            &idx,
+            "models/base.py::Base::validate",
+            "verify",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws, &mplan).unwrap();
+
+        let base_after = fs::read_to_string(root.join("models/base.py")).unwrap();
+        let sub_after = fs::read_to_string(root.join("models/sub.py")).unwrap();
+        let mod_sub_after = fs::read_to_string(root.join("models/mod_sub.py")).unwrap();
+        assert_eq!(
+            base_after,
+            concat!(
+                "class Base:\n",
+                "    @classmethod\n",
+                "    def verify(cls, x: int) -> bool:\n",
+                "        return x > 0\n",
+                "\n",
+                "    @classmethod\n",
+                "    def check_cls(cls, x: int) -> bool:\n",
+                "        return cls.verify(x)\n",
+                "\n",
+                "    def run(self, x: int) -> bool:\n",
+                "        return self.verify(x)\n",
+                "\n",
+                "\n",
+                "class Unrelated:\n",
+                "    def validate(self, x: int) -> bool:\n",
+                "        return False\n",
+                "\n",
+                "\n",
+                "class UnrelatedChild(Unrelated):\n",
+                "    def go(self, x: int) -> bool:\n",
+                "        return super().validate(x)\n",
+            )
+        );
+        assert_eq!(
+            sub_after,
+            concat!(
+                "from .base import Base\n",
+                "\n",
+                "\n",
+                "class Child(Base):\n",
+                "    def check(self, x: int) -> bool:\n",
+                "        return super().verify(x) and super(Child, self).verify(x)\n",
+                "\n",
+                "    @classmethod\n",
+                "    def check_from_cls(cls, x: int) -> bool:\n",
+                "        return cls.verify(x) and super().verify(x)\n",
+            )
+        );
+        assert_eq!(
+            mod_sub_after,
+            concat!(
+                "from . import base\n",
+                "\n",
+                "\n",
+                "class ModChild(base.Base):\n",
+                "    def check(self, x: int) -> bool:\n",
+                "        return super().verify(x)\n",
+            )
+        );
+
+        // Multiple inheritance `super().verify()` must fail closed (MRO could hit Mixin).
+        fs::write(
+            root.join("models/multi.py"),
+            concat!(
+                "from .base import Base\n",
+                "\n",
+                "\n",
+                "class Mixin:\n",
+                "    pass\n",
+                "\n",
+                "\n",
+                "class Multi(Mixin, Base):\n",
+                "    def check(self, x: int) -> bool:\n",
+                "        return super().verify(x)\n",
+            ),
+        )
+        .unwrap();
+        let idx = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(
+            &ws,
+            &idx,
+            "models/base.py::Base::verify",
+            "ensure_valid",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("super().verify"), "{err}");
+        assert!(err.contains("models/multi.py:10"), "{err}");
+        assert_eq!(
+            fs::read_to_string(root.join("models/base.py")).unwrap(),
+            base_after
+        );
+    }
+
+    #[test]
+    fn rename_go_same_package_multifile_tests_and_struct_embedding() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("server")).unwrap();
+        fs::create_dir_all(root.join("cmd")).unwrap();
+        fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+        fs::write(
+            root.join("server/server.go"),
+            concat!(
+                "package server\n",
+                "\n",
+                "type Server struct{}\n",
+                "\n",
+                "func NewServer() (*Server, error) {\n",
+                "\treturn &Server{}, nil\n",
+                "}\n",
+                "\n",
+                "func (s *Server) Save() error {\n",
+                "\treturn nil\n",
+                "}\n",
+                "\n",
+                "func Start() error {\n",
+                "\treturn nil\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("server/app.go"),
+            concat!(
+                "package server\n",
+                "\n",
+                "type App struct {\n",
+                "\t*Server\n",
+                "}\n",
+                "\n",
+                "type ShadowApp struct {\n",
+                "\t*Server\n",
+                "}\n",
+                "\n",
+                "func (a *ShadowApp) Save() error {\n",
+                "\treturn a.Server.Save()\n",
+                "}\n",
+                "\n",
+                "type Other struct{}\n",
+                "\n",
+                "func (o *Other) Save() error {\n",
+                "\treturn nil\n",
+                "}\n",
+                "\n",
+                "func Run() error {\n",
+                "\t_ = Start()\n",
+                "\ts := &Server{}\n",
+                "\t_ = s.Save()\n",
+                "\ts2, _ := NewServer()\n",
+                "\t_ = s2.Save()\n",
+                "\tapp := &App{Server: s}\n",
+                "\t_ = app.Save()\n",
+                "\t_ = app.Server.Save()\n",
+                "\tsh := &ShadowApp{Server: s}\n",
+                "\t_ = sh.Save()\n",
+                "\treturn (&Other{}).Save()\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("server/internal_test.go"),
+            concat!(
+                "package server\n",
+                "\n",
+                "func TestInternal() {\n",
+                "\t_ = Start()\n",
+                "\ts := &Server{}\n",
+                "\t_ = s.Save()\n",
+                "\tapp := &App{Server: s}\n",
+                "\t_ = app.Save()\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("server/server_test.go"),
+            concat!(
+                "package server_test\n",
+                "\n",
+                "import srv \"example.com/app/server\"\n",
+                "\n",
+                "type Server struct{}\n",
+                "\n",
+                "func (s *Server) Save() error { return nil }\n",
+                "\n",
+                "func TestExternal() {\n",
+                "\t_ = srv.Start()\n",
+                "\ts, _ := srv.NewServer()\n",
+                "\t_ = s.Save()\n",
+                "\tapp := &srv.App{Server: s}\n",
+                "\t_ = app.Save()\n",
+                "\t_ = (&Server{}).Save()\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("cmd/main.go"),
+            concat!(
+                "package main\n",
+                "\n",
+                "import \"example.com/app/server\"\n",
+                "\n",
+                "type Wrapper struct {\n",
+                "\t*server.Server\n",
+                "}\n",
+                "\n",
+                "func main() {\n",
+                "\tw := &Wrapper{Server: &server.Server{}}\n",
+                "\t_ = w.Save()\n",
+                "\t_ = w.Server.Save()\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+
+        // 1. Rename package-level function `Start` -> `Boot` across same-package files,
+        //    internal test (`package server`), and external test (`package server_test`).
+        let idx = Index::open(&ws).unwrap();
+        let fn_plan =
+            plan_symbol_rename(&ws, &idx, "server/server.go::Start", "Boot", None, true).unwrap();
+        apply_symbol_rename(&ws, &fn_plan).unwrap();
+
+        assert!(
+            fs::read_to_string(root.join("server/app.go"))
+                .unwrap()
+                .contains("_ = Boot()"),
+        );
+        assert!(
+            fs::read_to_string(root.join("server/internal_test.go"))
+                .unwrap()
+                .contains("_ = Boot()"),
+        );
+        assert!(
+            fs::read_to_string(root.join("server/server_test.go"))
+                .unwrap()
+                .contains("_ = srv.Boot()"),
+        );
+
+        // 2. Same-package collision: renaming `Boot` -> `Run` (defined in `server/app.go`) fails closed.
+        let idx = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(&ws, &idx, "server/server.go::Boot", "Run", None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("name collision"), "{err}");
+        assert!(err.contains("Go package `server`"), "{err}");
+
+        // 3. Rename method `Server.Save` -> `Persist` across receiver vars, constructors,
+        //    same-package & cross-package struct embedding, while preserving shadowing & unrelated types.
+        let idx = Index::open(&ws).unwrap();
+        let mplan = plan_symbol_rename(
+            &ws,
+            &idx,
+            "server/server.go::Save@server/server.go:9",
+            "Persist",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws, &mplan).unwrap();
+
+        let server_after = fs::read_to_string(root.join("server/server.go")).unwrap();
+        let app_after = fs::read_to_string(root.join("server/app.go")).unwrap();
+        let internal_after = fs::read_to_string(root.join("server/internal_test.go")).unwrap();
+        let external_after = fs::read_to_string(root.join("server/server_test.go")).unwrap();
+        let main_after = fs::read_to_string(root.join("cmd/main.go")).unwrap();
+
+        assert!(
+            server_after.contains("func (s *Server) Persist() error"),
+            "{server_after}"
+        );
+        assert!(
+            app_after
+                .contains("func (a *ShadowApp) Save() error {\n\treturn a.Server.Persist()\n}"),
+            "{app_after}"
+        );
+        assert!(
+            app_after.contains("func (o *Other) Save() error"),
+            "{app_after}"
+        );
+        assert!(
+            app_after.contains("_ = s.Persist()\n\ts2, _ := NewServer()\n\t_ = s2.Persist()\n\tapp := &App{Server: s}\n\t_ = app.Persist()\n\t_ = app.Server.Persist()\n\tsh := &ShadowApp{Server: s}\n\t_ = sh.Save()\n\treturn (&Other{}).Save()"),
+            "{app_after}"
+        );
+        assert!(
+            internal_after
+                .contains("_ = s.Persist()\n\tapp := &App{Server: s}\n\t_ = app.Persist()"),
+            "{internal_after}"
+        );
+        assert!(
+            external_after.contains("func (s *Server) Save() error { return nil }")
+                && external_after.contains("_ = s.Persist()\n\tapp := &srv.App{Server: s}\n\t_ = app.Persist()\n\t_ = (&Server{}).Save()"),
+            "{external_after}"
+        );
+        assert!(
+            main_after.contains("_ = w.Persist()\n\t_ = w.Server.Persist()"),
+            "{main_after}"
+        );
+
+        // 4. Shallower external embed potentially shadowing deeper `*Server` must fail closed.
+        fs::write(
+            root.join("server/ambig.go"),
+            concat!(
+                "package server\n",
+                "\n",
+                "import \"sync\"\n",
+                "\n",
+                "type Inner struct { *Server }\n",
+                "type Risky struct {\n",
+                "\tsync.Mutex\n",
+                "\t*Inner\n",
+                "}\n",
+                "\n",
+                "func CallRisky(r *Risky) error {\n",
+                "\treturn r.Persist()\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let idx = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(
+            &ws,
+            &idx,
+            "server/server.go::Persist@server/server.go:9",
+            "Commit",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("r.Persist"), "{err}");
+        assert!(err.contains("server/ambig.go:12"), "{err}");
+        assert_eq!(
+            fs::read_to_string(root.join("server/server.go")).unwrap(),
+            server_after
         );
     }
 }

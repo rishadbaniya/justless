@@ -1401,6 +1401,18 @@ fn join_dir(base: &str, rest: &str) -> String {
 /// The module `parts` names under directory `base`, as Python's path finder
 /// looks for it: a package, then a module file, then a namespace directory.
 fn py_lookup(files: &BTreeSet<String>, base: &str, parts: &[&str]) -> Option<PyHit> {
+    // Every intermediate segment must resolve as a package (regular or
+    // namespace), not be shadowed by a plain module file (`sub.py`).
+    for depth in 1..parts.len() {
+        let prefix = join_dir(base, &parts[..depth].join("/"));
+        let is_pkg = files.contains(&join_dir(&prefix, "__init__.py"))
+            || files.contains(&join_dir(&prefix, "__init__.pyi"));
+        if !is_pkg
+            && (files.contains(&format!("{prefix}.py")) || files.contains(&format!("{prefix}.pyi")))
+        {
+            return None;
+        }
+    }
     let path = join_dir(base, &parts.join("/"));
     for init in ["__init__.py", "__init__.pyi"] {
         let file = join_dir(&path, init);
@@ -1615,11 +1627,13 @@ impl Planner<'_> {
         }
     }
 
-    /// How a file at `location` spells `desired` in the style of `original`:
-    /// absolute from the same root, or relative. A relative import climbs
-    /// higher than the original only into a regular package.
+    /// How a file moving from `orig_location` to `location` spells `desired`
+    /// in the style of `original`: absolute from the same root, or relative. A
+    /// relative import climbs strictly higher than its original anchor only
+    /// into a regular package, and never to the workspace root.
     fn py_module_text(
         &self,
+        orig_location: &str,
         location: &str,
         desired: &PyHit,
         original: &PyModule,
@@ -1639,13 +1653,21 @@ impl Planner<'_> {
             }
             parts.join(".")
         } else {
+            let orig_from = segments(parent_dir(orig_location));
+            let orig_anchor = &orig_from[..orig_from.len().saturating_sub(original.dots - 1)];
             let from = segments(parent_dir(location));
             let to = segments(&target);
             let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+            if common == 0 {
+                return None;
+            }
             let dots = from.len() - common + 1;
-            if dots > original.dots {
-                let anchor = from[..common].join("/");
-                if common == 0 || !self.after.contains(&format!("{anchor}/__init__.py")) {
+            let new_anchor = &from[..common];
+            if dots > original.dots && !new_anchor.starts_with(orig_anchor) {
+                let anchor = new_anchor.join("/");
+                if !self.after.contains(&format!("{anchor}/__init__.py"))
+                    && !self.after.contains(&format!("{anchor}/__init__.pyi"))
+                {
                     return None;
                 }
             }
@@ -1807,7 +1829,7 @@ impl Planner<'_> {
             }
             let desired = self.py_moved(hit);
             let Some(new_dotted) =
-                self.py_module_text(&located, &desired, &module, root.as_deref())
+                self.py_module_text(file, &located, &desired, &module, root.as_deref())
             else {
                 let reason = format!(
                     "{} has no importable module name from here; not rewritten",
@@ -1942,7 +1964,7 @@ impl Planner<'_> {
                 return;
             }
             let desired = self.py_moved(hit);
-            match self.py_module_text(&located, &desired, &module, root.as_deref()) {
+            match self.py_module_text(file, &located, &desired, &module, root.as_deref()) {
                 Some(new) => self.edit(source, module_node.byte_range(), new),
                 None => {
                     let reason = format!(
@@ -2023,7 +2045,7 @@ impl Planner<'_> {
             }
             let desired = py_lookup(&self.after, &new_dir, &[]);
             let text_new = desired.and_then(|desired| {
-                self.py_module_text(&located, &desired, &module, root.as_deref())
+                self.py_module_text(file, &located, &desired, &module, root.as_deref())
             });
             match text_new {
                 Some(new_module) => {
@@ -2066,7 +2088,7 @@ impl Planner<'_> {
             self.flag(file, line, &shown, reason);
             return;
         }
-        match self.py_module_text(&located, &hit, &module, root.as_deref()) {
+        match self.py_module_text(file, &located, &hit, &module, root.as_deref()) {
             Some(new) => self.edit(source, module_node.byte_range(), new),
             None => self.flag(
                 file,
@@ -2107,11 +2129,12 @@ impl Planner<'_> {
             let Some(value) = py_string_value(argument, text) else {
                 continue;
             };
+            let dots = value.bytes().take_while(|&b| b == b'.').count();
             let module = PyModule {
-                dots: 0,
-                dotted: value.to_owned(),
+                dots,
+                dotted: value[dots..].to_owned(),
             };
-            let names_old = !value.starts_with('.')
+            let names_old = !value.is_empty()
                 && self
                     .py_resolve(&self.before, file, &module)
                     .is_some_and(|(hit, _)| hit.file.as_deref() == Some(self.old.as_str()));
@@ -2425,7 +2448,19 @@ impl Planner<'_> {
                 .cloned()
                 .collect()
         };
-        let (siblings, residents) = (go_in(&old_dir), go_in(&new_dir));
+        let mut siblings = Vec::new();
+        for file in go_in(&old_dir) {
+            let is_external_test = !package.ends_with("_test")
+                && self.read(&file).is_some_and(|sibling| {
+                    parse_tree(Grammar::Go, &sibling.text)
+                        .and_then(|t| go_package(&t, &sibling.text))
+                        .is_some_and(|(name, _)| name.ends_with("_test"))
+                });
+            if !is_external_test {
+                siblings.push(file);
+            }
+        }
+        let residents = go_in(&new_dir);
         let moved_names = go_top_names(&tree, &source.text);
         let mut resident_package = None;
         let mut clashes = BTreeSet::new();
@@ -2535,6 +2570,13 @@ impl Planner<'_> {
                     .count();
                 if go_identifier(base) && unaliased == 0 {
                     self.edit(&source, clause, base.to_owned());
+                } else if new_dir.is_empty() {
+                    self.notes
+                        .push(format!("kept `package {package}` at module root"));
+                } else if !go_identifier(base) {
+                    self.notes.push(format!(
+                        "kept `package {package}` in {new_dir}: `{base}` is not a valid Go package identifier"
+                    ));
                 } else {
                     self.notes.push(format!(
                         "kept `package {package}` in {new_dir}: renaming it would change the qualifier in {unaliased} importing file(s)"
@@ -5374,6 +5416,324 @@ mod tests {
                 .any(|r| r.file == "src/app.ts" && r.specifier == "@/parts"),
             "{:?}",
             no_cfg.review
+        );
+    }
+
+    #[test]
+    fn python_relative_imports_up_down_incoming_outgoing_and_shadowed_package() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (path, body) in [
+            ("pkg/__init__.py", ""),
+            ("pkg/top.py", "y = 2\n"),
+            ("pkg/sub/__init__.py", ""),
+            ("pkg/sub/sibling.py", "x = 1\n"),
+            (
+                "pkg/sub/a.py",
+                concat!(
+                    "from .sibling import x\n",
+                    "from . import sibling\n",
+                    "from ..top import y\n",
+                    "\n",
+                    "def foo():\n",
+                    "    return x + sibling.x + y\n",
+                ),
+            ),
+            (
+                "pkg/sub/caller.py",
+                concat!(
+                    "import importlib\n",
+                    "from . import a\n",
+                    "from .a import foo\n",
+                    "\n",
+                    "dyn = importlib.import_module(\".a\", __package__)\n",
+                    "val = a.foo() + foo()\n",
+                ),
+            ),
+            ("pkg/other/__init__.py", ""),
+            (
+                "pkg/other/caller2.py",
+                concat!(
+                    "from ..sub.a import foo\n",
+                    "from ..sub import a as mod_a\n",
+                    "\n",
+                    "val = foo() + mod_a.foo()\n",
+                ),
+            ),
+            (
+                "pkg/root_caller.py",
+                concat!(
+                    "from .sub.a import foo\n",
+                    "from .sub import a\n",
+                    "\n",
+                    "val = foo() + a.foo()\n",
+                ),
+            ),
+        ] {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        }
+        let ws = Workspace::discover(Some(&root)).unwrap();
+
+        // 1. Move UP (`pkg/sub/a.py -> pkg/b.py`): both incoming & outgoing relative imports update,
+        //    and relative `importlib.import_module(".a", ...)` is flagged for manual review.
+        let up_plan = plan_move(&ws, "pkg/sub/a.py", "pkg/b.py", true).unwrap();
+        assert!(
+            up_plan
+                .review
+                .iter()
+                .any(|r| r.file == "pkg/sub/caller.py" && r.specifier == ".a"),
+            "{:?}",
+            up_plan.review
+        );
+        apply_move(&ws, &up_plan).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/b.py")).unwrap(),
+            concat!(
+                "from .sub.sibling import x\n",
+                "from .sub import sibling\n",
+                "from .top import y\n",
+                "\n",
+                "def foo():\n",
+                "    return x + sibling.x + y\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/sub/caller.py")).unwrap(),
+            concat!(
+                "import importlib\n",
+                "from .. import b as a\n",
+                "from ..b import foo\n",
+                "\n",
+                "dyn = importlib.import_module(\".a\", __package__)\n",
+                "val = a.foo() + foo()\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/other/caller2.py")).unwrap(),
+            concat!(
+                "from ..b import foo\n",
+                "from .. import b as mod_a\n",
+                "\n",
+                "val = foo() + mod_a.foo()\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/root_caller.py")).unwrap(),
+            concat!(
+                "from .b import foo\n",
+                "from . import b as a\n",
+                "\n",
+                "val = foo() + a.foo()\n",
+            )
+        );
+
+        // 2. Move DOWN (`pkg/b.py -> pkg/sub/b.py`): outgoing `.top` -> `..top`, `.sub.sibling` -> `.sibling`,
+        //    `.sub` -> `.`, and incoming in `pkg/root_caller.py` update cleanly.
+        let down_plan = plan_move(&ws, "pkg/b.py", "pkg/sub/b.py", true).unwrap();
+        apply_move(&ws, &down_plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/sub/b.py")).unwrap(),
+            concat!(
+                "from .sibling import x\n",
+                "from . import sibling\n",
+                "from ..top import y\n",
+                "\n",
+                "def foo():\n",
+                "    return x + sibling.x + y\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/root_caller.py")).unwrap(),
+            concat!(
+                "from .sub.b import foo\n",
+                "from .sub import b as a\n",
+                "\n",
+                "val = foo() + a.foo()\n",
+            )
+        );
+
+        // 3. PEP 420 namespace package (no `__init__.py`): moving DEEPER within `ns/` preserves anchor
+        //    and rewrites `.sibling` -> `..sibling`, while moving OUT to `other/` flags for manual review.
+        for (path, body) in [
+            ("ns/sibling.py", "x = 1\n"),
+            ("ns/a.py", "from .sibling import x\nval = x\n"),
+        ] {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        }
+        let ns_down = plan_move(&ws, "ns/a.py", "ns/deep/a.py", true).unwrap();
+        assert!(ns_down.review.is_empty(), "{:?}", ns_down.review);
+        apply_move(&ws, &ns_down).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("ns/deep/a.py")).unwrap(),
+            "from ..sibling import x\nval = x\n"
+        );
+
+        let ns_out = plan_move(&ws, "ns/deep/a.py", "other/a.py", true).unwrap();
+        assert!(edits_of(&ns_out, "other/a.py").is_empty());
+        assert!(
+            ns_out
+                .review
+                .iter()
+                .any(|r| r.file == "other/a.py" && r.specifier == "..sibling"),
+            "{:?}",
+            ns_out.review
+        );
+
+        // 4. Shadowed namespace directory (`shad/sub.py` shadows `shad/sub/`): must NOT rewrite
+        //    `.a` to unimportable `.sub.a`, and must list it under `needs_manual_review`.
+        for (path, body) in [
+            ("shad/__init__.py", ""),
+            ("shad/sub.py", "SHADOW = True\n"),
+            ("shad/a.py", "VAL = 1\n"),
+            ("shad/use.py", "from .a import VAL\n"),
+        ] {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        }
+        let shadowed = plan_move(&ws, "shad/a.py", "shad/sub/a.py", true).unwrap();
+        assert!(edits_of(&shadowed, "shad/use.py").is_empty());
+        assert!(
+            shadowed
+                .review
+                .iter()
+                .any(|r| r.file == "shad/use.py" && r.specifier == ".a"),
+            "{:?}",
+            shadowed.review
+        );
+    }
+
+    #[test]
+    fn go_package_move_aliased_multi_block_external_test_and_non_ident_dir() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (path, body) in [
+            // BOM-prefixed go.mod to exercise BOM handling alongside multi-block & aliased imports.
+            ("go.mod", "\u{feff}module example.com/app\n\ngo 1.22\n"),
+            (
+                "server/server.go",
+                "package server\n\nfunc Save() error { return nil }\n",
+            ),
+            (
+                "server/server_test.go",
+                concat!(
+                    "package server_test\n",
+                    "\n",
+                    "import (\n",
+                    "\t\"testing\"\n",
+                    "\n",
+                    "\t\"example.com/app/server\"\n",
+                    ")\n",
+                    "\n",
+                    "func TestSave(t *testing.T) { _ = server.Save() }\n",
+                ),
+            ),
+            (
+                "cmd/api/main.go",
+                concat!(
+                    "package main\n",
+                    "\n",
+                    "import (\n",
+                    "\t\"fmt\"\n",
+                    "\tsrv \"example.com/app/server\"\n",
+                    ")\n",
+                    "\n",
+                    "func main() { fmt.Println(srv.Save()) }\n",
+                ),
+            ),
+            (
+                "cmd/worker/main.go",
+                "package main\n\nimport `example.com/app/server`\n\nfunc main() { _ = server.Save() }\n",
+            ),
+        ] {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        }
+        let ws = Workspace::discover(Some(&root)).unwrap();
+
+        // 1. External `package server_test` in `server/` does NOT prevent moving sole `package server`
+        //    file: all three importers (multi-block aliased, external test, raw literal) rewrite cleanly!
+        let plan = plan_move(&ws, "server/server.go", "backend/server.go", true).unwrap();
+        assert!(plan.review.is_empty(), "{:?}", plan.review);
+        apply_move(&ws, &plan).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("server/server_test.go")).unwrap(),
+            concat!(
+                "package server_test\n",
+                "\n",
+                "import (\n",
+                "\t\"testing\"\n",
+                "\n",
+                "\t\"example.com/app/backend\"\n",
+                ")\n",
+                "\n",
+                "func TestSave(t *testing.T) { _ = server.Save() }\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("cmd/api/main.go")).unwrap(),
+            concat!(
+                "package main\n",
+                "\n",
+                "import (\n",
+                "\t\"fmt\"\n",
+                "\tsrv \"example.com/app/backend\"\n",
+                ")\n",
+                "\n",
+                "func main() { fmt.Println(srv.Save()) }\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("cmd/worker/main.go")).unwrap(),
+            "package main\n\nimport `example.com/app/backend`\n\nfunc main() { _ = server.Save() }\n"
+        );
+        // Unaliased importers exist, so `package server` stays `package server`.
+        assert!(
+            fs::read_to_string(root.join("backend/server.go"))
+                .unwrap()
+                .starts_with("package server\n")
+        );
+
+        // 2. Moving to a non-identifier directory (`my-service/`) with only aliased importers
+        //    keeps `package` and reports an accurate note (never "0 importing file(s)").
+        fs::remove_file(root.join("server/server_test.go")).unwrap();
+        fs::remove_file(root.join("cmd/worker/main.go")).unwrap();
+        fs::write(
+            root.join("backend/server.go"),
+            "package backend\n\nfunc Save() error { return nil }\n",
+        )
+        .unwrap();
+        let hyphen = plan_move(&ws, "backend/server.go", "my-service/server.go", true).unwrap();
+        assert!(
+            hyphen
+                .notes
+                .iter()
+                .any(|n| n.contains("not a valid Go package identifier")),
+            "{:?}",
+            hyphen.notes
+        );
+        assert!(
+            !hyphen.notes.iter().any(|n| n.contains("0 importing")),
+            "{:?}",
+            hyphen.notes
+        );
+        apply_move(&ws, &hyphen).unwrap();
+        assert!(
+            fs::read_to_string(root.join("cmd/api/main.go"))
+                .unwrap()
+                .contains("srv \"example.com/app/my-service\"")
+        );
+        assert!(
+            fs::read_to_string(root.join("my-service/server.go"))
+                .unwrap()
+                .starts_with("package backend\n")
         );
     }
 }
