@@ -4717,4 +4717,161 @@ replace = []
         assert_eq!(snapshot_tree(&base), before);
         assert!(!project.join(".justless").exists());
     }
+
+    #[test]
+    fn show_and_eject_report_wave27_security_linters_cloud_views_and_machine_bypasses() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let missing_user = base.join("missing.toml");
+        let ws = test_workspace(&project);
+        let before = snapshot_tree(&base);
+
+        // 1. Positive Wave 27-7 security linters & cloud views.
+        for (cmd, expected_profile, expected_routed) in [
+            (vec!["oxlint"], "lint", true),
+            (vec!["oxlint", "src/"], "lint", true),
+            (vec!["npx", "oxlint", "src/"], "lint", true),
+            (vec!["trivy", "fs", "."], "lint", true),
+            (vec!["trivy", "config", "."], "lint", true),
+            (vec!["trivy", "repo", "."], "lint", true),
+            (vec!["checkov", "-d", "."], "lint", true),
+            (vec!["detekt"], "lint", true),
+            (vec!["detekt", "--input", "src/"], "lint", true),
+            (vec!["gitleaks", "detect"], "lint", true),
+            (vec!["gitleaks", "detect", "-v"], "lint", true),
+            (vec!["gitleaks", "protect"], "lint", true),
+            (vec!["gitleaks", "protect", "--staged"], "lint", true),
+            (vec!["terraform", "validate"], "terraform validate", true),
+            (vec!["tofu", "validate"], "tofu validate", true),
+            (vec!["terragrunt", "validate"], "terragrunt validate", true),
+            (
+                vec!["kubectl", "rollout", "history", "deploy/api"],
+                "kubectl rollout history",
+                true,
+            ),
+            (
+                vec!["oc", "rollout", "history", "deploy/api"],
+                "kubectl rollout history",
+                true,
+            ),
+            (
+                vec!["aws", "ec2", "describe-instances", "--output", "text"],
+                "aws ec2 describe-instances",
+                false,
+            ),
+            (
+                vec!["gcloud", "sql", "instances", "list"],
+                "gcloud list",
+                false,
+            ),
+            (vec!["az", "aks", "nodepool", "list"], "az list", false),
+        ] {
+            let mut json_argv = vec!["show", "--json", "--"];
+            json_argv.extend_from_slice(&cmd);
+            let raw = exec_cli(&ws, Some(&missing_user), &json_argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                parsed["match_kind"], "builtin_profile",
+                "{cmd:?} => {parsed}"
+            );
+            assert_eq!(parsed["profile"], expected_profile, "{cmd:?} => {parsed}");
+            assert_eq!(
+                parsed["routed_by_hooks"], expected_routed,
+                "{cmd:?} => {parsed}"
+            );
+
+            let mut text_argv = vec!["show", "--"];
+            text_argv.extend_from_slice(&cmd);
+            let text = exec_cli(&ws, Some(&missing_user), &text_argv, b"").unwrap();
+            assert!(
+                text.contains(&format!("built-in structured profile ({expected_profile})")),
+                "{cmd:?} => {text}"
+            );
+        }
+
+        // 2. Eject starter templates note the built-in profile for new compactors.
+        for (cmd, expected_profile) in [
+            (vec!["trivy", "fs", "."], "lint"),
+            (vec!["gitleaks", "detect"], "lint"),
+            (vec!["terraform", "validate"], "terraform validate"),
+            (
+                vec!["kubectl", "rollout", "history", "deploy/api"],
+                "kubectl rollout history",
+            ),
+            (
+                vec!["aws", "ec2", "describe-instances", "--output", "text"],
+                "aws ec2 describe-instances",
+            ),
+        ] {
+            let mut argv = vec!["eject", "--"];
+            argv.extend_from_slice(&cmd);
+            let ejected = exec_cli(&ws, Some(&missing_user), &argv, b"").unwrap();
+            assert!(
+                ejected.contains(&format!(
+                    "# Note: this command already matches built-in structured profile: {expected_profile}"
+                )),
+                "{cmd:?} => {ejected}"
+            );
+        }
+
+        // 3. Negative machine-format & single-revision flags strictly report
+        //    `Match: none (ordinary preview)` and `routed_by_hooks == false`.
+        for negative in [
+            vec!["oxlint", "--format", "json"],
+            vec!["oxlint", "-f", "json"],
+            vec!["trivy", "fs", "-f", "json"],
+            vec!["trivy", "fs", "-f", "json", "."],
+            vec!["trivy", "fs", "--format=sarif", "."],
+            vec!["trivy", "config", "-o", "out.txt", "."],
+            vec!["checkov", "-o", "json"],
+            vec!["checkov", "-d", ".", "-o", "json"],
+            vec!["checkov", "-d", ".", "--output=sarif"],
+            vec!["detekt", "--report", "sarif:out.sarif"],
+            vec!["detekt", "-r", "xml:build/detekt.xml"],
+            vec!["detekt", "--auto-correct"],
+            vec!["gitleaks", "detect", "-f", "json"],
+            vec!["gitleaks", "detect", "-f", "sarif"],
+            vec!["gitleaks", "protect", "--report-format=json"],
+            vec!["terraform", "validate", "-json"],
+            vec!["terraform", "validate", "--json"],
+            vec!["tofu", "validate", "-json"],
+            vec!["kubectl", "rollout", "history", "--revision=2"],
+            vec![
+                "kubectl",
+                "rollout",
+                "history",
+                "deploy/api",
+                "--revision=2",
+            ],
+            vec!["kubectl", "rollout", "history", "deploy/api", "-o", "yaml"],
+            vec!["kubectl", "rollout", "history", "deploy/api", "-o", "json"],
+            vec!["oc", "rollout", "history", "deploy/api", "--revision=2"],
+            vec!["aws", "ec2", "describe-instances", "--output", "json"],
+            vec!["aws", "ec2", "describe-instances", "-o", "yaml"],
+            vec!["gcloud", "sql", "instances", "list", "--format", "json"],
+            vec!["az", "aks", "nodepool", "list", "-o", "json"],
+        ] {
+            let mut json_argv = vec!["show", "--json", "--"];
+            json_argv.extend_from_slice(&negative);
+            let raw = exec_cli(&ws, Some(&missing_user), &json_argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["match_kind"], "none", "{negative:?} => {parsed}");
+            assert!(parsed["profile"].is_null(), "{negative:?} => {parsed}");
+            assert_eq!(parsed["routed_by_hooks"], false, "{negative:?} => {parsed}");
+
+            let mut text_argv = vec!["show", "--"];
+            text_argv.extend_from_slice(&negative);
+            let text = exec_cli(&ws, Some(&missing_user), &text_argv, b"").unwrap();
+            assert!(
+                text.contains("Match:           none (ordinary preview)"),
+                "{negative:?} => {text}"
+            );
+        }
+
+        // Strictly read-only: zero files created or modified.
+        assert_eq!(snapshot_tree(&base), before);
+        assert!(!project.join(".justless").exists());
+    }
 }

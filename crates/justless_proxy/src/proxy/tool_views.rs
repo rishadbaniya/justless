@@ -25,7 +25,7 @@ use justless_core::text::Stream;
 use justless_core::view_util::strip_ansi_cow;
 use justless_reports::cargo_tests;
 use justless_reports::js_tests;
-use justless_reports::lint::Lint;
+use justless_reports::lint::{Lint, Tool};
 use justless_reports::listing::{Listing, noise_prefix};
 use justless_reports::polyglot_tests::{self, Runner as PolyglotRunner};
 use justless_reports::search::{Search, clip, plural};
@@ -112,15 +112,95 @@ static NONZERO_FAILED_RE: LazyLock<Regex> =
 static LINT_RUST_HEADER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(error|warning)(?:\[([A-Za-z0-9_/-]+)\])?: .+$").unwrap());
 static LINT_ARROW_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:(?:-->|╭▸|┌─)\s*.+?:\d+|╭─\[.+?:\d+\]|at\s+(?:file://)?[^()\r\n]+?\.[A-Za-z0-9]+:\d+)")
-        .unwrap()
+    Regex::new(
+        r"^\s*(?:(?:-->|╭▸|┌─)\s*.+?:\d+|(?:╭─|,-)\[.+?:\d+(?::\d+)?\]|at\s+(?:file://)?[^()\r\n]+?\.[A-Za-z0-9]+:\d+)",
+    )
+    .unwrap()
 });
 static LINT_CODE_HEADER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Z]{1,4}\d{2,5}\s+(?:\[\*\]\s+)?.+$").unwrap());
 static LINT_DENO_CHECK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^TS\d+\s+\[(ERROR|WARNING)\]:\s+.+$").unwrap());
-static LINT_OXLINT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*[×✖!⚠]\s+[a-z0-9_-]+\([a-z0-9_/-]+\):\s+.+$").unwrap());
+static LINT_OXLINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*([×✖!⚠x])\x{fe0f}?\s+(?:[A-Za-z0-9_@/-]+\([A-Za-z0-9_./-]+\)|(?:@[a-z0-9_-]+/)?[a-z][a-z0-9_]*(?:-[a-z0-9_]+|/[a-z0-9_-]+)+):\s+.+$",
+    )
+    .unwrap()
+});
+static LINT_TRIVY_LOG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}T\S+\s+(?:INFO|WARN)\s+").unwrap());
+static LINT_TRIVY_TARGET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\S.*?\s+\((npm|cargo|pip|pipenv|poetry|uv|gomod|gobinary|yarn|pnpm|bun|bundler|composer|jar|pom|gradle|nuget|pub|mix|swift|dockerfile|terraform|cloudformation|kubernetes|helm|azure-arm|ansible|secrets|alpine|debian|ubuntu|redhat|centos|amazon|oracle|suse|photon|wolfi|chainguard|distroless|os-pkgs|python-pkg|node-pkg|rust-binary|conan|conda|cocoapods|hex|hackage)\)\s*$",
+    )
+    .unwrap()
+});
+static LINT_TRIVY_UNDERLINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^={3,}\s*$").unwrap());
+static LINT_TRIVY_TOTAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:Total|Failures):\s+\d+\s+\(UNKNOWN:\s*\d+,\s*LOW:\s*\d+").unwrap()
+});
+static LINT_TRIVY_TESTS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Tests:\s+\d+\s+\(SUCCESSES:\s*\d+,\s*FAILURES:\s*\d+\)").unwrap()
+});
+static LINT_TRIVY_MISCONFIG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Z][A-Z0-9_-]*\d[A-Z0-9_-]*\s+\((CRITICAL|HIGH|MEDIUM|LOW|UNKNOWN)\):\s+.+$")
+        .unwrap()
+});
+static LINT_TRIVY_SEV_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(CRITICAL|HIGH|MEDIUM|LOW|UNKNOWN):\s+.+?\s+\([A-Za-z0-9_.-]+\)\s*$").unwrap()
+});
+static LINT_TRIVY_BLOCK_LOC_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+[^\s:][^:\r\n]*:\d+(?:-\d+)?\s*$").unwrap());
+static LINT_TRIVY_BLOCK_SNIPPET_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:\d+|\.\.\.)\s+[┌│└\[\s]").unwrap());
+static LINT_CHECKOV_CHECK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^Check:\s+[A-Z][A-Z0-9_]+:\s+"?.+?"?\s*$"#).unwrap());
+static LINT_CHECKOV_RESULTS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Passed checks:\s*\d+,\s*Failed checks:\s*\d+,\s*Skipped checks:\s*\d+").unwrap()
+});
+static LINT_CHECKOV_FRAMEWORK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]* scan results:\s*$").unwrap());
+static LINT_CHECKOV_RESOURCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+(FAILED|PASSED|SKIPPED) for resource:\s+.+?\s*$").unwrap());
+static LINT_CHECKOV_FILE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+File:\s+.+?:\d+(?:-\d+)?\s*$").unwrap());
+static LINT_CHECKOV_SEV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+Severity:\s+(CRITICAL|HIGH|MEDIUM|LOW|INFO)\s*$").unwrap());
+static LINT_DETEKT_RULESET_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([a-z][a-z0-9_-]*)\s+-\s+\d+(?:min|h|d|s)\s+debt\s*$").unwrap());
+static LINT_DETEKT_FINDING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s+[A-Z][A-Za-z0-9_]+\s+-\s+.+?\s+at\s+[^\s:](?:[^:]|:[^\s\d])*?\.(?:kt|kts|java):\d+(?::\d+)?(?:\s+-\s+.+)?\s*$",
+    )
+    .unwrap()
+});
+static LINT_DETEKT_OVERALL_DEBT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Overall debt:\s+\S+\s*$").unwrap());
+static LINT_DETEKT_RULESET_COUNT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]*\s+-\s+\d+\s+findings?\s*$").unwrap());
+static LINT_DETEKT_FAILED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:Build|Analysis) failed with \d+ (?:weighted )?issues?\.?\s*$").unwrap()
+});
+static LINT_DETEKT_CLEAN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^detekt finished in \d+\s*ms\.?\s*$").unwrap());
+static LINT_GITLEAKS_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(Finding|Secret|RuleID|Entropy|File|Line|StartLine|EndLine|Commit|Author|Email|Date|Message|Link|Fingerprint):\s*(.*)$",
+    )
+    .unwrap()
+});
+static LINT_GITLEAKS_BANNER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:○|│╲|│ ○|○ ░|░\s+gitleaks)\s*$").unwrap());
+static LINT_GITLEAKS_LOG_INFO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:\d{1,2}:\d{2}(?:AM|PM)\s+)?INF\s+(?:\d+\s+commits?\s+scanned\.?|scanned\s+~.*|scan completed in\s+\S+|no leaks found)\s*$",
+    )
+    .unwrap()
+});
+static LINT_GITLEAKS_LOG_LEAKS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\d{1,2}:\d{2}(?:AM|PM)\s+)?WRN\s+leaks found:\s*\d+\s*$").unwrap()
+});
 static LINT_BIOME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\S.*?:\d+:\d+\s+(?:lint|format|organizeImports|assist|parse)[/\w-]+\s+━+")
         .unwrap()
@@ -221,10 +301,10 @@ static LINT_TRAILING_RULE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static LINT_GO_PKG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^# [A-Za-z0-9_./-]+(?: \[[A-Za-z0-9_./-]+\])?$").unwrap());
 static LINT_SNIPPET_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*(?:\d*\s*\||\d+\s*[+~-]\s)").unwrap());
+    LazyLock::new(|| Regex::new(r"^\s*(?:\d*\s*[|│·]|\d+\s*[+~-]\s)").unwrap());
 static LINT_TOTAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:Found \d+ errors?|✖ \d+ problems?|\d+ problems? \(|warning: `[^`]+` .* generated \d+ warning|warning: \d+ warnings? emitted|error: could not compile|error: aborting due to|Finished |Compiling |Checking |Blocking |Running |For more information about|Some errors have detailed explanations|Checked \d+ files|Summary: \d+ error|\d+ issues? found|\d+ issue\(s\) found|Ran \d+ rules? on \d+ files?:|• Findings:|Findings: \d+|Code scanned:|Run metrics:|Test results:|Run started:\d{4}-\d{2}-\d{2}|Files skipped \(\d+\):)",
+        r"^(?:Found \d+ (?:errors?|warnings?(?:\s+and\s+\d+\s+errors?)?)|✖ \d+ problems?|\d+ problems? \(|warning: `[^`]+` .* generated \d+ warning|warning: \d+ warnings? emitted|error: could not compile|error: aborting due to|Finished |Compiling |Checking |Blocking |Running |For more information about|Some errors have detailed explanations|Checked \d+ files|Summary: \d+ error|\d+ issues? found|\d+ issue\(s\) found|Ran \d+ rules? on \d+ files?:|• Findings:|Findings: \d+|Code scanned:|Run metrics:|Test results:|Run started:\d{4}-\d{2}-\d{2}|Files skipped \(\d+\):)",
     )
     .unwrap()
 });
@@ -298,13 +378,14 @@ pub(super) fn compact_tests(text: &str, budget: usize) -> Option<String> {
 /// `biome`, `oxlint`, `stylelint`, `yamllint`, `shellcheck`, `hadolint`, `phpstan`,
 /// `sqlfluff`, `rubocop`, `clang-tidy`, `cppcheck`, `maven`, `kotlin`, `msbuild`,
 /// `dart analyze`, `credo`, `markdownlint`, `tflint`, `bandit`, `semgrep`,
-/// `helm lint`, `cargo deny`) grouped by rule with errors first.
+/// `helm lint`, `cargo deny`, `trivy`, `checkov`, `detekt`, `gitleaks`) grouped
+/// by rule with errors first.
 ///
 /// Strictly fail-closed: rejects plain grep output (`path:line: arbitrary code`),
-/// prose/logs quoting isolated warnings, or outputs where explicit errors failed
-/// to parse cleanly.
+/// JSON/SARIF/XML machine reports, prose/logs quoting isolated warnings, or
+/// outputs where explicit errors failed to parse cleanly.
 pub(super) fn compact_lint(text: &str, budget: usize, workspace_root: &Path) -> Option<String> {
-    if !eligible_input(text, budget) {
+    if !eligible_input(text, budget) || looks_like_machine_lint_payload(text) {
         return None;
     }
 
@@ -313,12 +394,21 @@ pub(super) fn compact_lint(text: &str, budget: usize, workspace_root: &Path) -> 
         return None;
     }
 
-    let mut lint = Lint::new(workspace_root);
+    let mut lint = match sig.detected_tool() {
+        Some(tool) => Lint::for_tool(workspace_root, tool),
+        None => Lint::new(workspace_root),
+    };
     for (idx, line) in text.lines().enumerate() {
         lint.observe(line, idx + 1, Stream::Stdout);
     }
     let (report, summary) = lint.finish("lint", budget, None)?;
     if summary.items.is_empty() {
+        return None;
+    }
+
+    // Secret-safety guard: never emit an unrecognized `other line(s)` tail on
+    // Gitleaks or Trivy secret scans where stray lines could carry secret text.
+    if (sig.is_gitleaks || sig.has_trivy_secrets) && report.contains(" other line(s) [") {
         return None;
     }
 
@@ -343,6 +433,24 @@ pub(super) fn compact_lint(text: &str, budget: usize, workspace_root: &Path) -> 
     let normalized = normalize_proxy_refs(&report);
     (!normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len())
         .then_some(normalized)
+}
+
+fn looks_like_machine_lint_payload(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with("<?xml") {
+        return true;
+    }
+    if let Some(after_bracket) = trimmed.strip_prefix('[') {
+        let next = after_bracket.trim_start();
+        if next.starts_with('{')
+            || next.starts_with('"')
+            || next.starts_with('[')
+            || next.starts_with(']')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Attempts to compact grep / ripgrep / `git grep` / `Grep` tool search outputs
@@ -1015,9 +1123,31 @@ struct LintSignals {
     supporting_lines: usize,
     unmarked_path_colon_lines: usize,
     saw_explicit_error: bool,
+    is_oxlint: bool,
+    is_trivy: bool,
+    has_trivy_secrets: bool,
+    is_checkov: bool,
+    is_detekt: bool,
+    is_gitleaks: bool,
 }
 
 impl LintSignals {
+    fn detected_tool(&self) -> Option<Tool> {
+        if self.is_trivy {
+            Some(Tool::Trivy)
+        } else if self.is_checkov {
+            Some(Tool::Checkov)
+        } else if self.is_detekt {
+            Some(Tool::Detekt)
+        } else if self.is_gitleaks {
+            Some(Tool::Gitleaks)
+        } else if self.is_oxlint {
+            Some(Tool::Oxlint)
+        } else {
+            None
+        }
+    }
+
     fn is_confident_lint(&self) -> bool {
         let strong_total = self.strong_blocks + self.strong_onelines;
         if strong_total < 3 && self.strong_blocks < 2 {
@@ -1035,6 +1165,102 @@ impl LintSignals {
     }
 }
 
+struct TrivyTableSig {
+    cols: Option<(usize, usize)>,
+}
+
+struct TrivyBlockSig {
+    saw_loc: bool,
+    desc_lines: usize,
+}
+
+#[derive(Default)]
+struct CheckovBlockSig {
+    failed: bool,
+    passed_or_skipped: bool,
+    has_file: bool,
+    warning_sev: bool,
+}
+
+#[derive(Default)]
+struct GitleaksBlockSig {
+    has_rule: bool,
+    has_file: bool,
+}
+
+fn flush_checkov_sig(block: &mut Option<CheckovBlockSig>, sig: &mut LintSignals) {
+    if let Some(cb) = block.take() {
+        if !cb.passed_or_skipped && (cb.failed || cb.has_file) {
+            sig.strong_blocks += 1;
+            sig.is_checkov = true;
+            if !cb.warning_sev {
+                sig.saw_explicit_error = true;
+            }
+        } else {
+            sig.supporting_lines += 1;
+        }
+    }
+}
+
+fn flush_gitleaks_sig(block: &mut Option<GitleaksBlockSig>, sig: &mut LintSignals) {
+    if let Some(gl) = block.take() {
+        if gl.has_rule && gl.has_file {
+            sig.strong_blocks += 1;
+            sig.saw_explicit_error = true;
+            sig.is_gitleaks = true;
+        } else {
+            sig.supporting_lines += 1;
+        }
+    }
+}
+
+fn is_trivy_table_top_border(trimmed: &str) -> bool {
+    (trimmed.starts_with('┌') && trimmed.ends_with('┐') && trimmed.contains('┬'))
+        || (trimmed.starts_with('+')
+            && trimmed.ends_with('+')
+            && trimmed.len() >= 10
+            && trimmed.bytes().all(|b| b == b'+' || b == b'-')
+            && trimmed.bytes().filter(|&b| b == b'+').count() >= 4)
+}
+
+fn is_trivy_table_mid_border(trimmed: &str) -> bool {
+    (trimmed.starts_with('├') && trimmed.ends_with('┤') && trimmed.contains('┼'))
+        || (trimmed.starts_with('+')
+            && trimmed.ends_with('+')
+            && trimmed.len() >= 10
+            && trimmed.bytes().all(|b| matches!(b, b'+' | b'-' | b'='))
+            && trimmed.bytes().filter(|&b| b == b'+').count() >= 4)
+}
+
+fn is_trivy_table_bottom_border(trimmed: &str) -> bool {
+    trimmed.starts_with('└') && trimmed.ends_with('┘') && trimmed.contains('┴')
+}
+
+fn is_trivy_block_rule(trimmed: &str) -> bool {
+    trimmed.len() >= 6 && trimmed.chars().all(|c| matches!(c, '═' | '─' | '=' | '-'))
+}
+
+fn split_trivy_table_row(trimmed: &str) -> Option<Vec<&str>> {
+    if let Some(inner) = trimmed.strip_prefix('│').and_then(|s| s.strip_suffix('│')) {
+        let cells: Vec<&str> = inner.split('│').collect();
+        return (cells.len() >= 3).then_some(cells);
+    }
+    if let Some(inner) = trimmed.strip_prefix('|').and_then(|s| s.strip_suffix('|')) {
+        let cells: Vec<&str> = inner.split('|').collect();
+        return (cells.len() >= 3).then_some(cells);
+    }
+    None
+}
+
+fn is_checkov_banner_line(trimmed: &str) -> bool {
+    trimmed.starts_with("By Prisma Cloud | version:")
+        || trimmed.starts_with("___| |__")
+        || trimmed.starts_with("/ __| '_ \\")
+        || trimmed.starts_with("| (__| | | |")
+        || trimmed.starts_with("\\___|_| |_|")
+        || trimmed == "_               _"
+}
+
 fn scan_lint_signals(text: &str) -> LintSignals {
     let mut sig = LintSignals::default();
     let lines: Vec<Cow<'_, str>> = text
@@ -1049,6 +1275,18 @@ fn scan_lint_signals(text: &str) -> LintSignals {
     let mut in_helm = false;
     let mut in_bandit = false;
     let mut in_semgrep = false;
+    let mut trivy_seen = false;
+    let mut trivy_log_lines = 0usize;
+    let mut trivy_table: Option<TrivyTableSig> = None;
+    let mut trivy_block: Option<TrivyBlockSig> = None;
+    let mut checkov_seen = false;
+    let mut checkov_banner_lines = 0usize;
+    let mut checkov_block: Option<CheckovBlockSig> = None;
+    let mut in_detekt = false;
+    let mut detekt_ruleset: Option<String> = None;
+    let mut in_gitleaks = false;
+    let mut gitleaks_banner_lines = 0usize;
+    let mut gitleaks_block: Option<GitleaksBlockSig> = None;
 
     for (idx, raw) in lines.iter().enumerate() {
         let line = raw.as_ref();
@@ -1056,9 +1294,284 @@ fn scan_lint_signals(text: &str) -> LintSignals {
         if trimmed.is_empty() {
             in_eslint_file = false;
             in_shellcheck = false;
+            trivy_table = None;
+            detekt_ruleset = None;
+            flush_gitleaks_sig(&mut gitleaks_block, &mut sig);
             continue;
         }
         sig.non_empty += 1;
+
+        // Active Trivy vulnerability ASCII/Unicode table.
+        if let Some(tbl) = trivy_table.as_mut() {
+            if is_trivy_table_bottom_border(trimmed) {
+                trivy_table = None;
+                sig.supporting_lines += 1;
+                continue;
+            }
+            if is_trivy_table_mid_border(trimmed) {
+                sig.supporting_lines += 1;
+                continue;
+            }
+            if let Some(cells) = split_trivy_table_row(trimmed) {
+                if let Some((vuln_idx, sev_idx)) = tbl.cols {
+                    let vuln = cells.get(vuln_idx).copied().unwrap_or("").trim();
+                    let sev = cells.get(sev_idx).copied().unwrap_or("").trim();
+                    if !vuln.is_empty() {
+                        sig.strong_blocks += 1;
+                        sig.is_trivy = true;
+                        if sev.eq_ignore_ascii_case("CRITICAL") || sev.eq_ignore_ascii_case("HIGH")
+                        {
+                            sig.saw_explicit_error = true;
+                        }
+                    } else {
+                        sig.supporting_lines += 1;
+                    }
+                    continue;
+                }
+                let mut has_lib = false;
+                let mut vuln_idx = None;
+                let mut sev_idx = None;
+                for (c_idx, cell) in cells.iter().enumerate() {
+                    let lower = cell.trim().to_ascii_lowercase();
+                    if lower == "library" || lower == "package" {
+                        has_lib = true;
+                    } else if lower.starts_with("vulnerability") || lower == "id" {
+                        vuln_idx = Some(c_idx);
+                    } else if lower == "severity" {
+                        sev_idx = Some(c_idx);
+                    }
+                }
+                if has_lib && let (Some(v), Some(s)) = (vuln_idx, sev_idx) {
+                    tbl.cols = Some((v, s));
+                    sig.supporting_lines += 1;
+                    continue;
+                }
+            }
+            trivy_table = None;
+        }
+
+        // Active Trivy misconfiguration / secret block (`DS002 (HIGH): ...`).
+        if let Some(tb) = trivy_block.as_mut() {
+            let ends = LINT_TRIVY_MISCONFIG_RE.is_match(line)
+                || LINT_TRIVY_SEV_HEAD_RE.is_match(line)
+                || LINT_TRIVY_TOTAL_RE.is_match(trimmed)
+                || LINT_TRIVY_TESTS_RE.is_match(trimmed)
+                || LINT_TRIVY_LOG_RE.is_match(line)
+                || (!line.starts_with(char::is_whitespace)
+                    && LINT_TRIVY_TARGET_RE.is_match(line)
+                    && lines
+                        .get(idx + 1)
+                        .is_some_and(|n| LINT_TRIVY_UNDERLINE_RE.is_match(n.as_ref())));
+            if !ends {
+                if is_trivy_block_rule(trimmed)
+                    || LINT_TRIVY_BLOCK_SNIPPET_RE.is_match(line)
+                    || trimmed.starts_with("See https://")
+                    || trimmed.starts_with("See http://")
+                {
+                    sig.supporting_lines += 1;
+                    continue;
+                }
+                if LINT_TRIVY_BLOCK_LOC_RE.is_match(line) {
+                    tb.saw_loc = true;
+                    sig.supporting_lines += 1;
+                    continue;
+                }
+                if !tb.saw_loc && tb.desc_lines < 8 {
+                    tb.desc_lines += 1;
+                    sig.supporting_lines += 1;
+                    continue;
+                }
+            }
+            trivy_block = None;
+        }
+
+        // Active Checkov check block (`Check: CKV_AWS_18: "..."`).
+        if let Some(cb) = checkov_block.as_mut() {
+            let ends = LINT_CHECKOV_CHECK_RE.is_match(line)
+                || LINT_CHECKOV_RESULTS_RE.is_match(trimmed)
+                || LINT_CHECKOV_FRAMEWORK_RE.is_match(trimmed)
+                || !line.starts_with([' ', '\t']);
+            if !ends {
+                if let Some(caps) = LINT_CHECKOV_RESOURCE_RE.captures(line) {
+                    if &caps[1] == "FAILED" {
+                        cb.failed = true;
+                    } else {
+                        cb.passed_or_skipped = true;
+                    }
+                } else if LINT_CHECKOV_FILE_RE.is_match(line) {
+                    cb.has_file = true;
+                } else if let Some(caps) = LINT_CHECKOV_SEV_RE.captures(line) {
+                    cb.warning_sev = matches!(&caps[1], "MEDIUM" | "LOW" | "INFO");
+                }
+                sig.supporting_lines += 1;
+                continue;
+            }
+            flush_checkov_sig(&mut checkov_block, &mut sig);
+        }
+
+        // Active Gitleaks finding block (`Finding:` / `RuleID:` / `File:` ...).
+        if let Some(gl) = gitleaks_block.as_mut() {
+            if let Some(caps) = LINT_GITLEAKS_FIELD_RE.captures(line) {
+                let key = &caps[1];
+                let val = caps[2].trim();
+                if key == "Finding" && (gl.has_rule || gl.has_file) {
+                    flush_gitleaks_sig(&mut gitleaks_block, &mut sig);
+                    gitleaks_block = Some(GitleaksBlockSig::default());
+                    continue;
+                }
+                if key == "RuleID" && !val.is_empty() {
+                    gl.has_rule = true;
+                } else if key == "File" && !val.is_empty() {
+                    gl.has_file = true;
+                }
+                sig.supporting_lines += 1;
+                continue;
+            }
+            flush_gitleaks_sig(&mut gitleaks_block, &mut sig);
+        }
+
+        // Gitleaks banner, zerolog summary, and finding block starts.
+        if LINT_GITLEAKS_BANNER_RE.is_match(line) {
+            if line.contains("gitleaks") {
+                in_gitleaks = true;
+            }
+            gitleaks_banner_lines += 1;
+            continue;
+        }
+        if LINT_GITLEAKS_LOG_INFO_RE.is_match(trimmed)
+            || LINT_GITLEAKS_LOG_LEAKS_RE.is_match(trimmed)
+        {
+            in_gitleaks = true;
+            sig.supporting_lines += 1;
+            continue;
+        }
+        if let Some(caps) = LINT_GITLEAKS_FIELD_RE.captures(line) {
+            let key = &caps[1];
+            let padded_gitleaks = line.starts_with("Finding:  ")
+                || line.starts_with("Secret:  ")
+                || line.starts_with("RuleID:  ");
+            if padded_gitleaks || (in_gitleaks && matches!(key, "Finding" | "Secret" | "RuleID")) {
+                in_gitleaks = true;
+                in_block_body = false;
+                let mut block = GitleaksBlockSig::default();
+                if key == "RuleID" && !caps[2].trim().is_empty() {
+                    block.has_rule = true;
+                }
+                gitleaks_block = Some(block);
+                continue;
+            }
+        }
+
+        // Checkov banner, framework headers, check summary, and `Check:` blocks.
+        if is_checkov_banner_line(trimmed) {
+            checkov_banner_lines += 1;
+            continue;
+        }
+        if LINT_CHECKOV_FRAMEWORK_RE.is_match(trimmed) || LINT_CHECKOV_RESULTS_RE.is_match(trimmed)
+        {
+            checkov_seen = true;
+            in_block_body = false;
+            sig.supporting_lines += 1;
+            continue;
+        }
+        if line.starts_with("Check:") && LINT_CHECKOV_CHECK_RE.is_match(line) {
+            checkov_seen = true;
+            in_block_body = false;
+            checkov_block = Some(CheckovBlockSig::default());
+            continue;
+        }
+
+        // Trivy logs, `<target> (<type>)` + `====`, totals/tests, tables, and misconfig/secret blocks.
+        if LINT_TRIVY_LOG_RE.is_match(line) {
+            trivy_log_lines += 1;
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace)
+            && line.ends_with(')')
+            && let Some(caps) = LINT_TRIVY_TARGET_RE.captures(line)
+            && lines
+                .get(idx + 1)
+                .is_some_and(|next| LINT_TRIVY_UNDERLINE_RE.is_match(next.as_ref()))
+        {
+            trivy_seen = true;
+            if &caps[1] == "secrets" {
+                sig.has_trivy_secrets = true;
+            }
+            in_block_body = false;
+            sig.supporting_lines += 1;
+            continue;
+        }
+        if trivy_seen && LINT_TRIVY_UNDERLINE_RE.is_match(line) {
+            sig.supporting_lines += 1;
+            continue;
+        }
+        if LINT_TRIVY_TOTAL_RE.is_match(trimmed) || LINT_TRIVY_TESTS_RE.is_match(trimmed) {
+            trivy_seen = true;
+            in_block_body = false;
+            sig.supporting_lines += 1;
+            continue;
+        }
+        if trivy_seen && is_trivy_table_top_border(trimmed) {
+            trivy_table = Some(TrivyTableSig { cols: None });
+            in_block_body = false;
+            sig.supporting_lines += 1;
+            continue;
+        }
+        if trivy_seen
+            && let Some(caps) = LINT_TRIVY_MISCONFIG_RE
+                .captures(line)
+                .or_else(|| LINT_TRIVY_SEV_HEAD_RE.captures(line))
+        {
+            sig.strong_blocks += 1;
+            sig.is_trivy = true;
+            if caps[1].eq_ignore_ascii_case("CRITICAL") || caps[1].eq_ignore_ascii_case("HIGH") {
+                sig.saw_explicit_error = true;
+            }
+            trivy_block = Some(TrivyBlockSig {
+                saw_loc: false,
+                desc_lines: 0,
+            });
+            in_block_body = false;
+            continue;
+        }
+
+        // Detekt rulesets, console findings, and debt/failure summaries.
+        if !line.starts_with(char::is_whitespace)
+            && line.ends_with(" debt")
+            && let Some(caps) = LINT_DETEKT_RULESET_RE.captures(line)
+        {
+            in_detekt = true;
+            detekt_ruleset = Some(caps[1].to_owned());
+            in_block_body = false;
+            sig.supporting_lines += 1;
+            continue;
+        }
+        if line.starts_with(char::is_whitespace)
+            && line.contains(" at ")
+            && LINT_DETEKT_FINDING_RE.is_match(line)
+        {
+            in_detekt = true;
+            sig.is_detekt = true;
+            sig.strong_onelines += 1;
+            if matches!(
+                detekt_ruleset.as_deref(),
+                Some("potential-bugs" | "exceptions" | "coroutines")
+            ) {
+                sig.saw_explicit_error = true;
+            }
+            in_block_body = false;
+            continue;
+        }
+        if LINT_DETEKT_OVERALL_DEBT_RE.is_match(trimmed)
+            || LINT_DETEKT_FAILED_RE.is_match(trimmed)
+            || LINT_DETEKT_CLEAN_RE.is_match(trimmed)
+            || (in_detekt && LINT_DETEKT_RULESET_COUNT_RE.is_match(trimmed))
+        {
+            in_detekt = true;
+            in_block_body = false;
+            sig.supporting_lines += 1;
+            continue;
+        }
 
         // Helm lint (`==> Linting <chart>` + `[ERROR]`/`[WARNING]`/`[INFO] target: msg`)
         if LINT_HELM_HEADER_RE.is_match(line) {
@@ -1186,13 +1699,17 @@ fn scan_lint_signals(text: &str) -> LintSignals {
             in_block_body = true;
             continue;
         }
-        if LINT_OXLINT_RE.is_match(line) {
-            sig.strong_blocks += 1;
-            in_block_body = true;
-            if trimmed.starts_with(['×', '✖']) {
-                sig.saw_explicit_error = true;
+        if let Some(caps) = LINT_OXLINT_RE.captures(line) {
+            let marker = &caps[1];
+            if marker != "x" || lookahead_has_arrow(&lines, idx, 3) {
+                sig.strong_blocks += 1;
+                sig.is_oxlint = true;
+                in_block_body = true;
+                if matches!(marker, "×" | "✖" | "x") {
+                    sig.saw_explicit_error = true;
+                }
+                continue;
             }
-            continue;
         }
         if LINT_BIOME_RE.is_match(line) {
             sig.strong_blocks += 1;
@@ -1388,6 +1905,8 @@ fn scan_lint_signals(text: &str) -> LintSignals {
                     || trimmed.starts_with('│')
                     || trimmed.starts_with('├')
                     || trimmed.starts_with('└')
+                    || trimmed.starts_with('·')
+                    || trimmed.starts_with("`--")
                     || trimmed.starts_with('=')
                     || trimmed.starts_with('─')))
             || (in_shellcheck && line.starts_with(char::is_whitespace))
@@ -1397,6 +1916,18 @@ fn scan_lint_signals(text: &str) -> LintSignals {
         } else {
             in_block_body = false;
         }
+    }
+
+    flush_checkov_sig(&mut checkov_block, &mut sig);
+    flush_gitleaks_sig(&mut gitleaks_block, &mut sig);
+    if trivy_seen {
+        sig.supporting_lines += trivy_log_lines;
+    }
+    if checkov_seen {
+        sig.supporting_lines += checkov_banner_lines;
+    }
+    if in_gitleaks {
+        sig.supporting_lines += gitleaks_banner_lines;
     }
 
     sig
@@ -4751,5 +5282,780 @@ syn v2.0.87
         assert!(
             compact_deptree(&dotnet, 3900, Some("dotnet list package --format json")).is_none()
         );
+    }
+
+    #[test]
+    fn compacts_oxlint_trivy_checkov_detekt_and_gitleaks_live_with_secret_safety() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Oxlint (Unicode graphical + ASCII `x` / `,-[...]` + line >= 100 snippets).
+        let mut oxlint_raw = String::new();
+        for i in 0..8 {
+            oxlint_raw.push_str(&format!(
+                "  × typescript-eslint(no-explicit-any): Unexpected `any`. Specify a different type.\n\
+                 \x20  ╭─[src/api_{i:02}.ts:{}:20]\n\
+                 {} │ export function parse_{i:02}(\n\
+                 {} │   payload: any,\n\
+                 \x20   ·            ───\n\
+                 {} │ ): void {{}}\n\
+                 \x20   ╰────\n\
+                 \x20 help: Use `unknown` instead.\n\n",
+                104 + i,
+                103 + i,
+                104 + i,
+                105 + i
+            ));
+        }
+        for i in 0..6 {
+            oxlint_raw.push_str(&format!(
+                "  ⚠ eslint(no-unused-vars): Variable 'tmp_{i:02}' is declared but never used.\n\
+                 \x20  ╭─[src/util_{i:02}.ts:{}:7]\n\
+                 \x20 {} │ const tmp_{i:02} = 1;\n\
+                 \x20   ·       ───────\n\
+                 \x20   ╰────\n\n",
+                12 + i,
+                12 + i
+            ));
+        }
+        oxlint_raw.push_str(
+            "  x react-hooks(exhaustive-deps): React Hook useEffect has a missing dependency.\n\
+             \x20  ,-[src/App.tsx:22:6]\n\
+             \x2022 |   }, []);\n\
+             \x20   `----\n\n\
+             Found 6 warnings and 9 errors.\n\
+             Finished in 14ms on 84 files with 92 rules using 8 threads.\n",
+        );
+        let oxlint_out = compact_lint(&oxlint_raw, 3900, dir.path()).expect("oxlint compacted");
+        assert!(
+            oxlint_out.contains("error typescript-eslint(no-explicit-any) ×8"),
+            "{oxlint_out}"
+        );
+        assert!(
+            oxlint_out.contains("error react-hooks(exhaustive-deps) ×1"),
+            "{oxlint_out}"
+        );
+        assert!(
+            oxlint_out.contains("warning eslint(no-unused-vars) ×6"),
+            "{oxlint_out}"
+        );
+        assert!(oxlint_out.contains("[L1-L8]"), "{oxlint_out}");
+        assert!(!oxlint_out.contains("[stdout:"), "{oxlint_out}");
+
+        // 2. Trivy fs vulnerability tables (Unicode box + ASCII `+---+`, wrapped cells, CRITICAL > HIGH > MEDIUM > LOW).
+        let trivy_vuln_raw = "\
+2026-12-27T09:00:00Z\tINFO\t[vuln] Vulnerability scanning is enabled
+2026-12-27T09:00:00Z\tINFO\t[secret] Secret scanning is enabled
+2026-12-27T09:00:01Z\tINFO\tNumber of language-specific files\tnum=2
+
+web/package-lock.json (npm)
+===========================
+Total: 5 (UNKNOWN: 0, LOW: 1, MEDIUM: 1, HIGH: 2, CRITICAL: 1)
+
+┌──────────────────┬────────────────┬──────────┬────────┬───────────────────┬───────────────┬──────────────────────────────────────────────┐
+│     Library      │ Vulnerability  │ Severity │ Status │ Installed Version │ Fixed Version │                    Title                     │
+├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤
+│ lodash           │ CVE-2021-23337 │ HIGH     │ fixed  │ 4.17.15           │ 4.17.21       │ lodash: command injection via template       │
+│                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/cve-2021-23337   │
+├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤
+│ express          │ CVE-2024-29041 │ MEDIUM   │ fixed  │ 4.18.2            │ 4.19.2        │ express: open redirect vulnerability         │
+│                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/cve-2024-29041   │
+├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤
+│ minimist         │ CVE-2021-44906 │ LOW      │ fixed  │ 1.2.5             │ 1.2.6         │ minimist: prototype pollution                │
+│                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/cve-2021-44906   │
+├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤
+│ axios            │ CVE-2023-45857 │ CRITICAL │ fixed  │ 0.27.2            │ 1.6.0,        │ axios: CSRF vulnerability exposing           │
+│                  │                │          │        │                   │ 0.28.0        │ XSRF-TOKEN header                            │
+│                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/cve-2023-45857   │
+├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤
+│ semver           │ CVE-2022-25883 │ HIGH     │ fixed  │ 7.3.5             │ 7.5.2         │ nodejs-semver: regular expression denial     │
+│                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/cve-2022-25883   │
+└──────────────────┴────────────────┴──────────┴────────┴───────────────────┴───────────────┴──────────────────────────────────────────────┘
+
+api/package-lock.json (npm)
+===========================
+Total: 1 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 1, CRITICAL: 0)
+
++--------+----------------+----------+-------------------+---------------+----------------------------------------+
+| Library| Vulnerability  | Severity | Installed Version | Fixed Version | Title                                  |
++--------+----------------+----------+-------------------+---------------+----------------------------------------+
+| lodash | CVE-2021-23337 | HIGH     | 4.17.15           | 4.17.21       | lodash: command injection via template |
++--------+----------------+----------+-------------------+---------------+----------------------------------------+
+";
+        let trivy_vuln_out =
+            compact_lint(trivy_vuln_raw, 3900, dir.path()).expect("trivy fs compacted");
+        let crit_pos = trivy_vuln_out
+            .find("error CVE-2023-45857 ×1  [CRITICAL]")
+            .expect(&trivy_vuln_out);
+        let high_pos = trivy_vuln_out
+            .find("error CVE-2021-23337 ×2  [HIGH]")
+            .expect(&trivy_vuln_out);
+        let med_pos = trivy_vuln_out
+            .find("warning CVE-2024-29041 ×1  [MEDIUM]")
+            .expect(&trivy_vuln_out);
+        assert!(
+            crit_pos < high_pos && high_pos < med_pos,
+            "{trivy_vuln_out}"
+        );
+        assert!(trivy_vuln_out.contains("[L21-L23]"), "{trivy_vuln_out}");
+        assert!(!trivy_vuln_out.contains("[stdout:"), "{trivy_vuln_out}");
+
+        // 3. Trivy config misconfigurations + secret block (MUST NEVER leak raw secret snippet!).
+        let trivy_secret_val =
+            ["CUSTOM_SECRET_TOKEN=", "ultra_sensitive_", "trivy_987654"].concat();
+        let trivy_cfg_raw = format!(
+            "\
+2026-12-27T09:00:00Z\tINFO\t[misconfig] Misconfiguration scanning is enabled
+
+Dockerfile (dockerfile)
+=======================
+Tests: 24 (SUCCESSES: 22, FAILURES: 2)
+Failures: 2 (UNKNOWN: 0, LOW: 0, MEDIUM: 1, HIGH: 1, CRITICAL: 0)
+
+DS002 (HIGH): Specify at least 1 USER command in Dockerfile with non-root user as argument
+═════════════════════════════════════════════════════════════════════════════════════════
+Running containers with 'root' user can lead to a container escape situation.
+
+See https://avd.aquasec.com/misconfig/ds002
+─────────────────────────────────────────────────────────────────────────────────────────
+ Dockerfile:1-18
+─────────────────────────────────────────────────────────────────────────────────────────
+   1 ┌ FROM node:20-alpine
+   2 │ WORKDIR /app
+  18 └ CMD [\"node\", \"server.js\"]
+─────────────────────────────────────────────────────────────────────────────────────────
+
+DS026 (MEDIUM): Add HEALTHCHECK instruction in your Dockerfile
+══════════════════════════════════════════════════════════════
+You should add HEALTHCHECK instruction in your docker container images.
+
+See https://avd.aquasec.com/misconfig/ds026
+──────────────────────────────────────────────────────────────
+ Dockerfile:1-18
+──────────────────────────────────────────────────────────────
+
+infra/storage.tf (terraform)
+============================
+Tests: 10 (SUCCESSES: 9, FAILURES: 1)
+Failures: 1 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 0, CRITICAL: 1)
+
+AVD-AWS-0086 (CRITICAL): S3 Bucket does not block public access
+═══════════════════════════════════════════════════════════════
+Public access to S3 buckets should be blocked.
+
+See https://avd.aquasec.com/misconfig/avd-aws-0086
+───────────────────────────────────────────────────────────────
+ infra/storage.tf:12-24
+───────────────────────────────────────────────────────────────
+  12 ┌ resource \"aws_s3_bucket\" \"assets\" {{
+  24 └ }}
+───────────────────────────────────────────────────────────────
+
+config.env (secrets)
+====================
+Total: 1 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 1, CRITICAL: 0)
+
+HIGH: AWS (aws-access-key-id)
+═════════════════════════════
+AWS Access Key ID
+─────────────────────────────
+ config.env:4
+─────────────────────────────
+   4 [ {trivy_secret_val}
+─────────────────────────────
+"
+        );
+        let trivy_cfg_out =
+            compact_lint(&trivy_cfg_raw, 3900, dir.path()).expect("trivy config compacted");
+        assert!(
+            trivy_cfg_out.contains("error AVD-AWS-0086 ×1  [CRITICAL]"),
+            "{trivy_cfg_out}"
+        );
+        assert!(
+            trivy_cfg_out.contains("error DS002 ×1  [HIGH]"),
+            "{trivy_cfg_out}"
+        );
+        assert!(
+            trivy_cfg_out.contains("error aws-access-key-id ×1  [HIGH]"),
+            "{trivy_cfg_out}"
+        );
+        assert!(trivy_cfg_out.contains("[L"), "{trivy_cfg_out}");
+        assert!(!trivy_cfg_out.contains("[stdout:"), "{trivy_cfg_out}");
+        assert!(
+            !trivy_cfg_out.contains(&trivy_secret_val),
+            "trivy config proxy compaction must never echo raw secrets:\n{trivy_cfg_out}"
+        );
+
+        // 4. Checkov (FAILED checks grouped by CKV_*, PASSED checks omitted, HCL snippets folded).
+        let checkov_raw = "\
+       _               _
+   ___| |__   ___  ___| | _______   __
+  / __| '_ \\ / _ \\/ __| |/ / _ \\ \\ / /
+ | (__| | | |  __/ (__|   < (_) \\ V /
+  \\___|_| |_|\\___|\\___|_|\\_\\___/ \\_/
+
+By Prisma Cloud | version: 3.2.142
+
+terraform scan results:
+
+Passed checks: 42, Failed checks: 4, Skipped checks: 1
+
+Check: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"
+\tFAILED for resource: aws_s3_bucket.logs
+\tFile: /infra/s3.tf:1-14
+\tGuide: https://docs.prismacloud.io/aws/s3-13-enable-logging
+
+\t\t1  | resource \"aws_s3_bucket\" \"logs\" {
+\t\t2  |   bucket = \"acme-logs\"
+\t\t14 | }
+
+Check: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"
+\tFAILED for resource: aws_s3_bucket.assets
+\tFile: /infra/s3.tf:16-28
+\tGuide: https://docs.prismacloud.io/aws/s3-13-enable-logging
+
+\t\t16 | resource \"aws_s3_bucket\" \"assets\" {
+\t\t28 | }
+
+Check: CKV_AWS_20: \"S3 Bucket has an ACL defined which allows public READ access.\"
+\tFAILED for resource: aws_s3_bucket_acl.public
+\tFile: /infra/s3.tf:30-35
+\tGuide: https://docs.prismacloud.io/aws/s3-1-acl
+
+Check: CKV_AWS_19: \"Ensure all data stored in the S3 bucket is securely encrypted at rest\"
+\tPASSED for resource: aws_s3_bucket.logs
+\tFile: /infra/s3.tf:1-14
+
+Check: CKV_K8S_43: \"Image should use digest\"
+\tFAILED for resource: Deployment.default.api
+\tFile: /k8s/deploy.yaml:1-42
+\tGuide: https://docs.prismacloud.io/k8s/image-digest
+";
+        let checkov_out = compact_lint(checkov_raw, 3900, dir.path()).expect("checkov compacted");
+        assert!(checkov_out.contains("error CKV_AWS_18 ×2"), "{checkov_out}");
+        assert!(checkov_out.contains("error CKV_AWS_20 ×1"), "{checkov_out}");
+        assert!(checkov_out.contains("error CKV_K8S_43 ×1"), "{checkov_out}");
+        assert!(!checkov_out.contains("CKV_AWS_19"), "{checkov_out}");
+        assert!(checkov_out.contains("[L13-L20]"), "{checkov_out}");
+        assert!(!checkov_out.contains("[stdout:"), "{checkov_out}");
+
+        // 4b. Checkov with explicit `Severity: LOW` warning-only failed checks.
+        let mut checkov_low_raw = String::from(
+            "terraform scan results:\n\nPassed checks: 10, Failed checks: 6, Skipped checks: 0\n\n",
+        );
+        for i in 0..6 {
+            checkov_low_raw.push_str(&format!(
+                "Check: CKV_AWS_144: \"Ensure that S3 bucket has cross-region replication enabled\"\n\
+                 \tFAILED for resource: aws_s3_bucket.bucket_{i:02}\n\
+                 \tFile: /infra/s3_{i:02}.tf:1-12\n\
+                 \tSeverity: LOW\n\
+                 \tGuide: https://docs.prismacloud.io/aws/s3-replication\n\n\
+                 \t\t1  | resource \"aws_s3_bucket\" \"bucket_{i:02}\" {{\n\
+                 \t\t12 | }}\n\n"
+            ));
+        }
+        let checkov_low_out =
+            compact_lint(&checkov_low_raw, 3900, dir.path()).expect("warning-only checkov");
+        assert!(
+            checkov_low_out.contains("warning CKV_AWS_144 ×6"),
+            "{checkov_low_out}"
+        );
+        assert!(!checkov_low_out.contains("[stdout:"), "{checkov_low_out}");
+
+        // 5. Detekt (rulesets, potential-bugs errors ahead of style/complexity warnings).
+        let detekt_raw = "\
+potential-bugs - 20min debt
+\tUnsafeCast - [cast] at /repo/src/main/kotlin/com/acme/Parser.kt:18:12 - Signature=Parser.kt$Parser$parse
+\tUnsafeCast - [cast] at /repo/src/main/kotlin/com/acme/Codec.kt:44:9 - Signature=Codec.kt$Codec$decode
+complexity - 10min debt
+\tLongMethod - [handleRequest] at /repo/src/main/kotlin/com/acme/ApiHandler.kt:42:5 - Signature=ApiHandler.kt$ApiHandler$handleRequest
+\tLongMethod - [processOrder] at /repo/src/main/kotlin/com/acme/OrderService.kt:88:5 - Signature=OrderService.kt$OrderService$processOrder
+style - 15min debt
+\tMagicNumber - [42] at /repo/src/main/kotlin/com/acme/Pricing.kt:19:21
+\tMagicNumber - [100] at /repo/src/main/kotlin/com/acme/Pricing.kt:27:14
+\tMagicNumber - [250] at /repo/src/main/kotlin/com/acme/Pricing.kt:35:18
+
+Overall debt: 45min
+
+potential-bugs - 2 findings
+complexity - 2 findings
+style - 3 findings
+Analysis failed with 7 weighted issues.
+";
+        let detekt_out = compact_lint(detekt_raw, 3900, dir.path()).expect("detekt compacted");
+        let bug_pos = detekt_out
+            .find("error potential-bugs/UnsafeCast ×2")
+            .expect(&detekt_out);
+        let style_pos = detekt_out
+            .find("warning style/MagicNumber ×3")
+            .expect(&detekt_out);
+        assert!(bug_pos < style_pos, "{detekt_out}");
+        assert!(detekt_out.contains("[L2]"), "{detekt_out}");
+        assert!(!detekt_out.contains("[stdout:"), "{detekt_out}");
+
+        // 6. Gitleaks (groups by RuleID, links exact `[LA-LB]` spans, NEVER leaks raw secrets!).
+        let secret_a = ["MY_PRIVATE_", "RAW_CREDENTIAL_", "ALPHA9999"].concat();
+        let secret_b = ["MY_PRIVATE_", "RAW_CREDENTIAL_", "BETA8888"].concat();
+        let secret_c = ["MY_PRIVATE_", "RAW_CREDENTIAL_", "GAMMA7777"].concat();
+        let gitleaks_raw = format!(
+            "\
+    ○
+    │╲
+    │ ○
+    ○ ░
+    ░    gitleaks
+
+Finding:     AWS_KEY={secret_a}
+Secret:      {secret_a}
+RuleID:      aws-access-token
+Entropy:     3.684184
+File:        config/aws.env
+Line:        12
+Fingerprint: a1b2c3d4:config/aws.env:aws-access-token:12
+
+Finding:     TOKEN={secret_b}
+Secret:      {secret_b}
+RuleID:      github-pat
+Entropy:     4.123456
+File:        scripts/deploy.sh
+Line:        44
+Commit:      9f8e7d6c5b4a3210fedcba9876543210abcdef01
+Author:      Alice Dev
+Email:       alice@example.com
+Date:        2026-12-20T10:15:00Z
+Message:     temp token commit
+Fingerprint: 9f8e7d6c5b4a3210:scripts/deploy.sh:github-pat:44
+
+Finding:     BACKUP={secret_c}
+Secret:      {secret_c}
+RuleID:      github-pat
+Entropy:     4.250000
+File:        scripts/release.sh
+StartLine:   19
+Fingerprint: 11223344:scripts/release.sh:github-pat:19
+
+9:22AM INF 42 commits scanned.
+9:22AM INF scan completed in 182ms
+9:22AM WRN leaks found: 3
+"
+        );
+        let gitleaks_out =
+            compact_lint(&gitleaks_raw, 3900, dir.path()).expect("gitleaks compacted");
+        assert!(
+            gitleaks_out.contains("error github-pat ×2  secret leak detected"),
+            "{gitleaks_out}"
+        );
+        assert!(
+            gitleaks_out.contains("error aws-access-token ×1  secret leak detected"),
+            "{gitleaks_out}"
+        );
+        assert!(gitleaks_out.contains("[L7-L13]"), "{gitleaks_out}");
+        assert!(gitleaks_out.contains("[L15-L26]"), "{gitleaks_out}");
+        assert!(!gitleaks_out.contains("[stdout:"), "{gitleaks_out}");
+        for forbidden in [
+            secret_a.as_str(),
+            secret_b.as_str(),
+            secret_c.as_str(),
+            "AWS_KEY=",
+            "TOKEN=",
+            "BACKUP=",
+            "temp token commit",
+        ] {
+            assert!(
+                !gitleaks_out.contains(forbidden),
+                "gitleaks proxy compaction must never echo {forbidden:?}:\n{gitleaks_out}"
+            );
+        }
+    }
+
+    #[test]
+    fn fail_closed_on_wave27_json_sarif_xml_prose_non_verbose_gitleaks_and_passed_checkov() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let trivy_json = r#"{"SchemaVersion": 2, "Results": [{"Target": "package-lock.json", "Vulnerabilities": [{"VulnerabilityID": "CVE-2021-23337", "Severity": "HIGH"}]}]}"#;
+        let sarif = r#"{"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [{"tool": {"driver": {"name": "gitleaks"}}, "results": []}]}"#;
+        let checkov_json = r#"[{"check_type": "terraform", "results": {"failed_checks": [{"check_id": "CKV_AWS_18"}]}}]"#;
+        let detekt_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<checkstyle version=\"4.3\"><file name=\"App.kt\"/></checkstyle>\n";
+        let gitleaks_non_verbose = "\
+    ○
+    │╲
+    │ ○
+    ○ ░
+    ░    gitleaks
+
+9:22AM INF 42 commits scanned.
+9:22AM INF scan completed in 182ms
+9:22AM WRN leaks found: 2
+";
+        let checkov_all_passed = "\
+terraform scan results:
+
+Passed checks: 3, Failed checks: 0, Skipped checks: 0
+
+Check: CKV_AWS_19: \"Ensure S3 bucket is encrypted\"
+\tPASSED for resource: aws_s3_bucket.a
+\tFile: /infra/s3.tf:1-10
+
+Check: CKV_AWS_20: \"Ensure S3 bucket is not public\"
+\tPASSED for resource: aws_s3_bucket.b
+\tFile: /infra/s3.tf:12-20
+";
+        let prose_security = "\
+Security review notes for Q4 release:
+Check: verify that CKV_AWS_18 and CVE-2021-23337 are tracked in Jira.
+Finding: our gitleaks CI job runs on pull requests against main.
+RuleID: custom-team-policy is documented in the wiki.
+File: docs/security-runbook.md explains rotation steps.
+x todo-item: review detekt rulesets before next sprint.
+"
+        .repeat(12);
+        let iso_logs = (0..60)
+            .map(|i| {
+                format!(
+                    "2026-12-27T09:00:{:02}Z\tINFO\tworker processed request_id={i}\n",
+                    i % 60
+                )
+            })
+            .collect::<String>();
+
+        for (label, payload) in [
+            ("trivy_json", trivy_json),
+            ("sarif", sarif),
+            ("checkov_json", checkov_json),
+            ("detekt_xml", detekt_xml),
+            ("gitleaks_non_verbose", gitleaks_non_verbose),
+            ("checkov_all_passed", checkov_all_passed),
+            ("prose_security", &prose_security),
+            ("iso_logs", &iso_logs),
+        ] {
+            assert!(
+                compact_lint(payload, 3900, dir.path()).is_none(),
+                "{label} must fail closed in compact_lint"
+            );
+        }
+
+        // Multi-line secret payload in Gitleaks must NEVER leak stray PEM or secret lines.
+        let gitleaks_multiline_secret = "\
+    ○
+    │╲
+    │ ○
+    ○ ░
+    ░    gitleaks
+
+Finding:     -----BEGIN PRIVATE KEY-----
+STRAY_UNMATCHED_PEM_LINE_SECRET_XYZ123
+Secret:      RAW_SECRET_ABC
+RuleID:      private-key
+File:        keys/id.pem
+Line:        1
+
+Finding:     TOKEN=RAW_SECRET_DEF
+Secret:      RAW_SECRET_DEF
+RuleID:      github-pat
+File:        scripts/deploy.sh
+Line:        10
+
+9:22AM WRN leaks found: 2
+";
+        if let Some(out) = compact_lint(gitleaks_multiline_secret, 3900, dir.path()) {
+            for forbidden in [
+                "BEGIN PRIVATE KEY",
+                "STRAY_UNMATCHED_PEM_LINE_SECRET_XYZ123",
+                "RAW_SECRET_ABC",
+                "RAW_SECRET_DEF",
+            ] {
+                assert!(
+                    !out.contains(forbidden),
+                    "gitleaks leaked {forbidden:?}:\n{out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_live_zone_dispatches_paired_bash_security_linters_with_recall_and_secret_stripping()
+    {
+        use super::super::compact::compact_live_zone;
+        use super::super::plan::{Body, Options};
+        use justless_core::workspace::Workspace;
+        use serde_json::{Value, json};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace {
+            state: root.join(".justless"),
+            cwd: root.clone(),
+            origin: root.clone(),
+            root,
+        };
+        let options = Options {
+            compact_live: true,
+            ..Options::default()
+        };
+
+        // Payloads exceed default `compact_live_min_bytes` (8 KiB) for paired Bash calls.
+        let mut oxlint_raw = String::new();
+        for i in 0..40 {
+            oxlint_raw.push_str(&format!(
+                "  × typescript-eslint(no-explicit-any): Unexpected `any`. Specify a different type.\n\
+                 \x20  ╭─[src/api_{i:02}.ts:{}:20]\n\
+                 {} │ export function parse_{i:02}(payload: any): void {{}}\n\
+                 \x20   ·                                        ───\n\
+                 \x20   ╰────\n\
+                 \x20 help: Use `unknown` instead.\n\n",
+                10 + i,
+                10 + i
+            ));
+        }
+        oxlint_raw.push_str(
+            "Found 0 warnings and 40 errors.\n\
+             Finished in 18ms on 120 files with 95 rules using 8 threads.\n",
+        );
+
+        let mut trivy_raw = String::from(
+            "2026-12-27T09:00:00Z\tINFO\t[vuln] Vulnerability scanning is enabled\n\n\
+             web/package-lock.json (npm)\n\
+             ===========================\n\
+             Total: 24 (UNKNOWN: 0, LOW: 0, MEDIUM: 12, HIGH: 11, CRITICAL: 1)\n\n\
+             ┌──────────────────┬────────────────┬──────────┬────────┬───────────────────┬───────────────┬──────────────────────────────────────────────┐\n\
+             │     Library      │ Vulnerability  │ Severity │ Status │ Installed Version │ Fixed Version │                    Title                     │\n",
+        );
+        for i in 0..24 {
+            let (cve, sev) = if i == 0 {
+                ("CVE-2023-45857", "CRITICAL")
+            } else if i < 12 {
+                ("CVE-2021-23337", "HIGH")
+            } else {
+                ("CVE-2024-29041", "MEDIUM")
+            };
+            trivy_raw.push_str(&format!(
+                "├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤\n\
+                 │ pkg_{i:02}           │ {cve:<14} │ {sev:<8} │ fixed  │ 1.{i:02}.0            │ 1.{i:02}.1        │ dependency security issue description        │\n\
+                 │                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/{cve}   │\n"
+            ));
+        }
+        trivy_raw.push_str(
+            "└──────────────────┴────────────────┴──────────┴────────┴───────────────────┴───────────────┴──────────────────────────────────────────────┘\n",
+        );
+
+        let trivy_cfg_secret = ["TRIVY_LIVE_SECRET_", "CUSTOM_TOKEN_", "ZZ998877"].concat();
+        let mut trivy_cfg_raw = String::from(
+            "2026-12-27T09:00:00Z\tINFO\t[misconfig] Misconfiguration scanning is enabled\n\n\
+             infra/storage.tf (terraform)\n\
+             ============================\n\
+             Tests: 30 (SUCCESSES: 14, FAILURES: 16)\n\
+             Failures: 16 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 0, CRITICAL: 16)\n\n",
+        );
+        for i in 0..16 {
+            trivy_cfg_raw.push_str(&format!(
+                "AVD-AWS-0086 (CRITICAL): S3 Bucket does not block public access\n\
+                 ═══════════════════════════════════════════════════════════════\n\
+                 Public access to S3 buckets should be blocked in production accounts.\n\n\
+                 See https://avd.aquasec.com/misconfig/avd-aws-0086\n\
+                 ───────────────────────────────────────────────────────────────\n\
+                 \x20infra/storage_{i:02}.tf:12-24\n\
+                 ───────────────────────────────────────────────────────────────\n\
+                 \x20 12 ┌ resource \"aws_s3_bucket\" \"assets_{i:02}\" {{\n\
+                 \x20 24 └ }}\n\
+                 ───────────────────────────────────────────────────────────────\n\n"
+            ));
+        }
+        trivy_cfg_raw.push_str(&format!(
+            "config.env (secrets)\n\
+             ====================\n\
+             Total: 1 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 1, CRITICAL: 0)\n\n\
+             HIGH: AWS (aws-access-key-id)\n\
+             ═════════════════════════════\n\
+             AWS Access Key ID\n\
+             ─────────────────────────────\n\
+             \x20config.env:4\n\
+             ─────────────────────────────\n\
+             \x20  4 [ {trivy_cfg_secret}\n\
+             ─────────────────────────────\n"
+        ));
+
+        let mut checkov_raw = String::from(
+            "By Prisma Cloud | version: 3.2.142\n\n\
+             terraform scan results:\n\n\
+             Passed checks: 80, Failed checks: 32, Skipped checks: 0\n\n",
+        );
+        for i in 0..32 {
+            checkov_raw.push_str(&format!(
+                "Check: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"\n\
+                 \tFAILED for resource: aws_s3_bucket.bucket_{i:02}\n\
+                 \tFile: /infra/s3_{i:02}.tf:1-14\n\
+                 \tGuide: https://docs.prismacloud.io/aws/s3-13-enable-logging\n\n\
+                 \t\t1  | resource \"aws_s3_bucket\" \"bucket_{i:02}\" {{\n\
+                 \t\t2  |   bucket = \"acme-bucket-{i:02}\"\n\
+                 \t\t14 | }}\n\n"
+            ));
+        }
+
+        let mut detekt_raw = String::from("potential-bugs - 40min debt\n");
+        for i in 0..35 {
+            detekt_raw.push_str(&format!(
+                "\tUnsafeCast - [cast_{i:02}] at /repo/src/main/kotlin/com/acme/Parser_{i:02}.kt:{}:12 - Signature=Parser_{i:02}.kt$Parser$parse\n",
+                10 + i
+            ));
+        }
+        detekt_raw.push_str("style - 60min debt\n");
+        for i in 0..60 {
+            detekt_raw.push_str(&format!(
+                "\tMagicNumber - [{}] at /repo/src/main/kotlin/com/acme/Pricing_{:02}.kt:{}:14 - Signature=Pricing_{:02}.kt$Pricing$compute\n",
+                42 + i,
+                i % 6,
+                20 + i,
+                i % 6
+            ));
+        }
+        detekt_raw.push_str(
+            "\nOverall debt: 100min\n\npotential-bugs - 35 findings\nstyle - 60 findings\n\
+             Analysis failed with 95 weighted issues.\n",
+        );
+
+        let raw_custom_secret = ["SECRET_PAIR_", "UNREDACTED_", "LIVE_99999"].concat();
+        let mut gitleaks_raw =
+            String::from("    ○\n    │╲\n    │ ○\n    ○ ░\n    ░    gitleaks\n\n");
+        for i in 0..24 {
+            gitleaks_raw.push_str(&format!(
+                "Finding:     TOKEN_{i:02}={raw_custom_secret}_{i:02}\n\
+                 Secret:      {raw_custom_secret}_{i:02}\n\
+                 RuleID:      github-pat\n\
+                 Entropy:     4.250000\n\
+                 File:        scripts/deploy_{i:02}.sh\n\
+                 Line:        {}\n\
+                 Commit:      9f8e7d6c5b4a3210fedcba9876543210abcdef{i:02}\n\
+                 Author:      Alice Dev\n\
+                 Email:       alice@example.com\n\
+                 Date:        2026-12-20T10:15:00Z\n\
+                 Message:     temp token commit {i:02}\n\
+                 Fingerprint: 9f8e7d6c5b4a3210:scripts/deploy_{i:02}.sh:github-pat:{}\n\n",
+                10 + i,
+                10 + i
+            ));
+        }
+        gitleaks_raw.push_str(
+            "9:22AM INF 42 commits scanned.\n\
+             9:22AM INF scan completed in 182ms\n\
+             9:22AM WRN leaks found: 24\n",
+        );
+
+        assert!(
+            oxlint_raw.len() > 8_192
+                && trivy_raw.len() > 8_192
+                && trivy_cfg_raw.len() > 8_192
+                && checkov_raw.len() > 8_192
+                && detekt_raw.len() > 8_192
+                && gitleaks_raw.len() > 8_192,
+            "lens: oxlint={}, trivy={}, trivy_cfg={}, checkov={}, detekt={}, gitleaks={}",
+            oxlint_raw.len(),
+            trivy_raw.len(),
+            trivy_cfg_raw.len(),
+            checkov_raw.len(),
+            detekt_raw.len(),
+            gitleaks_raw.len()
+        );
+
+        let req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_oxlint", "name": "Bash", "input": {"command": "oxlint src/"}},
+                    {"type": "tool_use", "id": "tu_trivy", "name": "Bash", "input": {"command": "trivy fs ."}},
+                    {"type": "tool_use", "id": "tu_trivy_cfg", "name": "Bash", "input": {"command": "trivy config ."}},
+                    {"type": "tool_use", "id": "tu_checkov", "name": "Bash", "input": {"command": "checkov -d ."}},
+                    {"type": "tool_use", "id": "tu_detekt", "name": "Bash", "input": {"command": "detekt --input src/"}},
+                    {"type": "tool_use", "id": "tu_gitleaks", "name": "Bash", "input": {"command": "gitleaks detect -v"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_oxlint", "content": oxlint_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_trivy", "content": trivy_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_trivy_cfg", "content": trivy_cfg_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_checkov", "content": checkov_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_detekt", "content": detekt_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_gitleaks", "content": gitleaks_raw}
+                ]}
+            ]
+        });
+
+        let res = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&req).unwrap()).unwrap(),
+            &options,
+            None,
+        )
+        .expect("all 6 paired Bash security/lint outputs should compact live");
+        assert_eq!(res.stats.results, 6);
+
+        let out: Value = serde_json::from_slice(&res.body).unwrap();
+        let blocks = out["messages"][1]["content"].as_array().unwrap();
+        let oxlint_out = blocks[0]["content"].as_str().unwrap();
+        let trivy_out = blocks[1]["content"].as_str().unwrap();
+        let trivy_cfg_out = blocks[2]["content"].as_str().unwrap();
+        let checkov_out = blocks[3]["content"].as_str().unwrap();
+        let detekt_out = blocks[4]["content"].as_str().unwrap();
+        let gitleaks_out = blocks[5]["content"].as_str().unwrap();
+
+        assert!(
+            oxlint_out.contains("error typescript-eslint(no-explicit-any) ×40"),
+            "{oxlint_out}"
+        );
+        assert!(
+            trivy_out.contains("error CVE-2023-45857 ×1  [CRITICAL]"),
+            "{trivy_out}"
+        );
+        assert!(
+            trivy_cfg_out.contains("error AVD-AWS-0086 ×16  [CRITICAL]"),
+            "{trivy_cfg_out}"
+        );
+        assert!(
+            trivy_cfg_out.contains("error aws-access-key-id ×1  [HIGH]"),
+            "{trivy_cfg_out}"
+        );
+        assert!(
+            !trivy_cfg_out.contains(&trivy_cfg_secret),
+            "trivy config live compaction leaked secret data:\n{trivy_cfg_out}"
+        );
+        assert!(
+            checkov_out.contains("error CKV_AWS_18 ×32"),
+            "{checkov_out}"
+        );
+        assert!(
+            detekt_out.contains("error potential-bugs/UnsafeCast ×35"),
+            "{detekt_out}"
+        );
+        assert!(
+            gitleaks_out.contains("error github-pat ×24  secret leak detected"),
+            "{gitleaks_out}"
+        );
+        assert!(
+            !gitleaks_out.contains(&raw_custom_secret)
+                && !gitleaks_out.contains("temp token commit"),
+            "gitleaks live compaction leaked secret data:\n{gitleaks_out}"
+        );
+
+        // Every compacted block uses proxy-native `[LA-LB]` pointers (never `[stdout:`)
+        // and archived the 100% verbatim original payload for exact recall.
+        for (label, compacted, orig) in [
+            ("oxlint", oxlint_out, &oxlint_raw),
+            ("trivy", trivy_out, &trivy_raw),
+            ("trivy_cfg", trivy_cfg_out, &trivy_cfg_raw),
+            ("checkov", checkov_out, &checkov_raw),
+            ("detekt", detekt_out, &detekt_raw),
+            ("gitleaks", gitleaks_out, &gitleaks_raw),
+        ] {
+            assert!(compacted.contains("[L"), "{label}: {compacted}");
+            assert!(!compacted.contains("[stdout:"), "{label}: {compacted}");
+            let id = compacted
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("[justless recall ")
+                .and_then(|s| s.split_once(" · compacted "))
+                .expect("recall footer")
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(&recovered, orig, "{label} verbatim recall mismatch");
+        }
     }
 }

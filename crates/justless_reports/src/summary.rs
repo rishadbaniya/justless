@@ -502,8 +502,13 @@ fn buildkit_label(words: &[&str]) -> Option<&'static str> {
 fn cloud_view_label(words: &[&str]) -> Option<&'static str> {
     match justless_views::cloud_views::kind_tag(words)? {
         "kube_diff" => Some("kubectl diff"),
+        "kubectl rollout history" => Some("kubectl rollout history"),
         "helm_manifest" => Some("helm manifest"),
+        "terraform validate" => Some("terraform validate"),
+        "tofu validate" => Some("tofu validate"),
+        "terragrunt validate" => Some("terragrunt validate"),
         "aws_s3_ls" => Some("aws s3 ls"),
+        "aws_ec2_instances" => Some("aws ec2 describe-instances"),
         "gcloud_list" => Some("gcloud list"),
         "az_list" => Some("az list"),
         "aws_stack_events" => Some("aws stack events"),
@@ -513,8 +518,9 @@ fn cloud_view_label(words: &[&str]) -> Option<&'static str> {
 
 /// Built-in structured summary/compactor label for display-oriented commands
 /// handled by `summary.rs`, `polyglot_tests.rs`, `buildkit`, `cloud_views`,
-/// and `logview` (`journalctl`). Shared with `justless_analytics::filters_cli`
-/// so `filters show` and `filters eject` reflect the live compactor pipeline.
+/// `lint.rs`, and `logview` (`journalctl`). Shared with
+/// `justless_analytics::filters_cli` so `filters show` and `filters eject`
+/// reflect the live compactor pipeline.
 pub fn compactor_label(words: &[&str]) -> Option<&'static str> {
     if let Some(runner) = crate::polyglot_tests::runner_for_words(words) {
         let label = match runner {
@@ -632,7 +638,15 @@ pub fn compactor_label(words: &[&str]) -> Option<&'static str> {
     if let Some(label) = buildkit_label(words) {
         return Some(label);
     }
-    cloud_view_label(words)
+    if let Some(label) = cloud_view_label(words) {
+        return Some(label);
+    }
+    if crate::lint::known_tool_for_words(words).is_some()
+        || justless_shell::filters::profile(words) == Some(justless_shell::filters::Profile::Lint)
+    {
+        return Some("lint");
+    }
+    None
 }
 
 pub fn family(args: &[OsString]) -> String {
@@ -7799,5 +7813,137 @@ Tests: 9, Assertions: 14, Failures: 1.
             "{zig_rendered}"
         );
         assert!(zig_rendered.contains("[stderr:2-4]"), "{zig_rendered}");
+    }
+
+    #[test]
+    fn wave27_security_linters_and_cloud_views_report_compactor_labels_and_route_cleanly() {
+        let args = |s: &str| -> Vec<OsString> { s.split(' ').map(OsString::from).collect() };
+
+        // 1. Display-oriented security linters and cloud views return exact labels.
+        for (words, expected) in [
+            (&["oxlint"][..], "lint"),
+            (&["oxlint", "src/"][..], "lint"),
+            (&["npx", "oxlint", "src/"][..], "lint"),
+            (&["trivy", "fs", "."][..], "lint"),
+            (&["trivy", "config", "."][..], "lint"),
+            (
+                &["trivy", "repo", "https://github.com/org/repo"][..],
+                "lint",
+            ),
+            (&["checkov", "-d", "."][..], "lint"),
+            (&["checkov", "-d", ".", "-o", "cli"][..], "lint"),
+            (&["detekt"][..], "lint"),
+            (&["detekt", "--input", "src/"][..], "lint"),
+            (&["gitleaks", "detect"][..], "lint"),
+            (&["gitleaks", "detect", "-v"][..], "lint"),
+            (&["gitleaks", "protect", "--staged"][..], "lint"),
+            (&["terraform", "validate"][..], "terraform validate"),
+            (
+                &["terraform", "-chdir=infra", "validate"][..],
+                "terraform validate",
+            ),
+            (&["tofu", "validate"][..], "tofu validate"),
+            (&["terragrunt", "validate"][..], "terragrunt validate"),
+            (
+                &["kubectl", "rollout", "history", "deploy/api"][..],
+                "kubectl rollout history",
+            ),
+            (
+                &["kubectl", "-n", "prod", "rollout", "history", "deploy/api"][..],
+                "kubectl rollout history",
+            ),
+            (
+                &["oc", "rollout", "history", "deploy/api"][..],
+                "kubectl rollout history",
+            ),
+            (
+                &["aws", "ec2", "describe-instances", "--output", "text"][..],
+                "aws ec2 describe-instances",
+            ),
+            (
+                &[
+                    "aws",
+                    "--region",
+                    "us-east-1",
+                    "ec2",
+                    "describe-instances",
+                    "--output",
+                    "table",
+                ][..],
+                "aws ec2 describe-instances",
+            ),
+            (&["gcloud", "sql", "instances", "list"][..], "gcloud list"),
+            (&["gcloud", "redis", "instances", "list"][..], "gcloud list"),
+            (&["az", "aks", "nodepool", "list"][..], "az list"),
+            (
+                &["az", "aks", "nodepool", "list", "-o", "table"][..],
+                "az list",
+            ),
+        ] {
+            assert_eq!(compactor_label(words), Some(expected), "{words:?}");
+        }
+
+        // 2. Machine-format and non-display flags fail closed (`None`).
+        for rejected in [
+            &["oxlint", "--format", "json"][..],
+            &["oxlint", "-f", "json"][..],
+            &["trivy", "fs", "-f", "json", "."][..],
+            &["trivy", "fs", "--format=sarif", "."][..],
+            &["trivy", "config", "-o", "out.txt", "."][..],
+            &["checkov", "-o", "json"][..],
+            &["checkov", "-d", ".", "--output=sarif"][..],
+            &["detekt", "--report", "sarif:out.sarif"][..],
+            &["detekt", "--auto-correct"][..],
+            &["gitleaks", "detect", "-f", "json"][..],
+            &["gitleaks", "detect", "-f", "sarif"][..],
+            &["gitleaks", "protect", "--report-format=json"][..],
+            &["terraform", "validate", "-json"][..],
+            &["terraform", "validate", "--json"][..],
+            &["tofu", "validate", "-json"][..],
+            &[
+                "kubectl",
+                "rollout",
+                "history",
+                "deploy/api",
+                "--revision=2",
+            ][..],
+            &["kubectl", "rollout", "history", "deploy/api", "-o", "yaml"][..],
+            &["oc", "rollout", "history", "deploy/api", "--revision=2"][..],
+            &["aws", "ec2", "describe-instances", "--output", "json"][..],
+            &["aws", "ec2", "describe-instances", "-o", "yaml"][..],
+            &[
+                "aws",
+                "ec2",
+                "describe-instances",
+                "--query",
+                "Reservations",
+            ][..],
+            &["gcloud", "sql", "instances", "list", "--format", "json"][..],
+            &["az", "aks", "nodepool", "list", "-o", "json"][..],
+        ] {
+            assert_eq!(compactor_label(rejected), None, "{rejected:?}");
+        }
+
+        // 3. `summary::family` keeps cloud-view commands out of `Parser`'s
+        //    plan/diff/test summary kinds so `capture` routes them cleanly
+        //    through `justless_views::cloud_views::format`.
+        for cmd in [
+            "terraform validate",
+            "tofu validate",
+            "terragrunt validate",
+            "kubectl rollout history deploy/api",
+            "oc rollout history deploy/api",
+            "aws ec2 describe-instances --output text",
+            "gcloud sql instances list",
+            "az aks nodepool list",
+        ] {
+            let fam = family(&args(cmd));
+            assert_eq!(fam, "other", "{cmd}");
+            let parser = Parser::new(&fam, None);
+            assert!(
+                parser.finish().kind.is_empty(),
+                "{cmd} must leave summary.kind empty so capture routes through cloud_views"
+            );
+        }
     }
 }
