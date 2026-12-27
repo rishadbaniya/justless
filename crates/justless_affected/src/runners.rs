@@ -1584,12 +1584,420 @@ fn type_kind(kind: &str) -> bool {
     )
 }
 
+/// ScalaTest, MUnit, Specs2, ScalaCheck, ZIO Test, Weaver, and uTest
+/// supertypes that sbt's test frameworks discover and execute regardless of
+/// class-name suffix.
+const SCALA_TEST_SUPERTYPES: &[&str] = &[
+    // ScalaTest
+    "AnyFlatSpec",
+    "AsyncFlatSpec",
+    "FixtureAnyFlatSpec",
+    "FixtureAsyncFlatSpec",
+    "FlatSpec",
+    "AnyWordSpec",
+    "AsyncWordSpec",
+    "FixtureAnyWordSpec",
+    "FixtureAsyncWordSpec",
+    "WordSpec",
+    "AnyFreeSpec",
+    "AsyncFreeSpec",
+    "FixtureAnyFreeSpec",
+    "FixtureAsyncFreeSpec",
+    "FreeSpec",
+    "AnyFunSpec",
+    "AsyncFunSpec",
+    "FixtureAnyFunSpec",
+    "FixtureAsyncFunSpec",
+    "FunSpec",
+    "AnyFunSuite",
+    "AsyncFunSuite",
+    "FixtureAnyFunSuite",
+    "FixtureAsyncFunSuite",
+    "FunSuite",
+    "AnyPropSpec",
+    "AsyncPropSpec",
+    "FixtureAnyPropSpec",
+    "FixtureAsyncPropSpec",
+    "PropSpec",
+    "AnyFeatureSpec",
+    "AsyncFeatureSpec",
+    "FixtureAnyFeatureSpec",
+    "FixtureAsyncFeatureSpec",
+    "FeatureSpec",
+    "AnyRefSpec",
+    "RefSpec",
+    "AnyFlatSpecLike",
+    "AnyWordSpecLike",
+    "AnyFreeSpecLike",
+    "AnyFunSpecLike",
+    "AnyFunSuiteLike",
+    "AnyPropSpecLike",
+    "AnyFeatureSpecLike",
+    "TestSuite",
+    "Suite",
+    // MUnit
+    "CatsEffectSuite",
+    "ScalaCheckSuite",
+    "ScalaCheckEffectSuite",
+    "DisciplineSuite",
+    // Specs2
+    "Specification",
+    "MutableSpecification",
+    "Spec",
+    // ScalaCheck
+    "Properties",
+    // ZIO Test
+    "ZIOSpecDefault",
+    "ZIOSpec",
+    "ZIOSpecAbstract",
+    "DefaultRunnableSpec",
+    "RunnableSpec",
+    // Weaver
+    "SimpleIOSuite",
+    "IOSuite",
+    "MutableIOSuite",
+    // MiniTest / uTest
+    "SimpleTestSuite",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScalaTok {
+    Ident(String),
+    Punct(char),
+    Newline,
+}
+
+/// Strips `//` line comments and nested `/* ... */` block comments from Scala
+/// or Java source text while preserving string contents when `strip_strings` is
+/// false and replacing string literals with spaces when `strip_strings` is true.
+fn strip_scala_comments(text: &str, strip_strings: bool) -> String {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    while i < len {
+        if block_depth > 0 {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                block_depth += 1;
+                i += 2;
+            } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                block_depth -= 1;
+                i += 2;
+                out.push(' ');
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                let ch = text[i..].chars().next().unwrap_or(' ');
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < len && bytes[i] != b'\n' {
+                let ch = text[i..].chars().next().unwrap_or(' ');
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            block_depth = 1;
+            i += 2;
+            out.push(' ');
+            continue;
+        }
+        // Triple-quoted string literal `"""..."""`.
+        if bytes[i] == b'"' && bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') {
+            if strip_strings {
+                out.push(' ');
+            } else {
+                out.push_str("\"\"\"");
+            }
+            i += 3;
+            while i < len {
+                if bytes[i] == b'"'
+                    && bytes.get(i + 1) == Some(&b'"')
+                    && bytes.get(i + 2) == Some(&b'"')
+                {
+                    if !strip_strings {
+                        out.push_str("\"\"\"");
+                    }
+                    i += 3;
+                    break;
+                }
+                let ch = text[i..].chars().next().unwrap_or(' ');
+                if ch == '\n' {
+                    out.push('\n');
+                } else if !strip_strings {
+                    out.push(ch);
+                }
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            if strip_strings {
+                out.push(' ');
+            } else {
+                out.push('"');
+            }
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let ch = text[i + 1..].chars().next().unwrap_or(' ');
+                    if !strip_strings {
+                        out.push('\\');
+                        out.push(ch);
+                    }
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+                let ch = text[i..].chars().next().unwrap_or(' ');
+                i += ch.len_utf8();
+                if ch == '"' {
+                    if !strip_strings {
+                        out.push('"');
+                    }
+                    break;
+                }
+                if ch == '\n' {
+                    out.push('\n');
+                    break;
+                }
+                if !strip_strings {
+                    out.push(ch);
+                }
+            }
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn tokenize_scala_code(text: &str) -> Vec<ScalaTok> {
+    let cleaned = strip_scala_comments(text, true);
+    let mut tokens = Vec::new();
+    let mut chars = cleaned.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\n' {
+            tokens.push(ScalaTok::Newline);
+        } else if ch.is_whitespace() {
+            continue;
+        } else if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' {
+            let mut ident = String::new();
+            ident.push(ch);
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_alphanumeric() || next == '_' || next == '$' {
+                    ident.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(ScalaTok::Ident(ident));
+        } else if matches!(
+            ch,
+            '{' | '}' | '(' | ')' | '[' | ']' | ':' | ',' | '.' | ';' | '='
+        ) {
+            tokens.push(ScalaTok::Punct(ch));
+        }
+    }
+    tokens
+}
+
+fn scan_scala_type_declarations(text: &str) -> (BTreeSet<String>, bool) {
+    let tokens = tokenize_scala_code(text);
+    let len = tokens.len();
+    let mut supertype_classes = BTreeSet::new();
+    let mut has_concrete = false;
+    let mut i = 0usize;
+    let mut is_abstract = false;
+    let mut is_package = false;
+
+    let skip_newlines = |idx: &mut usize| {
+        while *idx < len && tokens[*idx] == ScalaTok::Newline {
+            *idx += 1;
+        }
+    };
+    let skip_balanced = |idx: &mut usize, open: char, close: char| {
+        if *idx < len && tokens[*idx] == ScalaTok::Punct(open) {
+            let mut depth = 0usize;
+            while *idx < len {
+                match tokens[*idx] {
+                    ScalaTok::Punct(c) if c == open => depth += 1,
+                    ScalaTok::Punct(c) if c == close => {
+                        depth = depth.saturating_sub(1);
+                        *idx += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                *idx += 1;
+            }
+        }
+    };
+
+    while i < len {
+        match &tokens[i] {
+            ScalaTok::Ident(w) if w == "abstract" => {
+                is_abstract = true;
+                i += 1;
+            }
+            ScalaTok::Ident(w) if w == "package" => {
+                is_package = true;
+                i += 1;
+            }
+            ScalaTok::Ident(w)
+                if matches!(
+                    w.as_str(),
+                    "final"
+                        | "sealed"
+                        | "case"
+                        | "private"
+                        | "protected"
+                        | "public"
+                        | "static"
+                        | "implicit"
+                        | "open"
+                        | "lazy"
+                ) =>
+            {
+                i += 1;
+            }
+            ScalaTok::Ident(w) if w == "class" || w == "object" => {
+                let is_concrete = (w == "class" && !is_abstract) || (w == "object" && !is_package);
+                is_abstract = false;
+                is_package = false;
+                i += 1;
+                skip_newlines(&mut i);
+                let Some(ScalaTok::Ident(name)) = tokens.get(i).cloned() else {
+                    continue;
+                };
+                i += 1;
+                if is_concrete {
+                    has_concrete = true;
+                }
+                // Walk the class/object header (type params, constructor params, extends/with).
+                let mut seen_extends = false;
+                while i < len {
+                    match &tokens[i] {
+                        ScalaTok::Punct('{') | ScalaTok::Punct(';') => break,
+                        ScalaTok::Punct(':') if seen_extends => break,
+                        ScalaTok::Punct('(') => skip_balanced(&mut i, '(', ')'),
+                        ScalaTok::Punct('[') => skip_balanced(&mut i, '[', ']'),
+                        ScalaTok::Newline => {
+                            let mut look = i + 1;
+                            skip_newlines(&mut look);
+                            let continues = matches!(
+                                tokens.get(look),
+                                Some(ScalaTok::Ident(kw)) if matches!(kw.as_str(), "extends" | "with" | "derives")
+                            ) || matches!(
+                                tokens.get(look),
+                                Some(ScalaTok::Punct('(' | '[' | ','))
+                            );
+                            if continues {
+                                i = look;
+                            } else {
+                                break;
+                            }
+                        }
+                        ScalaTok::Ident(kw) if kw == "extends" => {
+                            seen_extends = true;
+                            i += 1;
+                            // Parse `SuperType[...](...) (with|, SuperType[...](...))*`.
+                            loop {
+                                skip_newlines(&mut i);
+                                let mut last_ident = None;
+                                while let Some(ScalaTok::Ident(seg)) = tokens.get(i) {
+                                    last_ident = Some(seg.clone());
+                                    i += 1;
+                                    if tokens.get(i) == Some(&ScalaTok::Punct('.')) {
+                                        i += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if is_concrete
+                                    && let Some(ref sup) = last_ident
+                                    && SCALA_TEST_SUPERTYPES.contains(&sup.as_str())
+                                {
+                                    supertype_classes.insert(name.clone());
+                                }
+                                while matches!(tokens.get(i), Some(ScalaTok::Punct('[' | '('))) {
+                                    if tokens[i] == ScalaTok::Punct('[') {
+                                        skip_balanced(&mut i, '[', ']');
+                                    } else {
+                                        skip_balanced(&mut i, '(', ')');
+                                    }
+                                }
+                                let mut look = i;
+                                skip_newlines(&mut look);
+                                match tokens.get(look) {
+                                    Some(ScalaTok::Ident(w)) if w == "with" => {
+                                        i = look + 1;
+                                    }
+                                    Some(ScalaTok::Punct(',')) => {
+                                        i = look + 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                        ScalaTok::Ident(kw)
+                            if matches!(
+                                kw.as_str(),
+                                "class"
+                                    | "object"
+                                    | "trait"
+                                    | "enum"
+                                    | "def"
+                                    | "val"
+                                    | "var"
+                                    | "package"
+                                    | "import"
+                            ) =>
+                        {
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            ScalaTok::Newline => {
+                i += 1;
+            }
+            _ => {
+                is_abstract = false;
+                is_package = false;
+                i += 1;
+            }
+        }
+    }
+    (supertype_classes, has_concrete)
+}
+
+/// Whether Scala/Java source text declares any concrete (non-abstract) `class`
+/// or non-`package` `object` that sbt's test frameworks might discover as a
+/// test suite.
+pub(crate) fn has_concrete_scala_or_java_type(text: &str) -> bool {
+    scan_scala_type_declarations(text).1
+}
+
 /// The test classes in `file` the runner's full suite runs, by the names the
 /// index records: outermost types that hold an indexed test (for Maven, whose
 /// names Surefire includes), or, without indexed tests, whose names follow a
-/// test convention. `Err` names a test the runner cannot select by class,
-/// such as a Swift `@Test` function outside any type.
+/// test convention (or, for sbt, extend a known Scala test framework base).
+/// `Err` names a test the runner cannot select by class, such as a Swift
+/// `@Test` function outside any type.
 pub fn test_classes(
+    workspace: &Workspace,
     index: &Index,
     runner: &Runner,
     file: &str,
@@ -1602,6 +2010,20 @@ pub fn test_classes(
             "{file} has the test {name} outside any type, which a filter by class leaves out"
         ));
     }
+    let sbt_supertype_classes = if runner.kind == Kind::Sbt
+        && types.iter().any(|(name, facts)| {
+            !(facts.tested
+                || surefire_class(name)
+                || name.ends_with("Spec")
+                || name.ends_with("Suite")
+                || name.ends_with("Check"))
+        }) {
+        justless_core::text::read_regular_to_string(&workspace.root.join(file))
+            .map(|text| scan_scala_type_declarations(&text).0)
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
     let classes = types
         .into_iter()
         .filter(|(name, facts)| match runner.kind {
@@ -1618,6 +2040,7 @@ pub fn test_classes(
                     || name.ends_with("Spec")
                     || name.ends_with("Suite")
                     || name.ends_with("Check")
+                    || sbt_supertype_classes.contains(name)
             }
             Kind::Dotnet => facts.tested || name.ends_with("Test") || name.ends_with("Tests"),
             _ => facts.tested,
@@ -1709,18 +2132,25 @@ fn file_types(index: &Index, file: &str) -> (BTreeMap<String, TypeFacts>, Option
 
 /// Whether the runner's full suite runs tests in `file`, for the C#, Java,
 /// Kotlin, PHP, Elixir and Swift runners.
-pub fn polyglot_collects(index: &Index, runner: &Runner, file: &str) -> bool {
+pub fn polyglot_collects(
+    workspace: &Workspace,
+    index: &Index,
+    runner: &Runner,
+    file: &str,
+) -> bool {
     if !runner.contains(file) {
         return false;
     }
     match runner.kind {
         Kind::Maven | Kind::Gradle => {
             jvm_test_source(&runner.root, file)
-                && test_classes(index, runner, file).is_ok_and(|classes| !classes.is_empty())
+                && test_classes(workspace, index, runner, file)
+                    .is_ok_and(|classes| !classes.is_empty())
         }
         Kind::Sbt => {
             sbt_test_source(&runner.root, file)
-                && test_classes(index, runner, file).is_ok_and(|classes| !classes.is_empty())
+                && test_classes(workspace, index, runner, file)
+                    .is_ok_and(|classes| !classes.is_empty())
         }
         Kind::Dotnet => {
             file.ends_with(".cs")
@@ -1729,12 +2159,14 @@ pub fn polyglot_collects(index: &Index, runner: &Runner, file: &str) -> bool {
                     .dirs
                     .iter()
                     .any(|directory| under(file, directory))
-                && test_classes(index, runner, file).is_ok_and(|classes| !classes.is_empty())
+                && test_classes(workspace, index, runner, file)
+                    .is_ok_and(|classes| !classes.is_empty())
         }
         Kind::Swift => {
             file.ends_with(".swift")
                 && rel_to(file, &runner.root).starts_with("Tests/")
-                && test_classes(index, runner, file).is_ok_and(|classes| !classes.is_empty())
+                && test_classes(workspace, index, runner, file)
+                    .is_ok_and(|classes| !classes.is_empty())
         }
         Kind::Phpunit => phpunit_collects(&runner.discovery, file),
         Kind::Mix => file.ends_with("_test.exs") && rel_to(file, &runner.root).starts_with("test/"),
@@ -2550,58 +2982,174 @@ fn swift_facts(workspace: &Workspace, runner: &mut Runner) {
     }
 }
 
-/// What `build.sbt` says: subproject aggregation / multi-project layouts and
-/// custom test source directories or test filters that `testOnly` cannot follow.
+/// Counts distinct sbt project definitions (`Project(...)`, `= project`,
+/// `= (project`, `project in file(...)`, `project.in(file(...))`) without
+/// double-counting `= project in file(...)`.
+fn sbt_project_defs(text: &str) -> usize {
+    let tokens: Vec<ScalaTok> = tokenize_scala_code(text)
+        .into_iter()
+        .filter(|tok| *tok != ScalaTok::Newline)
+        .collect();
+    let len = tokens.len();
+    let mut count = 0usize;
+    for i in 0..len {
+        match &tokens[i] {
+            ScalaTok::Ident(w) if w == "Project" => {
+                if tokens.get(i + 1) == Some(&ScalaTok::Punct('(')) {
+                    count += 1;
+                }
+            }
+            ScalaTok::Ident(w) if w == "project" => {
+                let mut prev = i;
+                while prev > 0 && tokens[prev - 1] == ScalaTok::Punct('(') {
+                    prev -= 1;
+                }
+                let preceded_by_eq = prev > 0 && tokens[prev - 1] == ScalaTok::Punct('=');
+                let followed_by_in_file = matches!(
+                    (tokens.get(i + 1), tokens.get(i + 2), tokens.get(i + 3)),
+                    (
+                        Some(ScalaTok::Ident(in_kw)),
+                        Some(ScalaTok::Ident(file_kw)),
+                        Some(ScalaTok::Punct('('))
+                    ) if in_kw == "in" && file_kw == "file"
+                ) || matches!(
+                    (
+                        tokens.get(i + 1),
+                        tokens.get(i + 2),
+                        tokens.get(i + 3),
+                        tokens.get(i + 4),
+                        tokens.get(i + 5)
+                    ),
+                    (
+                        Some(ScalaTok::Punct('.')),
+                        Some(ScalaTok::Ident(in_kw)),
+                        Some(ScalaTok::Punct('(')),
+                        Some(ScalaTok::Ident(file_kw)),
+                        Some(ScalaTok::Punct('('))
+                    ) if in_kw == "in" && file_kw == "file"
+                );
+                if preceded_by_eq || followed_by_in_file {
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+/// What `*.sbt` in `runner.root` and `project/*.scala` say: subproject
+/// aggregation / multi-project layouts and custom test source directories or
+/// test filters that `testOnly` cannot follow.
 fn sbt_facts(workspace: &Workspace, index: &Index, runner: &mut Runner) {
-    let file = join_rel(&runner.root, "build.sbt");
-    let text = match read_config(workspace, &file) {
-        Ok(Some(text)) => text,
-        Ok(None) => {
-            runner.error = Some(format!("no {file} found"));
-            return;
-        }
-        Err(why) => {
-            runner.unreadable = Some(why);
-            return;
-        }
+    let mut config_files = BTreeSet::<String>::new();
+    let root_dir = if runner.root.is_empty() {
+        workspace.root.clone()
+    } else {
+        workspace.root.join(&runner.root)
     };
-    let uncommented: String = text
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or(line))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let project_defs = uncommented.matches("in file(").count()
-        + uncommented.matches(".in(file(").count()
-        + uncommented.matches("Project(").count();
+    if let Ok(entries) = fs::read_dir(&root_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(name) = name.to_str()
+                && name.ends_with(".sbt")
+                && entry.file_type().is_ok_and(|ft| !ft.is_dir())
+            {
+                config_files.insert(join_rel(&runner.root, name));
+            }
+        }
+    }
+    let project_rel = join_rel(&runner.root, "project");
+    let project_dir = workspace.root.join(&project_rel);
+    if let Ok(entries) = fs::read_dir(&project_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(name) = name.to_str()
+                && (name.ends_with(".scala") || name.ends_with(".sbt"))
+                && entry.file_type().is_ok_and(|ft| !ft.is_dir())
+            {
+                config_files.insert(join_rel(&project_rel, name));
+            }
+        }
+    }
+    for f in index.files.keys() {
+        if !under(f, &runner.root) {
+            continue;
+        }
+        let rel = rel_to(f, &runner.root);
+        if (!rel.contains('/') && rel.ends_with(".sbt"))
+            || (rel.starts_with("project/")
+                && !rel.starts_with("project/target/")
+                && !rel.contains("/target/")
+                && (rel.ends_with(".scala") || rel.ends_with(".sbt")))
+        {
+            config_files.insert(f.clone());
+        }
+    }
+
+    let build_sbt = join_rel(&runner.root, "build.sbt");
+    if config_files.is_empty() {
+        runner.error = Some(format!("no {build_sbt} found"));
+        return;
+    }
+
+    let mut total_project_defs = 0usize;
+    let mut aggregate_file = None::<String>;
+    let mut project_file = None::<String>;
+
+    for cfg_file in &config_files {
+        let text = match read_config(workspace, cfg_file) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(why) => {
+                runner.unreadable = Some(why);
+                return;
+            }
+        };
+        let uncommented = strip_scala_comments(&text, false);
+        let defs = sbt_project_defs(&text);
+        if defs > 0 {
+            total_project_defs += defs;
+            if project_file.is_none() {
+                project_file = Some(cfg_file.clone());
+            }
+        }
+        if aggregate_file.is_none()
+            && (uncommented.contains(".aggregate(") || uncommented.contains("aggregate ("))
+        {
+            aggregate_file = Some(cfg_file.clone());
+        }
+        if runner.discovery.custom.is_none()
+            && let Some(setting) = [
+                "Tests.Filter",
+                "Tests.Exclude",
+                "unmanagedSourceDirectories",
+                "scalaSource",
+                "testGrouping",
+                "testFilter",
+                "IntegrationTest",
+            ]
+            .into_iter()
+            .find(|needle| uncommented.contains(needle))
+        {
+            runner.discovery.custom = Some(format!(
+                "{cfg_file} configures {setting}, which sbt testOnly cannot follow statically"
+            ));
+        }
+    }
+
     let has_nested_test_tree = index.files.keys().any(|f| {
         under(f, &runner.root) && (f.ends_with(".scala") || f.ends_with(".java")) && {
             let rel = rel_to(f, &runner.root);
             !rel.starts_with("src/test/") && rel.contains("/src/test/")
         }
     });
-    if uncommented.contains(".aggregate(")
-        || uncommented.contains("aggregate (")
-        || project_defs > 1
-        || has_nested_test_tree
-    {
+    if aggregate_file.is_some() || total_project_defs > 1 || has_nested_test_tree {
+        let source = aggregate_file
+            .or(project_file)
+            .unwrap_or_else(|| build_sbt.clone());
         runner.discovery.modules = Some(format!(
-            "{file} defines multiple subprojects, whose testOnly scope depends on project aggregation"
-        ));
-    }
-    if let Some(setting) = [
-        "Tests.Filter",
-        "Tests.Exclude",
-        "unmanagedSourceDirectories",
-        "scalaSource",
-        "testGrouping",
-        "testFilter",
-        "IntegrationTest",
-    ]
-    .into_iter()
-    .find(|needle| uncommented.contains(needle))
-    {
-        runner.discovery.custom = Some(format!(
-            "{file} configures {setting}, which sbt testOnly cannot follow statically"
+            "{source} defines multiple subprojects, whose testOnly scope depends on project aggregation"
         ));
     }
 }
@@ -3740,7 +4288,12 @@ fn ctest_special_arg(word: &str) -> Option<Word> {
     if word.starts_with("--no-tests=") {
         return Some(Word::Plain);
     }
-    if word.len() > 2 && word.starts_with('-') && !word.starts_with("--") {
+    if word.len() > 2
+        && word.starts_with('-')
+        && !word.starts_with("--")
+        && word.is_char_boundary(2)
+        && word.as_bytes()[1].is_ascii()
+    {
         let rest = &word[2..];
         match &word[..2] {
             "-j" if rest.bytes().all(|b| b.is_ascii_digit()) => return Some(Word::Plain),
@@ -11228,5 +11781,139 @@ error: test run failed
             "",
         );
         assert!(cmd_sbt.known && cmd_sbt.ran == 1);
+    }
+
+    #[test]
+    fn ctest_utf8_flag_never_panics_and_sbt_facts_scans_all_sbt_and_project_scala() {
+        // 1. UTF-8 multi-byte short flag like `ctest -é` must never panic on byte-index slicing.
+        assert!(ctest_special_arg("-é").is_none());
+        assert!(ctest_special_arg("-🎉").is_none());
+        let dir_c = tempfile::TempDir::new().unwrap();
+        fs::write(
+            dir_c.path().join("CMakeLists.txt"),
+            "project(demo CXX)\nenable_testing()\nadd_test(NAME t COMMAND t)\n",
+        )
+        .unwrap();
+        let root_c = dir_c.path().canonicalize().unwrap();
+        let ws_c = Workspace {
+            root: root_c.clone(),
+            cwd: root_c.clone(),
+            state: root_c.join(".justless"),
+            origin: root_c.clone(),
+        };
+        let idx_c = Index::open(&ws_c).unwrap();
+        let r_utf8 = classify(&ws_c, &idx_c, "", &words(&["ctest", "-é"]));
+        assert_eq!(r_utf8.kind, Kind::Ctest);
+        assert!(r_utf8.selects.is_some());
+
+        // 2. Single-project `lazy val root = project in file(".")` is NOT double-counted as multi-project.
+        assert_eq!(
+            sbt_project_defs("lazy val root = project in file(\".\")\n"),
+            1
+        );
+        assert_eq!(
+            sbt_project_defs("lazy val core = project\nlazy val api = project.dependsOn(core)\n"),
+            2
+        );
+
+        // 3. `sbt_facts` scans extra `*.sbt` files in `runner.root` AND `project/*.scala`.
+        let make_sbt_ws = |extra_files: &[(&str, &str)]| {
+            let dir = tempfile::TempDir::new().unwrap();
+            fs::write(
+                dir.path().join("build.sbt"),
+                "name := \"demo\"\nscalaVersion := \"3.4.2\"\n",
+            )
+            .unwrap();
+            fs::create_dir_all(dir.path().join("src/test/scala/com/acme")).unwrap();
+            fs::write(
+                dir.path().join("src/test/scala/com/acme/TaxSpec.scala"),
+                "package com.acme\nclass TaxSpec { test(\"ok\") { assert(true) } }\n",
+            )
+            .unwrap();
+            for (rel, body) in extra_files {
+                let p = dir.path().join(rel);
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(p, body).unwrap();
+            }
+            let root = dir.path().canonicalize().unwrap();
+            let ws = Workspace {
+                root: root.clone(),
+                cwd: root.clone(),
+                state: root.join(".justless"),
+                origin: root.clone(),
+            };
+            let idx = Index::open(&ws).unwrap();
+            (dir, ws, idx)
+        };
+
+        // Multi-project via `= project` split across `extra.sbt` or `project/Build.scala`.
+        for (rel, body) in [
+            (
+                "projects.sbt",
+                "lazy val core = project\nlazy val api = project\n",
+            ),
+            (
+                "project/Build.scala",
+                "object Build {\n  lazy val root = project.aggregate(core)\n}\n",
+            ),
+        ] {
+            let (_dir, ws, idx) = make_sbt_ws(&[(rel, body)]);
+            let r = classify(&ws, &idx, "", &words(&["sbt", "test"]));
+            assert!(
+                r.discovery.modules.is_some(),
+                "{rel} should set discovery.modules: {:?}",
+                r.discovery
+            );
+        }
+
+        // Custom discovery settings in `tests.sbt` and `project/Settings.scala`.
+        for (rel, body) in [
+            (
+                "tests.sbt",
+                "Test / testOptions += Tests.Filter(_.endsWith(\"Fast\"))\n",
+            ),
+            (
+                "project/Settings.scala",
+                "object Settings {\n  val s = Seq(Test / unmanagedSourceDirectories += file(\"extra\"))\n}\n",
+            ),
+            (
+                "project/TestConf.scala",
+                "object TestConf { val x = IntegrationTest }\n",
+            ),
+        ] {
+            let (_dir, ws, idx) = make_sbt_ws(&[(rel, body)]);
+            let r = classify(&ws, &idx, "", &words(&["sbt", "test"]));
+            assert!(
+                r.discovery.custom.is_some(),
+                "{rel} should set discovery.custom: {:?}",
+                r.discovery
+            );
+        }
+
+        // 4. Scala test supertype scanner & concrete-type detector (including UTF-8 escapes).
+        let (sups, concrete) = scan_scala_type_declarations(concat!(
+            "package com.acme\n",
+            "class BillingVerify extends org.scalatest.flatspec.AnyFlatSpec with Matchers {\n",
+            "  val s = \"\\é\"\n",
+            "}\n",
+            "object BillingChecks extends ZIOSpecDefault:\n",
+            "  def spec = ???\n",
+            "abstract class AbstractBase extends AnyWordSpec {}\n",
+            "trait HelperTrait extends AnyFunSuiteLike\n",
+            "package object billing {}\n",
+        ));
+        assert!(concrete);
+        assert!(sups.contains("BillingVerify"), "{sups:?}");
+        assert!(sups.contains("BillingChecks"), "{sups:?}");
+        assert!(!sups.contains("AbstractBase"), "{sups:?}");
+        assert!(!sups.contains("HelperTrait"), "{sups:?}");
+        assert!(!has_concrete_scala_or_java_type(
+            "package com.acme\ntrait OnlyHelper { def x = 1 }\nabstract class Base {}\npackage object p {}\n"
+        ));
+        assert!(has_concrete_scala_or_java_type(
+            "package com.acme\nclass CustomVerify extends CompanyBase {}\n"
+        ));
     }
 }
