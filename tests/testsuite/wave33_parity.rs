@@ -864,7 +864,7 @@ fn asyncapi_grpc_http_graphql_unions_lookup_v7_and_doctor_readonly_e2e() {
     let (lkp_cmake, _) = sb.ok(&["lookup", "telemetry_engine"]);
     has(&lkp_cmake, "CMakeLists.txt");
 
-    // 3. `doctor --json` reports healthy LOOKUP_VERSION == expected_lookup_version (7),
+    // 3. `doctor --json` reports healthy LOOKUP_VERSION == expected_lookup_version,
     //    detects corrupt runs/observations/activity read-only, and creates ZERO files or locks.
     let run_doctor_json = || -> Value {
         let out = sb.run_cli(&["doctor", "--json"]);
@@ -882,7 +882,11 @@ fn asyncapi_grpc_http_graphql_unions_lookup_v7_and_doctor_readonly_e2e() {
         healthy["state"]["lookup_version"], healthy["state"]["expected_lookup_version"],
         "{healthy:#}"
     );
-    assert_eq!(healthy["state"]["lookup_version"], json!(7), "{healthy:#}");
+    assert_eq!(
+        healthy["state"]["lookup_version"],
+        json!(justless_graph::lookup::LOOKUP_VERSION),
+        "{healthy:#}"
+    );
     assert_eq!(healthy["state"]["lookup_stale"], json!(false));
     assert_eq!(healthy["state"]["lookup_corrupt"], json!(false));
 
