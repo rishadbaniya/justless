@@ -99,6 +99,18 @@ static LOG_LEVEL_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
 static LOG_LOGFMT_LEVEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|\s)(?:level|lvl|severity)=[A-Za-z]+").expect("logfmt level pattern")
 });
+static LOG_LOGFMT_TS_MSG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^(?:ts|time|t|timestamp)="?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}\S*"?\s+.*\b(?:msg|message)="#,
+    )
+    .expect("logfmt ts+msg pattern")
+});
+static LOG_CLF_ACCESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^[A-Za-z0-9._:\[\]-]{1,128}\s+[A-Za-z0-9._@-]{1,64}\s+[A-Za-z0-9._@+%-]{1,64}\s+\[\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/\d{4}:\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s+[+-]\d{4})?\]\s+"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)\s+\S+(?:\s+HTTP/\d(?:\.\d)?)?"\s+[1-5]\d\d(?:\s+(?:\d+|-)(?:\s|$)|$)"#,
+    )
+    .expect("clf access log pattern")
+});
 static LOG_K8S_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\[([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)\]\s+(.*)$").expect("k8s prefix pattern")
 });
@@ -3411,7 +3423,10 @@ fn looks_like_structured_logs(text: &str) -> bool {
                 || LOG_SYSLOG_TS.is_match(body)
                 || LOG_CLOCK_TS.is_match(body)
                 || LOG_LEVEL_PREFIX.is_match(body)
-                || LOG_LOGFMT_LEVEL.is_match(body);
+                || LOG_LOGFMT_LEVEL.is_match(body)
+                || ((body.contains("msg=") || body.contains("message="))
+                    && LOG_LOGFMT_TS_MSG.is_match(body))
+                || (body.contains(" [") && body.contains("] \"") && LOG_CLF_ACCESS.is_match(body));
             if is_structured {
                 structured += 1;
             }
@@ -5551,5 +5566,100 @@ mod tests {
             let recovered: String = serde_json::from_slice(&archived).unwrap();
             assert_eq!(recovered, *expected, "{label} recall mismatch");
         }
+    }
+
+    #[test]
+    fn looks_like_structured_logs_routes_standalone_clf_access_and_logfmt_fail_closed() {
+        let (_dir, ws) = workspace();
+
+        // 1. Standalone Nginx Combined HTTP access log (no ISO ts, no [LEVEL] prefix).
+        let mut access_raw = String::new();
+        for i in 1..=140 {
+            let mm = (i / 60) % 60;
+            let ss = i % 60;
+            if i == 77 {
+                access_raw.push_str(
+                    "10.0.0.88 - alice [27/Dec/2026:10:01:17 +0000] \"POST /api/orders/4421 HTTP/1.1\" 502 552 \"-\" \"curl/8.7.1\"\n",
+                );
+            } else {
+                access_raw.push_str(&format!(
+                    "10.0.0.{} - - [27/Dec/2026:10:{mm:02}:{ss:02} +0000] \"GET /api/orders/{}?page={} HTTP/1.1\" 200 {} \"-\" \"Mozilla/5.0 (Macintosh)\"\n",
+                    10 + (i % 50),
+                    9000 + i,
+                    (i % 5) + 1,
+                    1200 + i * 3
+                ));
+            }
+        }
+        assert!(looks_like_structured_logs(&access_raw));
+
+        // Live-zone compaction routes standalone access logs through `logview` and archives exact bytes.
+        let req = json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 4096,
+            "messages": [
+                {"role": "user", "content": "Check nginx access logs."},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_nginx", "name": "Bash", "input": {"command": "docker logs nginx"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_nginx", "content": access_raw}
+                ]}
+            ]
+        });
+        let raw_bytes = serde_json::to_vec(&req).unwrap();
+        let body = Body::parse(&raw_bytes).unwrap();
+        let res = compact_live_zone(&ws, &body, &live_options(), None)
+            .expect("standalone CLF access logs should live-compact via logview");
+        let out: Value = serde_json::from_slice(&res.body).unwrap();
+        let compacted = out["messages"][2]["content"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(compacted.contains("Errors & warnings:"), "{compacted}");
+        assert!(
+            compacted.contains("POST /api/orders/4421 HTTP/1.1\" 502"),
+            "{compacted}"
+        );
+        assert!(
+            compacted.contains("×139 <ip> GET /api/orders/<id>?<q> 200"),
+            "{compacted}"
+        );
+        assert!(compacted.contains("[stdout:77]"), "{compacted}");
+        assert!(
+            res.stats.saved_bytes * 100 >= res.stats.bytes_before * 75,
+            "expected >= 75% savings on access logs: before={} after={}",
+            res.stats.bytes_before,
+            res.stats.bytes_after
+        );
+
+        let footer = compacted.lines().last().unwrap();
+        let id = footer
+            .strip_prefix("[justless recall ")
+            .and_then(|s| s.split_once(" · compacted "))
+            .expect("recall footer")
+            .0;
+        let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+        let recovered: String = serde_json::from_slice(&archived).unwrap();
+        assert_eq!(recovered, access_raw);
+
+        // 2. Prometheus/Go-kit `ts=... msg=...` logfmt without `level=` is also recognized.
+        let mut logfmt_no_lvl = String::new();
+        for i in 1..=12 {
+            logfmt_no_lvl.push_str(&format!(
+                "ts=2026-12-27T10:00:{i:02}Z caller=main.go:42 msg=\"scrape ok\" target=10.0.0.{i}\n"
+            ));
+        }
+        assert!(looks_like_structured_logs(&logfmt_no_lvl));
+
+        // 3. Fail-closed negative checks: code assignments, prose with quotes, env dumps.
+        let code_lines = (1..=16)
+            .map(|i| format!("let x_{i} = {i}; level = {i}; // status = \"GET /api/{i}\" 200\n"))
+            .collect::<String>();
+        assert!(!looks_like_structured_logs(&code_lines));
+
+        let prose_lines = (1..=16)
+            .map(|i| format!("User {i} quoted [some note] \"GET /api/orders/{i} HTTP/1.1\" 200 times in docs.\n"))
+            .collect::<String>();
+        assert!(!looks_like_structured_logs(&prose_lines));
     }
 }

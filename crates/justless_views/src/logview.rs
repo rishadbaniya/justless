@@ -1,10 +1,12 @@
-//! Structured container, Kubernetes, JSON/NDJSON, and timestamped/syslog log
-//! template folding.
+//! Structured container, Kubernetes, JSON/NDJSON, `logfmt`, standalone HTTP
+//! access-log (CLF/Combined/Envoy), and timestamped/syslog log template folding.
 //!
 //! Collapses repetitive routine log chatter across interleaved services and
 //! non-consecutive lines while preserving 100% of distinct errors, warnings,
-//! panics, exceptions, and attached stack traces. Every entry carries exact
-//! `[stream:line]` or `[stream:A-B]` archive pointers for lossless recall.
+//! panics, exceptions, and attached multi-runtime stack traces (Node/V8, Python,
+//! Java/Kotlin/Scala, Go, Rust, Dart/Flutter, .NET/C#, Ruby/Rails, PHP, and
+//! Elixir/OTP). Every entry carries exact `[stream:line]` or `[stream:A-B]`
+//! archive pointers for lossless recall.
 //!
 //! Only replaces the ordinary preview when the log is long enough and the
 //! folded summary fits within `max_bytes` and saves meaningful space.
@@ -240,18 +242,65 @@ fn may_have_http_status(text: &str) -> bool {
 }
 
 #[inline]
-fn looks_like_dart_frame(trimmed: &str) -> bool {
-    let Some(rest) = trimmed.strip_prefix('#') else {
-        return false;
-    };
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return false;
+fn is_frame_line(body: &str, in_backtrace: bool) -> bool {
+    if crate::stacktrace::is_inline_frame(body)
+        || crate::stacktrace::is_rust_at_line(body)
+        || crate::stacktrace::is_rust_frame_start(body, in_backtrace)
+        || crate::stacktrace::is_go_location_line(body)
+        || (in_backtrace && crate::stacktrace::is_go_func_line(body))
+    {
+        return true;
     }
-    let after = &rest[digits..];
-    after.starts_with([' ', '\t'])
-        && after.ends_with(')')
-        && (after.contains("(package:") || after.contains("(dart:") || after.contains(".dart:"))
+    // Some log shippers strip leading indentation from `.NET`/Java/Node `at ...`
+    // or Elixir `(app ver) ...` frames after prepending a timestamp. Re-check
+    // with a single leading space only on those tight prefixes (zero false positives).
+    if !body.starts_with([' ', '\t']) && (body.starts_with("at ") || body.starts_with('(')) {
+        if body.len() < 512 {
+            let mut buf = [0u8; 512];
+            buf[0] = b' ';
+            buf[1..=body.len()].copy_from_slice(body.as_bytes());
+            if let Ok(indented) = std::str::from_utf8(&buf[..=body.len()]) {
+                return crate::stacktrace::is_inline_frame(indented);
+            }
+        } else {
+            let mut indented = String::with_capacity(body.len() + 1);
+            indented.push(' ');
+            indented.push_str(body);
+            return crate::stacktrace::is_inline_frame(&indented);
+        }
+    }
+    false
+}
+
+fn truncate_preserving_redaction(text: &str, max_bytes: usize) -> Cow<'_, str> {
+    if text.len() <= max_bytes {
+        return Cow::Borrowed(text);
+    }
+    if !(text.contains('[') && contains_ascii_ci(text.as_bytes(), b"redacted")) {
+        return truncate_utf8_cow(text, max_bytes);
+    }
+    let ellipsis = "…";
+    if max_bytes <= ellipsis.len() {
+        return truncate_utf8_cow(text, max_bytes);
+    }
+    let mut cut = text.floor_char_boundary(max_bytes - ellipsis.len());
+    for m in REDACTED_MARKER.find_iter(text) {
+        if m.start() < cut && m.end() > cut {
+            cut = if m.end() <= max_bytes + 64 {
+                m.end()
+            } else {
+                m.start()
+            };
+            break;
+        }
+    }
+    if cut >= text.len() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(cut + ellipsis.len());
+    out.push_str(&text[..cut]);
+    out.push_str(ellipsis);
+    Cow::Owned(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -321,6 +370,7 @@ struct OpenBlock {
     frames_tail: VecDeque<String>,
     total_frames: usize,
     has_traceback: bool,
+    has_python_traceback: bool,
     expect_chained_traceback: bool,
     order: usize,
 }
@@ -333,13 +383,20 @@ impl OpenBlock {
         self.expect_chained_traceback = trimmed
             .starts_with("During handling of the above exception")
             || trimmed.starts_with("The above exception was the direct cause");
-        if trimmed.starts_with("Traceback")
-            || trimmed.starts_with("File \"")
-            || trimmed.starts_with("at ")
-        {
+        if trimmed.starts_with("Traceback") || trimmed.starts_with("File \"") {
             self.has_traceback = true;
+            self.has_python_traceback = true;
+        } else if trimmed.starts_with("at ") || is_frame_line(line, true) {
+            self.has_traceback = true;
+        } else if self.has_python_traceback
+            && !line.starts_with([' ', '\t'])
+            && trimmed.contains(':')
+            && may_have_exception_name(trimmed)
+            && EXCEPTION_NAME.is_match(trimmed)
+        {
+            self.has_python_traceback = false;
         }
-        let clipped = truncate_utf8_cow(line, MAX_FRAME_LINE_BYTES).into_owned();
+        let clipped = truncate_preserving_redaction(line, MAX_FRAME_LINE_BYTES).into_owned();
         if self.frames_head.len() < MAX_FRAMES_HEAD {
             self.frames_head.push(clipped);
         } else {
@@ -384,7 +441,7 @@ impl OpenBlock {
         let entry = ErrorEntry {
             severity: self.severity,
             service: self.service,
-            header: truncate_utf8_cow(&self.header, MAX_ERROR_LINE_BYTES).into_owned(),
+            header: truncate_preserving_redaction(&self.header, MAX_ERROR_LINE_BYTES).into_owned(),
             frames,
             omitted_frames,
             count: 1,
@@ -904,6 +961,31 @@ fn observe_line(
         collector.add_error_entry(key, entry);
     }
 
+    // Structured `logfmt` log lines (Go slog TextHandler, Prometheus, Loki, Grafana,
+    // Traefik, Caddy, HashiCorp Nomad/Consul/Vault).
+    if !effective_body.starts_with([' ', '\t'])
+        && let Some(parsed_logfmt) = try_parse_logfmt_log(effective_body)
+    {
+        handle_logfmt_log(
+            collector,
+            stream,
+            line_no,
+            service,
+            ts,
+            syslog_pid,
+            parsed_logfmt,
+        );
+        return;
+    }
+
+    // Standalone Nginx / Apache / Envoy / Caddy / Gunicorn CLF & Combined HTTP access logs.
+    if !effective_body.starts_with([' ', '\t'])
+        && let Some(parsed_access) = try_parse_access_log(effective_body, ts)
+    {
+        handle_access_log(collector, stream, line_no, service, parsed_access);
+        return;
+    }
+
     let bucket = collector.note_service(service);
 
     let trimmed = effective_body.trim();
@@ -916,7 +998,8 @@ fn observe_line(
             Some(p) => format!("[pid {p}] {trimmed}"),
             None => trimmed.to_owned(),
         };
-        let has_traceback = trimmed.starts_with("Traceback")
+        let has_python_traceback = trimmed.starts_with("Traceback");
+        let has_traceback = has_python_traceback
             || trimmed.starts_with("Stack trace:")
             || trimmed.starts_with("stack backtrace:")
             || (trimmed.starts_with("goroutine ") && GOROUTINE_HEADER.is_match(trimmed));
@@ -932,6 +1015,7 @@ fn observe_line(
             frames_tail: VecDeque::new(),
             total_frames: 0,
             has_traceback,
+            has_python_traceback,
             expect_chained_traceback: false,
             order,
         };
@@ -971,6 +1055,7 @@ fn record_plain_line(
             frames_tail: VecDeque::new(),
             total_frames: 0,
             has_traceback: false,
+            has_python_traceback: false,
             expect_chained_traceback: false,
             order,
         };
@@ -1012,10 +1097,25 @@ fn parse_syslog_unit(line: &str) -> Option<(&str, Option<&str>, &str)> {
     let unit = caps.get(2)?.as_str();
     let pid = caps.get(3).map(|m| m.as_str());
     let msg = caps.get(4)?.as_str();
-    // Guard against log levels or timezones masquerading as syslog hostnames.
+    // Guard against log levels, timezones, or stack-trace headers masquerading as syslog hosts.
     if is_level_word(host)
         || is_level_word(unit)
-        || matches!(host, "UTC" | "GMT" | "EST" | "PST" | "PDT" | "EDT" | "CET")
+        || matches!(
+            host,
+            "UTC"
+                | "GMT"
+                | "EST"
+                | "PST"
+                | "PDT"
+                | "EDT"
+                | "CET"
+                | "Caused"
+                | "Stack"
+                | "Traceback"
+                | "Unhandled"
+                | "Last"
+                | "PHP"
+        )
     {
         return None;
     }
@@ -1042,25 +1142,34 @@ fn is_continuation_line(body: &str, had_ts: bool, open: &OpenBlock) -> bool {
         // but start a fresh block when a previous traceback already finished.
         return !open.has_traceback || open.expect_chained_traceback;
     }
-    // Explicit stack-trace / traceback headers and trailers attach with or without timestamps.
+    // Explicit stack-trace / traceback headers, trailers, and 10-runtime frames
+    // attach with or without leading timestamps or indentation.
     if trimmed.starts_with("Caused by:")
         || trimmed.starts_with("During handling of the above exception")
         || trimmed.starts_with("The above exception was the direct cause")
         || trimmed.starts_with("Stack trace:")
         || trimmed.starts_with("stack backtrace:")
         || trimmed.starts_with("Stack backtrace:")
+        || trimmed == "[stacktrace]"
+        || trimmed.starts_with("thrown in ")
+        || trimmed.starts_with("--->")
+        || (trimmed.starts_with("** (") && !open.has_traceback)
         || trimmed.starts_with("note: run with `RUST_BACKTRACE")
         || (trimmed.starts_with("... ") && trimmed.ends_with(" more"))
         || (trimmed.starts_with("goroutine ") && GOROUTINE_HEADER.is_match(trimmed))
         || trimmed.starts_with("created by ")
         || trimmed == "<asynchronous suspension>"
-        || looks_like_dart_frame(trimmed)
+        || is_frame_line(body, open.has_traceback)
     {
         return true;
     }
-    // Final Python/Ruby/Java exception line after a traceback block.
-    if open.has_traceback
+    // Final Python exception line after a Python traceback block (`Traceback` / `File "..."`).
+    // Guarded so back-to-back top-down errors (.NET/PHP/Ruby/Elixir/Java) never swallow each other.
+    if open.has_python_traceback
         && trimmed.contains(':')
+        && !trimmed.starts_with("PHP ")
+        && !trimmed.starts_with("Unhandled ")
+        && !trimmed.starts_with("** (")
         && may_have_exception_name(trimmed)
         && EXCEPTION_NAME.is_match(trimmed)
     {
@@ -1107,6 +1216,25 @@ fn try_parse_json_log(body: &str) -> Option<ParsedJson<'_>> {
     Some(ParsedJson { leading_ts, map })
 }
 
+fn format_epoch_ts(v: u64) -> Option<String> {
+    if v < 1_000_000_000 {
+        return None;
+    }
+    let secs = if v >= 10_000_000_000_000_000 {
+        v / 1_000_000_000
+    } else if v >= 10_000_000_000_000 {
+        v / 1_000_000
+    } else if v >= 10_000_000_000 {
+        v / 1_000
+    } else {
+        v
+    };
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    Some(format!("{h:02}:{m:02}:{s:02}Z"))
+}
+
 fn extract_json_ts(map: &Map<String, Value>) -> Option<Cow<'_, str>> {
     for key in [
         "ts",
@@ -1127,22 +1255,8 @@ fn extract_json_ts(map: &Map<String, Value>) -> Option<Cow<'_, str>> {
                             .filter(|f| f.is_finite() && *f >= 1_000_000_000.0)
                             .map(|f| f as u64)
                     });
-                    if let Some(v) = v_opt
-                        && v >= 1_000_000_000
-                    {
-                        let secs = if v >= 10_000_000_000_000_000 {
-                            v / 1_000_000_000
-                        } else if v >= 10_000_000_000_000 {
-                            v / 1_000_000
-                        } else if v >= 10_000_000_000 {
-                            v / 1_000
-                        } else {
-                            v
-                        };
-                        let h = (secs / 3600) % 24;
-                        let m = (secs / 60) % 60;
-                        let s = secs % 60;
-                        return Some(Cow::Owned(format!("{h:02}:{m:02}:{s:02}Z")));
+                    if let Some(formatted) = v_opt.and_then(format_epoch_ts) {
+                        return Some(Cow::Owned(formatted));
                     }
                 }
                 _ => {}
@@ -1772,6 +1886,1194 @@ fn synthesize_json_summary(map: &Map<String, Value>) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Structured `logfmt` log parsing (Go slog, Prometheus, Loki, Grafana, Traefik, HashiCorp)
+
+struct ParsedLogfmt<'a> {
+    pairs: Vec<(&'a str, Cow<'a, str>)>,
+}
+
+fn is_logfmt_key_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || matches!(b, b'_' | b'@')
+}
+
+fn is_logfmt_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'@')
+}
+
+fn unescape_logfmt_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_logfmt_level_key(key: &str) -> bool {
+    any_eq_ascii_ci(key, &["level", "lvl", "severity", "log.level", "levelname"])
+}
+
+fn is_logfmt_ts_key(key: &str) -> bool {
+    any_eq_ascii_ci(
+        key,
+        &["time", "ts", "t", "timestamp", "@timestamp", "datetime"],
+    )
+}
+
+fn is_logfmt_msg_key(key: &str) -> bool {
+    any_eq_ascii_ci(key, &["msg", "message"])
+}
+
+fn is_logfmt_status_key(key: &str) -> bool {
+    any_eq_ascii_ci(
+        key,
+        &[
+            "status",
+            "status_code",
+            "http_status",
+            "http.status",
+            "http.status_code",
+            "resp.status",
+        ],
+    )
+}
+
+fn is_logfmt_err_key(key: &str) -> bool {
+    any_eq_ascii_ci(
+        key,
+        &[
+            "err",
+            "error",
+            "exception",
+            "panic",
+            "err.msg",
+            "error.message",
+        ],
+    )
+}
+
+fn is_logfmt_path_key(key: &str) -> bool {
+    any_eq_ascii_ci(
+        key,
+        &[
+            "path",
+            "uri",
+            "url",
+            "route",
+            "request_uri",
+            "http.target",
+            "url.path",
+            "http.route",
+        ],
+    )
+}
+
+fn is_logfmt_volatile_id_key(key: &str) -> bool {
+    any_eq_ascii_ci(
+        key,
+        &[
+            "req_id",
+            "request_id",
+            "reqid",
+            "trace_id",
+            "traceid",
+            "span_id",
+            "spanid",
+            "correlation_id",
+            "corr_id",
+            "session_id",
+            "job_id",
+            "task_id",
+            "tx_id",
+            "txn_id",
+            "pod_uid",
+            "rid",
+            "cid",
+            "x-request-id",
+            "x_request_id",
+            "x-trace-id",
+            "x-correlation-id",
+        ],
+    )
+}
+
+fn is_logfmt_duration_key(key: &str) -> bool {
+    any_eq_ascii_ci(
+        key,
+        &[
+            "duration",
+            "duration_ms",
+            "dur",
+            "latency",
+            "latency_ms",
+            "elapsed",
+            "elapsed_ms",
+            "took",
+            "rtt",
+            "response_time",
+            "upstream_response_time",
+        ],
+    )
+}
+
+fn match_logfmt_level(
+    val: &str,
+    allow_single_letter: bool,
+) -> Option<(Cow<'static, str>, Severity)> {
+    let t = val.trim();
+    if t.is_empty() || t.len() > 14 {
+        return None;
+    }
+    if t.len() == 1 && !allow_single_letter {
+        return None;
+    }
+    if let Some(found) = match_named_level(t) {
+        return Some(found);
+    }
+    // Go `log/slog` extended levels such as `ERROR+4`, `WARN+1`, `INFO-2`.
+    if let Some((base, offset)) = t.split_once(['+', '-'])
+        && !offset.is_empty()
+        && offset.bytes().all(|b| b.is_ascii_digit())
+        && base.len() >= 2
+        && let Some((_, sev)) = match_named_level(base.trim())
+    {
+        return Some((Cow::Owned(t.to_ascii_uppercase()), sev));
+    }
+    None
+}
+
+fn looks_like_logfmt_ts(val: &str) -> bool {
+    let t = val.trim();
+    if t.len() < 8 {
+        return false;
+    }
+    let digits = t.bytes().filter(u8::is_ascii_digit).count();
+    if t.contains(':') && digits >= 6 {
+        return true;
+    }
+    // Unix epoch in seconds/ms/us/ns (integer or float >= 1_000_000_000).
+    let int_part = t.split_once('.').map_or(t, |(head, _)| head);
+    int_part.len() >= 9
+        && int_part.len() <= 19
+        && int_part.bytes().all(|b| b.is_ascii_digit())
+        && int_part.parse::<u64>().is_ok_and(|v| v >= 1_000_000_000)
+}
+
+fn is_truthy_logfmt_error(val: &str) -> bool {
+    let t = val.trim();
+    if t.is_empty() {
+        return false;
+    }
+    !any_eq_ascii_ci(
+        t,
+        &[
+            "nil", "<nil>", "null", "none", "false", "0", "ok", "no", "-",
+        ],
+    )
+}
+
+fn parse_http_status_code(val: &str) -> Option<u16> {
+    let t = val.trim();
+    if t.len() != 3 || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let code = t.parse::<u16>().ok()?;
+    (100..=599).contains(&code).then_some(code)
+}
+
+fn try_parse_logfmt_log(body: &str) -> Option<ParsedLogfmt<'_>> {
+    let line = body.trim_end();
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    if len < 5 || !line.contains('=') || !is_logfmt_key_start(bytes[0]) {
+        return None;
+    }
+
+    let mut pairs: Vec<(&str, Cow<'_, str>)> = Vec::with_capacity(8);
+    let mut i = 0usize;
+    while i < len {
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let key_start = i;
+        if !is_logfmt_key_start(bytes[i]) {
+            return None;
+        }
+        i += 1;
+        while i < len && is_logfmt_key_byte(bytes[i]) {
+            i += 1;
+        }
+        let key_len = i - key_start;
+        if key_len == 0 || key_len > 64 || i >= len || bytes[i] != b'=' {
+            return None;
+        }
+        let key = &line[key_start..i];
+        i += 1; // consume '='
+
+        let val = if i >= len || matches!(bytes[i], b' ' | b'\t') {
+            Cow::Borrowed("")
+        } else if bytes[i] == b'"' {
+            i += 1; // consume opening '"'
+            let val_start = i;
+            let mut has_escape = false;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    has_escape = true;
+                    i += 2;
+                    if i > len {
+                        return None;
+                    }
+                } else if bytes[i] == b'"' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if i >= len || bytes[i] != b'"' {
+                return None;
+            }
+            let raw_val = &line[val_start..i];
+            i += 1; // consume closing '"'
+            if i < len && !matches!(bytes[i], b' ' | b'\t') {
+                return None;
+            }
+            if has_escape {
+                Cow::Owned(unescape_logfmt_quoted(raw_val))
+            } else {
+                Cow::Borrowed(raw_val)
+            }
+        } else {
+            let val_start = i;
+            while i < len && !matches!(bytes[i], b' ' | b'\t') {
+                if bytes[i] == b'"' {
+                    return None;
+                }
+                // Keep `[REDACTED ...]` markers with internal spaces intact inside unquoted values.
+                if bytes[i] == b'['
+                    && i + 10 <= len
+                    && contains_ascii_ci(&bytes[i + 1..(i + 10).min(len)], b"redacted")
+                    && let Some(rel_close) = line[i..].find(']')
+                {
+                    i += rel_close + 1;
+                    continue;
+                }
+                i += 1;
+            }
+            Cow::Borrowed(&line[val_start..i])
+        };
+
+        pairs.push((key, val));
+        if pairs.len() > 128 {
+            return None;
+        }
+    }
+
+    if pairs.len() < 2 {
+        return None;
+    }
+
+    let has_valid_ts = pairs
+        .iter()
+        .any(|(k, v)| is_logfmt_ts_key(k) && looks_like_logfmt_ts(v));
+    let has_msg_key = pairs.iter().any(|(k, _)| is_logfmt_msg_key(k));
+    let allow_single = has_valid_ts || has_msg_key;
+    let has_valid_level = pairs
+        .iter()
+        .any(|(k, v)| is_logfmt_level_key(k) && match_logfmt_level(v, allow_single).is_some());
+
+    // Fail closed on arbitrary key=value lines, shell env vars, or code assignments.
+    if !(has_valid_level || (has_valid_ts && has_msg_key)) {
+        return None;
+    }
+
+    Some(ParsedLogfmt { pairs })
+}
+
+fn extract_logfmt_ts<'a>(pairs: &'a [(&'a str, Cow<'a, str>)]) -> Option<Cow<'a, str>> {
+    for (k, v) in pairs {
+        if is_logfmt_ts_key(k) && !v.trim().is_empty() {
+            let t = v.trim();
+            let int_part = t.split_once('.').map_or(t, |(head, _)| head);
+            if int_part.len() >= 9
+                && int_part.len() <= 19
+                && int_part.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(num) = int_part.parse::<u64>()
+                && let Some(formatted) = format_epoch_ts(num)
+            {
+                return Some(Cow::Owned(formatted));
+            }
+            return Some(Cow::Borrowed(t));
+        }
+    }
+    None
+}
+
+fn extract_logfmt_service<'a>(pairs: &'a [(&'a str, Cow<'a, str>)]) -> Option<(&'a str, &'a str)> {
+    const SERVICE_KEYS: &[&str] = &[
+        "service",
+        "service.name",
+        "component",
+        "logger",
+        "app",
+        "subsystem",
+        "caller",
+    ];
+    for &wanted in SERVICE_KEYS {
+        for (k, v) in pairs {
+            if k.eq_ignore_ascii_case(wanted) {
+                let t = v.trim();
+                if !t.is_empty() && !any_eq_ascii_ci(t, &["nil", "<nil>", "null", "none", "-"]) {
+                    return Some((*k, t));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn format_logfmt_val(val: &str) -> String {
+    let clean = collapse_spaces_cow(val.trim());
+    if clean.is_empty() {
+        "\"\"".to_owned()
+    } else if clean.contains(' ') {
+        format!("\"{clean}\"")
+    } else {
+        clean.into_owned()
+    }
+}
+
+fn has_redacted_marker(text: &str) -> bool {
+    text.contains('[') && contains_ascii_ci(text.as_bytes(), b"redacted")
+}
+
+fn append_normalized_logfmt_kv(key: &str, val: &str, out: &mut String) {
+    out.push_str(key);
+    out.push('=');
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        out.push_str("\"\"");
+        return;
+    }
+    if has_redacted_marker(trimmed) {
+        let mut norm = String::with_capacity(trimmed.len());
+        append_normalized_template(trimmed, &mut norm);
+        if norm.contains(' ') {
+            out.push('"');
+            out.push_str(&norm);
+            out.push('"');
+        } else {
+            out.push_str(&norm);
+        }
+        return;
+    }
+    if is_logfmt_status_key(key) && parse_http_status_code(trimmed).is_some() {
+        out.push_str(trimmed);
+        return;
+    }
+    if is_logfmt_volatile_id_key(key) {
+        out.push_str("<id>");
+        return;
+    }
+    if is_logfmt_path_key(key) {
+        let norm_path = normalize_http_path(trimmed);
+        if norm_path.contains(' ') {
+            out.push('"');
+            out.push_str(&norm_path);
+            out.push('"');
+        } else {
+            out.push_str(&norm_path);
+        }
+        return;
+    }
+    if is_logfmt_duration_key(key) && trimmed.as_bytes()[0].is_ascii_digit() {
+        out.push_str("<dur>");
+        return;
+    }
+    let mut norm = String::with_capacity(trimmed.len());
+    append_normalized_template(trimmed, &mut norm);
+    if norm.contains(' ') {
+        out.push('"');
+        out.push_str(&norm);
+        out.push('"');
+    } else {
+        out.push_str(&norm);
+    }
+}
+
+fn format_logfmt_error(
+    pairs: &[(&str, Cow<'_, str>)],
+    level: &str,
+    msg: Option<&str>,
+    promoted_service_key: Option<&str>,
+    syslog_pid: Option<&str>,
+) -> (String, Vec<String>, usize, String) {
+    let mut header = String::new();
+    if let Some(pid) = syslog_pid {
+        let _ = write!(header, "[pid {pid}] ");
+    }
+    header.push_str(level);
+    let mut sig = String::from(level);
+    if let Some(m) = msg {
+        header.push(' ');
+        header.push_str(&collapse_spaces_cow(m));
+        sig.push(' ');
+        append_normalized_template(m, &mut sig);
+    }
+
+    let mut stack_text: Option<&str> = None;
+    for (k, v) in pairs {
+        if any_eq_ascii_ci(k, &["stack", "stacktrace", "traceback", "exc_info"])
+            && !v.trim().is_empty()
+        {
+            stack_text = Some(v.as_ref());
+            break;
+        }
+    }
+
+    let priority_keys = [
+        "err",
+        "error",
+        "exception",
+        "panic",
+        "reason",
+        "cause",
+        "code",
+        "status",
+        "status_code",
+        "http_status",
+        "http.status",
+        "http.status_code",
+        "method",
+        "path",
+        "route",
+        "uri",
+        "url",
+        "caller",
+        "req_id",
+        "request_id",
+    ];
+
+    let mut details: Vec<String> = Vec::new();
+    let mut sig_details: Vec<String> = Vec::new();
+    let mut emitted_indices: Vec<usize> = Vec::new();
+
+    for &wanted in &priority_keys {
+        for (idx, (k, v)) in pairs.iter().enumerate() {
+            if emitted_indices.contains(&idx) || !k.eq_ignore_ascii_case(wanted) {
+                continue;
+            }
+            if promoted_service_key.is_some_and(|pk| pk.eq_ignore_ascii_case(k)) {
+                continue;
+            }
+            let t = v.trim();
+            if t.is_empty() {
+                continue;
+            }
+            emitted_indices.push(idx);
+            details.push(format!("{k}={}", format_logfmt_val(t)));
+            if !is_logfmt_volatile_id_key(k) {
+                let mut sig_kv = String::with_capacity(k.len() + t.len() + 4);
+                append_normalized_logfmt_kv(k, t, &mut sig_kv);
+                sig_details.push(sig_kv);
+            }
+        }
+    }
+
+    let mut extra_budget = 4usize;
+    for (idx, (k, v)) in pairs.iter().enumerate() {
+        if extra_budget == 0 {
+            break;
+        }
+        if emitted_indices.contains(&idx)
+            || is_logfmt_ts_key(k)
+            || is_logfmt_level_key(k)
+            || is_logfmt_msg_key(k)
+            || any_eq_ascii_ci(
+                k,
+                &["stack", "stacktrace", "traceback", "exc_info", "pid", "v"],
+            )
+            || promoted_service_key.is_some_and(|pk| pk.eq_ignore_ascii_case(k))
+        {
+            continue;
+        }
+        let t = v.trim();
+        if t.is_empty() || t.len() > 80 {
+            continue;
+        }
+        details.push(format!("{k}={}", format_logfmt_val(t)));
+        if !is_logfmt_volatile_id_key(k) && !is_logfmt_duration_key(k) {
+            let mut sig_kv = String::with_capacity(k.len() + t.len() + 4);
+            append_normalized_logfmt_kv(k, t, &mut sig_kv);
+            sig_details.push(sig_kv);
+        }
+        extra_budget -= 1;
+    }
+
+    if !details.is_empty() {
+        header.push_str(" | ");
+        header.push_str(&details.join(" "));
+    }
+    if !sig_details.is_empty() {
+        sig.push_str(" | ");
+        sig.push_str(&sig_details.join(" "));
+    }
+
+    let (frames, omitted) = match stack_text {
+        Some(raw_stack) => {
+            let lines: Vec<String> = raw_stack
+                .lines()
+                .map(|l| l.trim_end())
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| {
+                    truncate_preserving_redaction(
+                        &format!("  {}", l.trim_start()),
+                        MAX_FRAME_LINE_BYTES,
+                    )
+                    .into_owned()
+                })
+                .collect();
+            if lines.len() > MAX_FRAMES_HEAD + MAX_FRAMES_TAIL {
+                let omitted = lines.len() - MAX_FRAMES_HEAD - MAX_FRAMES_TAIL;
+                let mut kept = Vec::with_capacity(MAX_FRAMES_HEAD + MAX_FRAMES_TAIL);
+                kept.extend_from_slice(&lines[..MAX_FRAMES_HEAD]);
+                kept.extend_from_slice(&lines[lines.len() - MAX_FRAMES_TAIL..]);
+                (kept, omitted)
+            } else {
+                (lines, 0)
+            }
+        }
+        None => (Vec::new(), 0),
+    };
+
+    if let Some(first_frame) = frames.first() {
+        sig.push('\n');
+        append_normalized_template(first_frame.trim(), &mut sig);
+    }
+
+    (header, frames, omitted, sig)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_logfmt_log(
+    collector: &mut Collector,
+    stream: &str,
+    line_no: usize,
+    prefix_service: Option<&str>,
+    leading_ts: Option<&str>,
+    syslog_pid: Option<&str>,
+    parsed: ParsedLogfmt<'_>,
+) {
+    let pairs = &parsed.pairs;
+    let promoted_svc = if prefix_service.is_none() {
+        extract_logfmt_service(pairs)
+    } else {
+        None
+    };
+    let (promoted_service_key, service) = match promoted_svc {
+        Some((k, v)) => (Some(k), Some(v)),
+        None => (None, prefix_service),
+    };
+
+    collector.flush_open(stream, prefix_service);
+    if service != prefix_service {
+        collector.flush_open(stream, service);
+    }
+    let bucket = collector.note_service(service);
+
+    let mut level_label: Option<Cow<'static, str>> = None;
+    let mut severity = Severity::Routine;
+    let mut level_recognized = false;
+    for (k, v) in pairs {
+        if is_logfmt_level_key(k)
+            && let Some((label, sev)) = match_logfmt_level(v, true)
+        {
+            level_label = Some(label);
+            severity = sev;
+            level_recognized = true;
+            break;
+        }
+    }
+
+    let msg = pairs
+        .iter()
+        .find(|(k, v)| is_logfmt_msg_key(k) && !v.trim().is_empty())
+        .map(|(_, v)| v.trim());
+
+    // Escalate HTTP 5xx status codes and non-empty truthy `err=`/`error=` fields
+    // (keeping `err=nil`, `err=<nil>`, `err=""`, `errors=0` strictly routine).
+    let has_err_field = pairs
+        .iter()
+        .any(|(k, v)| is_logfmt_err_key(k) && is_truthy_logfmt_error(v));
+    if has_err_field && severity < Severity::Error {
+        severity = Severity::Error;
+    }
+
+    let has_5xx = pairs.iter().any(|(k, v)| {
+        is_logfmt_status_key(k)
+            && parse_http_status_code(v).is_some_and(|code| (500..=599).contains(&code))
+    });
+    if has_5xx && severity < Severity::Error {
+        severity = Severity::Error;
+    }
+
+    if !level_recognized {
+        if let Some(m) = msg {
+            severity = severity.max(classify_plain_severity(m, false));
+        }
+    } else if severity == Severity::Routine
+        && let Some(m) = msg
+        && any_contains_ascii_ci(
+            m,
+            &[
+                "panic",
+                "oomkilled",
+                "out of memory",
+                "unhandled exception",
+                "fatal:",
+            ],
+        )
+    {
+        severity = Severity::Error;
+    }
+
+    let level_label = level_label.unwrap_or(match severity {
+        Severity::Error => Cow::Borrowed("ERROR"),
+        Severity::Warning => Cow::Borrowed("WARN"),
+        Severity::Routine => Cow::Borrowed("INFO"),
+    });
+
+    if severity != Severity::Routine {
+        let (header, frames, omitted, sig) =
+            format_logfmt_error(pairs, &level_label, msg, promoted_service_key, syslog_pid);
+        let order = collector.next_order;
+        collector.next_order += 1;
+        if !frames.is_empty() || service != prefix_service {
+            let line_ref = LineRef::single(stream, line_no);
+            let service_owned = service.map(str::to_owned);
+            let key = ErrorKey {
+                severity,
+                service: service_owned.clone(),
+                signature: sig,
+            };
+            let entry = ErrorEntry {
+                severity,
+                service: service_owned,
+                header: truncate_preserving_redaction(&header, MAX_ERROR_LINE_BYTES).into_owned(),
+                frames,
+                omitted_frames: omitted,
+                count: 1,
+                first: line_ref.clone(),
+                last: line_ref,
+                order,
+            };
+            collector.add_error_entry(key, entry);
+        } else {
+            // No embedded stack and same service scope: allow trailing multi-line stack
+            // frames to attach cleanly to this logfmt error block.
+            let block = OpenBlock {
+                severity,
+                service: service.map(str::to_owned),
+                stream: stream.to_owned(),
+                start_line: line_no,
+                end_line: line_no,
+                header,
+                norm_header: sig,
+                frames_head: Vec::new(),
+                frames_tail: VecDeque::new(),
+                total_frames: 0,
+                has_traceback: false,
+                has_python_traceback: false,
+                expect_chained_traceback: false,
+                order,
+            };
+            collector.push_open_block(block);
+        }
+        return;
+    }
+
+    let ts = extract_logfmt_ts(pairs).or_else(|| leading_ts.map(Cow::Borrowed));
+
+    // Routine logfmt: build normalized template into `collector.scratch` preserving
+    // level, msg, method, normalized path, status, and non-metadata kvs.
+    collector.scratch.clear();
+    collector.scratch.push_str(&level_label);
+    if let Some(m) = msg {
+        collector.scratch.push(' ');
+        append_normalized_template(m, &mut collector.scratch);
+    }
+    for (k, v) in pairs {
+        if is_logfmt_ts_key(k)
+            || is_logfmt_level_key(k)
+            || is_logfmt_msg_key(k)
+            || promoted_service_key.is_some_and(|pk| pk.eq_ignore_ascii_case(k))
+        {
+            continue;
+        }
+        collector.scratch.push(' ');
+        append_normalized_logfmt_kv(k, v, &mut collector.scratch);
+    }
+
+    collector.record_routine_from_scratch(stream, line_no, bucket, service, ts.as_deref(), || {
+        let mut sample = String::from(level_label.as_ref());
+        if let Some(m) = msg {
+            sample.push(' ');
+            sample.push_str(&collapse_spaces_cow(m));
+        }
+        for (k, v) in pairs {
+            if is_logfmt_ts_key(k)
+                || is_logfmt_level_key(k)
+                || is_logfmt_msg_key(k)
+                || promoted_service_key.is_some_and(|pk| pk.eq_ignore_ascii_case(k))
+            {
+                continue;
+            }
+            sample.push(' ');
+            sample.push_str(k);
+            sample.push('=');
+            sample.push_str(&format_logfmt_val(v));
+        }
+        sample
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Standalone CLF / Combined / Envoy HTTP Access Log Parsing
+
+struct ParsedAccessLog<'a> {
+    host: Option<&'a str>,
+    ts: Option<&'a str>,
+    method: &'a str,
+    target: &'a str,
+    status: u16,
+    trailing: &'a str,
+    raw: &'a str,
+}
+
+fn is_valid_http_method(m: &str) -> bool {
+    matches!(
+        m,
+        "GET"
+            | "POST"
+            | "PUT"
+            | "PATCH"
+            | "DELETE"
+            | "HEAD"
+            | "OPTIONS"
+            | "CONNECT"
+            | "TRACE"
+            | "PROPFIND"
+            | "MKCOL"
+            | "COPY"
+            | "MOVE"
+            | "LOCK"
+            | "UNLOCK"
+            | "REPORT"
+            | "PURGE"
+    )
+}
+
+fn is_access_host(s: &str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-' | b'_' | b'[' | b']'))
+}
+
+fn is_access_token(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+' | b'%'))
+}
+
+fn is_clf_month(m: &[u8]) -> bool {
+    matches!(
+        m,
+        b"Jan"
+            | b"Feb"
+            | b"Mar"
+            | b"Apr"
+            | b"May"
+            | b"Jun"
+            | b"Jul"
+            | b"Aug"
+            | b"Sep"
+            | b"Oct"
+            | b"Nov"
+            | b"Dec"
+    )
+}
+
+/// Validates `[DD/Mon/YYYY:HH:MM:SS(.frac)? (±ZZZZ)?]` or ISO timestamp inside CLF brackets.
+fn is_clf_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() >= 20
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2] == b'/'
+        && is_clf_month(&b[3..6])
+        && b[6] == b'/'
+        && b[7..11].iter().all(u8::is_ascii_digit)
+        && b[11] == b':'
+        && b[12].is_ascii_digit()
+        && b[13].is_ascii_digit()
+        && b[14] == b':'
+        && b[15].is_ascii_digit()
+        && b[16].is_ascii_digit()
+        && b[17] == b':'
+        && b[18].is_ascii_digit()
+        && b[19].is_ascii_digit()
+    {
+        let mut rest = &b[20..];
+        if rest.starts_with(b".") {
+            let frac = rest[1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if frac == 0 {
+                return false;
+            }
+            rest = &rest[1 + frac..];
+        }
+        if rest.is_empty() || rest == b"Z" || rest == b" UTC" || rest == b" GMT" {
+            return true;
+        }
+        if rest.len() == 6
+            && rest[0] == b' '
+            && matches!(rest[1], b'+' | b'-')
+            && rest[2..6].iter().all(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_http_request_line(req: &str, require_proto: bool) -> Option<(&str, &str)> {
+    let mut parts = req.split_ascii_whitespace();
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let proto = parts.next();
+    if parts.next().is_some() || !is_valid_http_method(method) {
+        return None;
+    }
+    let valid_target = target.starts_with('/')
+        || target == "*"
+        || target.starts_with("http://")
+        || target.starts_with("https://")
+        || (method == "CONNECT" && target.contains(':'));
+    if !valid_target {
+        return None;
+    }
+    match proto {
+        Some(p) => {
+            if !p.starts_with("HTTP/") || p.len() < 6 {
+                return None;
+            }
+        }
+        None if require_proto => return None,
+        None => {}
+    }
+    Some((method, target))
+}
+
+fn find_closing_quote(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+        } else if bytes[i] == b'"' {
+            return Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn try_parse_access_log<'a>(
+    body: &'a str,
+    leading_ts: Option<&'a str>,
+) -> Option<ParsedAccessLog<'a>> {
+    let trimmed = body.trim_end();
+    if trimmed.len() < 20 {
+        return None;
+    }
+
+    // Form A: Standard CLF / Combined access log:
+    // `<host> <ident> <user> [DD/Mon/YYYY:HH:MM:SS ±ZZZZ] "METHOD /path HTTP/1.1" STATUS BYTES[ ...]`
+    if let Some((prefix, after_bracket)) = trimmed.split_once(" [")
+        && let Some((ts_raw, after_ts)) = after_bracket.split_once("] \"")
+        && is_clf_timestamp(ts_raw)
+    {
+        let mut ptoks = prefix.split_ascii_whitespace();
+        let host = ptoks.next()?;
+        let ident = ptoks.next()?;
+        let user = ptoks.next()?;
+        if ptoks.next().is_some()
+            || !is_access_host(host)
+            || !is_access_token(ident)
+            || !is_access_token(user)
+        {
+            return None;
+        }
+        let close = find_closing_quote(after_ts)?;
+        let req_line = &after_ts[..close];
+        let (method, target) = parse_http_request_line(req_line, false)?;
+        let after_req = after_ts[close + 1..].strip_prefix(' ')?;
+        let after_req = after_req.trim_start_matches(' ');
+        let (status_tok, rest_after_status) = match after_req.split_once([' ', '\t']) {
+            Some((s, r)) => (s, r.trim_start_matches([' ', '\t'])),
+            None => (after_req, ""),
+        };
+        let status = parse_http_status_code(status_tok)?;
+        let trailing = if rest_after_status.is_empty() {
+            ""
+        } else {
+            let (bytes_tok, tail) = match rest_after_status.split_once([' ', '\t']) {
+                Some((b, t)) => (b, t),
+                None => (rest_after_status, ""),
+            };
+            if bytes_tok != "-" && !bytes_tok.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            tail
+        };
+        return Some(ParsedAccessLog {
+            host: Some(host),
+            ts: Some(ts_raw),
+            method,
+            target,
+            status,
+            trailing,
+            raw: trimmed,
+        });
+    }
+
+    // Form B: Timestamp-prefixed Envoy access log:
+    // `[2026-12-27T10:00:01.123Z] "GET /api/orders/123 HTTP/1.1" 200 - 0 1842 ...`
+    if let Some(ts) = leading_ts
+        && let Some(after_open) = trimmed.strip_prefix('"')
+        && let Some(close) = find_closing_quote(after_open)
+    {
+        let req_line = &after_open[..close];
+        let (method, target) = parse_http_request_line(req_line, true)?;
+        let after_req = after_open[close + 1..].strip_prefix(' ')?;
+        let after_req = after_req.trim_start_matches(' ');
+        let (status_tok, rest_after_status) = match after_req.split_once([' ', '\t']) {
+            Some((s, r)) => (s, r.trim_start_matches([' ', '\t'])),
+            None => (after_req, ""),
+        };
+        let status = parse_http_status_code(status_tok)?;
+        if !rest_after_status.is_empty() {
+            let next_tok = rest_after_status
+                .split_ascii_whitespace()
+                .next()
+                .unwrap_or("");
+            let valid_next = next_tok == "-"
+                || next_tok.bytes().all(|b| b.is_ascii_digit())
+                || (next_tok.len() <= 8
+                    && next_tok
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b == b',' || b == b'_'));
+            if !valid_next {
+                return None;
+            }
+        }
+        return Some(ParsedAccessLog {
+            host: None,
+            ts: Some(ts),
+            method,
+            target,
+            status,
+            trailing: rest_after_status,
+            raw: trimmed,
+        });
+    }
+
+    None
+}
+
+/// Normalize an HTTP request target (`path[?query]`): collapses numeric path
+/// segments, UUIDs, hex tokens, and prefixed IDs into `<id>`, collapses query
+/// values into `?<q>`, and preserves API version prefixes (`/v1`, `/v1.2`) and
+/// redaction markers (`[redacted:...]`, `[REDACTED...]`).
+fn normalize_http_path(target: &str) -> Cow<'_, str> {
+    let (path_part, query_part) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+
+    let norm_path = normalize_http_path_only(path_part);
+    match query_part {
+        None => norm_path,
+        Some("") => Cow::Owned(format!("{norm_path}?")),
+        Some(q) if has_redacted_marker(q) => {
+            let mut out = String::with_capacity(norm_path.len() + q.len() + 1);
+            out.push_str(&norm_path);
+            out.push('?');
+            append_normalized_template(q, &mut out);
+            Cow::Owned(out)
+        }
+        Some(_) => Cow::Owned(format!("{norm_path}?<q>")),
+    }
+}
+
+fn normalize_http_path_only(path: &str) -> Cow<'_, str> {
+    if has_redacted_marker(path) {
+        let mut buf = String::with_capacity(path.len());
+        let mut last = 0usize;
+        for m in REDACTED_MARKER.find_iter(path) {
+            if m.start() > last {
+                buf.push_str(&normalize_http_path_chunk(&path[last..m.start()]));
+            }
+            buf.push_str(m.as_str());
+            last = m.end();
+        }
+        if last < path.len() {
+            buf.push_str(&normalize_http_path_chunk(&path[last..]));
+        }
+        return Cow::Owned(buf);
+    }
+    normalize_http_path_chunk(path)
+}
+
+fn normalize_http_path_chunk(path: &str) -> Cow<'_, str> {
+    let mut has_digit = false;
+    let mut has_dash = false;
+    let mut has_underscore = false;
+    for &b in path.as_bytes() {
+        match b {
+            b'0'..=b'9' => has_digit = true,
+            b'-' => has_dash = true,
+            b'_' => has_underscore = true,
+            _ => {}
+        }
+    }
+    if !(has_digit || (has_dash && path.len() >= 36)) {
+        return Cow::Borrowed(path);
+    }
+    let mut s = Cow::Borrowed(path);
+    if has_dash && s.len() >= 36 {
+        s = cow_replace(&UUID_RE, s, "<id>");
+    }
+    if !has_digit {
+        return s;
+    }
+    if s.contains("0x") {
+        s = cow_replace(&HEX_ADDR_RE, s, "<id>");
+    }
+    if s.len() >= 7 {
+        s = cow_map(s, replace_hex_ids);
+    }
+    if has_dash || has_underscore {
+        s = cow_map(s, replace_prefixed_ids);
+    }
+    if s.bytes().any(|b| b.is_ascii_digit()) {
+        s = cow_map(s, replace_path_numeric_segments);
+    }
+    s
+}
+
+fn append_trailing_redaction_markers(trailing: &str, out: &mut String) {
+    if !has_redacted_marker(trailing) {
+        return;
+    }
+    for m in REDACTED_MARKER.find_iter(trailing) {
+        out.push(' ');
+        out.push_str(m.as_str());
+    }
+}
+
+fn handle_access_log(
+    collector: &mut Collector,
+    stream: &str,
+    line_no: usize,
+    service: Option<&str>,
+    parsed: ParsedAccessLog<'_>,
+) {
+    collector.flush_open(stream, service);
+    let bucket = collector.note_service(service);
+    let norm_path = normalize_http_path(parsed.target);
+
+    if (500..=599).contains(&parsed.status) {
+        let mut sig = String::with_capacity(norm_path.len() + 24);
+        if parsed.host.is_some() {
+            sig.push_str("<ip> ");
+        }
+        let _ = write!(sig, "{} {} {}", parsed.method, norm_path, parsed.status);
+        append_trailing_redaction_markers(parsed.trailing, &mut sig);
+
+        let order = collector.next_order;
+        collector.next_order += 1;
+        let line_ref = LineRef::single(stream, line_no);
+        let service_owned = service.map(str::to_owned);
+        let key = ErrorKey {
+            severity: Severity::Error,
+            service: service_owned.clone(),
+            signature: sig,
+        };
+        let entry = ErrorEntry {
+            severity: Severity::Error,
+            service: service_owned,
+            header: truncate_preserving_redaction(parsed.raw, MAX_ERROR_LINE_BYTES).into_owned(),
+            frames: Vec::new(),
+            omitted_frames: 0,
+            count: 1,
+            first: line_ref.clone(),
+            last: line_ref,
+            order,
+        };
+        collector.add_error_entry(key, entry);
+        return;
+    }
+
+    collector.scratch.clear();
+    if parsed.host.is_some() {
+        collector.scratch.push_str("<ip> ");
+    }
+    let _ = write!(
+        collector.scratch,
+        "{} {} {}",
+        parsed.method, norm_path, parsed.status
+    );
+    append_trailing_redaction_markers(parsed.trailing, &mut collector.scratch);
+
+    collector.record_routine_from_scratch(stream, line_no, bucket, service, parsed.ts, || {
+        let mut sample = String::with_capacity(parsed.target.len() + 32);
+        if let Some(host) = parsed.host {
+            sample.push_str(host);
+            sample.push(' ');
+        }
+        let _ = write!(
+            sample,
+            "{} {} {}",
+            parsed.method, parsed.target, parsed.status
+        );
+        append_trailing_redaction_markers(parsed.trailing, &mut sample);
+        sample
+    });
+}
+
 fn classify_plain_severity(line: &str, explicit_info: bool) -> Severity {
     // 1. Check explicit log-level prefix (byte-guarded to skip numeric/non-level lines).
     let mut has_explicit_routine = explicit_info;
@@ -1848,9 +3150,13 @@ fn classify_plain_severity(line: &str, explicit_info: bool) -> Severity {
         "failed with ",
         "could not ",
         "unable to ",
+        "** (exit)",
+        "** (throw)",
+        "** (stop)",
     ];
 
     if CRASH_NEEDLES.iter().any(|needle| lower.contains(needle))
+        || lower.starts_with("fail:")
         || (line.starts_with("goroutine ") && GOROUTINE_HEADER.is_match(line))
         || (may_have_exception_name(line) && EXCEPTION_NAME.is_match(line))
         || (lower.contains("exit") && EXIT_NONZERO.is_match(line))
@@ -2313,14 +3619,34 @@ fn format_time_span(first: &str, last: &str) -> Option<String> {
 
 fn compact_ts(raw: &str) -> String {
     let s = raw.trim().trim_matches(['[', ']']);
-    // Strip trailing timezone offset or `Z` / `UTC` and fractional seconds for display.
+    // Strip trailing ` UTC` / ` GMT` or ` +0000` / ` -0700` timezone offset.
     let s = s
         .strip_suffix(" UTC")
         .or_else(|| s.strip_suffix(" GMT"))
         .unwrap_or(s);
-    // Normalize ISO `T` separator to space.
-    let s = if s.len() >= 19 && s.as_bytes().get(10) == Some(&b'T') {
+    let s = if s.len() > 6 {
+        let tail = &s.as_bytes()[s.len() - 6..];
+        if tail[0] == b' '
+            && matches!(tail[1], b'+' | b'-')
+            && tail[2..6].iter().all(u8::is_ascii_digit)
+        {
+            &s[..s.len() - 6]
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    // Normalize ISO `T` separator (`YYYY-MM-DDTHH:MM:SS`) or CLF `:` separator
+    // (`DD/Mon/YYYY:HH:MM:SS`) to space so `split_date_time` extracts the date & clock.
+    let mut s = if s.len() >= 19 && s.as_bytes().get(10) == Some(&b'T') {
         format!("{} {}", &s[..10], &s[11..])
+    } else if s.len() >= 20
+        && s.as_bytes()[2] == b'/'
+        && s.as_bytes()[6] == b'/'
+        && s.as_bytes()[11] == b':'
+    {
+        format!("{} {}", &s[..11], &s[12..])
     } else {
         s.to_owned()
     };
@@ -2331,7 +3657,23 @@ fn compact_ts(raw: &str) -> String {
             return prefix.to_owned();
         }
     }
-    s.trim_end_matches('Z').to_owned()
+    // Strip trailing `Z` or ISO `±HH:MM` / `±HHMM` offset.
+    if s.ends_with('Z') {
+        s.pop();
+    } else if s.len() > 6 {
+        let b = s.as_bytes();
+        let n = b.len();
+        if matches!(b[n - 6], b'+' | b'-')
+            && b[n - 5].is_ascii_digit()
+            && b[n - 4].is_ascii_digit()
+            && b[n - 3] == b':'
+            && b[n - 2].is_ascii_digit()
+            && b[n - 1].is_ascii_digit()
+        {
+            s.truncate(n - 6);
+        }
+    }
+    s
 }
 
 fn split_date_time(ts: &str) -> Option<(&str, &str)> {
@@ -3497,5 +4839,534 @@ mod tests {
             normalize_chunk("abcdefab-cdef-abcd-efab-cdefabcdefab"),
             "<id>"
         );
+    }
+
+    #[test]
+    fn logfmt_high_volume_info_burst_pins_errors_5xx_and_keeps_err_nil_routine() {
+        let mut stdout = String::new();
+        let mut line_no = 0usize;
+        let mut push = |s: &str| {
+            stdout.push_str(s);
+            stdout.push('\n');
+            line_no += 1;
+            line_no
+        };
+
+        let mut db_err_first = 0usize;
+        let mut db_err_last = 0usize;
+        let mut status_502_line = 0usize;
+        let mut status_500_line = 0usize;
+        let mut info_err_line = 0usize;
+
+        for i in 1..=90 {
+            let mm = (i / 60) % 60;
+            let ss = i % 60;
+            push(&format!(
+                "time=2026-12-27T10:{mm:02}:{ss:02}.{:03}Z level=INFO msg=\"request handled\" method=GET path=/api/orders/{} status=200 duration={:.1}ms request_id=req_{i:08x}",
+                (i * 17) % 1000,
+                10000 + i,
+                4.2 + (i % 20) as f64 * 0.7
+            ));
+            if i <= 15 {
+                // Benign `err=nil`, `err=<nil>`, `err=""`, and `errors=0` MUST stay Routine (INFO)!
+                let benign = match i % 3 {
+                    0 => "err=nil errors=0",
+                    1 => "err=<nil> errors=0",
+                    _ => "err=\"\" errors=0",
+                };
+                push(&format!(
+                    "time=2026-12-27T10:{mm:02}:{ss:02}Z level=INFO msg=\"cache refresh\" {benign} duration={}ms trace_id=tr_{i:06x}",
+                    2 + i
+                ));
+            }
+            if i <= 10 {
+                // Distinct 404 status must stay separate from 200 and NOT escalate to Error.
+                push(&format!(
+                    "time=2026-12-27T10:{mm:02}:{ss:02}Z level=INFO msg=\"request handled\" method=GET path=/api/orders/{} status=404 duration=3.1ms request_id=req_nf_{i:04}",
+                    70000 + i
+                ));
+            }
+            if i == 25 || i == 75 {
+                let host_octet = if i == 25 { 5 } else { 9 };
+                let l = push(&format!(
+                    "ts=2026-12-27T10:{mm:02}:{ss:02}Z caller=main.go:42 level=error msg=\"db timeout\" err=\"context deadline exceeded\" host=10.0.0.{host_octet}"
+                ));
+                if db_err_first == 0 {
+                    db_err_first = l;
+                }
+                db_err_last = l;
+            }
+            if i == 40 {
+                status_502_line = push(
+                    "time=2026-12-27T10:00:40.250Z level=INFO msg=\"request handled\" method=POST path=/api/orders/4421 status=502 duration=312.4ms request_id=req_badgw01",
+                );
+            }
+            if i == 41 {
+                // Distinct 500 on same path must NOT merge with 502.
+                status_500_line = push(
+                    "time=2026-12-27T10:00:41.500Z level=INFO msg=\"request handled\" method=POST path=/api/orders/4422 status=500 duration=88.1ms request_id=req_err500",
+                );
+            }
+            if i == 60 {
+                info_err_line = push(
+                    "time=2026-12-27T10:01:00Z level=INFO service=billing msg=\"retrying rpc\" err=\"connection reset by peer\" token=[redacted:secret:1d0d]",
+                );
+            }
+        }
+
+        let raw_len = stdout.len();
+        let out = format(&stdout, "", 8192).expect("logfmt logs should fold");
+        let reduction = 100.0 * (1.0 - out.len() as f64 / raw_len as f64);
+        if std::env::var_os("LOGVIEW_BENCH").is_some() {
+            println!(
+                "BENCH logfmt ({line_no} lines): {raw_len} B -> {} B ({reduction:.1}% reduction, {:.1}×)\n{out}",
+                out.len(),
+                raw_len as f64 / out.len().max(1) as f64
+            );
+        }
+        assert!(
+            reduction >= 80.0,
+            "expected >= 80% reduction on logfmt burst, got {reduction:.1}% ({raw_len} -> {} B)\n{out}",
+            out.len()
+        );
+
+        let err_pos = out.find("Errors & warnings:").expect("errors section");
+        let pat_pos = out.find("Routine patterns:").expect("patterns section");
+        assert!(err_pos < pat_pos, "{out}");
+        let err_section = &out[err_pos..pat_pos];
+        let pat_section = &out[pat_pos..];
+
+        // Repeated db timeout error folds across IPs with exact first/last pointers & caller service.
+        assert!(
+            err_section.contains(&format!(
+                "[main.go:42] ERROR db timeout | err=\"context deadline exceeded\" host=10.0.0.5 [stdout:{db_err_first}] [×2, first stdout:{db_err_first}, last stdout:{db_err_last}]"
+            )),
+            "{out}"
+        );
+        // 502 and 500 both escalate to Errors and NEVER merge with each other or with 200/404.
+        assert!(
+            err_section.contains(&format!(
+                "INFO request handled | status=502 method=POST path=/api/orders/4421 request_id=req_badgw01 duration=312.4ms [stdout:{status_502_line}]"
+            )),
+            "{out}"
+        );
+        assert!(
+            err_section.contains(&format!(
+                "INFO request handled | status=500 method=POST path=/api/orders/4422 request_id=req_err500 duration=88.1ms [stdout:{status_500_line}]"
+            )),
+            "{out}"
+        );
+        // Non-empty `err=` on INFO escalates and preserves redaction marker verbatim.
+        assert!(
+            err_section.contains(&format!(
+                "[billing] INFO retrying rpc | err=\"connection reset by peer\" token=[redacted:secret:1d0d] [stdout:{info_err_line}]"
+            )),
+            "{out}"
+        );
+
+        // `err=nil`, `err=<nil>`, `err=""`, `errors=0` MUST NOT appear in Errors section!
+        assert!(!err_section.contains("cache refresh"), "{out}");
+        assert!(pat_section.contains("cache refresh err=nil"), "{out}");
+        assert!(pat_section.contains("cache refresh err=<nil>"), "{out}");
+        assert!(pat_section.contains("cache refresh err=\"\""), "{out}");
+
+        // High-volume INFO 200 burst folds with time span and exact range; 404 stays distinct.
+        assert!(
+            pat_section.contains(
+                "×90 INFO request handled method=GET path=/api/orders/<id> status=200 duration=<dur> request_id=<id> (10:00:01..10:01:30)"
+            ),
+            "{out}"
+        );
+        assert!(
+            pat_section.contains(
+                "×10 INFO request handled method=GET path=/api/orders/<id> status=404 duration=<dur> request_id=<id>"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn standalone_clf_and_combined_access_logs_fold_200s_and_pin_5xx() {
+        let mut stdout = String::new();
+        let mut line_no = 0usize;
+        let mut push = |s: &str| {
+            stdout.push_str(s);
+            stdout.push('\n');
+            line_no += 1;
+            line_no
+        };
+
+        let uas = [
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+            "curl/8.7.1",
+            "Go-http-client/1.1",
+            "python-requests/2.32.3",
+        ];
+        let mut err_502_line = 0usize;
+        let mut err_500_line = 0usize;
+
+        for i in 1..=120 {
+            let mm = (i / 60) % 60;
+            let ss = i % 60;
+            let ua = uas[i % uas.len()];
+            push(&format!(
+                "10.0.0.{} - - [27/Dec/2026:10:{mm:02}:{ss:02} +0000] \"GET /api/orders/{}?page={}&sort=desc HTTP/1.1\" 200 {} \"-\" \"{ua}\"",
+                10 + (i % 80),
+                9000 + i,
+                (i % 9) + 1,
+                1400 + i * 7
+            ));
+            if i <= 15 {
+                // UUID + hex segments in path collapse cleanly; 404 stays distinct from 200.
+                push(&format!(
+                    "10.0.1.{} - bob [27/Dec/2026:10:{mm:02}:{ss:02} +0000] \"GET /api/sessions/550e8400-e29b-41d4-a716-44665544{i:04x}/items/deadbeef{i:04x} HTTP/1.1\" 404 - \"-\" \"{ua}\"",
+                    20 + i
+                ));
+            }
+            if i == 50 {
+                err_502_line = push(
+                    "10.0.0.88 - alice [27/Dec/2026:10:00:50 +0000] \"POST /api/orders/4421 HTTP/1.1\" 502 552 \"-\" \"curl/8.7.1\"",
+                );
+            }
+            if i == 90 {
+                err_500_line = push(
+                    "10.0.0.91 - - [27/Dec/2026:10:01:30 +0000] \"GET /api/orders/7712?page=1 HTTP/1.1\" 500 318 \"-\" \"Mozilla/5.0 (Macintosh)\"",
+                );
+            }
+        }
+        // Preserve redaction markers inside access-log query params and User-Agent.
+        let redacted_line = push(
+            "10.0.0.55 - - [27/Dec/2026:10:02:01 +0000] \"GET /api/auth?token=[redacted:secret:1d0d] HTTP/1.1\" 200 64 \"-\" \"agent [REDACTED API_KEY 9876]\"",
+        );
+
+        let raw_len = stdout.len();
+        let out = format(&stdout, "", 8192).expect("standalone access logs should fold");
+        let reduction = 100.0 * (1.0 - out.len() as f64 / raw_len as f64);
+        if std::env::var_os("LOGVIEW_BENCH").is_some() {
+            println!(
+                "BENCH access_log ({line_no} lines): {raw_len} B -> {} B ({reduction:.1}% reduction, {:.1}×)\n{out}",
+                out.len(),
+                raw_len as f64 / out.len().max(1) as f64
+            );
+        }
+        assert!(
+            reduction >= 85.0,
+            "expected >= 85% reduction on access logs, got {reduction:.1}% ({raw_len} -> {} B)\n{out}",
+            out.len()
+        );
+
+        let err_pos = out.find("Errors & warnings:").expect("errors section");
+        let pat_pos = out.find("Routine patterns:").expect("patterns section");
+        assert!(err_pos < pat_pos, "{out}");
+        let err_section = &out[err_pos..pat_pos];
+        let pat_section = &out[pat_pos..];
+
+        // Both 5xx errors pinned verbatim in Errors with exact line pointers; never merged!
+        assert!(
+            err_section.contains(&format!(
+                "10.0.0.88 - alice [27/Dec/2026:10:00:50 +0000] \"POST /api/orders/4421 HTTP/1.1\" 502 552 \"-\" \"curl/8.7.1\" [stdout:{err_502_line}]"
+            )),
+            "{out}"
+        );
+        assert!(
+            err_section.contains(&format!(
+                "10.0.0.91 - - [27/Dec/2026:10:01:30 +0000] \"GET /api/orders/7712?page=1 HTTP/1.1\" 500 318 \"-\" \"Mozilla/5.0 (Macintosh)\" [stdout:{err_500_line}]"
+            )),
+            "{out}"
+        );
+
+        // 120 × 200 requests fold across IPs, numeric IDs, query params, bytes, and User-Agents.
+        assert!(
+            pat_section.contains("×120 <ip> GET /api/orders/<id>?<q> 200 (10:00:01..10:02:00)"),
+            "{out}"
+        );
+        // 404 requests stay distinct and fold UUIDs + hex tokens cleanly.
+        assert!(
+            pat_section.contains("×15 <ip> GET /api/sessions/<id>/items/<id> 404"),
+            "{out}"
+        );
+        // Redaction markers in query string & UA are never dropped or mangled.
+        assert!(
+            out.contains("[redacted:secret:1d0d]")
+                && out.contains("[REDACTED API_KEY 9876]")
+                && out.contains(&format!("[stdout:{redacted_line}]")),
+            "{out}"
+        );
+
+        // Envoy timestamped access log burst also folds cleanly and pins 503.
+        let mut envoy = String::new();
+        for i in 1..=40 {
+            envoy.push_str(&format!(
+                "[2026-12-27T10:00:{:02}.123Z] \"GET /v1/orders/{} HTTP/1.1\" 200 - 0 {} 12 10 \"10.0.0.{}\" \"curl/8.7.1\" \"req-{i:04}\" \"api:8080\"\n",
+                i % 60,
+                1000 + i,
+                500 + i,
+                i % 20
+            ));
+        }
+        envoy.push_str(
+            "[2026-12-27T10:00:45.000Z] \"POST /v1/orders/9999 HTTP/1.1\" 503 UF 0 95 501 500 \"10.0.0.9\" \"curl/8.7.1\" \"req-9999\" \"api:8080\"\n",
+        );
+        let envoy_out = format(&envoy, "", 8192).expect("envoy access logs should fold");
+        assert!(
+            envoy_out.contains("POST /v1/orders/9999 HTTP/1.1\" 503")
+                && envoy_out.contains("[stdout:41]"),
+            "{envoy_out}"
+        );
+        assert!(
+            envoy_out.contains("×40 GET /v1/orders/<id> 200"),
+            "{envoy_out}"
+        );
+    }
+
+    #[test]
+    fn ten_runtime_stack_frames_dotnet_ruby_php_elixir_attach_to_error_blocks() {
+        let routine_section = |out: &str| -> String {
+            let after = out
+                .split("Routine patterns:")
+                .nth(1)
+                .expect("routine section");
+            after.split("Recent:").next().unwrap_or(after).to_owned()
+        };
+
+        // 1. .NET / C# (timestamped, divider line, inner exception, and back-to-back second error).
+        let mut dotnet = String::new();
+        for i in 1..=30 {
+            dotnet.push_str(&format!(
+                "2026-12-27T10:00:{:02}Z info: MyApp.OrderWorker[0] processed order {i} in {i}ms\n",
+                i % 60
+            ));
+        }
+        dotnet.push_str("2026-12-27T10:00:31Z Unhandled exception. System.InvalidOperationException: Sequence contains no elements\n");
+        dotnet.push_str(
+            "2026-12-27T10:00:31Z    at System.Linq.ThrowHelper.ThrowNoElementsException()\n",
+        );
+        dotnet.push_str("2026-12-27T10:00:31Z    at MyApp.Services.OrderService.Create(Order order) in /workspace/src/OrderService.cs:line 42\n");
+        dotnet.push_str("2026-12-27T10:00:31Z --- End of stack trace from previous location ---\n");
+        dotnet.push_str("2026-12-27T10:00:31Z    at Microsoft.AspNetCore.Routing.EndpointMiddleware.Invoke(HttpContext httpContext)\n");
+        dotnet.push_str("2026-12-27T10:00:32Z fail: Microsoft.AspNetCore.Diagnostics.ExceptionHandlerMiddleware[1]\n");
+        dotnet.push_str("2026-12-27T10:00:32Z  ---> System.Data.SqlClient.SqlException: Execution Timeout Expired\n");
+        dotnet.push_str("2026-12-27T10:00:32Z    at MyApp.Data.Repo.Query(String sql) in /workspace/src/Repo.cs:line 88\n");
+
+        let dotnet_out = format(&dotnet, "", 8192).expect(".NET log should fold");
+        let pat_part = routine_section(&dotnet_out);
+        assert!(
+            dotnet_out.contains("2 errors · 1 routine pattern"),
+            "{dotnet_out}"
+        );
+        assert!(dotnet_out.contains("[stdout:31-35]"), "{dotnet_out}");
+        assert!(dotnet_out.contains("[stdout:36-38]"), "{dotnet_out}");
+        assert!(
+            dotnet_out.contains("--- End of stack trace from previous location ---"),
+            "{dotnet_out}"
+        );
+        assert!(
+            dotnet_out.contains("OrderService.cs:line 42"),
+            "{dotnet_out}"
+        );
+        assert!(dotnet_out.contains("Repo.cs:line 88"), "{dotnet_out}");
+        assert!(
+            !pat_part.contains("OrderService.cs")
+                && !pat_part.contains("EndpointMiddleware")
+                && !pat_part.contains("End of stack trace"),
+            "frames leaked into routine patterns:\n{dotnet_out}"
+        );
+
+        // 2. Ruby / Rails (both unindented Rails frames and `\tfrom` Ruby 3.4 single-quoted frames).
+        let mut ruby = String::new();
+        for i in 1..=30 {
+            ruby.push_str(&format!(
+                "2026-12-27T10:00:{:02}Z INFO Completed 200 OK in {i}ms (Views: 0.4ms)\n",
+                i % 60
+            ));
+        }
+        ruby.push_str("2026-12-27T10:00:31Z ERROR NoMethodError (undefined method `amount' for nil:NilClass):\n");
+        ruby.push_str("2026-12-27T10:00:31Z app/services/billing_service.rb:42:in `charge'\n");
+        ruby.push_str("2026-12-27T10:00:31Z app/controllers/orders_controller.rb:18:in 'create'\n");
+        ruby.push_str("2026-12-27T10:00:31Z \tfrom /usr/local/bundle/gems/actionpack-7.1.3/lib/action_controller/metal/basic_implicit_render.rb:6:in 'send_action'\n");
+
+        let ruby_out = format(&ruby, "", 8192).expect("Ruby log should fold");
+        let ruby_pat = routine_section(&ruby_out);
+        assert!(
+            ruby_out.contains("1 error · 1 routine pattern"),
+            "{ruby_out}"
+        );
+        assert!(ruby_out.contains("[stdout:31-34]"), "{ruby_out}");
+        assert!(ruby_out.contains("billing_service.rb:42"), "{ruby_out}");
+        assert!(
+            ruby_out.contains("basic_implicit_render.rb:6"),
+            "{ruby_out}"
+        );
+        assert!(
+            !ruby_pat.contains(".rb:") && !ruby_pat.contains("send_action"),
+            "Ruby frames leaked into routine patterns:\n{ruby_out}"
+        );
+
+        // 3. PHP / Laravel / Symfony (unindented `#N`, `[internal function]`, `#N {main}`, `thrown in`, redaction marker, + 25-frame head+tail cap).
+        let mut php = String::new();
+        for i in 1..=30 {
+            php.push_str(&format!(
+                "[2026-12-27 10:00:{:02}] production.INFO: handled webhook id=wh_{i:04} in {i}ms\n",
+                i % 60
+            ));
+        }
+        php.push_str("PHP Fatal error:  Uncaught RuntimeException: Database connection failed in /var/www/app/Services/OrderService.php:42\n");
+        php.push_str("Stack trace:\n");
+        php.push_str("#0 /var/www/app/Auth.php(19): App\\Auth::verify('[redacted:secret:1d0d]')\n");
+        for i in 1..=22 {
+            php.push_str(&format!(
+                "#{i} /var/www/vendor/laravel/framework/src/Illuminate/Pipeline/Layer{i}.php({}): Illuminate\\Pipeline\\Pipeline->then()\n",
+                100 + i
+            ));
+        }
+        php.push_str("#23 [internal function]: Illuminate\\Routing\\Router->dispatch()\n");
+        php.push_str("#24 {main}\n");
+        php.push_str("  thrown in /var/www/app/Services/OrderService.php on line 42\n");
+        // Back-to-back second PHP error must NOT be swallowed by the first block!
+        php.push_str(
+            "PHP Fatal error:  Uncaught TypeError: Invalid tax rate in /var/www/app/Tax.php:9\n",
+        );
+        php.push_str("Stack trace:\n");
+        php.push_str("#0 /var/www/app/Tax.php(9): App\\Tax::rate()\n");
+        php.push_str("#1 {main}\n");
+
+        let php_out = format(&php, "", 8192).expect("PHP log should fold");
+        let php_pat = routine_section(&php_out);
+        assert!(
+            php_out.contains("2 errors · 1 routine pattern"),
+            "{php_out}"
+        );
+        assert!(php_out.contains("[stdout:31-58]"), "{php_out}");
+        assert!(php_out.contains("[stdout:59-62]"), "{php_out}");
+        assert!(php_out.contains("[redacted:secret:1d0d]"), "{php_out}");
+        assert!(php_out.contains("#24 {main}"), "{php_out}");
+        assert!(
+            php_out.contains("frame(s) omitted [stdout:31-58]"),
+            "{php_out}"
+        );
+        assert!(
+            php_out.contains("Uncaught TypeError: Invalid tax rate"),
+            "{php_out}"
+        );
+        assert!(
+            !php_pat.contains(".php(")
+                && !php_pat.contains("{main}")
+                && !php_pat.contains("thrown in"),
+            "PHP frames leaked into routine patterns:\n{php_out}"
+        );
+
+        // 4. Elixir / OTP (GenServer terminating + `** (RuntimeError)` + `(app ver)` frames, timestamped).
+        let mut elixir = String::new();
+        for i in 1..=30 {
+            elixir.push_str(&format!(
+                "2026-12-27T10:00:{:02}Z [info] Sent 200 in {i}ms\n",
+                i % 60
+            ));
+        }
+        elixir.push_str("2026-12-27T10:00:31Z [error] GenServer MyApp.OrderWorker terminating\n");
+        elixir.push_str("2026-12-27T10:00:31Z ** (RuntimeError) payment gateway timeout\n");
+        elixir.push_str("2026-12-27T10:00:31Z     (my_app 0.1.0) lib/my_app/orders.ex:42: MyApp.Orders.create/1\n");
+        elixir.push_str("2026-12-27T10:00:31Z     (plug 1.16.1) lib/plug/router.ex:246: Plug.Router.dispatch/2\n");
+        elixir.push_str("2026-12-27T10:00:31Z     (stdlib 5.2) :gen_server.call/3\n");
+
+        let elixir_out = format(&elixir, "", 8192).expect("Elixir log should fold");
+        let elixir_pat = routine_section(&elixir_out);
+        assert!(
+            elixir_out.contains("1 error · 1 routine pattern"),
+            "{elixir_out}"
+        );
+        assert!(elixir_out.contains("[stdout:31-35]"), "{elixir_out}");
+        assert!(
+            elixir_out.contains("** (RuntimeError) payment gateway timeout"),
+            "{elixir_out}"
+        );
+        assert!(
+            elixir_out.contains("(my_app 0.1.0) lib/my_app/orders.ex:42"),
+            "{elixir_out}"
+        );
+        assert!(
+            elixir_out.contains("(stdlib 5.2) :gen_server.call/3"),
+            "{elixir_out}"
+        );
+        assert!(
+            !elixir_pat.contains("orders.ex")
+                && !elixir_pat.contains("Plug.Router")
+                && !elixir_pat.contains("gen_server"),
+            "Elixir frames leaked into routine patterns:\n{elixir_out}"
+        );
+    }
+
+    #[test]
+    fn fail_closed_on_code_assignments_prose_and_non_access_text() {
+        // Strict `logfmt` rejects code assignments, shell env vars, numeric levels, and prose.
+        for bad_logfmt in [
+            "let x = 1; level = 2",
+            "const level = \"info\"; const msg = \"ok\";",
+            "level=2 count=5",
+            "level=high msg=\"alert\"",
+            "time=5 msg=\"elapsed\"",
+            "t=123 msg=hello",
+            "PATH=/usr/bin HOME=/root SHELL=/bin/zsh",
+            "The user said \"level=info msg=hello\" yesterday",
+            "INFO GET /health 200 1.2ms req_id=req-0001",
+            "level=info",
+            "level=info msg=\"unclosed quote",
+            "level=info msg=\"ok\"trailing",
+            "foo(level=info, msg=bar)",
+        ] {
+            assert!(
+                try_parse_logfmt_log(bad_logfmt).is_none(),
+                "false positive logfmt on: {bad_logfmt:?}"
+            );
+        }
+
+        // Strict CLF / Combined access-log parser rejects prose, code, bad timestamps, bad status/verb.
+        for bad_access in [
+            "Alice said \"GET /api/orders/1 HTTP/1.1\" 200 times",
+            "let resp = \"GET /api HTTP/1.1\";",
+            "10.0.0.1 - - [not-a-timestamp] \"GET / HTTP/1.1\" 200 10",
+            "10.0.0.1 - - [27/Dec/2026:10:00:01 +0000] \"GET / HTTP/1.1\" 999 10",
+            "10.0.0.1 - - [27/Dec/2026:10:00:01 +0000] \"BREW /coffee HTTP/1.1\" 200 10",
+            "10.0.0.1 - - [27/Dec/2026:10:00:01 +0000] \"GET relative/path HTTP/1.1\" 200 10",
+            "extra 10.0.0.1 - - [27/Dec/2026:10:00:01 +0000] \"GET / HTTP/1.1\" 200 10",
+            "\"GET /api/orders/1 HTTP/1.1\" 200 500",
+        ] {
+            assert!(
+                try_parse_access_log(bad_access, None).is_none(),
+                "false positive access log on: {bad_access:?}"
+            );
+        }
+
+        // Valid strict logfmt & CLF lines DO parse.
+        assert!(try_parse_logfmt_log(
+            "time=2026-12-27T10:00:01.123Z level=INFO msg=\"request handled\" method=GET path=/api/orders/12345 status=200"
+        ).is_some());
+        assert!(
+            try_parse_logfmt_log(
+                "ts=2026-12-27T10:00:02Z caller=main.go:42 msg=\"listening\" addr=:9090"
+            )
+            .is_some()
+        );
+        assert!(try_parse_access_log(
+            "10.0.0.42 - - [27/Dec/2026:10:00:01 +0000] \"GET /api/orders/9912?page=2 HTTP/1.1\" 200 1842 \"-\" \"Mozilla/5.0\"",
+            None
+        ).is_some());
+
+        // Unique source-code / prose blocks under max_bytes return None (no spurious folding).
+        let code_block = [
+            "let alpha = compute_alpha(1);",
+            "let beta = compute_beta(2);",
+            "let level = \"debug\";",
+            "const msg = \"hello world\";",
+            "if alpha > beta { return Ok(level); }",
+            "for item in collection.iter() {",
+            "    println!(\"{item:?}\");",
+            "}",
+            "fn helper(status: u16) -> bool { status == 200 }",
+            "struct Config { host: String, port: u16 }",
+        ]
+        .join("\n")
+            + "\n";
+        assert_eq!(format(&code_block, "", 8192), None);
     }
 }
