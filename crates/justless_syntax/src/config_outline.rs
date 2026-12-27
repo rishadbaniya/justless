@@ -1301,6 +1301,9 @@ fn yaml_structured_sections(
     if let Some(compose) = docker_compose_yaml_sections(file, text, line_starts, start, end) {
         return compose;
     }
+    if let Some(k8s) = k8s_single_doc_sections(text, line_starts, start, end) {
+        return k8s;
+    }
     yaml_single_doc_sections(text, line_starts, start, end, None)
 }
 
@@ -1387,6 +1390,7 @@ fn split_yaml_docs(text: &str, line_starts: &[usize]) -> Vec<(usize, usize)> {
                 && !t.starts_with('%')
                 && !yaml_is_bare_doc_sep(t)
                 && t != "..."
+                && !is_helm_directive_line(t)
         })
     };
 
@@ -1401,6 +1405,11 @@ fn split_yaml_docs(text: &str, line_starts: &[usize]) -> Vec<(usize, usize)> {
         }
     }
     docs
+}
+
+/// A line that is only a Helm/Go template action (`{{- if .Values.x }}`).
+fn is_helm_directive_line(trimmed: &str) -> bool {
+    trimmed.starts_with("{{") && trimmed.ends_with("}}")
 }
 
 fn yaml_multi_doc_sections(
@@ -3975,11 +3984,125 @@ fn docker_compose_yaml_sections(
 struct K8sDocInfo {
     start: usize,
     end: usize,
+    section_kind: &'static str,
     label: String,
     has_rich_detail: bool,
+    has_metadata: bool,
+    has_body_section: bool,
+    is_secret: bool,
 }
 
-fn k8s_mapping_key_count(
+fn k8s_section_kind(kind: &str) -> &'static str {
+    match kind.to_ascii_lowercase().as_str() {
+        "deployment" => "deployment",
+        "statefulset" => "statefulset",
+        "daemonset" => "daemonset",
+        "replicaset" => "replicaset",
+        "replicationcontroller" => "replicationcontroller",
+        "job" => "job",
+        "cronjob" => "cronjob",
+        "pod" => "pod",
+        "service" => "service",
+        "ingress" => "ingress",
+        "httproute" => "httproute",
+        "gateway" => "gateway",
+        "configmap" => "configmap",
+        "secret" => "secret",
+        "externalsecret" => "externalsecret",
+        "sealedsecret" => "sealedsecret",
+        "serviceaccount" => "serviceaccount",
+        "role" => "role",
+        "clusterrole" => "clusterrole",
+        "rolebinding" => "rolebinding",
+        "clusterrolebinding" => "clusterrolebinding",
+        "networkpolicy" => "networkpolicy",
+        "horizontalpodautoscaler" => "hpa",
+        "poddisruptionbudget" => "pdb",
+        "persistentvolumeclaim" => "pvc",
+        "persistentvolume" => "pv",
+        "namespace" => "namespace",
+        "customresourcedefinition" => "crd",
+        "helmrelease" => "helmrelease",
+        "kustomization" => "kustomization",
+        "scaledobject" => "scaledobject",
+        "trigger" => "trigger",
+        _ => "resource",
+    }
+}
+
+fn is_helm_template_expr(s: &str) -> bool {
+    s.starts_with("{{") && s.contains("}}")
+}
+
+/// Safe single-line scalar for non-secret Kubernetes / Helm summary fields.
+fn k8s_safe_value(raw: &str) -> Option<&str> {
+    if let Some(safe) = yaml_safe_scalar(raw) {
+        return Some(safe);
+    }
+    if yaml_is_block_scalar_indicator(raw) {
+        return None;
+    }
+    let stripped = yaml_strip_node_props(strip_yaml_comment(raw).trim());
+    if !is_helm_template_expr(stripped) {
+        return None;
+    }
+    let clean = yaml_clean_scalar(stripped);
+    (!clean.is_empty()
+        && !yaml_value_is_sensitive(clean)
+        && !justless_core::redact::finds_secret(clean))
+    .then_some(clean)
+}
+
+/// Resource names and namespaces (`db-creds`, `api-token-sync`) are identifiers,
+/// not values, so credential-sounding words stay visible; detected secrets,
+/// credential URLs, block scalars and flow collections never do.
+fn k8s_name_value(raw: &str) -> Option<&str> {
+    if let Some(safe) = k8s_safe_value(raw) {
+        return Some(safe);
+    }
+    if yaml_is_block_scalar_indicator(raw) {
+        return None;
+    }
+    let stripped = yaml_strip_node_props(strip_yaml_comment(raw).trim());
+    if stripped.starts_with(['{', '[', '*']) {
+        return None;
+    }
+    let clean = yaml_clean_scalar(stripped);
+    is_k8s_safe_key_name(clean).then_some(clean)
+}
+
+fn is_k8s_safe_key_name(key: &str) -> bool {
+    !key.is_empty()
+        && !key.contains(['\\', '\n', '\r', '\t', ' '])
+        && !YAML_SECRET_TOKEN.is_match(key)
+        && !yaml_has_credential_url(key)
+        && !justless_core::redact::finds_secret(key)
+}
+
+fn k8s_format_secret_keys(keys: &BTreeSet<String>) -> Option<String> {
+    if keys.is_empty() {
+        return None;
+    }
+    let safe: Vec<String> = keys
+        .iter()
+        .filter(|k| is_k8s_safe_key_name(k))
+        .take(4)
+        .map(|k| clip_label(k, 28))
+        .collect();
+    if safe.is_empty() {
+        let count = keys.len();
+        let noun = if count == 1 { "key" } else { "keys" };
+        return Some(format!("{count} {noun}"));
+    }
+    let extra = keys.len().saturating_sub(safe.len());
+    let mut list = safe.join(", ");
+    if extra > 0 {
+        list.push_str(&format!(", +{extra}"));
+    }
+    Some(format!("keys: [{list}]"))
+}
+
+fn k8s_mapping_key_names(
     text: &str,
     line_starts: &[usize],
     start: usize,
@@ -3987,10 +4110,103 @@ fn k8s_mapping_key_count(
     keys_out: &mut BTreeSet<String>,
 ) {
     if let Some(child_indent) = yaml_first_child_indent(text, line_starts, start, end) {
-        for (_, k) in yaml_keys_at_indent(text, line_starts, start, end, child_indent) {
-            keys_out.insert(k);
+        for (line_idx, k) in yaml_keys_at_indent(text, line_starts, start, end, child_indent) {
+            if !yaml_key_is_escaped(line_text(text, line_starts, line_idx), &k) {
+                keys_out.insert(k);
+            }
         }
     }
+}
+
+/// Extract key names only (NEVER secret values or `remoteRef` targets) from
+/// `ExternalSecret` / `SealedSecret` `spec:` sections.
+fn k8s_external_secret_summary(
+    text: &str,
+    line_starts: &[usize],
+    spec_start: usize,
+    spec_end: usize,
+    keys_out: &mut BTreeSet<String>,
+) -> Vec<String> {
+    let mut refresh: Option<String> = None;
+    let mut data_map_indent: Option<usize> = None;
+    let mut data_map_child_indent: Option<usize> = None;
+
+    yaml_visit_lines(
+        text,
+        line_starts,
+        spec_start,
+        spec_end,
+        |_, indent, trimmed| {
+            if let Some(parent_ind) = data_map_indent {
+                if indent <= parent_ind {
+                    data_map_indent = None;
+                    data_map_child_indent = None;
+                } else {
+                    let target_ind = *data_map_child_indent.get_or_insert(indent);
+                    if indent == target_ind
+                        && !trimmed.starts_with('-')
+                        && let Some((k, _)) = yaml_mapping_key(trimmed)
+                        && !yaml_key_is_escaped(trimmed, k)
+                    {
+                        keys_out.insert(k.to_owned());
+                    }
+                    return true;
+                }
+            }
+
+            let kv_str = trimmed
+                .strip_prefix("- ")
+                .map(str::trim_start)
+                .unwrap_or(trimmed);
+            if let Some((k, raw)) = yaml_mapping_key(kv_str) {
+                match k {
+                    "refreshInterval" if refresh.is_none() => {
+                        let val = yaml_clean_scalar(raw);
+                        if !val.is_empty()
+                            && val
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                        {
+                            refresh = Some(val.to_owned());
+                        }
+                    }
+                    "secretKey" => {
+                        let val = yaml_clean_scalar(raw);
+                        if is_k8s_safe_key_name(val) {
+                            keys_out.insert(val.to_owned());
+                        }
+                    }
+                    "encryptedData" | "data" | "stringData" => {
+                        if let Some(entries) = yaml_flow_mapping_entries(raw) {
+                            for (fk, _) in entries {
+                                if is_k8s_safe_key_name(fk) {
+                                    keys_out.insert(fk.to_owned());
+                                }
+                            }
+                        } else if strip_yaml_comment(raw).trim().is_empty() && k != "data" {
+                            data_map_indent = Some(indent);
+                            data_map_child_indent = None;
+                        } else if k == "data" && strip_yaml_comment(raw).trim().is_empty() {
+                            // Distinguish `spec.target.template.data:` (mapping of key->val) from
+                            // `spec.data:` (sequence of `- secretKey: ...`).
+                            if indent >= 4 {
+                                data_map_indent = Some(indent);
+                                data_map_child_indent = None;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            true
+        },
+    );
+
+    let mut parts = Vec::new();
+    if let Some(r) = refresh {
+        parts.push(format!("refresh={}", clip_label(&r, 16)));
+    }
+    parts
 }
 
 fn k8s_sequence_item_count(
@@ -4035,14 +4251,17 @@ fn k8s_workload_summary(
     let mut schedule: Option<String> = None;
     let mut images: Vec<String> = Vec::new();
     let mut total_images = 0usize;
+    let mut container_names: Vec<String> = Vec::new();
+    let mut total_containers = 0usize;
+    let mut container_ports: Vec<String> = Vec::new();
+    let mut total_ports = 0usize;
 
     if let Some(spec_indent) = yaml_first_child_indent(text, line_starts, spec_start, spec_end) {
         for (l, k) in yaml_keys_at_indent(text, line_starts, spec_start, spec_end, spec_indent) {
             if let Some((_, raw)) = yaml_mapping_key(line_text(text, line_starts, l).trim()) {
-                let val = yaml_clean_scalar(raw);
-                if val.is_empty() || yaml_is_block_scalar_indicator(raw) {
+                let Some(val) = k8s_safe_value(raw) else {
                     continue;
-                }
+                };
                 match k.as_str() {
                     "replicas" if replicas.is_none() => replicas = Some(val.to_owned()),
                     "schedule" if schedule.is_none() => schedule = Some(val.to_owned()),
@@ -4052,23 +4271,103 @@ fn k8s_workload_summary(
         }
     }
 
-    yaml_visit_lines(text, line_starts, spec_start, spec_end, |_, _, trimmed| {
-        let kv_str = trimmed
-            .strip_prefix("- ")
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
-        if let Some(("image", raw)) = yaml_mapping_key(kv_str)
-            && let Some(val) = yaml_safe_scalar(raw)
-        {
-            total_images += 1;
-            if images.is_empty() {
-                images.push(val.to_owned());
-            }
-        }
-        true
-    });
+    let mut containers_indent: Option<usize> = None;
+    let mut item_indent: Option<usize> = None;
+    let mut prop_indent: Option<usize> = None;
+    let mut ports_indent: Option<usize> = None;
 
-    let has_rich = total_images > 0 || schedule.is_some();
+    yaml_visit_lines(
+        text,
+        line_starts,
+        spec_start,
+        spec_end,
+        |_, indent, trimmed| {
+            if let Some(ci) = containers_indent
+                && indent <= ci
+            {
+                containers_indent = None;
+                item_indent = None;
+                prop_indent = None;
+                ports_indent = None;
+            }
+            if let Some(pi) = ports_indent
+                && indent <= pi
+            {
+                ports_indent = None;
+            }
+
+            let is_dash = trimmed == "-" || trimmed.starts_with("- ");
+            let kv_str = trimmed
+                .strip_prefix("- ")
+                .map(str::trim_start)
+                .unwrap_or(trimmed);
+
+            if let Some((k, raw)) = yaml_mapping_key(kv_str) {
+                if matches!(k, "containers" | "initContainers")
+                    && strip_yaml_comment(raw).trim().is_empty()
+                {
+                    containers_indent = Some(indent);
+                    item_indent = None;
+                    prop_indent = None;
+                    ports_indent = None;
+                    return true;
+                }
+                if k == "image"
+                    && let Some(val) = k8s_safe_value(raw)
+                {
+                    total_images += 1;
+                    if images.is_empty() {
+                        images.push(val.to_owned());
+                    }
+                }
+                if containers_indent.is_some() {
+                    if is_dash {
+                        let target_item = *item_indent.get_or_insert(indent);
+                        if indent == target_item {
+                            prop_indent = None;
+                            ports_indent = None;
+                            if k == "name"
+                                && let Some(val) = k8s_safe_value(raw)
+                            {
+                                total_containers += 1;
+                                if container_names.len() < 3 {
+                                    container_names.push(clip_label(val, 24));
+                                }
+                            }
+                        }
+                    } else if let Some(target_item) = item_indent
+                        && indent > target_item
+                    {
+                        let target_prop = *prop_indent.get_or_insert(indent);
+                        if indent == target_prop {
+                            if k == "name"
+                                && let Some(val) = k8s_safe_value(raw)
+                            {
+                                total_containers += 1;
+                                if container_names.len() < 3 {
+                                    container_names.push(clip_label(val, 24));
+                                }
+                            } else if k == "ports" {
+                                ports_indent = Some(indent);
+                            }
+                        }
+                    }
+                    if ports_indent.is_some()
+                        && k == "containerPort"
+                        && let Some(val) = k8s_safe_value(raw)
+                    {
+                        total_ports += 1;
+                        if container_ports.len() < 3 {
+                            container_ports.push(clip_label(val, 12));
+                        }
+                    }
+                }
+            }
+            true
+        },
+    );
+
+    let has_rich = total_images > 0 || schedule.is_some() || total_ports > 0;
     let mut parts = Vec::new();
     if let Some(r) = replicas {
         parts.push(format!("replicas={}", clip_label(&r, 12)));
@@ -4080,6 +4379,21 @@ fn k8s_workload_summary(
         let mut s = format!("image={}", clip_label(first_img, 42));
         if total_images > 1 {
             s.push_str(&format!(" +{}", total_images - 1));
+        }
+        parts.push(s);
+    } else if !container_names.is_empty() {
+        let extra = total_containers.saturating_sub(container_names.len());
+        let mut s = format!("containers={}", container_names.join(", "));
+        if extra > 0 {
+            s.push_str(&format!(", +{extra}"));
+        }
+        parts.push(s);
+    }
+    if !container_ports.is_empty() {
+        let extra = total_ports.saturating_sub(container_ports.len());
+        let mut s = format!("ports={}", container_ports.join(", "));
+        if extra > 0 {
+            s.push_str(&format!(", +{extra}"));
         }
         parts.push(s);
     }
@@ -4158,6 +4472,8 @@ fn k8s_ingress_summary(
 ) -> Vec<String> {
     let mut hosts = Vec::new();
     let mut total_hosts = 0usize;
+    let mut paths = Vec::new();
+    let mut total_paths = 0usize;
     let mut class_name: Option<String> = None;
 
     yaml_visit_lines(text, line_starts, spec_start, spec_end, |_, _, trimmed| {
@@ -4165,21 +4481,26 @@ fn k8s_ingress_summary(
             .strip_prefix("- ")
             .map(str::trim_start)
             .unwrap_or(trimmed);
-        if let Some((k, raw)) = yaml_mapping_key(kv_str) {
-            let val = yaml_clean_scalar(raw);
-            if !val.is_empty() && !yaml_is_block_scalar_indicator(raw) {
-                match k {
-                    "host" => {
-                        total_hosts += 1;
-                        if hosts.len() < 2 {
-                            hosts.push(clip_label(val, 32));
-                        }
+        if let Some((k, raw)) = yaml_mapping_key(kv_str)
+            && let Some(val) = k8s_safe_value(raw)
+        {
+            match k {
+                "host" => {
+                    total_hosts += 1;
+                    if hosts.len() < 2 {
+                        hosts.push(clip_label(val, 32));
                     }
-                    "ingressClassName" if class_name.is_none() => {
-                        class_name = Some(val.to_owned());
-                    }
-                    _ => {}
                 }
+                "path" => {
+                    total_paths += 1;
+                    if paths.len() < 2 {
+                        paths.push(clip_label(val, 24));
+                    }
+                }
+                "ingressClassName" if class_name.is_none() => {
+                    class_name = Some(val.to_owned());
+                }
+                _ => {}
             }
         }
         true
@@ -4195,6 +4516,100 @@ fn k8s_ingress_summary(
         parts.push(s);
     } else if let Some(cls) = class_name {
         parts.push(clip_label(&cls, 24));
+    }
+    if !paths.is_empty() {
+        let extra = total_paths.saturating_sub(paths.len());
+        let mut s = format!("paths={}", paths.join(", "));
+        if extra > 0 {
+            s.push_str(&format!(", +{extra}"));
+        }
+        parts.push(s);
+    }
+    parts
+}
+
+fn k8s_hpa_summary(
+    text: &str,
+    line_starts: &[usize],
+    spec_start: usize,
+    spec_end: usize,
+) -> Vec<String> {
+    let mut min_r: Option<String> = None;
+    let mut max_r: Option<String> = None;
+    let mut target_name: Option<String> = None;
+    let mut in_target = false;
+    let mut target_indent = 0usize;
+
+    yaml_visit_lines(
+        text,
+        line_starts,
+        spec_start,
+        spec_end,
+        |_, indent, trimmed| {
+            if in_target && indent <= target_indent {
+                in_target = false;
+            }
+            if let Some((k, raw)) = yaml_mapping_key(trimmed) {
+                if k == "scaleTargetRef" {
+                    in_target = true;
+                    target_indent = indent;
+                } else if in_target && k == "name" && target_name.is_none() {
+                    if let Some(v) = k8s_safe_value(raw) {
+                        target_name = Some(v.to_owned());
+                    }
+                } else if !in_target {
+                    match k {
+                        "minReplicas" if min_r.is_none() => {
+                            if let Some(v) = k8s_safe_value(raw) {
+                                min_r = Some(v.to_owned());
+                            }
+                        }
+                        "maxReplicas" if max_r.is_none() => {
+                            if let Some(v) = k8s_safe_value(raw) {
+                                max_r = Some(v.to_owned());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            true
+        },
+    );
+
+    let mut parts = Vec::new();
+    if let Some(t) = target_name {
+        parts.push(format!("target={}", clip_label(&t, 28)));
+    }
+    match (min_r, max_r) {
+        (Some(lo), Some(hi)) => parts.push(format!("replicas={lo}..{hi}")),
+        (None, Some(hi)) => parts.push(format!("max={hi}")),
+        (Some(lo), None) => parts.push(format!("min={lo}")),
+        (None, None) => {}
+    }
+    parts
+}
+
+fn k8s_triggers_summary(
+    text: &str,
+    line_starts: &[usize],
+    spec_start: usize,
+    spec_end: usize,
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(spec_indent) = yaml_first_child_indent(text, line_starts, spec_start, spec_end) {
+        let props = yaml_keys_at_indent(text, line_starts, spec_start, spec_end, spec_indent);
+        for (ppos, (pfirst, pkey)) in props.iter().enumerate() {
+            let pnext = props.get(ppos + 1).map_or(spec_end, |p| p.0);
+            if pkey == "triggers" {
+                let count =
+                    k8s_sequence_item_count(text, line_starts, *pfirst + 1, pnext, spec_indent + 1);
+                if count > 0 {
+                    let noun = if count == 1 { "trigger" } else { "triggers" };
+                    parts.push(format!("{count} {noun}"));
+                }
+            }
+        }
     }
     parts
 }
@@ -4215,6 +4630,7 @@ fn parse_k8s_doc(
     let mut data_spans: Vec<(usize, usize)> = Vec::new();
     let mut metadata_flow: Option<Vec<(&str, &str)>> = None;
     let mut flow_data_keys: BTreeSet<String> = BTreeSet::new();
+    let mut has_body_section = false;
 
     for (pos, (first, key)) in top_keys.iter().enumerate() {
         let next = top_keys.get(pos + 1).map_or(end, |k| k.0);
@@ -4231,7 +4647,8 @@ fn parse_k8s_doc(
                 let val = yaml_clean_scalar(stripped);
                 if !val.is_empty()
                     && !yaml_is_block_scalar_indicator(raw_val)
-                    && !stripped.starts_with(['{', '['])
+                    && !stripped.starts_with(['{', '[', '*', '!'])
+                    && !val.contains('\\')
                 {
                     kind = Some(val.to_owned());
                 }
@@ -4240,8 +4657,17 @@ fn parse_k8s_doc(
                 metadata_span = Some((*first + 1, next));
                 metadata_flow = yaml_flow_mapping_entries(raw_val);
             }
-            "spec" => spec_span = Some((*first + 1, next)),
-            "rules" => rules_span = Some((*first + 1, next)),
+            "spec" => {
+                spec_span = Some((*first + 1, next));
+                has_body_section = true;
+            }
+            "rules" => {
+                rules_span = Some((*first + 1, next));
+                has_body_section = true;
+            }
+            "subjects" | "roleRef" | "webhooks" | "triggers" => {
+                has_body_section = true;
+            }
             "type" => {
                 let stripped = yaml_strip_node_props(strip_yaml_comment(raw_val).trim());
                 let val = yaml_clean_scalar(stripped);
@@ -4255,8 +4681,9 @@ fn parse_k8s_doc(
                 }
             }
             "data" | "stringData" | "binaryData" => {
+                has_body_section = true;
                 data_spans.push((*first + 1, next));
-                // Count the keys of a flow map (`data: {a: "1"}`), never its values.
+                // Collect only the key names of a flow map (`data: {a: "1"}`), never its values.
                 if let Some(entries) = yaml_flow_mapping_entries(raw_val) {
                     flow_data_keys.extend(entries.into_iter().map(|(k, _)| k.to_owned()));
                 }
@@ -4269,6 +4696,7 @@ fn parse_k8s_doc(
         return None;
     }
     let kind = kind?;
+    let has_metadata = metadata_span.is_some();
     // `List`/`SecretList` documents carry no `metadata:` of their own.
     let (meta_start, meta_end) = match metadata_span {
         Some(span) => span,
@@ -4280,10 +4708,9 @@ fn parse_k8s_doc(
     let mut meta_gen_name: Option<String> = None;
     let mut meta_namespace: Option<String> = None;
     for (k, raw) in metadata_flow.unwrap_or_default() {
-        let val = yaml_clean_scalar(raw);
-        if val.is_empty() {
+        let Some(val) = k8s_name_value(raw) else {
             continue;
-        }
+        };
         match k {
             "name" if meta_name.is_none() => meta_name = Some(val.to_owned()),
             "generateName" if meta_gen_name.is_none() => meta_gen_name = Some(val.to_owned()),
@@ -4294,10 +4721,9 @@ fn parse_k8s_doc(
     if let Some(meta_indent) = yaml_first_child_indent(text, line_starts, meta_start, meta_end) {
         for (l, k) in yaml_keys_at_indent(text, line_starts, meta_start, meta_end, meta_indent) {
             if let Some((_, raw)) = yaml_mapping_key(line_text(text, line_starts, l).trim()) {
-                let val = yaml_clean_scalar(raw);
-                if val.is_empty() || yaml_is_block_scalar_indicator(raw) {
+                let Some(val) = k8s_name_value(raw) else {
                     continue;
-                }
+                };
                 match k.as_str() {
                     "name" if meta_name.is_none() => meta_name = Some(val.to_owned()),
                     "generateName" if meta_gen_name.is_none() => {
@@ -4312,17 +4738,28 @@ fn parse_k8s_doc(
         }
     }
 
+    let section_kind = k8s_section_kind(&kind);
     let resource_name = meta_name.or(meta_gen_name);
-    let base = match (&meta_namespace, &resource_name) {
-        (Some(ns), Some(n)) => format!("{kind}/{ns}/{n}"),
-        (None, Some(n)) => format!("{kind}/{n}"),
-        (Some(ns), None) => format!("{kind}/{ns}"),
-        (None, None) => kind.clone(),
+    let base = if section_kind == "resource" {
+        match (&meta_namespace, &resource_name) {
+            (Some(ns), Some(n)) => format!("{kind}/{ns}/{n}"),
+            (None, Some(n)) => format!("{kind}/{n}"),
+            (Some(ns), None) => format!("{kind}/{ns}"),
+            (None, None) => kind.clone(),
+        }
+    } else {
+        match (&meta_namespace, &resource_name) {
+            (Some(ns), Some(n)) => format!("{ns}/{n}"),
+            (None, Some(n)) => n.clone(),
+            (Some(ns), None) => ns.clone(),
+            (None, None) => kind.clone(),
+        }
     };
 
     let mut has_rich_detail = meta_namespace.is_some();
     let mut summary: Vec<String> = Vec::new();
     let lower_kind = kind.to_ascii_lowercase();
+    let is_secret = yaml_kind_is_secret(&kind);
 
     match lower_kind.as_str() {
         "secret" => {
@@ -4333,19 +4770,37 @@ fn parse_k8s_doc(
             }
             let mut key_names = flow_data_keys.clone();
             for &(ds, de) in &data_spans {
-                k8s_mapping_key_count(text, line_starts, ds, de, &mut key_names);
+                k8s_mapping_key_names(text, line_starts, ds, de, &mut key_names);
             }
-            let count = key_names.len();
-            if count > 0 {
-                let noun = if count == 1 { "key" } else { "keys" };
-                summary.push(format!("{count} {noun}"));
+            if let Some(keys_label) = k8s_format_secret_keys(&key_names) {
+                summary.push(keys_label);
+            }
+        }
+        "externalsecret" | "sealedsecret" => {
+            // Security contract: NEVER read or print inline data or remoteRef values!
+            has_rich_detail = true;
+            let mut key_names = flow_data_keys.clone();
+            for &(ds, de) in &data_spans {
+                k8s_mapping_key_names(text, line_starts, ds, de, &mut key_names);
+            }
+            if let Some((ss, se)) = spec_span {
+                summary.extend(k8s_external_secret_summary(
+                    text,
+                    line_starts,
+                    ss,
+                    se,
+                    &mut key_names,
+                ));
+            }
+            if let Some(keys_label) = k8s_format_secret_keys(&key_names) {
+                summary.push(keys_label);
             }
         }
         "configmap" => {
             has_rich_detail = true;
             let mut key_names = flow_data_keys.clone();
             for &(ds, de) in &data_spans {
-                k8s_mapping_key_count(text, line_starts, ds, de, &mut key_names);
+                k8s_mapping_key_names(text, line_starts, ds, de, &mut key_names);
             }
             let count = key_names.len();
             if count > 0 {
@@ -4390,9 +4845,28 @@ fn parse_k8s_doc(
                 }
             }
         }
+        "horizontalpodautoscaler" => {
+            has_rich_detail = true;
+            if let Some((ss, se)) = spec_span {
+                summary.extend(k8s_hpa_summary(text, line_starts, ss, se));
+            }
+        }
+        "scaledobject" | "trigger" => {
+            has_rich_detail = true;
+            if let Some((ss, se)) = spec_span {
+                summary.extend(k8s_triggers_summary(text, line_starts, ss, se));
+            }
+        }
         _ => {
-            if lower_kind.ends_with("secret") {
+            if is_secret {
                 has_rich_detail = true;
+                let mut key_names = flow_data_keys.clone();
+                for &(ds, de) in &data_spans {
+                    k8s_mapping_key_names(text, line_starts, ds, de, &mut key_names);
+                }
+                if let Some(keys_label) = k8s_format_secret_keys(&key_names) {
+                    summary.push(keys_label);
+                }
             }
         }
     }
@@ -4400,8 +4874,12 @@ fn parse_k8s_doc(
     Some(K8sDocInfo {
         start,
         end,
-        label: format_bracketed_label(&base, &summary, 96),
+        section_kind,
+        label: format_bracketed_label(&base, &summary, 124),
         has_rich_detail,
+        has_metadata,
+        has_body_section,
+        is_secret,
     })
 }
 
@@ -4420,9 +4898,9 @@ fn k8s_multi_doc_sections(
     }
 
     // Activate enriched Kubernetes resource outlining for manifests with
-    // namespaces, workload images, service types/ports, ConfigMap/Secret/RBAC/
-    // Ingress resources, 3+ documents, or substantial length so tiny synthetic
-    // stub fixtures keep the compact generic multi-doc YAML view.
+    // namespaces, workload images/ports, service types/ports, ConfigMap/Secret/
+    // RBAC/Ingress resources, 3+ documents, or substantial length so tiny
+    // synthetic stub fixtures keep the compact generic multi-doc YAML view.
     let rich =
         docs.len() >= 3 || line_starts.len() >= 20 || parsed.iter().any(|d| d.has_rich_detail);
     if !rich {
@@ -4434,13 +4912,80 @@ fn k8s_multi_doc_sections(
     for doc in parsed {
         out.push(Section {
             name: doc.label,
-            kind: "resource",
+            kind: doc.section_kind,
             bytes: offset(doc.start)..offset(doc.end),
             signature_start: offset(doc.start),
             header_end: offset(doc.start),
         });
     }
     Some(out)
+}
+
+fn k8s_single_doc_sections(
+    text: &str,
+    line_starts: &[usize],
+    start: usize,
+    end: usize,
+) -> Option<Vec<Section>> {
+    if yaml_has_unclosed_quote(text, line_starts, start, end) {
+        return None;
+    }
+    let doc = parse_k8s_doc(text, line_starts, start, end)?;
+    if !doc.has_metadata || !doc.has_body_section {
+        return None;
+    }
+
+    let offset = |line: usize| line_offset(line_starts, text.len(), line);
+    let mut out = Vec::new();
+    out.push(Section {
+        name: doc.label,
+        kind: doc.section_kind,
+        bytes: offset(doc.start)..offset(doc.end),
+        signature_start: offset(doc.start),
+        header_end: offset(doc.start),
+    });
+
+    let top_keys = yaml_keys_at_indent(text, line_starts, start, end, 0);
+    let secret_doc = doc.is_secret || yaml_doc_is_secret(text, line_starts, start, end);
+    for (pos, (first, key)) in top_keys.iter().enumerate() {
+        let next = top_keys.get(pos + 1).map_or(end, |k| k.0);
+        if matches!(key.as_str(), "apiVersion" | "kind") {
+            continue;
+        }
+        let raw_line = line_text(text, line_starts, *first);
+        let key_escaped = yaml_key_is_escaped(raw_line, key);
+        out.push(Section {
+            name: key.clone(),
+            kind: "section",
+            bytes: offset(*first)..offset(next),
+            signature_start: offset(*first),
+            header_end: offset(*first),
+        });
+        // Expand multi-line non-secret `spec` / `rules` children for fast navigation.
+        if !secret_doc
+            && !key_escaped
+            && !yaml_is_secret_data_key(key)
+            && key == "spec"
+            && next.saturating_sub(*first) >= 10
+            && let Some(child_indent) = yaml_first_child_indent(text, line_starts, *first + 1, next)
+        {
+            let children = yaml_keys_at_indent(text, line_starts, *first + 1, next, child_indent);
+            if should_expand_children(children.len(), next, &children) {
+                for (cpos, (cfirst, ckey)) in children.iter().enumerate() {
+                    let cnext = children.get(cpos + 1).map_or(next, |c| c.0);
+                    out.push(Section {
+                        name: format!("spec.{ckey}"),
+                        kind: "section",
+                        bytes: offset(*cfirst)..offset(cnext),
+                        signature_start: offset(*cfirst),
+                        header_end: offset(*cfirst),
+                    });
+                }
+            }
+        }
+    }
+
+    (out.len() >= 2).then_some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -4475,7 +5020,7 @@ fn json_sections(file: &str, text: &str, line_starts: &[usize], json5: bool) -> 
     let hide_values = is_tfvars_json_file(file);
     let mut sections = match root {
         JsonRoot::Object(members) => {
-            json_object_sections(text, line_starts, &members, json5, hide_values)
+            json_object_sections(file, text, line_starts, &members, json5, hide_values)
         }
         JsonRoot::Array(elements) => json_array_sections(text, line_starts, &elements),
     };
@@ -4484,11 +5029,7 @@ fn json_sections(file: &str, text: &str, line_starts: &[usize], json5: bool) -> 
             .get(section.signature_start..section.header_end)
             .unwrap_or_default();
         if hide_values || assignment_is_sensitive(&section.name, sig) {
-            let safe = if hide_values {
-                section.bytes.start
-            } else {
-                section.signature_start
-            };
+            let safe = section.bytes.start;
             section.signature_start = safe;
             section.header_end = safe;
         }
@@ -4496,7 +5037,15 @@ fn json_sections(file: &str, text: &str, line_starts: &[usize], json5: bool) -> 
     sections
 }
 
+fn is_package_json_file(file: &str) -> bool {
+    Path::new(file)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("package.json"))
+}
+
 fn json_object_sections(
+    file: &str,
     text: &str,
     line_starts: &[usize],
     members: &[JsonMember],
@@ -4534,6 +5083,12 @@ fn json_object_sections(
         if let Some(asyncapi) = asyncapi_json_sections(text, line_starts, members, minified, json5)
         {
             return asyncapi;
+        }
+        if !minified
+            && is_package_json_file(file)
+            && let Some(pkg) = package_json_sections(text, line_starts, members, json5)
+        {
+            return pkg;
         }
     }
 
@@ -4600,6 +5155,471 @@ fn json_object_sections(
         return Vec::new();
     }
     out
+}
+
+fn json_string_array_at(text: &str, start: usize, end: usize, json5: bool) -> Option<Vec<String>> {
+    let slice = text.get(start..end)?;
+    if !slice.starts_with('[') {
+        return None;
+    }
+    let mut scanner = JsonScanner::new(slice, json5);
+    let JsonRoot::Array(elements) = scanner.parse_root()? else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(elements.len());
+    for elem in elements {
+        if let Some(raw) = slice.get(elem.start..elem.end)
+            && let Some(decoded) = decode_json_string_literal(raw, json5)
+            && !decoded.is_empty()
+            && !yaml_value_is_sensitive(&decoded)
+            && !justless_core::redact::finds_secret(&decoded)
+        {
+            out.push(decoded);
+        }
+    }
+    Some(out)
+}
+
+fn package_json_member_bytes(
+    text: &str,
+    line_starts: &[usize],
+    siblings: &[JsonMember],
+    idx: usize,
+) -> Range<usize> {
+    let offset = |line: usize| line_offset(line_starts, text.len(), line);
+    let member = &siblings[idx];
+    let first_line = line_of(line_starts, member.key_start);
+    let last_line = line_of(line_starts, member.val_end.saturating_sub(1));
+    let prev_ends_here =
+        idx > 0 && line_of(line_starts, siblings[idx - 1].val_end.saturating_sub(1)) == first_line;
+    let next_starts_here = siblings
+        .get(idx + 1)
+        .is_some_and(|next| line_of(line_starts, next.key_start) == last_line);
+    let line_start = offset(first_line);
+    let line_end = offset(last_line + 1);
+    let prefix_ok = text
+        .get(line_start..member.key_start)
+        .is_some_and(|p| p.trim().is_empty());
+    let suffix_ok = text.get(member.val_end..line_end).is_some_and(|s| {
+        let rest = s.trim();
+        let rest = rest.strip_prefix(',').unwrap_or(rest).trim();
+        rest.is_empty() || rest.starts_with("//") || rest.starts_with("/*")
+    });
+    if !prev_ends_here && !next_starts_here && prefix_ok && suffix_ok {
+        line_start..line_end
+    } else {
+        member.key_start..member.val_end
+    }
+}
+
+fn is_package_json_meta_key(name: &str, line_span: usize) -> bool {
+    matches!(
+        name,
+        "name"
+            | "version"
+            | "description"
+            | "private"
+            | "type"
+            | "license"
+            | "author"
+            | "contributors"
+            | "maintainers"
+            | "repository"
+            | "homepage"
+            | "bugs"
+            | "keywords"
+            | "funding"
+            | "main"
+            | "module"
+            | "browser"
+            | "types"
+            | "typings"
+            | "bin"
+            | "files"
+            | "man"
+            | "directories"
+            | "sideEffects"
+            | "packageManager"
+            | "os"
+            | "cpu"
+    ) || (name == "engines" && line_span <= 6)
+}
+
+fn package_json_safe_str(text: &str, member: &JsonMember, json5: bool) -> Option<String> {
+    let raw = text.get(member.val_start..member.val_end)?;
+    let val = decode_json_string_literal(raw, json5)?;
+    (!val.is_empty()
+        && !val.contains(['\n', '\r'])
+        && !yaml_value_is_sensitive(&val)
+        && !justless_core::redact::finds_secret(&val))
+    .then_some(val)
+}
+
+fn package_json_format_preview(items: &[String], max_shown: usize, max_item: usize) -> String {
+    let shown: Vec<String> = items
+        .iter()
+        .take(max_shown)
+        .map(|s| clip_label(s, max_item))
+        .collect();
+    let extra = items.len().saturating_sub(shown.len());
+    let mut out = shown.join(", ");
+    if extra > 0 {
+        out.push_str(&format!(", +{extra}"));
+    }
+    out
+}
+
+fn package_json_sections(
+    text: &str,
+    line_starts: &[usize],
+    members: &[JsonMember],
+    json5: bool,
+) -> Option<Vec<Section>> {
+    if json_object_is_k8s_secret(text, members, json5) {
+        return None;
+    }
+    let has_pkg_signal = members.iter().any(|m| {
+        matches!(
+            m.name.as_str(),
+            "name"
+                | "version"
+                | "scripts"
+                | "dependencies"
+                | "devDependencies"
+                | "peerDependencies"
+                | "optionalDependencies"
+                | "workspaces"
+                | "exports"
+                | "overrides"
+                | "resolutions"
+                | "packageManager"
+                | "private"
+        )
+    });
+    if !has_pkg_signal {
+        return None;
+    }
+
+    let offset = |line: usize| line_offset(line_starts, text.len(), line);
+    let mut out: Vec<Section> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < members.len() {
+        let member = &members[idx];
+        let first_line = line_of(line_starts, member.key_start);
+        let last_line = line_of(line_starts, member.val_end.saturating_sub(1));
+        let span_lines = last_line.saturating_sub(first_line) + 1;
+
+        // Group contiguous top-level metadata keys into a single compact `metadata` section.
+        // Allowlisted manifest fields only; the row shows no raw values, and its
+        // label uses only values that pass the secret checks.
+        if is_package_json_meta_key(&member.name, span_lines) {
+            let run_start = idx;
+            let mut run_end = idx + 1;
+            while run_end < members.len() {
+                let m = &members[run_end];
+                let fl = line_of(line_starts, m.key_start);
+                let ll = line_of(line_starts, m.val_end.saturating_sub(1));
+                if is_package_json_meta_key(&m.name, ll.saturating_sub(fl) + 1) {
+                    run_end += 1;
+                } else {
+                    break;
+                }
+            }
+            let start_bytes = package_json_member_bytes(text, line_starts, members, run_start);
+            let end_bytes = package_json_member_bytes(text, line_starts, members, run_end - 1);
+            let bytes = start_bytes.start..end_bytes.end;
+
+            let mut pkg_name: Option<String> = None;
+            let mut pkg_ver: Option<String> = None;
+            let mut pkg_private = false;
+            let mut pkg_type: Option<String> = None;
+            let mut pkg_pm: Option<String> = None;
+            for m in &members[run_start..run_end] {
+                match m.name.as_str() {
+                    "name" if pkg_name.is_none() => {
+                        pkg_name = package_json_safe_str(text, m, json5);
+                    }
+                    "version" if pkg_ver.is_none() => {
+                        pkg_ver = package_json_safe_str(text, m, json5);
+                    }
+                    "private" => {
+                        if text.get(m.val_start..m.val_end) == Some("true") {
+                            pkg_private = true;
+                        }
+                    }
+                    "type" if pkg_type.is_none() => {
+                        pkg_type = package_json_safe_str(text, m, json5);
+                    }
+                    "packageManager" if pkg_pm.is_none() => {
+                        pkg_pm = package_json_safe_str(text, m, json5);
+                    }
+                    _ => {}
+                }
+            }
+            let mut parts = Vec::new();
+            match (pkg_name, pkg_ver) {
+                (Some(n), Some(v)) => {
+                    parts.push(format!("{}@{}", clip_label(&n, 36), clip_label(&v, 20)))
+                }
+                (Some(n), None) => parts.push(clip_label(&n, 40)),
+                (None, Some(v)) => parts.push(clip_label(&v, 20)),
+                (None, None) => {}
+            }
+            if pkg_private {
+                parts.push("private".into());
+            }
+            if let Some(t) = pkg_type {
+                parts.push(clip_label(&t, 16));
+            }
+            if let Some(pm) = pkg_pm {
+                parts.push(clip_label(&pm, 24));
+            }
+            if parts.is_empty() {
+                let keys: Vec<String> = members[run_start..run_end]
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .collect();
+                parts.push(package_json_format_preview(&keys, 3, 20));
+            }
+            out.push(Section {
+                name: format_bracketed_label("metadata", &parts, 124),
+                kind: "section",
+                bytes: bytes.clone(),
+                signature_start: bytes.start,
+                header_end: bytes.start,
+            });
+            idx = run_end;
+            continue;
+        }
+
+        let bytes = package_json_member_bytes(text, line_starts, members, idx);
+        match member.name.as_str() {
+            "scripts" => {
+                let count = member.children.len();
+                let summary = if count > 0 {
+                    let noun = if count == 1 { "script" } else { "scripts" };
+                    vec![format!("{count} {noun}")]
+                } else {
+                    Vec::new()
+                };
+                out.push(Section {
+                    name: format_bracketed_label("scripts", &summary, 124),
+                    kind: "section",
+                    bytes: bytes.clone(),
+                    signature_start: bytes.start,
+                    header_end: bytes.start,
+                });
+                if (1..=128).contains(&count) {
+                    for (cidx, child) in member.children.iter().enumerate() {
+                        let cbytes =
+                            package_json_member_bytes(text, line_starts, &member.children, cidx);
+                        let (sig_start, sig_end) = if child.val_start >= cbytes.start
+                            && child.val_end <= cbytes.end
+                            && line_of(line_starts, child.val_start)
+                                == line_of(line_starts, child.val_end.saturating_sub(1))
+                        {
+                            (child.val_start, child.val_end)
+                        } else {
+                            (cbytes.start, cbytes.start)
+                        };
+                        out.push(Section {
+                            name: clip_label(&child.name, 96),
+                            kind: "script",
+                            bytes: cbytes,
+                            signature_start: sig_start,
+                            header_end: sig_end,
+                        });
+                    }
+                }
+            }
+            "workspaces" => {
+                let mut ws_items =
+                    json_string_array_at(text, member.val_start, member.val_end, json5)
+                        .unwrap_or_default();
+                if ws_items.is_empty()
+                    && let Some(pkgs) = member.children.iter().find(|c| c.name == "packages")
+                {
+                    ws_items = json_string_array_at(text, pkgs.val_start, pkgs.val_end, json5)
+                        .unwrap_or_default();
+                }
+                let summary = if ws_items.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![package_json_format_preview(&ws_items, 3, 28)]
+                };
+                out.push(Section {
+                    name: format_bracketed_label("workspaces", &summary, 124),
+                    kind: "section",
+                    bytes: bytes.clone(),
+                    signature_start: bytes.start,
+                    header_end: bytes.start,
+                });
+            }
+            "exports" => {
+                if !member.children.is_empty() {
+                    let count = member.children.len();
+                    let noun = if count == 1 { "subpath" } else { "subpaths" };
+                    out.push(Section {
+                        name: format_bracketed_label("exports", &[format!("{count} {noun}")], 124),
+                        kind: "section",
+                        bytes: bytes.clone(),
+                        signature_start: bytes.start,
+                        header_end: bytes.start,
+                    });
+                    if count <= 48 {
+                        for (cidx, child) in member.children.iter().enumerate() {
+                            let cbytes = package_json_member_bytes(
+                                text,
+                                line_starts,
+                                &member.children,
+                                cidx,
+                            );
+                            if let Some(conds) =
+                                parse_json_object_at(text, child.val_start, child.val_end, json5)
+                            {
+                                let cond_names: Vec<String> =
+                                    conds.iter().map(|c| c.name.clone()).collect();
+                                let summary = if cond_names.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![package_json_format_preview(&cond_names, 4, 20)]
+                                };
+                                out.push(Section {
+                                    name: format_bracketed_label(&child.name, &summary, 120),
+                                    kind: "export",
+                                    bytes: cbytes.clone(),
+                                    signature_start: cbytes.start,
+                                    header_end: cbytes.start,
+                                });
+                            } else {
+                                let (sig_start, sig_end) = if child.val_start >= cbytes.start
+                                    && child.val_end <= cbytes.end
+                                    && line_of(line_starts, child.val_start)
+                                        == line_of(line_starts, child.val_end.saturating_sub(1))
+                                {
+                                    (child.val_start, child.val_end)
+                                } else {
+                                    (cbytes.start, cbytes.start)
+                                };
+                                out.push(Section {
+                                    name: clip_label(&child.name, 96),
+                                    kind: "export",
+                                    bytes: cbytes,
+                                    signature_start: sig_start,
+                                    header_end: sig_end,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    let (sig_start, sig_end) = if member.val_start >= bytes.start
+                        && member.val_end <= bytes.end
+                        && first_line == last_line
+                    {
+                        (member.val_start, member.val_end)
+                    } else {
+                        (bytes.start, bytes.start)
+                    };
+                    out.push(Section {
+                        name: "exports".into(),
+                        kind: "export",
+                        bytes,
+                        signature_start: sig_start,
+                        header_end: sig_end,
+                    });
+                }
+            }
+            "dependencies"
+            | "devDependencies"
+            | "peerDependencies"
+            | "optionalDependencies"
+            | "bundledDependencies"
+            | "bundleDependencies"
+            | "overrides"
+            | "resolutions" => {
+                let mut dep_names: Vec<String> = member
+                    .children
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .filter(|n| {
+                        !yaml_value_is_sensitive(n) && !justless_core::redact::finds_secret(n)
+                    })
+                    .collect();
+                if dep_names.is_empty()
+                    && let Some(arr) =
+                        json_string_array_at(text, member.val_start, member.val_end, json5)
+                {
+                    dep_names = arr;
+                }
+                let total = if !member.children.is_empty() {
+                    member.children.len()
+                } else {
+                    dep_names.len()
+                };
+                let summary = if total > 0 {
+                    let preview = package_json_format_preview(&dep_names, 3, 28);
+                    if preview.is_empty() {
+                        vec![format!("{total}")]
+                    } else {
+                        vec![format!("{total}: {preview}")]
+                    }
+                } else {
+                    Vec::new()
+                };
+                out.push(Section {
+                    name: format_bracketed_label(&member.name, &summary, 124),
+                    kind: "deps",
+                    bytes: bytes.clone(),
+                    signature_start: bytes.start,
+                    header_end: bytes.start,
+                });
+            }
+            _ => {
+                let is_single_line = first_line == last_line;
+                let (sig_start, header_end) = if is_single_line {
+                    let end = if member.val_end - member.key_start > 80 {
+                        member.val_start.min(bytes.end)
+                    } else {
+                        offset(first_line + 1).min(bytes.end)
+                    };
+                    (member.key_start, end)
+                } else {
+                    (bytes.start, bytes.start)
+                };
+                out.push(Section {
+                    name: clip_label(&member.name, 96),
+                    kind: if is_single_line { "key" } else { "section" },
+                    bytes,
+                    signature_start: sig_start,
+                    header_end,
+                });
+                if json_should_expand(member, line_starts) {
+                    for (cidx, child) in member.children.iter().enumerate() {
+                        let cfirst = line_of(line_starts, child.key_start);
+                        let clast = line_of(line_starts, child.val_end.saturating_sub(1));
+                        let cbytes =
+                            package_json_member_bytes(text, line_starts, &member.children, cidx);
+                        let cheader = if cfirst == clast && child.val_end - child.key_start > 80 {
+                            child.val_start.min(cbytes.end)
+                        } else {
+                            offset(cfirst + 1).min(cbytes.end)
+                        };
+                        out.push(Section {
+                            name: format!("{}.{}", member.name, child.name),
+                            kind: "section",
+                            bytes: cbytes,
+                            signature_start: child.key_start,
+                            header_end: cheader,
+                        });
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    (out.len() >= 2).then_some(out)
 }
 
 fn parse_json_object_at(
@@ -5736,82 +6756,206 @@ fn strip_hash_comment(s: &str) -> &str {
     s
 }
 
+struct MakeItem {
+    kind: &'static str,
+    name: String,
+    start: usize,
+    /// Exclusive line index of the item's own header (including `\` continuations) or `define` block.
+    own_end: usize,
+    has_sig: bool,
+}
+
 fn makefile_sections(text: &str, line_starts: &[usize]) -> Vec<Section> {
-    let mut targets: Vec<(usize, String, bool)> = Vec::new();
-    let mut in_define = false;
-    let mut continued = false;
+    let mut items: Vec<MakeItem> = Vec::new();
+    let mut non_recipe_lines: Vec<usize> = Vec::new();
+    let mut define_open: Option<(usize, String)> = None;
+    let mut idx = 0usize;
 
-    for idx in 0..line_starts.len() {
+    while idx < line_starts.len() {
         let line = line_text(text, line_starts, idx);
-        let next_continued = ends_with_odd_backslashes(line);
-        if continued {
-            continued = next_continued;
-            continue;
-        }
-        continued = next_continued;
-
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if in_define {
+
+        if let Some((def_start, def_name)) = &define_open {
             if trimmed == "endef" || trimmed.starts_with("endef ") || trimmed.starts_with("endef\t")
             {
-                in_define = false;
+                let start = *def_start;
+                let name = def_name.clone();
+                define_open = None;
+                items.push(MakeItem {
+                    kind: "var",
+                    name,
+                    start,
+                    own_end: idx + 1,
+                    has_sig: false,
+                });
             }
+            idx += 1;
             continue;
         }
-        if line.starts_with([' ', '\t']) {
+
+        // Advance past backslash-continued lines as one logical line.
+        let mut cont_end = idx + 1;
+        let mut cur_line = line;
+        while ends_with_odd_backslashes(cur_line) && cont_end < line_starts.len() {
+            cur_line = line_text(text, line_starts, cont_end);
+            cont_end += 1;
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with('#') || line.starts_with([' ', '\t']) {
+            idx = cont_end;
             continue;
         }
-        if make_opens_define(trimmed) {
-            in_define = true;
+
+        if let Some(def_name) = parse_make_define_name(trimmed) {
+            define_open = Some((idx, def_name));
+            idx += 1;
             continue;
         }
+
+        if let Some(has_extra) = parse_make_phony(line) {
+            items.push(MakeItem {
+                kind: "phony",
+                name: ".PHONY".into(),
+                start: idx,
+                own_end: cont_end,
+                has_sig: has_extra,
+            });
+            idx = cont_end;
+            continue;
+        }
+
         if let Some((name, has_extra)) = parse_make_target(line) {
-            targets.push((idx, name, has_extra));
+            items.push(MakeItem {
+                kind: "target",
+                name,
+                start: idx,
+                own_end: cont_end,
+                has_sig: has_extra,
+            });
+            idx = cont_end;
+            continue;
         }
+
+        if let Some(name) = parse_make_var(line) {
+            let sensitive = assignment_is_sensitive(&name, line);
+            items.push(MakeItem {
+                kind: "var",
+                name,
+                start: idx,
+                own_end: cont_end,
+                has_sig: !sensitive,
+            });
+            idx = cont_end;
+            continue;
+        }
+
+        if !make_conditional_directive(trimmed) {
+            non_recipe_lines.push(idx);
+        }
+        idx = cont_end;
     }
 
-    if in_define || targets.len() < 2 {
+    if define_open.is_some() || items.len() < 2 {
         return Vec::new();
     }
 
     let offset = |line: usize| line_offset(line_starts, text.len(), line);
-    let mut out = Vec::with_capacity(targets.len() + 1);
-    if targets[0].0 > 0
-        && let Some(first_stmt) = (0..targets[0].0).find(|&i| {
-            let t = line_text(text, line_starts, i).trim();
-            !t.is_empty() && !t.starts_with('#')
-        })
-    {
-        out.push(Section {
-            name: "(root)".into(),
-            kind: "section",
-            bytes: offset(0)..offset(targets[0].0),
-            signature_start: offset(first_stmt),
-            header_end: offset(first_stmt + 1),
-        });
-    }
+    let mut out = Vec::with_capacity(items.len());
 
-    for (pos, (first, name, has_extra)) in targets.iter().enumerate() {
-        let end_line = targets.get(pos + 1).map_or(line_starts.len(), |t| t.0);
+    for (pos, item) in items.iter().enumerate() {
+        let next_item_line = items.get(pos + 1).map_or(line_starts.len(), |n| n.start);
+        let end_line = if item.kind == "target" {
+            let boundary = non_recipe_lines
+                .iter()
+                .copied()
+                .find(|&l| l >= item.own_end && l < next_item_line)
+                .unwrap_or(next_item_line);
+            make_target_body_end(text, line_starts, item.own_end, boundary)
+        } else {
+            item.own_end
+        };
         out.push(Section {
-            name: name.clone(),
-            kind: "target",
-            bytes: offset(*first)..offset(end_line),
-            signature_start: offset(*first),
-            header_end: if *has_extra {
-                offset(*first + 1)
+            name: item.name.clone(),
+            kind: item.kind,
+            bytes: offset(item.start)..offset(end_line),
+            signature_start: offset(item.start),
+            header_end: if item.has_sig {
+                offset(item.start + 1).min(offset(end_line))
             } else {
-                offset(*first)
+                offset(item.start)
             },
         });
     }
     out
 }
 
-fn make_opens_define(trimmed: &str) -> bool {
+fn make_conditional_directive(trimmed: &str) -> bool {
+    let word = trimmed
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or_default();
+    matches!(
+        word,
+        "ifeq" | "ifneq" | "ifdef" | "ifndef" | "else" | "endif"
+    )
+}
+
+/// Extend a target's span across its `\t`-indented recipe lines (and conditionals
+/// containing recipe lines) while trimming trailing blank and col-0 comment noise.
+fn make_target_body_end(text: &str, line_starts: &[usize], own_end: usize, limit: usize) -> usize {
+    let mut last_body = own_end;
+    let mut cond_depth = 0usize;
+    let mut cond_has_recipe = false;
+    let mut i = own_end;
+    while i < limit {
+        let line = line_text(text, line_starts, i);
+        let mut cont_end = i + 1;
+        let mut cur = line;
+        while ends_with_odd_backslashes(cur) && cont_end < limit {
+            cur = line_text(text, line_starts, cont_end);
+            cont_end += 1;
+        }
+        let trimmed = line.trim();
+        if line.starts_with('\t') {
+            last_body = cont_end;
+            if cond_depth > 0 {
+                cond_has_recipe = true;
+            }
+        } else if trimmed.is_empty() || trimmed.starts_with('#') {
+            // Skip blank/comment noise unless followed by another recipe line.
+        } else if make_conditional_directive(trimmed) {
+            let word = trimmed
+                .split(|c: char| c.is_whitespace() || c == '(')
+                .next()
+                .unwrap_or_default();
+            match word {
+                "ifeq" | "ifneq" | "ifdef" | "ifndef" => {
+                    cond_depth += 1;
+                }
+                "endif" => {
+                    if cond_depth > 0 {
+                        cond_depth -= 1;
+                        if cond_has_recipe {
+                            last_body = cont_end;
+                        }
+                        if cond_depth == 0 {
+                            cond_has_recipe = false;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            break;
+        }
+        i = cont_end;
+    }
+    last_body
+}
+
+fn parse_make_define_name(trimmed: &str) -> Option<String> {
     let mut rest = trimmed;
     for prefix in ["override", "export", "private"] {
         if let Some(tail) = rest.strip_prefix(prefix)
@@ -5820,8 +6964,94 @@ fn make_opens_define(trimmed: &str) -> bool {
             rest = tail.trim_start();
         }
     }
-    rest.strip_prefix("define")
-        .is_some_and(|tail| tail.starts_with([' ', '\t']))
+    let after = rest
+        .strip_prefix("define")
+        .filter(|tail| tail.starts_with([' ', '\t']))?
+        .trim_start();
+    let raw = strip_hash_comment(after).trim();
+    let name = raw
+        .split(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | '?' | '+' | '!'))
+        .next()
+        .unwrap_or_default();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn parse_make_phony(line: &str) -> Option<bool> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix(".PHONY")?;
+    let rest = rest.trim_start();
+    let after_colon = rest.strip_prefix(':')?;
+    if after_colon.starts_with(['=', ':']) {
+        return None;
+    }
+    let rhs = strip_hash_comment(after_colon).trim();
+    Some(!rhs.is_empty())
+}
+
+fn parse_make_var(line: &str) -> Option<String> {
+    let mut rest = line.trim_start();
+    loop {
+        let mut stripped = false;
+        for prefix in ["override", "export", "private"] {
+            if let Some(tail) = rest.strip_prefix(prefix)
+                && tail.starts_with([' ', '\t'])
+            {
+                rest = tail.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if make_directive(rest) {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut op_pos = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'$' if matches!(bytes.get(i + 1), Some(b'(' | b'{')) => {
+                depth += 1;
+                i += 2;
+                continue;
+            }
+            b')' | b'}' if depth > 0 => depth -= 1,
+            b'#' if depth == 0 => return None,
+            b'=' if depth == 0 => {
+                op_pos = Some(i);
+                break;
+            }
+            b':' if depth == 0 => {
+                let mut j = i + 1;
+                while bytes.get(j) == Some(&b':') && j - i < 3 {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'=') {
+                    op_pos = Some(i);
+                    break;
+                }
+                return None;
+            }
+            b'?' | b'+' | b'!' if depth == 0 && bytes.get(i + 1) == Some(&b'=') => {
+                op_pos = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let op_pos = op_pos?;
+    let lhs = rest[..op_pos].trim();
+    if lhs.is_empty()
+        || lhs.contains(|c: char| c.is_whitespace() || matches!(c, '#' | ';' | '"' | '\'' | ':'))
+    {
+        return None;
+    }
+    Some(lhs.to_owned())
 }
 
 fn make_directive(trimmed: &str) -> bool {
@@ -11173,18 +12403,30 @@ mod tests {
             assert_eq!(
                 names,
                 [
-                    ("section", "(root)"),
+                    ("var", "CC"),
+                    ("var", "CFLAGS"),
+                    ("phony", ".PHONY"),
+                    ("var", "HELPER"),
                     ("target", "build"),
                     ("target", "test"),
                     ("target", "clean"),
                 ],
                 "{name}"
             );
-            assert_eq!(&mk[found[3].bytes.clone()], "clean:\n\trm -f app\n");
+            assert_eq!(&mk[found[0].bytes.clone()], "CC := gcc\n");
+            assert_eq!(
+                &mk[found[3].bytes.clone()],
+                "define HELPER\nnot_a_target: foo\nendef\n"
+            );
+            assert_eq!(
+                &mk[found[4].bytes.clone()],
+                "build: src/main.c\n\t$(CC) $(CFLAGS) -o app src/main.c\n"
+            );
+            assert_eq!(&mk[found[6].bytes.clone()], "clean:\n\trm -f app\n");
             // Deduplicated signature for bare `clean:` is empty.
-            assert_eq!(found[3].signature_start, found[3].header_end);
+            assert_eq!(found[6].signature_start, found[6].header_end);
             // Target with prerequisites keeps header signature.
-            assert!(found[1].header_end > found[1].signature_start);
+            assert!(found[4].header_end > found[4].signature_start);
         }
         // Unclosed `define` and single target fail closed.
         assert!(
@@ -12715,16 +13957,16 @@ mod tests {
             pairs,
             [
                 (
-                    "resource",
-                    "Deployment/prod/api [replicas=3, image=ghcr.io/acme/api:1.2.0 +1]"
+                    "deployment",
+                    "prod/api [replicas=3, image=ghcr.io/acme/api:1.2.0 +1]"
                 ),
+                ("service", "prod/api-svc [ClusterIP, ports=80, 443]"),
+                ("configmap", "prod/app-config [3 keys]"),
                 (
-                    "resource",
-                    "Service/prod/api-svc [ClusterIP, ports=80, 443]"
+                    "secret",
+                    "prod/db-creds [Opaque, keys: [API_TOKEN, DB_PASSWORD]]"
                 ),
-                ("resource", "ConfigMap/prod/app-config [3 keys]"),
-                ("resource", "Secret/prod/db-creds [Opaque, 2 keys]"),
-                ("resource", "ClusterRole/pod-reader [1 rule]"),
+                ("clusterrole", "pod-reader [1 rule]"),
             ]
         );
 
@@ -12745,13 +13987,11 @@ mod tests {
         snap.index("k8s/manifests.yaml").unwrap();
         let page = snap.page("", None, 40, 4096).unwrap().display();
         assert!(
-            page.contains(
-                "resource Deployment/prod/api [replicas=3, image=ghcr.io/acme/api:1.2.0 +1]\n"
-            ),
+            page.contains("deployment prod/api [replicas=3, image=ghcr.io/acme/api:1.2.0 +1]\n"),
             "{page}"
         );
         assert!(
-            page.contains("resource Secret/prod/db-creds [Opaque, 2 keys]\n"),
+            page.contains("secret prod/db-creds [Opaque, keys: [API_TOKEN, DB_PASSWORD]]\n"),
             "{page}"
         );
         for forbidden in [
@@ -12762,10 +14002,12 @@ mod tests {
         ] {
             assert!(!page.contains(forbidden), "leaked {forbidden} in:\n{page}");
             let matched = snap.page(forbidden, None, 40, 4096).unwrap().display();
-            assert!(
-                !matched.contains("resource "),
-                "secret/fake {forbidden} matched in:\n{matched}"
-            );
+            for s in &found {
+                assert!(
+                    !matched.contains(&s.name),
+                    "secret/fake {forbidden} matched in:\n{matched}"
+                );
+            }
         }
         assert!(
             page.len() < manifests.len() / 2,
@@ -12833,7 +14075,11 @@ mod tests {
         );
         let bk = sections("broken-k8s.yaml", broken_k8s, &line_starts(broken_k8s));
         assert_section_invariants(broken_k8s, &bk);
-        assert!(bk.iter().all(|s| s.kind != "resource"), "{bk:?}");
+        assert!(
+            bk.iter()
+                .all(|s| !matches!(s.kind, "resource" | "configmap" | "service")),
+            "{bk:?}"
+        );
 
         // 3. Long multi-byte UTF-8 / emoji labels and HTML raw close never panic.
         let long_utf8 = "🚀日本語サービス名前テスト".repeat(6);
@@ -12937,7 +14183,7 @@ mod tests {
         let doc = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: real:1\n          command: &script |\n            image: fake:2\n          args: !!str |\n            image: fake:3\n";
         let text = format!("{doc}---\n{}", doc.replace("web", "api"));
         let out = shown("k8s.yaml", &text);
-        assert!(out.contains("Deployment/web [image=real:1]"), "{out}");
+        assert!(out.starts_with("web [image=real:1] | "), "{out}");
         assert!(!out.contains("fake"), "{out}");
         assert!(
             yaml_is_block_scalar_indicator("&a |-") && yaml_is_block_scalar_indicator("!!str >")
@@ -12958,8 +14204,8 @@ mod tests {
     fn k8s_flow_metadata_and_data_keep_names_and_key_counts() {
         let text = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: cfg, namespace: prod}\ndata: {a: \"1\", \"b\": \"2\"}\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: svc\nspec:\n  type: ClusterIP\n";
         let out = shown("k8s.yaml", text);
-        assert!(out.contains("ConfigMap/prod/cfg [2 keys]"), "{out}");
-        assert!(out.contains("Service/svc [ClusterIP]"), "{out}");
+        assert!(out.contains("prod/cfg [2 keys] | "), "{out}");
+        assert!(out.contains("svc [ClusterIP] | "), "{out}");
     }
 
     #[test]
@@ -15269,5 +16515,449 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn k8s_fixture(eol: &str) -> (String, &'static str, &'static str, &'static str) {
+        let b64 = concat!("c3VwZXIt", "c2VjcmV0LXZhbHVl");
+        let live = concat!("sk", "_live_", "K8SVALUE0123456789");
+        let remote = concat!("prod/vault/", "db-url-remote-ref");
+        let doc = [
+            "apiVersion: apps/v1",
+            "kind: Deployment",
+            "metadata:",
+            "  name: web",
+            "  namespace: prod",
+            "spec:",
+            "  replicas: 2",
+            "  template:",
+            "    spec:",
+            "      containers:",
+            "        - name: web",
+            "          image: nginx:1.27",
+            "          ports:",
+            "            - containerPort: 8080",
+            "---",
+            "apiVersion: autoscaling/v2",
+            "kind: HorizontalPodAutoscaler",
+            "metadata:",
+            "  name: web",
+            "spec:",
+            "  scaleTargetRef:",
+            "    kind: Deployment",
+            "    name: web",
+            "  minReplicas: 2",
+            "  maxReplicas: 10",
+            "---",
+            "apiVersion: networking.k8s.io/v1",
+            "kind: Ingress",
+            "metadata:",
+            "  name: web",
+            "spec:",
+            "  ingressClassName: nginx",
+            "  rules:",
+            "    - host: shop.example.com",
+            "      http:",
+            "        paths:",
+            "          - path: /api",
+            "---",
+            "apiVersion: v1",
+            "kind: Secret",
+            "metadata:",
+            "  name: web-env",
+            "type: Opaque",
+            "data:",
+            &format!("  {}: {b64}", concat!("DB_PASS", "WORD")),
+            "stringData:",
+            &format!("  STRIPE_KEY: \"{live}\""),
+            "  multi: |",
+            &format!("    {live}"),
+            "---",
+            "apiVersion: external-secrets.io/v1beta1",
+            "kind: ExternalSecret",
+            "metadata:",
+            "  name: web-ext",
+            "spec:",
+            "  refreshInterval: 1h",
+            "  data:",
+            "    - secretKey: DB_URL",
+            "      remoteRef:",
+            &format!("        key: {remote}"),
+            "---",
+            "apiVersion: cert-manager.io/v1",
+            "kind: Certificate",
+            "metadata:",
+            "  name: tls",
+            "  namespace: prod",
+            "spec:",
+            "  secretName: tls",
+            "",
+        ]
+        .join(eol);
+        (doc, b64, live, remote)
+    }
+
+    #[test]
+    fn k8s_manifests_kind_rows_secret_key_names_and_crlf_exact_spans() {
+        let (lf, b64, live, remote) = k8s_fixture("\n");
+        let found = sections("deploy/web.yaml", &lf, &line_starts(&lf));
+        assert_section_invariants(&lf, &found);
+        let pairs: Vec<_> = found.iter().map(|s| (s.kind, s.name.as_str())).collect();
+        assert_eq!(
+            pairs,
+            [
+                (
+                    "deployment",
+                    "prod/web [replicas=2, image=nginx:1.27, ports=8080]"
+                ),
+                ("hpa", "web [target=web, replicas=2..10]"),
+                ("ingress", "web [shop.example.com, paths=/api]"),
+                (
+                    "secret",
+                    "web-env [Opaque, keys: [DB_PASSWORD, STRIPE_KEY, multi]]"
+                ),
+                ("externalsecret", "web-ext [refresh=1h, keys: [DB_URL]]"),
+                ("resource", "Certificate/prod/tls"),
+            ]
+        );
+        let shown_rows = shown("deploy/web.yaml", &lf);
+        for forbidden in [b64, live, remote] {
+            assert!(
+                !shown_rows.contains(forbidden),
+                "leaked {forbidden}:\n{shown_rows}"
+            );
+        }
+        let rejoined: String = found.iter().map(|s| &lf[s.bytes.clone()]).collect();
+        assert_eq!(rejoined, lf);
+
+        // CRLF: same rows, spans still tile the file byte for byte.
+        let (crlf, ..) = k8s_fixture("\r\n");
+        let crlf_found = sections("deploy/web.yaml", &crlf, &line_starts(&crlf));
+        assert_section_invariants(&crlf, &crlf_found);
+        let crlf_names: Vec<_> = crlf_found
+            .iter()
+            .map(|s| (s.kind, s.name.as_str()))
+            .collect();
+        assert_eq!(crlf_names, pairs);
+        let rejoined: String = crlf_found.iter().map(|s| &crlf[s.bytes.clone()]).collect();
+        assert_eq!(rejoined, crlf);
+        let secret_doc = &crlf[crlf_found[3].bytes.clone()];
+        assert!(secret_doc.starts_with("---\r\napiVersion: v1\r\nkind: Secret\r\n"));
+        assert!(secret_doc.ends_with(&format!("    {live}\r\n")));
+
+        // Snapshot: `--kind` (with long-name aliases and CRD prefixes), `--filter`,
+        // byte-exact expansion, and no value side-channel through `--match`.
+        let mut snap = crate::snapshot::Snapshot::from_text("deploy/web.yaml", crlf.clone());
+        snap.index("deploy/web.yaml").unwrap();
+        let rev = snap.revision.clone();
+        let only = |kind: &str| {
+            snap.page_filtered("", kind, None, 40, 4096)
+                .unwrap()
+                .display()
+        };
+        let hpa = only("HorizontalPodAutoscaler");
+        assert!(
+            hpa.contains("hpa web [target=web, replicas=2..10]"),
+            "{hpa}"
+        );
+        assert!(!hpa.contains("deployment "), "{hpa}");
+        let crd = only("certificate");
+        assert!(crd.contains("resource Certificate/prod/tls"), "{crd}");
+        assert!(!crd.contains("secret "), "{crd}");
+        let secrets = only("secret|externalsecret");
+        assert!(secrets.contains("secret web-env"), "{secrets}");
+        assert!(secrets.contains("externalsecret web-ext"), "{secrets}");
+        assert!(!secrets.contains("ingress "), "{secrets}");
+        let filtered = snap
+            .page_filtered("web-env", "", None, 40, 4096)
+            .unwrap()
+            .display();
+        assert!(filtered.contains("secret web-env"), "{filtered}");
+        for forbidden in [b64, live, remote] {
+            let page = snap.page(forbidden, None, 40, 4096).unwrap().display();
+            assert!(!page.contains(forbidden), "{page}");
+            assert!(!page.contains("web-env"), "{forbidden} probed:\n{page}");
+        }
+        let span = snap.resolve(&format!("{rev}#4"), None, true).unwrap();
+        assert_eq!(&snap.text[span], secret_doc);
+    }
+
+    #[test]
+    fn k8s_single_documents_and_helm_directives() {
+        // One manifest: the resource row plus its top-level keys, and `spec.*`
+        // children once `spec` is long enough to navigate.
+        let single = concat!(
+            "apiVersion: apps/v1\n",
+            "kind: StatefulSet\n",
+            "metadata:\n",
+            "  name: db\n",
+            "spec:\n",
+            "  serviceName: db\n",
+            "  replicas: 1\n",
+            "  selector:\n",
+            "    matchLabels:\n",
+            "      app: db\n",
+            "  template:\n",
+            "    spec:\n",
+            "      containers:\n",
+            "        - name: pg\n",
+            "          image: postgres:16\n",
+            "  volumeClaimTemplates:\n",
+            "    - metadata:\n",
+            "        name: data\n",
+        );
+        let found = sections("k8s/db.yaml", single, &line_starts(single));
+        assert_section_invariants(single, &found);
+        let names: Vec<_> = found.iter().map(|s| (s.kind, s.name.as_str())).collect();
+        assert_eq!(
+            names[0],
+            ("statefulset", "db [replicas=1, image=postgres:16]")
+        );
+        assert!(names.contains(&("section", "metadata")), "{names:?}");
+        assert!(names.contains(&("section", "spec")), "{names:?}");
+        assert!(names.contains(&("section", "spec.template")), "{names:?}");
+        let tmpl = found.iter().find(|s| s.name == "spec.template").unwrap();
+        assert!(single[tmpl.bytes.clone()].starts_with("  template:\n"));
+        assert!(single[tmpl.bytes.clone()].ends_with("image: postgres:16\n"));
+        assert_eq!(&single[found[0].bytes.clone()], single);
+
+        // A single Secret lists its keys but never expands or shows values.
+        let live = concat!("sk", "_live_", "SINGLEDOC0123456789");
+        let secret = format!(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: api\nstringData:\n  TOKEN: {live}\n  OTHER: {live}\n"
+        );
+        let out = shown("secret.yaml", &secret);
+        assert!(!out.contains(live), "{out}");
+        assert!(out.contains("api [keys: [OTHER, TOKEN]]"), "{out}");
+
+        // A plain document with `kind:` but no body keeps the generic YAML view.
+        let plain = "kind: Note\nmetadata:\n  name: x\nother: 1\n";
+        let found = sections("note.yaml", plain, &line_starts(plain));
+        assert!(found.iter().all(|s| s.kind != "resource"), "{found:?}");
+
+        // Helm directive-only chunks between separators are not documents.
+        let helm = concat!(
+            "{{- if .Values.enabled }}\n",
+            "---\n",
+            "apiVersion: v1\n",
+            "kind: Service\n",
+            "metadata:\n",
+            "  name: {{ .Release.Name }}-svc\n",
+            "spec:\n",
+            "  type: ClusterIP\n",
+            "---\n",
+            "{{- end }}\n",
+        );
+        let docs = split_yaml_docs(helm, &line_starts(helm));
+        assert_eq!(docs, vec![(1, 8)]);
+    }
+
+    #[test]
+    fn makefile_variables_defines_phony_recipe_extent_and_crlf() {
+        let token = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let mk = format!(
+            concat!(
+                "# Build rules\n",
+                "PREFIX ?= /usr/local\n",
+                "export GITHUB_TOKEN := {token}\n",
+                "SRCS = a.c \\\n",
+                "       b.c\n",
+                ".PHONY: all clean\n",
+                "\n",
+                "all: app\n",
+                "\n",
+                "app: $(SRCS)\n",
+                "\tcc -o $@ $^\n",
+                "ifeq ($(DEBUG),1)\n",
+                "\tstrip app\n",
+                "endif\n",
+                "\n",
+                "# trailing comment\n",
+                "include extra.mk\n",
+                "clean:\n",
+                "\trm -f app\n",
+            ),
+            token = token
+        );
+        let found = sections("build/rules.mk", &mk, &line_starts(&mk));
+        assert_section_invariants(&mk, &found);
+        let names: Vec<_> = found.iter().map(|s| (s.kind, s.name.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                ("var", "PREFIX"),
+                ("var", "GITHUB_TOKEN"),
+                ("var", "SRCS"),
+                ("phony", ".PHONY"),
+                ("target", "all"),
+                ("target", "app"),
+                ("target", "clean"),
+            ]
+        );
+        let text_of = |i: usize| &mk[found[i].bytes.clone()];
+        let sig_of = |i: usize| &mk[found[i].signature_start..found[i].header_end];
+        assert_eq!(sig_of(0), "PREFIX ?= /usr/local\n");
+        // Credential variables keep their name but never their value.
+        assert_eq!(sig_of(1), "");
+        assert!(!found.iter().any(|s| s.name.contains(token)));
+        assert_eq!(text_of(2), "SRCS = a.c \\\n       b.c\n");
+        assert_eq!(text_of(4), "all: app\n");
+        // The recipe spans a conditional and stops before `include`.
+        assert_eq!(
+            text_of(5),
+            "app: $(SRCS)\n\tcc -o $@ $^\nifeq ($(DEBUG),1)\n\tstrip app\nendif\n"
+        );
+        assert_eq!(text_of(6), "clean:\n\trm -f app\n");
+
+        let crlf = mk.replace('\n', "\r\n");
+        let crlf_found = sections("Makefile", &crlf, &line_starts(&crlf));
+        assert_section_invariants(&crlf, &crlf_found);
+        let crlf_names: Vec<_> = crlf_found
+            .iter()
+            .map(|s| (s.kind, s.name.as_str()))
+            .collect();
+        assert_eq!(crlf_names, names);
+        assert_eq!(
+            &crlf[crlf_found[5].bytes.clone()],
+            text_of(5).replace('\n', "\r\n")
+        );
+
+        // Snapshot `--kind target` and exact expansion.
+        let mut snap = crate::snapshot::Snapshot::from_text("Makefile", crlf.clone());
+        snap.index("Makefile").unwrap();
+        let rev = snap.revision.clone();
+        let targets = snap
+            .page_filtered("", "target", None, 40, 4096)
+            .unwrap()
+            .display();
+        assert!(targets.contains("target app"), "{targets}");
+        assert!(!targets.contains("var PREFIX"), "{targets}");
+        assert!(!targets.contains(token), "{targets}");
+        let page = snap.page("", None, 40, 4096).unwrap().display();
+        assert!(!page.contains(token), "{page}");
+        let span = snap.resolve(&format!("{rev}#6"), None, true).unwrap();
+        assert_eq!(&snap.text[span], &crlf[crlf_found[5].bytes.clone()]);
+    }
+
+    fn package_json_fixture() -> String {
+        let npm_token = concat!("npm_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        let mut deps = String::new();
+        for i in 0..6 {
+            deps.push_str(&format!("    \"dep-{i}\": \"^1.{i}.0\",\n"));
+        }
+        deps.push_str("    \"left-pad\": \"1.3.0\"\n");
+        format!(
+            concat!(
+                "{{\n",
+                "  \"name\": \"@acme/shop\",\n",
+                "  \"version\": \"2.1.0\",\n",
+                "  \"private\": true,\n",
+                "  \"type\": \"module\",\n",
+                "  \"workspaces\": [\"packages/*\", \"apps/*\"],\n",
+                "  \"scripts\": {{\n",
+                "    \"build\": \"tsc -b\",\n",
+                "    \"test\": \"vitest run\",\n",
+                "    \"publish:ci\": \"NPM_TOKEN={npm_token} npm publish\"\n",
+                "  }},\n",
+                "  \"exports\": {{\n",
+                "    \".\": {{\n",
+                "      \"import\": \"./dist/index.js\",\n",
+                "      \"types\": \"./dist/index.d.ts\"\n",
+                "    }},\n",
+                "    \"./package.json\": \"./package.json\"\n",
+                "  }},\n",
+                "  \"dependencies\": {{\n",
+                "{deps}",
+                "  }},\n",
+                "  \"devDependencies\": {{\n",
+                "    \"typescript\": \"^5.6.0\"\n",
+                "  }}\n",
+                "}}\n",
+            ),
+            npm_token = npm_token,
+            deps = deps
+        )
+    }
+
+    #[test]
+    fn package_json_groups_metadata_scripts_exports_and_dependencies() {
+        let npm_token = concat!("npm_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        let pkg = package_json_fixture();
+        let found = sections("web/package.json", &pkg, &line_starts(&pkg));
+        assert_section_invariants(&pkg, &found);
+        let names: Vec<_> = found.iter().map(|s| (s.kind, s.name.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                ("section", "metadata [@acme/shop@2.1.0, private, module]"),
+                ("section", "workspaces [packages/*, apps/*]"),
+                ("section", "scripts [3 scripts]"),
+                ("script", "build"),
+                ("script", "test"),
+                ("script", "publish:ci"),
+                ("section", "exports [2 subpaths]"),
+                ("export", ". [import, types]"),
+                ("export", "./package.json"),
+                ("deps", "dependencies [7: dep-0, dep-1, dep-2, +4]"),
+                ("deps", "devDependencies [1: typescript]"),
+            ]
+        );
+        let text_of = |name: &str| {
+            let s = found.iter().find(|s| s.name == name).unwrap();
+            (&pkg[s.bytes.clone()], &pkg[s.signature_start..s.header_end])
+        };
+        assert_eq!(
+            text_of("metadata [@acme/shop@2.1.0, private, module]").0,
+            "  \"name\": \"@acme/shop\",\n  \"version\": \"2.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n"
+        );
+        assert_eq!(
+            text_of("build"),
+            ("    \"build\": \"tsc -b\",\n", "\"tsc -b\"")
+        );
+        let (publish, publish_sig) = text_of("publish:ci");
+        assert!(publish.contains(npm_token));
+        assert!(!publish_sig.contains(npm_token), "{publish_sig}");
+        assert!(
+            text_of("devDependencies [1: typescript]")
+                .0
+                .ends_with("  }\n")
+        );
+        let shown_rows = shown("web/package.json", &pkg);
+        assert!(!shown_rows.contains(npm_token), "{shown_rows}");
+
+        // A non-package JSON file with the same keys keeps the generic JSON outline.
+        let other = sections("web/other.json", &pkg, &line_starts(&pkg));
+        assert!(other.iter().all(|s| s.kind != "deps"), "{other:?}");
+
+        // CRLF keeps rows, and snapshot `--kind deps`/`dependencies` and expansion are exact.
+        let crlf = pkg.replace('\n', "\r\n");
+        let crlf_found = sections("package.json", &crlf, &line_starts(&crlf));
+        assert_section_invariants(&crlf, &crlf_found);
+        let crlf_names: Vec<_> = crlf_found
+            .iter()
+            .map(|s| (s.kind, s.name.as_str()))
+            .collect();
+        assert_eq!(crlf_names, names);
+        let mut snap = crate::snapshot::Snapshot::from_text("package.json", crlf.clone());
+        snap.index("package.json").unwrap();
+        let rev = snap.revision.clone();
+        for kind in ["deps", "dependencies"] {
+            let deps = snap
+                .page_filtered("", kind, None, 40, 4096)
+                .unwrap()
+                .display();
+            assert!(deps.contains("deps dependencies [7:"), "{deps}");
+            assert!(!deps.contains("script "), "{deps}");
+        }
+        let scripts = snap
+            .page_filtered("test", "script", None, 40, 4096)
+            .unwrap()
+            .display();
+        assert!(scripts.contains("script test"), "{scripts}");
+        assert!(!scripts.contains("script build"), "{scripts}");
+        let page = snap.page("", None, 40, 4096).unwrap().display();
+        assert!(!page.contains(npm_token), "{page}");
+        let span = snap.resolve(&format!("{rev}#10"), None, true).unwrap();
+        assert_eq!(&snap.text[span], &crlf[crlf_found[9].bytes.clone()]);
+        assert!(snap.text[crlf_found[9].bytes.clone()].starts_with("  \"dependencies\": {\r\n"));
     }
 }

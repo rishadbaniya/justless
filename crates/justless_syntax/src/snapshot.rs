@@ -649,7 +649,7 @@ impl Snapshot {
             name,
             kind: entry.kind.clone(),
             first: self.line(entry.bytes.start),
-            last: self.line(entry.bytes.end.saturating_sub(1)),
+            last: self.line(entry.bytes.end.saturating_sub(1).max(entry.bytes.start)),
             signature: clipped(&signature, 160),
         }
     }
@@ -1504,10 +1504,33 @@ fn parse_kind_terms(kind_lower: &str) -> Vec<&str> {
 }
 
 fn matches_kind(entry: &Entry, kinds: &[&str]) -> bool {
-    kinds.is_empty()
-        || kinds
-            .iter()
-            .any(|kind| entry.kind.eq_ignore_ascii_case(kind))
+    if kinds.is_empty() {
+        return true;
+    }
+    kinds.iter().any(|&kind| {
+        if entry.kind.eq_ignore_ascii_case(kind) {
+            return true;
+        }
+        let canonical = match kind {
+            "horizontalpodautoscaler" => Some("hpa"),
+            "persistentvolumeclaim" => Some("pvc"),
+            "persistentvolume" => Some("pv"),
+            "poddisruptionbudget" => Some("pdb"),
+            "customresourcedefinition" => Some("crd"),
+            "dependencies" => Some("deps"),
+            _ => None,
+        };
+        if canonical.is_some_and(|alias| entry.kind.eq_ignore_ascii_case(alias)) {
+            return true;
+        }
+        // Match Kubernetes CRD / multi-doc resource kind prefixes (`Certificate/prod/tls`,
+        // `Deployment/web`) without colliding with Terraform `resource aws_s3_bucket.logs`.
+        matches!(entry.kind.as_str(), "resource" | "document")
+            && entry
+                .name
+                .split_once('/')
+                .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case(kind))
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
