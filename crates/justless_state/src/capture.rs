@@ -1576,7 +1576,7 @@ impl Capture<'_> {
             None
         } else if selection.profile == Some(justless_shell::filters::Profile::Lint) {
             Some(justless_reports::lint::Lint::new(&workspace.root))
-        } else if let Some(tool) = known_lint_tool(words) {
+        } else if let Some(tool) = justless_reports::lint::known_tool_for_words(words) {
             Some(justless_reports::lint::Lint::for_tool(
                 &workspace.root,
                 tool,
@@ -2578,47 +2578,6 @@ fn extra_inventory_view(
     let kind = justless_reports::inventory::extra_inventory_kind(&refs)?;
     let text = read_stdout(VIEW_LIMIT)?;
     justless_reports::inventory::format_extra_inventory(kind, &text, max_bytes)
-}
-
-/// Match the 12 Wave-6 ecosystem linters routed via `known::ROUTED` (so they
-/// keep non-approvable hook behavior while still receiving grouped rule reports
-/// and clean summaries in `capture`).
-fn known_lint_tool(words: &[&str]) -> Option<justless_reports::lint::Tool> {
-    let owned = justless_shell::wrappers::effective(words);
-    let refs: Vec<&str> = match &owned {
-        Some(w) => w.iter().map(String::as_str).collect(),
-        None => words.to_vec(),
-    };
-    let tool = justless_shell::filters::unwrap_tool(&refs);
-    let (&program, args) = tool.split_first()?;
-    let base = justless_core::view_util::program_name(program);
-    if justless_core::view_util::has_non_human_lint_flag(args, false) {
-        return None;
-    }
-    match (base, args) {
-        ("phpstan", ["analyse" | "analyze", ..]) => Some(justless_reports::lint::Tool::Phpstan),
-        ("clang-tidy", _) => Some(justless_reports::lint::Tool::ClangTidy),
-        ("cppcheck", _) => Some(justless_reports::lint::Tool::Cppcheck),
-        ("yamllint", _) => Some(justless_reports::lint::Tool::Yamllint),
-        ("markdownlint" | "markdownlint-cli2", _) => {
-            Some(justless_reports::lint::Tool::Markdownlint)
-        }
-        ("sqlfluff", ["lint", ..]) => Some(justless_reports::lint::Tool::Sqlfluff),
-        ("ktlint", _) => Some(justless_reports::lint::Tool::Ktlint),
-        ("stylelint", _) => Some(justless_reports::lint::Tool::Stylelint),
-        ("deno", ["lint" | "check", ..]) => Some(justless_reports::lint::Tool::Deno),
-        ("ansible-lint", _) => Some(justless_reports::lint::Tool::AnsibleLint),
-        ("actionlint", _) => Some(justless_reports::lint::Tool::Actionlint),
-        ("mix", ["credo", ..]) => Some(justless_reports::lint::Tool::Credo),
-        ("dart" | "flutter", ["analyze", tail @ ..]) => {
-            let skip = tail.iter().take_while(|&&a| a != "--").any(|&arg| {
-                let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
-                matches!(flag, "--write" | "--machine")
-            });
-            (!skip).then_some(justless_reports::lint::Tool::DartAnalyze)
-        }
-        _ => None,
-    }
 }
 
 /// Classification of task/script runners eligible for fail-closed auto-detected
@@ -5902,7 +5861,7 @@ done"#,
             &["/usr/local/bin/flutter", "analyze"][..],
         ] {
             assert_eq!(
-                known_lint_tool(words),
+                justless_reports::lint::known_tool_for_words(words),
                 Some(justless_reports::lint::Tool::DartAnalyze),
                 "expected DartAnalyze for {words:?}"
             );
@@ -5920,7 +5879,11 @@ done"#,
             &["dart", "test"][..],
             &["flutter", "test"][..],
         ] {
-            assert_eq!(known_lint_tool(words), None, "expected None for {words:?}");
+            assert_eq!(
+                justless_reports::lint::known_tool_for_words(words),
+                None,
+                "expected None for {words:?}"
+            );
         }
     }
 
