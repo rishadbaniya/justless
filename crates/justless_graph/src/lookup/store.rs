@@ -696,20 +696,20 @@ impl Store<'_> {
                 .map(|delta| kept(&files, delta, Status::Delta))
                 .unwrap_or_default();
             let delta_dirty = delta_live.iter().any(|live| !live);
-            if !scan.changed.is_empty() || delta_dirty {
-                let base_chunks = base
-                    .as_ref()
-                    .map_or(0, |base| u64::from(base.chunk_count()));
-                let base_kept = base
-                    .as_ref()
-                    .map_or(0, |base| live_chunks(base, &base_live));
+            let base_chunks = base
+                .as_ref()
+                .map_or(0, |base| u64::from(base.chunk_count()));
+            let base_kept = base
+                .as_ref()
+                .map_or(0, |base| live_chunks(base, &base_live));
+            let base_stale = base_chunks.saturating_sub(base_kept) > base_chunks / 8;
+            if !scan.changed.is_empty() || delta_dirty || base_stale {
                 let delta_chunks = delta
                     .as_ref()
                     .map_or(0, |delta| live_chunks(delta, &delta_live))
                     + fresh_chunks;
                 let mut inputs = Vec::new();
-                let compact = delta_chunks > DELTA_FLOOR.max(base_kept / 16)
-                    || base_chunks - base_kept > base_chunks / 8;
+                let compact = delta_chunks > DELTA_FLOOR.max(base_kept / 16) || base_stale;
                 if compact && let Some(base) = &base {
                     inputs.push(Input {
                         segment: base,

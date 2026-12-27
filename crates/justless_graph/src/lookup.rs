@@ -23,7 +23,8 @@ use anyhow::{Result, anyhow};
 use clap::{Arg, ArgMatches, Command};
 use serde_json::{Value, json};
 
-use crate::index::Index;
+use crate::context::{is_trait_dispatch_edge, parent_rust_trait, rust_trait_methods};
+use crate::index::{Index, is_call};
 use crate::map;
 use chunks::Class;
 use justless_core::workspace::{Invocation, Location, Workspace};
@@ -231,6 +232,9 @@ fn rank_with_routes_and_seeds(
 /// `"/api/orders/:id"`, `"/api/orders/123"`, or `"orders endpoint"`.
 struct RouteQuery {
     method: Option<HttpMethod>,
+    /// Soft HTTP method inferred from a single CRUD verb in a keyword-style
+    /// route query (e.g. `"create order endpoint"` -> `POST`).
+    inferred_method: Option<HttpMethod>,
     /// Normalized template from an explicit `/...` path in the query.
     template: Option<String>,
     /// Non-empty `/`-separated segments of `template`.
@@ -396,6 +400,38 @@ fn parse_route_query(question: &str) -> Option<RouteQuery> {
         return None;
     }
 
+    // For keyword-style route queries without an explicit HTTP method
+    // (e.g. `"create order endpoint"`), infer a soft method hint only when a
+    // single unambiguous CRUD verb family appears in the query.
+    let inferred_method = if method.is_none() && has_route_keyword {
+        let mut hinted: Option<HttpMethod> = None;
+        let mut ambiguous = false;
+        for &piece in &raw_pieces {
+            let lower = piece.trim_end_matches('.').to_ascii_lowercase();
+            let candidate = match lower.as_str() {
+                "create" | "creates" | "creating" | "add" | "submit" | "insert" => {
+                    Some(HttpMethod::Post)
+                }
+                "get" | "list" | "fetch" | "read" | "show" | "find" => Some(HttpMethod::Get),
+                "update" | "edit" | "modify" | "replace" => Some(HttpMethod::Put),
+                "delete" | "remove" | "destroy" => Some(HttpMethod::Delete),
+                _ => None,
+            };
+            if let Some(m) = candidate {
+                if let Some(prev) = hinted
+                    && prev != m
+                {
+                    ambiguous = true;
+                    break;
+                }
+                hinted = Some(m);
+            }
+        }
+        (!ambiguous).then_some(hinted).flatten()
+    } else {
+        None
+    };
+
     let segments = template
         .as_deref()
         .map(|path| {
@@ -408,6 +444,7 @@ fn parse_route_query(question: &str) -> Option<RouteQuery> {
 
     Some(RouteQuery {
         method,
+        inferred_method,
         template,
         segments,
         concept_terms,
@@ -954,6 +991,67 @@ fn build_route_hit(
     })
 }
 
+fn methods_compatible(found: &[HttpMethod], wanted: HttpMethod, soft: bool) -> bool {
+    if found.contains(&wanted) {
+        return true;
+    }
+    soft && matches!(wanted, HttpMethod::Put | HttpMethod::Patch)
+        && found
+            .iter()
+            .any(|m| matches!(m, HttpMethod::Put | HttpMethod::Patch))
+}
+
+fn caller_edge_method_match(
+    workspace: &Workspace,
+    def: &crate::index::Definition,
+    call_line: usize,
+    wanted: HttpMethod,
+    soft: bool,
+    max_bytes: u64,
+    texts: &mut HashMap<String, Option<String>>,
+) -> MethodMatch {
+    let text = texts
+        .entry(def.location.file.clone())
+        .or_insert_with(|| {
+            workspace
+                .source_path(&def.location.file)
+                .ok()
+                .and_then(|path| {
+                    justless_core::text::read_regular_text_capped(&path, max_bytes).ok()
+                })
+        })
+        .clone();
+    if let Some(text) = text {
+        let lines: Vec<&str> = text.lines().collect();
+        let from = call_line.saturating_sub(1).max(1);
+        let to = (call_line + 2).min(lines.len());
+        let mut declared = Vec::new();
+        for line_no in from..=to {
+            if let Some(line) = lines.get(line_no.saturating_sub(1)) {
+                for m in detect_methods_on_line(line) {
+                    if !declared.contains(&m) {
+                        declared.push(m);
+                    }
+                }
+            }
+        }
+        if !declared.is_empty() {
+            return if methods_compatible(&declared, wanted, soft) {
+                MethodMatch::Exact
+            } else {
+                MethodMatch::Mismatch
+            };
+        }
+    }
+    let short_name = map::name(def);
+    let tail = short_name.rsplit("::").next().unwrap_or(short_name);
+    if handler_method_hint(tail, wanted) {
+        MethodMatch::NameHint
+    } else {
+        MethodMatch::Unknown
+    }
+}
+
 fn apply_route_boost(
     workspace: &Workspace,
     index: &Index,
@@ -987,6 +1085,28 @@ fn apply_route_boost(
                 MethodMatch::Mismatch => route_score = (route_score - 1.2).max(0.25),
                 MethodMatch::Unknown => {}
             }
+        } else if let Some(hinted) = query.inferred_method {
+            let mut matched =
+                handler_matches_method(workspace, index, handler_id, hinted, max_bytes, &mut texts);
+            if matched == MethodMatch::Mismatch && hinted == HttpMethod::Put {
+                let patch = handler_matches_method(
+                    workspace,
+                    index,
+                    handler_id,
+                    HttpMethod::Patch,
+                    max_bytes,
+                    &mut texts,
+                );
+                if matches!(patch, MethodMatch::Exact | MethodMatch::NameHint) {
+                    matched = patch;
+                }
+            }
+            match matched {
+                MethodMatch::Exact => route_score += 0.8,
+                MethodMatch::NameHint => route_score += 0.4,
+                MethodMatch::Mismatch => route_score = (route_score - 0.5).max(0.25),
+                MethodMatch::Unknown => {}
+            }
         }
         if def.test {
             route_score *= 0.6;
@@ -1005,7 +1125,8 @@ fn apply_route_boost(
         return Vec::new();
     }
 
-    let mut matched_routes: Vec<(usize, f64)> = best_by_handler.into_iter().collect();
+    let mut matched_routes: Vec<(usize, f64)> =
+        best_by_handler.iter().map(|(&id, &s)| (id, s)).collect();
     matched_routes.sort_by(|&(a_id, a_score), &(b_id, b_score)| {
         b_score
             .total_cmp(&a_score)
@@ -1017,6 +1138,73 @@ fn apply_route_boost(
             .then(a_id.cmp(&b_id))
     });
 
+    // Also give a secondary boost (strictly below primary route handlers and
+    // OpenAPI operations) to direct `Kind::Route` callers (e.g. frontend
+    // `fetch`/`axios`) and OpenAPI-linked backend handlers so route queries
+    // surface the operation, handler, and caller together.
+    let top_route_score = matched_routes[0].1;
+    let wanted_method = query.method.or(query.inferred_method);
+    let soft_method = query.method.is_none();
+    let mut caller_boosts = BTreeMap::<usize, f64>::new();
+    for &(handler_id, handler_score) in matched_routes
+        .iter()
+        .take(4)
+        .filter(|&&(_, score)| score >= top_route_score * 0.75)
+    {
+        let handler_is_openapi = index.definitions[handler_id].kind == "endpoint";
+        for edge in index.incoming(handler_id) {
+            if edge.kind != Kind::Route {
+                continue;
+            }
+            let Some(caller_id) = edge.from else {
+                continue;
+            };
+            if caller_id == handler_id || best_by_handler.contains_key(&caller_id) {
+                continue;
+            }
+            let cdef = &index.definitions[caller_id];
+            if cdef.test || matches!(cdef.kind.as_str(), "file" | "endpoint") {
+                continue;
+            }
+            let method_ok = match wanted_method {
+                Some(wanted) => {
+                    caller_edge_method_match(
+                        workspace,
+                        cdef,
+                        edge.location.start,
+                        wanted,
+                        soft_method,
+                        max_bytes,
+                        &mut texts,
+                    ) != MethodMatch::Mismatch
+                }
+                None => true,
+            };
+            if !method_ok {
+                continue;
+            }
+            let weight = if handler_is_openapi
+                && index
+                    .outgoing(caller_id)
+                    .any(|e| e.kind == Kind::Route && e.to == handler_id)
+                && index.incoming(caller_id).any(|e| e.kind == Kind::Route)
+            {
+                0.85
+            } else {
+                0.60
+            };
+            let caller_score = handler_score * weight;
+            caller_boosts
+                .entry(caller_id)
+                .and_modify(|s| {
+                    if caller_score > *s {
+                        *s = caller_score;
+                    }
+                })
+                .or_insert(caller_score);
+        }
+    }
+
     let base_score = ranking
         .hits
         .iter()
@@ -1027,7 +1215,10 @@ fn apply_route_boost(
     let (log_hits, mut source_hits): (Vec<Hit>, Vec<Hit>) =
         ranking.hits.drain(..).partition(|hit| hit.run.is_some());
 
-    for &(handler_id, route_score) in &matched_routes {
+    let mut all_boosts: Vec<(usize, f64)> = matched_routes.clone();
+    all_boosts.extend(caller_boosts);
+
+    for &(handler_id, route_score) in &all_boosts {
         let def = &index.definitions[handler_id];
         let bonus = base_score * route_score;
         if let Some(existing) = source_hits.iter_mut().find(|h| {
@@ -1133,9 +1324,10 @@ fn anchor_hit(index: &Index, id: usize, score: f64) -> Hit {
 }
 
 /// Traces code-graph paths for `lookup --graph` and relational queries. When
-/// HTTP route handlers matched the query, augments the trace seed pool with
-/// their upstream `Kind::Route` callers and downstream SQL tables/services so
-/// endpoint lookups surface the full cross-layer flow.
+/// HTTP route handlers/OpenAPI operations or Rust traits matched the query,
+/// augments the trace seed pool with upstream callers and downstream targets
+/// (OpenAPI operations, SQL tables/views, and concrete Rust trait impls) so
+/// `--graph` surfaces complete structural flows without mega-hub detours.
 fn trace_for_lookup(
     index: &Index,
     question: &str,
@@ -1144,8 +1336,12 @@ fn trace_for_lookup(
     explicit_graph: bool,
 ) -> Vec<graph::GraphPath> {
     let relational = graph::is_relational_question(question);
+    if relational {
+        return graph::trace_in(index, question, hits);
+    }
+
     let mut handlers: Vec<usize> = route_handlers.to_vec();
-    if handlers.is_empty() && explicit_graph && !relational {
+    if handlers.is_empty() && explicit_graph {
         let route_set: HashSet<usize> = index.routes().map(|(_, id)| id).collect();
         for hit in hits.iter().take(4) {
             if hit.source != Source::Code {
@@ -1158,9 +1354,6 @@ fn trace_for_lookup(
                 }
             }
         }
-    }
-    if handlers.is_empty() || relational {
-        return graph::trace_in(index, question, hits);
     }
 
     let mut trace_hits: Vec<Hit> = hits.to_vec();
@@ -1187,11 +1380,41 @@ fn trace_for_lookup(
         }
     };
 
-    for &handler_id in handlers.iter().take(3) {
+    // 1. Cross-layer HTTP / OpenAPI / Backend / SQL anchoring.
+    let mut expanded_handlers = Vec::<usize>::new();
+    for &handler_id in handlers.iter().take(4) {
+        if !expanded_handlers.contains(&handler_id) {
+            expanded_handlers.push(handler_id);
+        }
+        // An OpenAPI endpoint's implementing backend handlers point TO it via
+        // `Kind::Route`; include them so we also trace frontend callers and SQL.
+        if index.definitions[handler_id].kind == "endpoint" {
+            let mut impls: Vec<usize> = index
+                .incoming(handler_id)
+                .filter(|edge| edge.kind == Kind::Route)
+                .filter_map(|edge| edge.from)
+                .filter(|&caller| {
+                    caller != handler_id
+                        && !matches!(index.definitions[caller].kind.as_str(), "file" | "endpoint")
+                        && !index.definitions[caller].test
+                })
+                .collect();
+            impls.sort_by_key(|&id| (&index.definitions[id].location, id));
+            impls.dedup();
+            for impl_id in impls.into_iter().take(2) {
+                if !expanded_handlers.contains(&impl_id) {
+                    expanded_handlers.push(impl_id);
+                }
+            }
+        }
+    }
+
+    for &handler_id in expanded_handlers.iter().take(6) {
         push_anchor(handler_id, 0.95);
-        // Upstream cross-layer `Kind::Route` callers (e.g. frontend fetch/axios,
-        // or backend handlers implementing an OpenAPI endpoint).
-        let mut callers: Vec<(bool, usize)> = index
+        // Upstream cross-layer `Kind::Route` callers (frontend fetch/axios, or
+        // backend handlers implementing an OpenAPI endpoint), prioritizing
+        // distinct files so one layer does not crowd out another.
+        let mut callers: Vec<usize> = index
             .incoming(handler_id)
             .filter(|edge| edge.kind == Kind::Route)
             .filter_map(|edge| edge.from)
@@ -1200,18 +1423,29 @@ fn trace_for_lookup(
                     && index.definitions[caller].kind != "file"
                     && !index.definitions[caller].test
             })
-            .map(|caller| (false, caller))
             .collect();
-        callers.sort_by_key(|&(_, id)| (&index.definitions[id].location, id));
-        callers.dedup_by_key(|item| item.1);
-        for (_, caller_id) in callers.into_iter().take(2) {
-            push_anchor(caller_id, 0.88);
+        callers.sort_by_key(|&id| (&index.definitions[id].location, id));
+        callers.dedup();
+        let mut seen_caller_files = HashSet::<&str>::new();
+        let mut picked_callers = 0usize;
+        for &caller_id in &callers {
+            let file = index.definitions[caller_id].location.file.as_str();
+            if seen_caller_files.insert(file) {
+                push_anchor(caller_id, 0.88);
+                picked_callers += 1;
+                if picked_callers == 3 {
+                    break;
+                }
+            }
         }
 
-        // Downstream SQL tables (`Kind::Data`), OpenAPI schemas, and cross-file services within 3 hops.
+        // Downstream OpenAPI endpoints (`Kind::Route`), SQL tables/views
+        // (`Kind::Data`), OpenAPI schemas, and cross-file services within 3 hops.
         let mut visited = BTreeSet::from([handler_id]);
         let mut queue = VecDeque::from([(handler_id, 0usize)]);
+        let mut spec_targets = Vec::<(usize, usize)>::new();
         let mut data_targets = Vec::<(usize, usize)>::new();
+        let mut schema_targets = Vec::<(usize, usize)>::new();
         let mut service_targets = Vec::<(usize, usize)>::new();
         let handler_file = index.definitions[handler_id].location.file.as_str();
         while let Some((curr, depth)) = queue.pop_front() {
@@ -1224,9 +1458,13 @@ fn trace_for_lookup(
                 if to_def.test || matches!(to_def.kind.as_str(), "file" | "module") {
                     continue;
                 }
-                if edge.kind == Kind::Data {
+                if edge.kind == Kind::Route && to_def.kind == "endpoint" {
+                    spec_targets.push((depth + 1, to));
+                } else if edge.kind == Kind::Data {
                     data_targets.push((depth + 1, to));
-                } else if to_def.location.file != handler_file || to_def.kind == "schema" {
+                } else if to_def.kind == "schema" {
+                    schema_targets.push((depth + 1, to));
+                } else if to_def.location.file != handler_file {
                     service_targets.push((depth + 1, to));
                 }
                 if visited.insert(to) {
@@ -1234,16 +1472,115 @@ fn trace_for_lookup(
                 }
             }
         }
+        spec_targets.sort_by_key(|&(d, id)| (d, &index.definitions[id].location, id));
+        spec_targets.dedup_by_key(|item| item.1);
+        for (_, id) in spec_targets.iter().take(2) {
+            push_anchor(*id, 0.90);
+        }
         data_targets.sort_by_key(|&(d, id)| (d, &index.definitions[id].location, id));
         data_targets.dedup_by_key(|item| item.1);
-        for (_, id) in data_targets.iter().take(2) {
+        for (_, id) in data_targets.iter().take(3) {
             push_anchor(*id, 0.86);
         }
         if data_targets.is_empty() {
+            schema_targets.sort_by_key(|&(d, id)| (d, &index.definitions[id].location, id));
+            schema_targets.dedup_by_key(|item| item.1);
+            for (_, id) in schema_targets.iter().take(1) {
+                push_anchor(*id, 0.84);
+            }
             service_targets.sort_by_key(|&(d, id)| (d, &index.definitions[id].location, id));
             service_targets.dedup_by_key(|item| item.1);
             for (_, id) in service_targets.into_iter().take(2) {
                 push_anchor(id, 0.84);
+            }
+        }
+    }
+
+    // 2. Rust trait-dispatch anchoring for explicit `--graph` queries: connect
+    //    trait definitions/methods to their `&dyn Trait`/`<T: Trait>` callers
+    //    and concrete `impl Trait for Concrete` implementations.
+    if explicit_graph {
+        let mut trait_methods = Vec::<usize>::new();
+        let mut push_tm = |tm_id: usize| {
+            if !trait_methods.contains(&tm_id) {
+                trait_methods.push(tm_id);
+            }
+        };
+        let mut inspect_seed = |id: usize| {
+            let def = &index.definitions[id];
+            if !def.location.file.ends_with(".rs") || def.test {
+                return;
+            }
+            if def.kind == "trait" {
+                for tm_id in rust_trait_methods(index, id) {
+                    push_tm(tm_id);
+                }
+            } else if parent_rust_trait(index, id).is_some() {
+                push_tm(id);
+            } else if def.kind == "method" {
+                for edge in index.incoming(id) {
+                    if is_trait_dispatch_edge(index, edge)
+                        && let Some(tm_id) = edge.from
+                    {
+                        push_tm(tm_id);
+                    }
+                }
+            }
+        };
+        for hit in hits.iter().take(6) {
+            if hit.source != Source::Code {
+                continue;
+            }
+            for id in index.at(&hit.location) {
+                let def = &index.definitions[id];
+                if def.kind != "file" {
+                    inspect_seed(id);
+                    if def.kind == "trait" || parent_rust_trait(index, id).is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        for piece in question.split_whitespace() {
+            let clean = piece.trim_matches(|ch: char| {
+                matches!(
+                    ch,
+                    '?' | '!' | '.' | ',' | ';' | '"' | '\'' | '`' | '(' | ')' | '[' | ']'
+                )
+            });
+            if clean.len() >= 2
+                && let Ok(id) = index.select(clean)
+            {
+                inspect_seed(id);
+            }
+        }
+        for tm_id in trait_methods.into_iter().take(4) {
+            push_anchor(tm_id, 0.94);
+            let mut callers: Vec<usize> = index
+                .incoming(tm_id)
+                .filter(|edge| is_call(edge.kind) && !is_trait_dispatch_edge(index, edge))
+                .filter_map(|edge| edge.from)
+                .filter(|&caller| {
+                    caller != tm_id
+                        && index.definitions[caller].kind != "file"
+                        && !index.definitions[caller].test
+                })
+                .collect();
+            callers.sort_by_key(|&id| (&index.definitions[id].location, id));
+            callers.dedup();
+            for caller_id in callers.into_iter().take(2) {
+                push_anchor(caller_id, 0.90);
+            }
+            let mut impls: Vec<usize> = index
+                .outgoing(tm_id)
+                .filter(|edge| is_trait_dispatch_edge(index, edge))
+                .map(|edge| edge.to)
+                .filter(|&imp| !index.definitions[imp].test)
+                .collect();
+            impls.sort_by_key(|&id| (&index.definitions[id].location, id));
+            impls.dedup();
+            for impl_id in impls.into_iter().take(3) {
+                push_anchor(impl_id, 0.88);
             }
         }
     }
@@ -3522,6 +3859,364 @@ export class OrderService {
         assert!(
             !route_paths.is_empty(),
             "route query --graph should connect frontend/OpenAPI/backend"
+        );
+    }
+
+    #[test]
+    fn lookup_graph_traces_openapi_backend_frontend_sql_and_route_verb_intent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        };
+        write(
+            "api/openapi.yaml",
+            concat!(
+                "openapi: 3.0.3\n",
+                "paths:\n",
+                "  /api/orders:\n",
+                "    get:\n",
+                "      operationId: listOrders\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+                "    post:\n",
+                "      operationId: createOrder\n",
+                "      responses:\n",
+                "        '201':\n",
+                "          description: created\n",
+            ),
+        );
+        write(
+            "backend/orders.py",
+            concat!(
+                "from fastapi import APIRouter\n",
+                "from backend.repo import query_orders, save_order\n",
+                "router = APIRouter()\n\n",
+                "@router.get('/api/orders')\n",
+                "def list_orders():\n",
+                "    return query_orders()\n\n",
+                "@router.post('/api/orders')\n",
+                "def create_order():\n",
+                "    return save_order()\n",
+            ),
+        );
+        write(
+            "backend/repo.py",
+            concat!(
+                "def query_orders():\n",
+                "    return db.execute('SELECT id FROM active_orders')\n\n",
+                "def save_order():\n",
+                "    return db.execute('INSERT INTO purchase_orders (id) VALUES (1)')\n",
+            ),
+        );
+        write(
+            "frontend/orders.ts",
+            concat!(
+                "export async function fetchOrders() {\n",
+                "  return fetch('/api/orders');\n",
+                "}\n\n",
+                "export async function submitOrder(payload: unknown) {\n",
+                "  return fetch('/api/orders', { method: 'POST', body: JSON.stringify(payload) });\n",
+                "}\n",
+            ),
+        );
+        write(
+            "db/schema.sql",
+            concat!(
+                "CREATE TABLE purchase_orders (id INTEGER PRIMARY KEY);\n",
+                "CREATE VIEW active_orders AS SELECT id FROM purchase_orders;\n",
+            ),
+        );
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let opts = Options {
+            limit: 8,
+            logs: false,
+        };
+
+        // 1. `GET /api/orders` surfaces OpenAPI `listOrders`, backend `list_orders`,
+        //    and frontend caller `fetchOrders` ahead of mismatched `POST` hits.
+        let get_rank = rank(&workspace, "GET /api/orders", &opts).unwrap();
+        let top4: Vec<&str> = get_rank
+            .hits
+            .iter()
+            .take(4)
+            .map(|h| h.name.as_str())
+            .collect();
+        assert!(top4.contains(&"listOrders"), "missing OpenAPI op: {top4:?}");
+        assert!(
+            top4.contains(&"list_orders"),
+            "missing Python handler: {top4:?}"
+        );
+        assert!(
+            top4.contains(&"fetchOrders"),
+            "missing frontend caller in top 4: {top4:?}"
+        );
+
+        // 2. `create order endpoint` with `--graph` infers POST intent, surfaces
+        //    OpenAPI `createOrder` + backend `create_order` + frontend `submitOrder`,
+        //    and traces cross-layer structural paths to both OpenAPI and SQL!
+        let ranked =
+            rank_with_routes_and_seeds(&workspace, "create order endpoint", &opts, true).unwrap();
+        let names: Vec<&str> = ranked
+            .ranking
+            .hits
+            .iter()
+            .take(4)
+            .map(|h| h.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"createOrder"),
+            "missing OpenAPI createOrder: {names:?}"
+        );
+        assert!(
+            names.contains(&"create_order"),
+            "missing backend create_order: {names:?}"
+        );
+        assert!(
+            names.contains(&"submitOrder"),
+            "missing frontend submitOrder: {names:?}"
+        );
+
+        let index = ranked.index.as_ref().unwrap();
+        let merged = merge_graph_seeds(&ranked.ranking.hits, &ranked.graph_seeds);
+        let paths = trace_for_lookup(
+            index,
+            "create order endpoint",
+            &merged,
+            &ranked.route_handlers,
+            true,
+        );
+        let rendered = graph::render_section(&paths, true, 8192);
+        assert!(
+            rendered.contains("submitOrder")
+                && rendered.contains("create_order")
+                && rendered.contains("purchase_orders"),
+            "expected full frontend -> backend -> SQL chain:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("createOrder") && rendered.contains("OpenAPI"),
+            "expected OpenAPI operation with OpenAPI language tag in graph paths:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn lookup_graph_traces_rust_trait_dispatch_without_mega_hub_detours() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"traitlook\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "src/lib.rs",
+            "pub mod workspace;\npub mod scanner;\npub mod worker;\npub mod runner;\npub mod callers;\n",
+        );
+        write("src/workspace.rs", "pub struct Workspace;\n");
+        write(
+            "src/scanner.rs",
+            "/// Scanner trait for dynamic dispatch.\npub trait Scanner {\n    fn scan(&self) -> u32;\n}\n",
+        );
+        // Put extra methods on `Worker` so the 2-per-file BM25 cap alone would drop `Worker::scan`.
+        write(
+            "src/worker.rs",
+            concat!(
+                "use crate::scanner::Scanner;\n",
+                "use crate::workspace::Workspace;\n",
+                "pub struct Worker { pub ws: Workspace }\n",
+                "impl Worker {\n",
+                "    pub fn new(ws: Workspace) -> Self { Self { ws } }\n",
+                "    pub fn label(&self) -> &'static str { \"worker\" }\n",
+                "}\n",
+                "impl Scanner for Worker {\n",
+                "    fn scan(&self) -> u32 { 42 }\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/runner.rs",
+            concat!(
+                "use crate::scanner::Scanner;\n",
+                "use crate::workspace::Workspace;\n",
+                "pub fn run_dyn(s: &dyn Scanner, _ws: &Workspace) -> u32 {\n",
+                "    s.scan()\n",
+                "}\n",
+            ),
+        );
+        let mut callers = String::from("use crate::workspace::Workspace;\n");
+        for i in 0..70 {
+            callers.push_str(&format!("pub fn hub_user_{i}(_ws: &Workspace) {{}}\n"));
+        }
+        write("src/callers.rs", &callers);
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let index = Index::open(&workspace).unwrap();
+        let opts = Options {
+            limit: 8,
+            logs: false,
+        };
+
+        // 1. `lookup --graph "Scanner trait dispatch"` connects `run_dyn -> Scanner::scan -> Worker::scan`
+        //    with `dispatch` label and ZERO mega-hub `Workspace` detours!
+        let ranked =
+            rank_with_routes_and_seeds(&workspace, "Scanner trait dispatch", &opts, true).unwrap();
+        let merged = merge_graph_seeds(&ranked.ranking.hits, &ranked.graph_seeds);
+        let paths = trace_for_lookup(
+            &index,
+            "Scanner trait dispatch",
+            &merged,
+            &ranked.route_handlers,
+            true,
+        );
+        let rendered = graph::render_section(&paths, true, 8192);
+        assert!(
+            paths.iter().any(|p| p.directed
+                && p.start.name.ends_with("run_dyn")
+                && p.steps.iter().any(|s| s.kind == "dispatch"
+                    && s.from.name.ends_with("Scanner::scan")
+                    && s.to.name.ends_with("Worker::scan"))),
+            "expected directed run_dyn -> Scanner::scan -> Worker::scan dispatch chain:\n{rendered}\n{paths:?}"
+        );
+        assert!(
+            !rendered.contains("Workspace"),
+            "mega-hub Workspace must not appear in trait dispatch paths:\n{rendered}"
+        );
+
+        // 2. Relational query `"how does run_dyn connect to Worker?"` also finds the dispatch chain!
+        let rel_q = "how does run_dyn connect to Worker?";
+        let rel_ranked = rank_with_routes_and_seeds(&workspace, rel_q, &opts, true).unwrap();
+        let rel_merged = merge_graph_seeds(&rel_ranked.ranking.hits, &rel_ranked.graph_seeds);
+        let rel_paths = graph::trace_in(&index, rel_q, &rel_merged);
+        assert!(
+            rel_paths.iter().any(|p| p.directed
+                && p.start.name.ends_with("run_dyn")
+                && p.steps.iter().any(|s| s.kind == "dispatch"
+                    && s.from.name.ends_with("Scanner::scan")
+                    && s.to.name.ends_with("Worker::scan"))),
+            "relational query missed trait-dispatch chain: {rel_paths:?}"
+        );
+    }
+
+    #[test]
+    fn lookup_warm_and_cold_parity_after_single_file_edit_and_bulk_delete() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        };
+        // Seed 40 files so a single-file edit stays in the incremental delta segment.
+        for i in 0..40 {
+            write(
+                &format!("src/mod_{i:02}.rs"),
+                &format!(
+                    "/// Handles shard {i} retries.\npub fn process_shard_{i}(n: u32) -> u32 {{ n + {i} }}\n"
+                ),
+            );
+        }
+        write(
+            "src/target.rs",
+            "/// Initial retry backoff.\npub fn retry_backoff(attempt: u32) -> u32 { attempt * 10 }\n",
+        );
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let opts = Options {
+            limit: 8,
+            logs: false,
+        };
+        let list_store = || -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(workspace.state.join("lookup"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // Cold build creates `base-1.seg` only.
+        let initial = rank(&workspace, "retry backoff", &opts).unwrap();
+        assert_eq!(initial.hits[0].name, "retry_backoff");
+        let files_before = list_store();
+        assert!(
+            files_before.contains(&"base-1.seg".to_owned()),
+            "{files_before:?}"
+        );
+        assert!(
+            !files_before.iter().any(|n| n.starts_with("delta-")),
+            "{files_before:?}"
+        );
+
+        // Single-file edit: warm refresh keeps `base-1.seg` untouched and writes a small `delta-*.seg`.
+        write(
+            "src/target.rs",
+            "/// Exponential jittered retry backoff.\npub fn retry_backoff_jitter(attempt: u32) -> u32 { attempt * 20 }\n",
+        );
+        let warm_rank = rank(&workspace, "jittered retry backoff", &opts).unwrap();
+        let warm_text = render_text(&warm_rank, 4096);
+        let warm_json = render_json("jittered retry backoff", &warm_rank, 4096).unwrap();
+        let files_after_edit = list_store();
+        assert!(
+            files_after_edit.contains(&"base-1.seg".to_owned()),
+            "single-file edit must keep base-1.seg intact: {files_after_edit:?}"
+        );
+        assert!(
+            files_after_edit.iter().any(|n| n.starts_with("delta-")),
+            "single-file edit must populate incremental delta segment: {files_after_edit:?}"
+        );
+
+        // Rebuild cold and compare warm vs cold output byte-for-byte!
+        fs::remove_dir_all(workspace.state.join("lookup")).unwrap();
+        let cold_rank = rank(&workspace, "jittered retry backoff", &opts).unwrap();
+        let cold_text = render_text(&cold_rank, 4096);
+        let cold_json = render_json("jittered retry backoff", &cold_rank, 4096).unwrap();
+        assert_eq!(warm_text, cold_text, "warm/cold text parity mismatch");
+        assert_eq!(warm_json, cold_json, "warm/cold JSON parity mismatch");
+
+        // Bulk deletion (> 1/8 of base files) without editing remaining files compacts base cleanly!
+        for i in 0..10 {
+            fs::remove_file(root.join(format!("src/mod_{i:02}.rs"))).unwrap();
+        }
+        let warm_del = rank(&workspace, "shard retries", &opts).unwrap();
+        let warm_del_json = render_json("shard retries", &warm_del, 4096).unwrap();
+        let files_after_del = list_store();
+        assert!(
+            files_after_del.contains(&"base-2.seg".to_owned()),
+            "bulk deletion > 1/8 of base must compact base: {files_after_del:?}"
+        );
+        assert!(
+            !files_after_del.iter().any(|n| n.starts_with("delta-")),
+            "{files_after_del:?}"
+        );
+        fs::remove_dir_all(workspace.state.join("lookup")).unwrap();
+        let cold_del = rank(&workspace, "shard retries", &opts).unwrap();
+        let cold_del_json = render_json("shard retries", &cold_del, 4096).unwrap();
+        assert_eq!(
+            warm_del_json, cold_del_json,
+            "warm/cold parity mismatch after bulk delete compaction"
         );
     }
 }

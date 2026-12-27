@@ -10,7 +10,9 @@ use anyhow::Result;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::context::relationship;
+use crate::context::{
+    edge_relationship, is_trait_dispatch_edge, parent_rust_trait, rust_trait_methods,
+};
 use crate::index::{Definition, Edge, Index};
 use crate::map;
 use justless_core::workspace::Workspace;
@@ -134,7 +136,8 @@ impl NodeInfo {
             qualified: def.qualified.clone(),
             kind,
             language: map::language(&def.location.file)
-                .or_else(|| index.grammar(&def.location.file).map(|g| g.name())),
+                .or_else(|| index.grammar(&def.location.file).map(|g| g.name()))
+                .or_else(|| index.idl_language(&def.location.file).map(|l| l.name())),
             file: def.location.file.clone(),
             start: def.location.start,
             end: def.location.end,
@@ -804,7 +807,7 @@ fn build_graph_path(
         let from_node = std::mem::replace(&mut curr_node, to_node.clone());
         steps.push(StepInfo {
             reverse,
-            kind: relationship(edge.kind),
+            kind: edge_relationship(index, edge),
             possible: edge.inferred,
             at: edge.location.to_string(),
             from: from_node,
@@ -835,6 +838,57 @@ fn is_contiguous_subsequence(needle: &[usize], haystack: &[usize]) -> bool {
             .any(|window| window == needle)
 }
 
+/// Expands Rust `trait` and concrete `struct`/`enum`/`union` seeds in `pool`
+/// with their direct trait methods and trait-impl methods so relational and
+/// `--graph` traces connect trait definitions, callers, and concrete
+/// implementations even when per-file BM25 caps omit the method chunk.
+fn expand_trait_pool(index: &Index, pool: &mut BTreeSet<usize>) {
+    let initial: Vec<usize> = pool.iter().copied().collect();
+    for id in initial {
+        let def = &index.definitions[id];
+        if !def.location.file.ends_with(".rs") || def.test {
+            continue;
+        }
+        if def.kind == "trait" {
+            for tm_id in rust_trait_methods(index, id) {
+                pool.insert(tm_id);
+                for edge in index.outgoing(tm_id) {
+                    if is_trait_dispatch_edge(index, edge) && !index.definitions[edge.to].test {
+                        pool.insert(edge.to);
+                    }
+                }
+            }
+        } else if parent_rust_trait(index, id).is_some() {
+            for edge in index.outgoing(id) {
+                if is_trait_dispatch_edge(index, edge) && !index.definitions[edge.to].test {
+                    pool.insert(edge.to);
+                }
+            }
+        } else if matches!(def.kind.as_str(), "struct" | "enum" | "union") {
+            let prefix = format!("{}::", def.qualified);
+            for cand in index.at(&justless_core::workspace::Location {
+                file: def.location.file.clone(),
+                start: 1,
+                end: usize::MAX,
+            }) {
+                let cdef = &index.definitions[cand];
+                if cdef.kind == "method"
+                    && !cdef.test
+                    && cdef
+                        .qualified
+                        .strip_prefix(&prefix)
+                        .is_some_and(|rest| !rest.contains("::"))
+                    && index
+                        .incoming(cand)
+                        .any(|edge| is_trait_dispatch_edge(index, edge))
+                {
+                    pool.insert(cand);
+                }
+            }
+        }
+    }
+}
+
 pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
     let mut hit_ranks = BTreeMap::<usize, (usize, f64)>::new();
     for (rank, hit) in hits.iter().enumerate() {
@@ -861,6 +915,7 @@ pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
             let mut pool: BTreeSet<usize> = hit_ranks.keys().copied().collect();
             pool.extend(direct_symbol_matches(index, &left_clause));
             pool.extend(direct_symbol_matches(index, &right_clause));
+            expand_trait_pool(index, &mut pool);
 
             let mut signals = DefSignals::default();
             let mut left_scored = Vec::new();
@@ -913,6 +968,7 @@ pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
         } else {
             let mut pool: BTreeSet<usize> = hit_ranks.keys().copied().collect();
             pool.extend(direct_symbol_matches(index, question));
+            expand_trait_pool(index, &mut pool);
             let scored: Vec<(usize, f64)> = pool
                 .into_iter()
                 .map(|id| {

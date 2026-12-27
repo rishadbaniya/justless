@@ -20,13 +20,15 @@ use serde_json::{Map, Value, json};
 use crate::cargo_cmd::{
     CargoWorkspaceInfo, cargo_test_cmd, clip_name, format_cargo_command, is_valid_ident, quote,
 };
-use crate::context::{Report, Since, relationship};
+use crate::context::{
+    Report, Since, edge_relationship, is_trait_dispatch_edge, parent_rust_trait, rust_trait_methods,
+};
 use crate::impact::{
     DartGraph, Dependent, Family, JsGraph, RubyGraph, TypeGraph, Walk, config_reference,
     dart_convention_tests, defs_at_line, deno_convention_tests, file_dir, file_name,
     is_any_test_file, is_dart_test_path, is_flutter_pubspec, is_js_file, is_polyglot_test_file,
     is_shared_dart_helper, is_shared_js_config_or_setup, is_shared_ruby_helper, join_rel,
-    rspec_subject_tests, strip_root, walk,
+    resolve_external_trait_impl_target, rspec_subject_tests, strip_root, walk_with_external_traits,
 };
 use crate::index::{Definition, Edge, Fingerprint, Index, Removed, nul_paths};
 use crate::map::{FileIndex, Section, language, lpa_communities, name, node, plural};
@@ -811,6 +813,34 @@ impl<'a> ReviewGraph<'a> {
                 }
             }
 
+            // A Rust `Trait::method` also has downstream concrete `impl Trait for Type`
+            // implementations via outgoing trait-dispatch edges; count them as possible
+            // dependents so `review --json` exposes implementor fan-out accurately.
+            if parent_rust_trait(index, to).is_some() {
+                for edge in index.outgoing(to) {
+                    if !is_trait_dispatch_edge(index, edge) || edge.to == to {
+                        continue;
+                    }
+                    let impl_id = edge.to;
+                    let impl_fid = files.def_file[impl_id];
+                    let impl_is_test = index.definitions[impl_id].test
+                        || files.files[impl_fid].is_test
+                        || is_review_test_file(files.files[impl_fid].path);
+                    all_src_scratch.push(impl_id);
+                    if impl_fid != target_fid && !impl_is_test {
+                        let aid = file_area_id[impl_fid];
+                        if all_file_stamp[impl_fid] != stamp {
+                            all_file_stamp[impl_fid] = stamp;
+                            all_f_cnt += 1;
+                        }
+                        if all_area_stamp[aid] != stamp {
+                            all_area_stamp[aid] = stamp;
+                            all_a_cnt += 1;
+                        }
+                    }
+                }
+            }
+
             let cert_deg = dedup_count(&mut cert_src_scratch);
             let all_deg = dedup_count(&mut all_src_scratch);
             in_deg[to] = cert_deg;
@@ -929,6 +959,7 @@ impl<'a> ReviewGraph<'a> {
         let self_is_idl = is_idl_file(index, self_meta.path);
         let structural = |edge: &Edge, other: usize| {
             !edge.inferred
+                || is_trait_dispatch_edge(index, edge)
                 || matches!(edge.kind, Kind::Route | Kind::Data)
                 || self_is_idl
                     != is_idl_file(index, self.files.files[self.files.def_file[other]].path)
@@ -1039,7 +1070,7 @@ fn record_test(
     *entry = (*entry).min((possible, hops));
 }
 
-fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests {
+fn tests_for_symbol<'a>(index: &'a Index, id: usize, walk_depth: usize) -> SymbolTests {
     let definitions = &index.definitions;
     let mut found = BTreeMap::<usize, (bool, usize)>::new();
 
@@ -1048,6 +1079,35 @@ fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests 
     }
     for (tid, hops, inferred) in index.related_tests(id, 32) {
         record_test(&mut found, tid, hops, inferred);
+    }
+    // When `id` is a Rust `trait` or `Trait::method`, also fold tests reaching
+    // its concrete `impl Trait for Type` methods via outgoing trait-dispatch edges.
+    let trait_methods: Vec<usize> =
+        if definitions[id].kind == "trait" && definitions[id].location.file.ends_with(".rs") {
+            rust_trait_methods(index, id)
+        } else if parent_rust_trait(index, id).is_some() {
+            vec![id]
+        } else {
+            Vec::new()
+        };
+    for &tm_id in &trait_methods {
+        if tm_id != id {
+            for (tid, hops, inferred) in index.related_tests(tm_id, 32) {
+                record_test(&mut found, tid, hops, inferred);
+            }
+        }
+        for edge in index.outgoing(tm_id) {
+            if !is_trait_dispatch_edge(index, edge) {
+                continue;
+            }
+            let impl_id = edge.to;
+            if definitions[impl_id].test {
+                record_test(&mut found, impl_id, 1, true);
+            }
+            for (tid, hops, _) in index.related_tests(impl_id, 32) {
+                record_test(&mut found, tid, hops + 1, true);
+            }
+        }
     }
 
     let mut file_hits = BTreeMap::<String, TestFileHit>::new();
@@ -1058,13 +1118,20 @@ fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests 
 
     let near_depth = TEST_WALK_NEAR.min(walk_depth);
     let mut seen_symbols = HashSet::<usize>::with_capacity(32);
-    let mut seen_scopes = HashSet::<&str>::new();
+    let mut seen_scopes = HashSet::<&'a str>::new();
+    let mut bridged_types = HashSet::<usize>::new();
     seen_symbols.insert(id);
-    let mut frontier: Vec<(usize, bool)> = vec![(id, false)];
+    let mut frontier: Vec<(usize, bool, bool)> =
+        vec![(id, false, parent_rust_trait(index, id).is_some())];
+    for &tm_id in &trait_methods {
+        if seen_symbols.insert(tm_id) {
+            frontier.push((tm_id, false, true));
+        }
+    }
     let mut visited_symbols: Vec<usize> = vec![id];
-    let mut links = HashMap::<Dependent<'_>, &Edge>::new();
-    let mut links_buf = Vec::<(Dependent<'_>, &Edge)>::new();
-    let mut next = HashMap::<Dependent<'_>, (bool, &Edge)>::new();
+    let mut links = HashMap::<Dependent<'a>, (&'a Edge, bool)>::new();
+    let mut links_buf = Vec::<(Dependent<'a>, (&'a Edge, bool))>::new();
+    let mut next = HashMap::<Dependent<'a>, (bool, &'a Edge)>::new();
 
     for hop in 1..=walk_depth {
         if hop > near_depth {
@@ -1078,9 +1145,22 @@ fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests 
             break;
         }
         next.clear();
-        for &(curr, curr_possible) in &frontier {
+        for &(curr, curr_possible, expand_trait_dispatch) in &frontier {
             let curr_file = &definitions[curr].location.file;
             links.clear();
+            let mut consider = |key: Dependent<'a>, edge: &'a Edge, edge_possible: bool| {
+                let already_seen = match key {
+                    Dependent::Symbol(sym) => seen_symbols.contains(&sym),
+                    Dependent::Scope(scope) => seen_scopes.contains(scope),
+                };
+                if already_seen {
+                    return;
+                }
+                let link = links.entry(key).or_insert((edge, edge_possible));
+                if (edge_possible, &edge.location) < (link.1, &link.0.location) {
+                    *link = (edge, edge_possible);
+                }
+            };
             for edge in index.incoming(curr) {
                 let key = match edge.from {
                     Some(from) if from != curr => Dependent::Symbol(from),
@@ -1090,16 +1170,39 @@ fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests 
                     }
                     None => continue,
                 };
-                let already_seen = match key {
-                    Dependent::Symbol(sym) => seen_symbols.contains(&sym),
-                    Dependent::Scope(scope) => seen_scopes.contains(scope),
-                };
-                if already_seen {
-                    continue;
+                consider(key, edge, curr_possible || edge.inferred);
+            }
+            if expand_trait_dispatch {
+                for edge in index.outgoing(curr) {
+                    if is_trait_dispatch_edge(index, edge) {
+                        consider(Dependent::Symbol(edge.to), edge, true);
+                    }
                 }
-                let link = links.entry(key).or_insert(edge);
-                if (edge.inferred, &edge.location) < (link.inferred, &link.location) {
-                    *link = edge;
+            }
+            if let Some(target_type) = resolve_external_trait_impl_target(index, curr) {
+                if curr != id {
+                    let prefix_hops = hop.saturating_sub(1);
+                    for (tid, rel_hops, _) in index.related_tests(curr, 32) {
+                        record_test(&mut found, tid, prefix_hops + rel_hops, true);
+                    }
+                }
+                if !seen_symbols.contains(&target_type) && bridged_types.insert(target_type) {
+                    let target_file = &definitions[target_type].location.file;
+                    for edge in index.incoming(target_type) {
+                        let key = match edge.from {
+                            Some(from) if from != target_type && from != curr => {
+                                Dependent::Symbol(from)
+                            }
+                            Some(_) => continue,
+                            None if edge.location.file != *target_file
+                                && edge.location.file != *curr_file =>
+                            {
+                                Dependent::Scope(edge.location.file.as_str())
+                            }
+                            None => continue,
+                        };
+                        consider(key, edge, true);
+                    }
                 }
             }
             if links.is_empty() {
@@ -1108,13 +1211,12 @@ fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests 
             links_buf.clear();
             links_buf.extend(links.drain());
             if links_buf.len() > TEST_WALK_FAN_OUT {
-                links_buf.sort_unstable_by(|(ka, ea), (kb, eb)| {
-                    (ea.inferred, &ea.location, *ka).cmp(&(eb.inferred, &eb.location, *kb))
+                links_buf.sort_unstable_by(|(ka, (ea, pa)), (kb, (eb, pb))| {
+                    (*pa, &ea.location, *ka).cmp(&(*pb, &eb.location, *kb))
                 });
                 links_buf.truncate(TEST_WALK_FAN_OUT);
             }
-            for &(key, edge) in &links_buf {
-                let possible = curr_possible || edge.inferred;
+            for &(key, (edge, possible)) in &links_buf {
                 if next.get(&key).is_none_or(|&(prev_poss, prev_edge)| {
                     (possible, &edge.location) < (prev_poss, &prev_edge.location)
                 }) {
@@ -1178,7 +1280,7 @@ fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests 
                         if !is_review_test_file(file) {
                             reached_files.insert(file.clone());
                         }
-                        frontier.push((tid, possible));
+                        frontier.push((tid, possible, false));
                     }
                 }
                 Dependent::Scope(file) => {
@@ -2353,11 +2455,23 @@ fn resolve_deleted_symbols(
         let mut ext_refs = BTreeMap::<OwnedDependent, DeletedRef>::new();
         for &restored_id in &restored_by_del[del_idx] {
             let via_name = name(&rebuilt_index.definitions[restored_id]).to_owned();
-            for edge in rebuilt_index.incoming(restored_id) {
-                if edge.from.is_some_and(|from| all_restored.contains(&from)) {
+            let mut dep_edges: Vec<(Option<usize>, &Edge)> = rebuilt_index
+                .incoming(restored_id)
+                .map(|edge| (edge.from, edge))
+                .collect();
+            if parent_rust_trait(&rebuilt_index, restored_id).is_some() {
+                dep_edges.extend(
+                    rebuilt_index
+                        .outgoing(restored_id)
+                        .filter(|edge| is_trait_dispatch_edge(&rebuilt_index, edge))
+                        .map(|edge| (Some(edge.to), edge)),
+                );
+            }
+            for (rebuilt_dep, edge) in dep_edges {
+                if rebuilt_dep.is_some_and(|from| all_restored.contains(&from)) {
                     continue;
                 }
-                let dep = match edge.from {
+                let dep = match rebuilt_dep {
                     Some(rebuilt_from) => {
                         let rdef = &rebuilt_index.definitions[rebuilt_from];
                         if rdef.kind == "file" {
@@ -2421,7 +2535,7 @@ fn resolve_deleted_symbols(
                                 let candidate = (
                                     edge.inferred,
                                     edge.location.clone(),
-                                    relationship(edge.kind),
+                                    edge_relationship(&rebuilt_index, edge),
                                     via_name.clone(),
                                 );
                                 ext_refs
@@ -2458,7 +2572,7 @@ fn resolve_deleted_symbols(
                             let candidate = (
                                 edge.inferred,
                                 edge.location.clone(),
-                                relationship(edge.kind),
+                                edge_relationship(&rebuilt_index, edge),
                                 via_name.clone(),
                             );
                             ext_refs
@@ -3014,6 +3128,18 @@ fn render_review_with_files(
                 "lines".into(),
                 json!({"added": 0, "deleted": 0, "semantic_added": 0, "semantic_deleted": 0}),
             );
+            obj.insert(
+                "blast_radius_summary".into(),
+                json!({
+                    "total": 0,
+                    "certain": 0,
+                    "possible": 0,
+                    "by_hop": {},
+                    "beyond_depth": 0,
+                    "hubs_touched": 0,
+                    "bridges_touched": 0,
+                }),
+            );
             for key in [
                 "changed_symbols",
                 "blast_radius",
@@ -3117,7 +3243,7 @@ fn render_review_with_files(
     // Reverse walk for blast radius from touched symbols up to `depth`, plus a
     // separate `depth - 1` walk from callers of deleted symbols (hop >= 2).
     let touched_vec: Vec<usize> = touched_ids.iter().copied().collect();
-    let blast_walk: Walk<'_> = walk(index, &touched_vec, depth);
+    let blast_walk: Walk<'_> = walk_with_external_traits(index, &touched_vec, depth);
     let del_seed_ids: Vec<usize> = deleted_callers
         .transitive_seeds
         .iter()
@@ -3125,8 +3251,8 @@ fn render_review_with_files(
         .collect();
     let del_seed_possible: HashMap<usize, bool> =
         deleted_callers.transitive_seeds.iter().copied().collect();
-    let del_walk: Option<Walk<'_>> =
-        (!del_seed_ids.is_empty()).then(|| walk(index, &del_seed_ids, depth.saturating_sub(1)));
+    let del_walk: Option<Walk<'_>> = (!del_seed_ids.is_empty())
+        .then(|| walk_with_external_traits(index, &del_seed_ids, depth.saturating_sub(1)));
 
     // Collect per-symbol test coverage & aggregate reachable tests.
     let mut aggregate_tests = BTreeMap::<usize, (bool, usize)>::new();
@@ -3689,7 +3815,7 @@ fn render_review_with_files(
                 hop,
                 dependent: dep,
                 location: reach.edge.location.clone(),
-                relationship: relationship(reach.edge.kind),
+                relationship: edge_relationship(index, reach.edge),
                 via_name: name(&index.definitions[reach.via]).to_owned(),
                 via_key: BlastVia::Symbol(reach.via),
                 possible: reach.possible,
@@ -3749,7 +3875,7 @@ fn render_review_with_files(
                     hop,
                     dependent: dep,
                     location: reach.edge.location.clone(),
-                    relationship: relationship(reach.edge.kind),
+                    relationship: edge_relationship(index, reach.edge),
                     via_name: name(&index.definitions[reach.via]).to_owned(),
                     via_key: BlastVia::Symbol(reach.via),
                     possible,
@@ -3788,6 +3914,8 @@ fn render_review_with_files(
             !(a.via_hub || a.via_bridge),
             &a.location,
             &a.via_name,
+            &a.dependent,
+            a.relationship,
         )
             .cmp(&(
                 b.hop,
@@ -3796,6 +3924,8 @@ fn render_review_with_files(
                 !(b.via_hub || b.via_bridge),
                 &b.location,
                 &b.via_name,
+                &b.dependent,
+                b.relationship,
             ))
     });
 
@@ -7059,6 +7189,446 @@ mod tests {
         assert!(
             deleted.contains(&("UnusedSpecSchema", "schema")),
             "deleted OpenAPI schema must be detected:\n{del_text}\n{del_json:#}"
+        );
+    }
+
+    #[test]
+    fn review_traces_rust_trait_blast_radius_callers_impls_tests_and_deletions() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]);
+        git(root, &["config", "user.name", "Tester"]);
+        git(root, &["config", "user.email", "tester@example.com"]);
+
+        write_files(
+            root,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"traitrev\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub mod scanner;\npub mod worker;\npub mod other;\npub mod runner;\npub mod direct;\n",
+                ),
+                (
+                    "src/scanner.rs",
+                    concat!(
+                        "pub trait Scanner {\n",
+                        "    fn scan(&self) -> u32;\n",
+                        "    fn verify(&self) -> bool;\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "src/worker.rs",
+                    concat!(
+                        "use crate::scanner::Scanner;\n",
+                        "pub struct Worker;\n",
+                        "impl Scanner for Worker {\n",
+                        "    fn scan(&self) -> u32 {\n",
+                        "        42\n",
+                        "    }\n",
+                        "    fn verify(&self) -> bool {\n",
+                        "        true\n",
+                        "    }\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "src/other.rs",
+                    concat!(
+                        "use crate::scanner::Scanner;\n",
+                        "pub struct OtherWorker;\n",
+                        "impl Scanner for OtherWorker {\n",
+                        "    fn scan(&self) -> u32 {\n",
+                        "        7\n",
+                        "    }\n",
+                        "    fn verify(&self) -> bool {\n",
+                        "        false\n",
+                        "    }\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "src/runner.rs",
+                    concat!(
+                        "use crate::scanner::Scanner;\n",
+                        "pub fn via_dyn(s: &dyn Scanner) -> u32 {\n",
+                        "    if s.verify() { s.scan() } else { 0 }\n",
+                        "}\n",
+                        "pub fn via_generic<T: Scanner>(s: &T) -> u32 {\n",
+                        "    s.scan()\n",
+                        "}\n",
+                        "#[cfg(test)]\n",
+                        "mod tests {\n",
+                        "    use super::*;\n",
+                        "    use crate::worker::Worker;\n",
+                        "    #[test]\n",
+                        "    fn test_dyn_scan() {\n",
+                        "        assert_eq!(via_dyn(&Worker), 42);\n",
+                        "    }\n",
+                        "    #[test]\n",
+                        "    fn test_generic_scan() {\n",
+                        "        assert_eq!(via_generic(&Worker), 42);\n",
+                        "    }\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "src/direct.rs",
+                    concat!(
+                        "use crate::scanner::Scanner;\n",
+                        "use crate::worker::Worker;\n",
+                        "pub fn direct_worker(w: &Worker) -> u32 {\n",
+                        "    w.scan()\n",
+                        "}\n",
+                        "#[cfg(test)]\n",
+                        "mod tests {\n",
+                        "    use super::*;\n",
+                        "    #[test]\n",
+                        "    fn test_direct_worker() {\n",
+                        "        assert_eq!(direct_worker(&Worker), 42);\n",
+                        "    }\n",
+                        "}\n",
+                    ),
+                ),
+            ],
+        );
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "initial"]);
+
+        // Clean checkout JSON still exposes uniform deterministic `blast_radius_summary`.
+        let (clean_json, _) = review_json_and_text(root, 2);
+        assert_eq!(clean_json["risk"], "low");
+        assert_eq!(clean_json["blast_radius_summary"]["total"], 0);
+        assert_eq!(clean_json["blast_radius_summary"]["hubs_touched"], 0);
+
+        // 1. Edit `Scanner::scan` trait method -> must trace BOTH `&dyn`/`<T: Trait>` callers
+        //    AND concrete `impl Scanner for Worker`/`OtherWorker` AND direct caller + all 3 tests!
+        fs::write(
+            root.join("src/scanner.rs"),
+            concat!(
+                "pub trait Scanner {\n",
+                "    /// Updated scan contract.\n",
+                "    fn scan(&self) -> u32;\n",
+                "    fn verify(&self) -> bool;\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let (trait_json, trait_text) = review_json_and_text(root, 2);
+        let (trait_json2, trait_text2) = review_json_and_text(root, 2);
+        assert_eq!(trait_text, trait_text2, "review text must be deterministic");
+        assert_eq!(trait_json, trait_json2, "review JSON must be deterministic");
+        assert!(
+            trait_json["untested_symbols"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "tested trait method must not report false coverage gap:\n{trait_text}\n{trait_json:#}"
+        );
+        let blast = trait_json["blast_radius"].as_array().unwrap();
+        for expected in [
+            "via_dyn",
+            "via_generic",
+            "Worker::scan",
+            "OtherWorker::scan",
+        ] {
+            assert!(
+                blast.iter().any(|b| b["hop"] == 1
+                    && b["dependent"]["name"]
+                        .as_str()
+                        .is_some_and(|n| n.ends_with(expected))),
+                "1-hop blast radius missed {expected}:\n{trait_text}\n{blast:#?}"
+            );
+        }
+        assert!(
+            blast.iter().any(|b| b["relationship"] == "dispatch"
+                && b["dependent"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with("Worker::scan"))),
+            "trait-dispatch edge should be labeled dispatch:\n{trait_text}\n{blast:#?}"
+        );
+        assert!(
+            blast.iter().any(|b| b["hop"] == 2
+                && b["dependent"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with("direct_worker"))),
+            "2-hop blast radius missed direct_worker via Worker::scan:\n{trait_text}\n{blast:#?}"
+        );
+        let tests_arr = trait_json["tests"].as_array().unwrap();
+        for expected_test in ["test_dyn_scan", "test_generic_scan", "test_direct_worker"] {
+            assert!(
+                tests_arr.iter().any(|t| t["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with(expected_test))),
+                "review tests missed {expected_test}:\n{trait_text}\n{tests_arr:#?}"
+            );
+        }
+        assert!(
+            trait_json["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str().unwrap().contains("cargo test")),
+            "review commands missed cargo test:\n{trait_json:#}"
+        );
+
+        // 2. Edit ONLY `Worker::scan` -> traces `direct_worker`, `Scanner::scan`, `via_dyn`,
+        //    `via_generic` without falsely hitting sibling `OtherWorker::scan`!
+        git(root, &["checkout", "--", "src/scanner.rs"]);
+        fs::write(
+            root.join("src/worker.rs"),
+            concat!(
+                "use crate::scanner::Scanner;\n",
+                "pub struct Worker;\n",
+                "impl Scanner for Worker {\n",
+                "    fn scan(&self) -> u32 {\n",
+                "        43\n",
+                "    }\n",
+                "    fn verify(&self) -> bool {\n",
+                "        true\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let (impl_json, impl_text) = review_json_and_text(root, 2);
+        let impl_blast = impl_json["blast_radius"].as_array().unwrap();
+        for expected in ["direct_worker", "Scanner::scan", "via_dyn", "via_generic"] {
+            assert!(
+                impl_blast.iter().any(|b| b["dependent"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with(expected))),
+                "Worker::scan blast radius missed {expected}:\n{impl_text}\n{impl_blast:#?}"
+            );
+        }
+        assert!(
+            !impl_blast.iter().any(|b| b["dependent"]["name"]
+                .as_str()
+                .is_some_and(|n| n.ends_with("OtherWorker::scan"))),
+            "Worker::scan edit must NOT bleed into sibling OtherWorker::scan:\n{impl_text}\n{impl_blast:#?}"
+        );
+        assert!(
+            impl_json["untested_symbols"].as_array().unwrap().is_empty(),
+            "Worker::scan must have 0 coverage gaps:\n{impl_text}"
+        );
+
+        // 3. Delete `Scanner::verify` from trait -> reports deleted symbol with BOTH
+        //    caller `via_dyn` AND orphaned concrete impls `Worker::verify` / `OtherWorker::verify`!
+        git(root, &["checkout", "--", "src/worker.rs"]);
+        fs::write(
+            root.join("src/scanner.rs"),
+            "pub trait Scanner {\n    fn scan(&self) -> u32;\n}\n",
+        )
+        .unwrap();
+        let (del_json, del_text) = review_json_and_text(root, 2);
+        let del_blast = del_json["blast_radius"].as_array().unwrap();
+        assert!(
+            del_json["changed_symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| {
+                    c["status"] == "deleted"
+                        && c["name"].as_str().is_some_and(|n| n.ends_with("verify"))
+                        && c["external_refs"].as_u64().unwrap_or(0) >= 3
+                }),
+            "deleted trait method must report external refs across callers & impls:\n{del_text}\n{del_json:#}"
+        );
+        for expected in ["via_dyn", "Worker::verify", "OtherWorker::verify"] {
+            assert!(
+                del_blast.iter().any(|b| b["dependent"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with(expected))),
+                "deleted Scanner::verify blast radius missed {expected}:\n{del_text}\n{del_blast:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_external_trait_impl_has_zero_false_coverage_gaps_while_flagging_untested_inherent() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]);
+        git(root, &["config", "user.name", "Tester"]);
+        git(root, &["config", "user.email", "tester@example.com"]);
+
+        write_files(
+            root,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"extrev\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub mod report;\npub mod visitor;\npub mod api;\n",
+                ),
+                (
+                    "src/report.rs",
+                    concat!(
+                        "use std::fmt;\n",
+                        "pub struct Report {\n",
+                        "    pub count: usize,\n",
+                        "}\n",
+                        "impl Report {\n",
+                        "    pub fn new(count: usize) -> Self {\n",
+                        "        Self { count }\n",
+                        "    }\n",
+                        "    fn format_detail(&self) -> usize {\n",
+                        "        self.count * 2\n",
+                        "    }\n",
+                        "    pub fn dead_helper(&self) -> usize {\n",
+                        "        999\n",
+                        "    }\n",
+                        "}\n",
+                        "impl fmt::Display for Report {\n",
+                        "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n",
+                        "        write!(f, \"{}\", self.format_detail())\n",
+                        "    }\n",
+                        "}\n",
+                        "pub struct NeverTested {\n",
+                        "    pub code: u32,\n",
+                        "}\n",
+                        "impl fmt::Display for NeverTested {\n",
+                        "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n",
+                        "        write!(f, \"{}\", self.code)\n",
+                        "    }\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "src/visitor.rs",
+                    concat!(
+                        "pub struct Collector {\n",
+                        "    pub seen: usize,\n",
+                        "}\n",
+                        "impl Collector {\n",
+                        "    fn bump(&mut self) {\n",
+                        "        self.seen += 1;\n",
+                        "    }\n",
+                        "}\n",
+                        "impl external_ast::Visit for Collector {\n",
+                        "    fn visit_item(&mut self) {\n",
+                        "        self.bump();\n",
+                        "    }\n",
+                        "}\n",
+                        "pub fn run_collector() -> usize {\n",
+                        "    let mut c = Collector { seen: 0 };\n",
+                        "    external_ast::walk(&mut c);\n",
+                        "    c.seen\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "src/api.rs",
+                    concat!(
+                        "use crate::report::Report;\n",
+                        "use crate::visitor::run_collector;\n",
+                        "pub struct Receipt {\n",
+                        "    pub total: Report,\n",
+                        "}\n",
+                        "pub fn render_report(r: &Report) -> String {\n",
+                        "    format!(\"{r}\")\n",
+                        "}\n",
+                        "#[cfg(test)]\n",
+                        "mod tests {\n",
+                        "    use super::*;\n",
+                        "    #[test]\n",
+                        "    fn test_render_report() {\n",
+                        "        let r = Report::new(3);\n",
+                        "        assert_eq!(render_report(&r), \"6\");\n",
+                        "    }\n",
+                        "    #[test]\n",
+                        "    fn test_receipt_wrapper() {\n",
+                        "        let rec = Receipt { total: Report::new(2) };\n",
+                        "        assert_eq!(rec.total.count, 2);\n",
+                        "    }\n",
+                        "    #[test]\n",
+                        "    fn test_run_collector() {\n",
+                        "        let _ = run_collector();\n",
+                        "    }\n",
+                        "}\n",
+                    ),
+                ),
+            ],
+        );
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "initial"]);
+
+        // 1. Edit `Report::fmt` (`impl Display for Report`) and `Collector::visit_item`
+        //    (`impl external_ast::Visit for Collector`) -> ZERO false coverage gaps,
+        //    and external callers + tests are surfaced cleanly!
+        let report_src = fs::read_to_string(root.join("src/report.rs")).unwrap();
+        fs::write(
+            root.join("src/report.rs"),
+            report_src.replace(
+                "write!(f, \"{}\", self.format_detail())",
+                "write!(f, \"count={}\", self.format_detail())",
+            ),
+        )
+        .unwrap();
+        let visitor_src = fs::read_to_string(root.join("src/visitor.rs")).unwrap();
+        fs::write(
+            root.join("src/visitor.rs"),
+            visitor_src.replace("self.bump();", "self.bump();\n        self.bump();"),
+        )
+        .unwrap();
+
+        let (rev_json, rev_text) = review_json_and_text(root, 2);
+        assert!(
+            rev_json["untested_symbols"].as_array().unwrap().is_empty(),
+            "tested external-trait impls must report ZERO coverage gaps:\n{rev_text}\n{rev_json:#}"
+        );
+        assert!(
+            !rev_text.contains("Coverage gaps"),
+            "review text must not contain Coverage gaps:\n{rev_text}"
+        );
+        let blast = rev_json["blast_radius"].as_array().unwrap();
+        assert!(
+            blast.iter().any(|b| b["dependent"]["name"]
+                .as_str()
+                .is_some_and(|n| n.ends_with("render_report"))),
+            "external-trait impl blast radius missed render_report:\n{rev_text}\n{blast:#?}"
+        );
+        let tests_arr = rev_json["tests"].as_array().unwrap();
+        for expected_test in ["test_render_report", "test_run_collector"] {
+            assert!(
+                tests_arr.iter().any(|t| t["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with(expected_test))),
+                "review tests missed {expected_test}:\n{rev_text}\n{tests_arr:#?}"
+            );
+        }
+
+        // 2. SOUNDNESS: editing untested inherent `Report::dead_helper` and untested
+        //    `NeverTested::fmt` MUST still be flagged as genuine coverage gaps!
+        git(root, &["checkout", "--", "src/report.rs", "src/visitor.rs"]);
+        let report_src = fs::read_to_string(root.join("src/report.rs")).unwrap();
+        fs::write(
+            root.join("src/report.rs"),
+            report_src.replace("999", "1000").replace(
+                "write!(f, \"{}\", self.code)",
+                "write!(f, \"code={}\", self.code)",
+            ),
+        )
+        .unwrap();
+        let (gap_json, gap_text) = review_json_and_text(root, 2);
+        let untested: Vec<&str> = gap_json["untested_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            untested.iter().any(|n| n.ends_with("dead_helper")),
+            "inherent untested method on tested Report must stay a coverage gap:\n{gap_text}\n{untested:?}"
+        );
+        assert!(
+            untested.iter().any(|n| n.ends_with("NeverTested::fmt")),
+            "external trait impl on untested NeverTested must stay a coverage gap:\n{gap_text}\n{untested:?}"
         );
     }
 }

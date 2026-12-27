@@ -10,7 +10,10 @@ use clap::{Arg, ArgGroup, ArgMatches, Command};
 use serde_json::{Map, json};
 
 use crate::cargo_cmd::{CargoWorkspaceInfo, cargo_test_cmd, clip_name, format_cargo_command};
-use crate::context::{Change, Deletion, Since, changes, relationship};
+use crate::context::{
+    Change, Deletion, Since, changes, edge_relationship, is_trait_dispatch_edge, parent_rust_trait,
+    rust_trait_methods,
+};
 use crate::index::{Definition, Edge, Index};
 use crate::map::{Fill, Section, emit_measured, is_test_file, label, name, node, plural};
 use justless_core::workspace::{Location, Workspace};
@@ -198,7 +201,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
             }
         };
 
-    let walk = walk_from_excluding(&index, &seeds, &possible, &ignored_scopes, depth);
+    let walk = walk_from_excluding(&index, &seeds, &possible, &ignored_scopes, depth, true);
     let reached: usize = walk.levels.iter().map(Vec::len).sum();
     let header = vec![format!(
         "Affected by {subject} · {} within {}",
@@ -206,7 +209,8 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
         plural(depth, "hop")
     )];
     let first_distance = sections.len();
-    sections.extend(distance_sections(&index, &walk, seeds.len() > 1));
+    let single_seed = (seeds.len() == 1).then(|| seeds[0]);
+    sections.extend(distance_sections(&index, &walk, single_seed));
     let (tests, files, extra_notes) = tests(workspace, &index, &seeds, &possible, &walk);
     let tests_at = sections.len();
     sections.push(test_section(&index, &tests, &files));
@@ -259,7 +263,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-fn distance_sections(index: &Index, walk: &Walk, several: bool) -> Vec<Section> {
+fn distance_sections(index: &Index, walk: &Walk, single_seed: Option<usize>) -> Vec<Section> {
     let definitions = &index.definitions;
     let mut sections = Vec::new();
     for (offset, level) in walk.levels.iter().enumerate() {
@@ -278,13 +282,14 @@ fn distance_sections(index: &Index, walk: &Walk, several: bool) -> Vec<Section> 
                 ),
             };
             let via = name(&definitions[reach.via]);
+            let rel = edge_relationship(index, reach.edge);
             section.push(
                 format!(
                     "  {who} · {}{} at {}{}",
                     if reach.possible { "possible " } else { "" },
-                    relationship(reach.edge.kind),
+                    rel,
                     reach.edge.location,
-                    if distance > 1 || several {
+                    if distance > 1 || single_seed != Some(reach.via) {
                         format!(" → {}", clip_name(via, NAME_BYTES))
                     } else {
                         String::new()
@@ -293,7 +298,7 @@ fn distance_sections(index: &Index, walk: &Walk, several: bool) -> Vec<Section> 
                 json!({
                     "distance": distance,
                     "dependent": dependent,
-                    "relationship": relationship(reach.edge.kind),
+                    "relationship": rel,
                     "at": reach.edge.location.to_string(),
                     "possible": reach.possible,
                     "via": via,
@@ -1333,27 +1338,141 @@ fn links_into(index: &Index, id: usize) -> impl Iterator<Item = &Edge> {
 /// Breadth-first over incoming links. Each dependent appears once, at its
 /// shortest distance, through its most certain link, so cycles terminate.
 pub fn walk<'a>(index: &'a Index, seeds: &[usize], depth: usize) -> Walk<'a> {
-    walk_from(index, seeds, &BTreeSet::new(), depth)
+    walk_from_excluding(
+        index,
+        seeds,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        depth,
+        false,
+    )
 }
 
-/// [`walk`], where whatever a `possible` seed reaches is possible too.
-fn walk_from<'a>(
+/// Like [`walk`], also bridging Rust external-trait `impl ExternalTrait for LocalType`
+/// methods (`index.is_external_trait_impl`) to references of `LocalType` as `possible`
+/// dependents (for `affected` and `review`, while letting `test --affected` keep its
+/// own explicit implicit-trait rationale).
+pub(crate) fn walk_with_external_traits<'a>(
     index: &'a Index,
     seeds: &[usize],
-    possible: &BTreeSet<usize>,
     depth: usize,
 ) -> Walk<'a> {
-    walk_from_excluding(index, seeds, possible, &BTreeSet::new(), depth)
+    walk_from_excluding(
+        index,
+        seeds,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        depth,
+        true,
+    )
 }
 
-/// [`walk_from`], pre-ignoring internal file scopes (such as backing submodule
-/// files when seeding from a file-backed Rust `pub mod`).
+/// When `method_id` is a Rust method inside `impl ExternalTrait for LocalType`
+/// (`index.is_external_trait_impl(method_id)`), resolves the local concrete
+/// target type (`struct`, `enum`, or `union`) so blast-radius and test walks
+/// can bridge through references to `LocalType` without ever bridging inherent
+/// methods or local-trait impls.
+pub(crate) fn resolve_external_trait_impl_target(index: &Index, method_id: usize) -> Option<usize> {
+    if !index.is_external_trait_impl(method_id) {
+        return None;
+    }
+    let def = index.definitions.get(method_id)?;
+    let (type_prefix, _) = def.qualified.rsplit_once("::")?;
+    let type_short = type_prefix.rsplit("::").next().unwrap_or(type_prefix);
+    let is_concrete_type =
+        |cand: &Definition| matches!(cand.kind.as_str(), "struct" | "enum" | "union");
+
+    // 1. Exact qualified match in the same file as the `impl` block.
+    if let Some(tid) = index
+        .at(&Location {
+            file: def.location.file.clone(),
+            start: 1,
+            end: usize::MAX,
+        })
+        .into_iter()
+        .find(|&cand| {
+            let cdef = &index.definitions[cand];
+            cdef.qualified == type_prefix && is_concrete_type(cdef)
+        })
+    {
+        return Some(tid);
+    }
+
+    // 2. Exact qualified match anywhere in the index.
+    if let Some((tid, _)) = index
+        .definitions
+        .iter()
+        .enumerate()
+        .find(|(_, cdef)| cdef.qualified == type_prefix && is_concrete_type(cdef))
+    {
+        return Some(tid);
+    }
+
+    // 3. Cross-module `impl ExternalTrait for ImportedType`: find the concrete
+    //    type referenced at file scope on the nearest preceding `impl` header.
+    let mut best_line = 0usize;
+    let mut best_matches = Vec::<usize>::new();
+    for edge in &index.edges {
+        if edge.from.is_some()
+            || edge.kind != Kind::Reference
+            || edge.location.file != def.location.file
+            || edge.location.start > def.declaration
+        {
+            continue;
+        }
+        let cdef = &index.definitions[edge.to];
+        if !is_concrete_type(cdef) || cdef.qualified.rsplit("::").next() != Some(type_short) {
+            continue;
+        }
+        if edge.location.start > best_line {
+            best_line = edge.location.start;
+            best_matches.clear();
+            best_matches.push(edge.to);
+        } else if edge.location.start == best_line && !best_matches.contains(&edge.to) {
+            best_matches.push(edge.to);
+        }
+    }
+    if best_matches.len() == 1 {
+        return Some(best_matches[0]);
+    }
+
+    // 4. Fallback for `use crate::foo::RealType as Alias; impl Ext for Alias`:
+    //    if the nearest preceding file-scope `Kind::Reference` line in the
+    //    same file references a unique concrete type, resolve to it.
+    let mut alias_line = 0usize;
+    let mut alias_matches = Vec::<usize>::new();
+    for edge in &index.edges {
+        if edge.from.is_some()
+            || edge.kind != Kind::Reference
+            || edge.location.file != def.location.file
+            || edge.location.start > def.declaration
+        {
+            continue;
+        }
+        let cdef = &index.definitions[edge.to];
+        if !is_concrete_type(cdef) {
+            continue;
+        }
+        if edge.location.start > alias_line {
+            alias_line = edge.location.start;
+            alias_matches.clear();
+            alias_matches.push(edge.to);
+        } else if edge.location.start == alias_line && !alias_matches.contains(&edge.to) {
+            alias_matches.push(edge.to);
+        }
+    }
+    (alias_matches.len() == 1).then(|| alias_matches[0])
+}
+
+/// Breadth-first reverse walk pre-ignoring internal file scopes (such as
+/// backing submodule files when seeding from a file-backed Rust `pub mod`).
 fn walk_from_excluding<'a>(
     index: &'a Index,
     seeds: &[usize],
     possible: &BTreeSet<usize>,
     ignored_scopes: &BTreeSet<String>,
     depth: usize,
+    bridge_external_trait_impls: bool,
 ) -> Walk<'a> {
     let definitions = &index.definitions;
     let dependent = |edge: &'a Edge| match edge.from {
@@ -1368,38 +1487,87 @@ fn walk_from_excluding<'a>(
         }
     }
     let has_possible = !possible.is_empty();
-    let mut frontier: Vec<(usize, bool)> = Vec::with_capacity(seeds.len());
+    // Frontier tuple: `(symbol_id, path_is_possible, expand_outgoing_trait_dispatch)`.
+    // Outgoing trait-dispatch edges (`Trait::method -> Concrete::method`) are
+    // followed ONLY from edited/targeted trait or trait-method seeds — never
+    // bounced across sibling `impl Trait for OtherType` methods when walking up
+    // from one concrete implementation.
+    let mut frontier: Vec<(usize, bool, bool)> = Vec::with_capacity(seeds.len());
     for &id in seeds {
-        seen_symbols.insert(id);
-        frontier.push((id, has_possible && possible.contains(&id)));
+        if seen_symbols.insert(id) {
+            let is_poss = has_possible && possible.contains(&id);
+            let is_trait_method = parent_rust_trait(index, id).is_some();
+            frontier.push((id, is_poss, is_trait_method));
+        }
+    }
+    // A Rust `trait` seed also exposes its direct trait methods so callers of
+    // `Trait::method` and concrete `impl Trait for Concrete` methods are traced
+    // at hop 1 without reporting the trait's own nested methods as dependents.
+    for &id in seeds {
+        if definitions[id].kind == "trait" && definitions[id].location.file.ends_with(".rs") {
+            let is_poss = has_possible && possible.contains(&id);
+            for tm_id in rust_trait_methods(index, id) {
+                if seen_symbols.insert(tm_id) {
+                    frontier.push((tm_id, is_poss, true));
+                }
+            }
+        }
     }
     let seed_count = seen_symbols.len();
+    let mut bridged_types = HashSet::<usize>::new();
     let mut levels = Vec::new();
     let mut fanned = Vec::new();
     let mut full = false;
     // Reuse scratch buffers across frontier nodes and BFS levels to avoid
     // repeated heap allocations on large graphs.
-    let mut links = HashMap::<Dependent<'a>, &'a Edge>::new();
-    let mut links_buf = Vec::<(Dependent<'a>, &'a Edge)>::new();
+    let mut links = HashMap::<Dependent<'a>, (&'a Edge, usize, bool)>::new();
+    let mut links_buf = Vec::<(Dependent<'a>, (&'a Edge, usize, bool))>::new();
     let mut next = HashMap::<Dependent<'a>, Reach<'a>>::new();
 
     for _ in 0..depth {
         next.clear();
-        for &(id, possible) in &frontier {
+        for &(id, possible, expand_trait_dispatch) in &frontier {
             // One link per new dependent, the most certain and then the first.
             links.clear();
-            for edge in links_into(index, id) {
-                let key = dependent(edge);
+            let mut consider = |key: Dependent<'a>, edge: &'a Edge, via: usize, poss: bool| {
                 let already_seen = match key {
                     Dependent::Symbol(sym) => seen_symbols.contains(&sym),
                     Dependent::Scope(scope) => seen_scopes.contains(scope),
                 };
                 if already_seen {
-                    continue;
+                    return;
                 }
-                let link = links.entry(key).or_insert(edge);
-                if (edge.inferred, &edge.location) < (link.inferred, &link.location) {
-                    *link = edge;
+                let link = links.entry(key).or_insert((edge, via, poss));
+                if (poss, &edge.location) < (link.2, &link.0.location) {
+                    *link = (edge, via, poss);
+                }
+            };
+            for edge in links_into(index, id) {
+                consider(dependent(edge), edge, id, possible || edge.inferred);
+            }
+            if expand_trait_dispatch {
+                for edge in index.outgoing(id) {
+                    if is_trait_dispatch_edge(index, edge) {
+                        consider(
+                            Dependent::Symbol(edge.to),
+                            edge,
+                            id,
+                            possible || edge.inferred,
+                        );
+                    }
+                }
+            }
+            if bridge_external_trait_impls
+                && let Some(target_type) = resolve_external_trait_impl_target(index, id)
+                && !seen_symbols.contains(&target_type)
+                && bridged_types.insert(target_type)
+            {
+                let impl_file = definitions[id].location.file.as_str();
+                for edge in links_into(index, target_type) {
+                    if edge.from.is_none() && edge.location.file == impl_file {
+                        continue;
+                    }
+                    consider(dependent(edge), edge, target_type, true);
                 }
             }
             if links.is_empty() {
@@ -1408,18 +1576,18 @@ fn walk_from_excluding<'a>(
             links_buf.clear();
             links_buf.extend(links.drain());
             if links_buf.len() > FAN_OUT {
-                links_buf.sort_unstable_by(|(ka, ea), (kb, eb)| {
-                    (ea.inferred, &ea.location, *ka).cmp(&(eb.inferred, &eb.location, *kb))
+                links_buf.sort_unstable_by(|(ka, (ea, _, pa)), (kb, (eb, _, pb))| {
+                    (*pa, &ea.location, *ka).cmp(&(*pb, &eb.location, *kb))
                 });
                 fanned.push((id, links_buf.len()));
                 links_buf.truncate(FAN_OUT);
             }
-            for &(key, edge) in &links_buf {
+            for &(key, (edge, via, reach_possible)) in &links_buf {
                 let reach = Reach {
                     dependent: key,
                     edge,
-                    via: id,
-                    possible: possible || edge.inferred,
+                    via,
+                    possible: reach_possible,
                 };
                 if next.get(&key).is_none_or(|current| {
                     (reach.possible, &reach.edge.location)
@@ -1452,7 +1620,7 @@ fn walk_from_excluding<'a>(
             match reach.dependent {
                 Dependent::Symbol(id) => {
                     seen_symbols.insert(id);
-                    frontier.push((id, reach.possible));
+                    frontier.push((id, reach.possible, false));
                 }
                 Dependent::Scope(scope) => {
                     seen_scopes.insert(scope);
@@ -1466,15 +1634,37 @@ fn walk_from_excluding<'a>(
     }
     let mut beyond = HashSet::new();
     if !full {
-        for &(id, _) in &frontier {
-            for edge in links_into(index, id) {
-                let key = dependent(edge);
+        for &(id, _, expand_trait_dispatch) in &frontier {
+            let mut note = |key: Dependent<'a>| {
                 let already_seen = match key {
                     Dependent::Symbol(sym) => seen_symbols.contains(&sym),
                     Dependent::Scope(scope) => seen_scopes.contains(scope),
                 };
                 if !already_seen {
                     beyond.insert(key);
+                }
+            };
+            for edge in links_into(index, id) {
+                note(dependent(edge));
+            }
+            if expand_trait_dispatch {
+                for edge in index.outgoing(id) {
+                    if is_trait_dispatch_edge(index, edge) {
+                        note(Dependent::Symbol(edge.to));
+                    }
+                }
+            }
+            if bridge_external_trait_impls
+                && let Some(target_type) = resolve_external_trait_impl_target(index, id)
+                && !seen_symbols.contains(&target_type)
+                && !bridged_types.contains(&target_type)
+            {
+                let impl_file = definitions[id].location.file.as_str();
+                for edge in links_into(index, target_type) {
+                    if edge.from.is_none() && edge.location.file == impl_file {
+                        continue;
+                    }
+                    note(dependent(edge));
                 }
             }
         }
@@ -1533,6 +1723,36 @@ fn tests(
         }
         for (id, hops, inferred) in index.related_tests(seed, 32) {
             keep(id, hops, inferred || doubtful);
+        }
+        // When a Rust `trait` or `Trait::method` is targeted/edited, also
+        // trace tests reaching its concrete `impl Trait for Concrete` methods.
+        let trait_methods: Vec<usize> = if definitions[seed].kind == "trait"
+            && definitions[seed].location.file.ends_with(".rs")
+        {
+            rust_trait_methods(index, seed)
+        } else if parent_rust_trait(index, seed).is_some() {
+            vec![seed]
+        } else {
+            Vec::new()
+        };
+        for tm_id in trait_methods {
+            if tm_id != seed {
+                for (id, hops, inferred) in index.related_tests(tm_id, 32) {
+                    keep(id, hops, inferred || doubtful);
+                }
+            }
+            for edge in index.outgoing(tm_id) {
+                if !is_trait_dispatch_edge(index, edge) {
+                    continue;
+                }
+                let impl_id = edge.to;
+                if definitions[impl_id].test {
+                    keep(impl_id, 1, true);
+                }
+                for (id, hops, _) in index.related_tests(impl_id, 32) {
+                    keep(id, hops + 1, true);
+                }
+            }
         }
     }
     for (offset, level) in walk.levels.iter().enumerate() {
@@ -5315,7 +5535,7 @@ mod tests {
             _ => panic!("expected file-backed RustModule resolution for read_gate"),
         };
 
-        let walk = walk_from_excluding(&index, &seeds, &BTreeSet::new(), &module_files, 3);
+        let walk = walk_from_excluding(&index, &seeds, &BTreeSet::new(), &module_files, 3, true);
         let dist1_names: Vec<&str> = walk
             .levels
             .first()
@@ -5765,5 +5985,277 @@ mod tests {
                 "missed vitest command: {cmds:?}"
             );
         }
+    }
+
+    #[test]
+    fn affected_traces_rust_trait_and_trait_method_to_callers_concrete_impls_and_tests() {
+        let (_dir, workspace, index) = write_canonical_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"traitaff\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod scanner;\npub mod worker;\npub mod other;\npub mod runner;\npub mod direct;\n",
+            ),
+            (
+                "src/scanner.rs",
+                "pub trait Scanner {\n    fn scan(&self) -> u32;\n}\n",
+            ),
+            (
+                "src/worker.rs",
+                concat!(
+                    "use crate::scanner::Scanner;\n",
+                    "pub struct Worker;\n",
+                    "impl Scanner for Worker {\n",
+                    "    fn scan(&self) -> u32 { 42 }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/other.rs",
+                concat!(
+                    "use crate::scanner::Scanner;\n",
+                    "pub struct OtherWorker;\n",
+                    "impl Scanner for OtherWorker {\n",
+                    "    fn scan(&self) -> u32 { 7 }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/runner.rs",
+                concat!(
+                    "use crate::scanner::Scanner;\n",
+                    "pub fn via_dyn(s: &dyn Scanner) -> u32 { s.scan() }\n",
+                    "pub fn via_generic<T: Scanner>(s: &T) -> u32 { s.scan() }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    use super::*;\n",
+                    "    use crate::worker::Worker;\n",
+                    "    #[test]\n",
+                    "    fn test_dyn() { assert_eq!(via_dyn(&Worker), 42); }\n",
+                    "    #[test]\n",
+                    "    fn test_generic() { assert_eq!(via_generic(&Worker), 42); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/direct.rs",
+                concat!(
+                    "use crate::scanner::Scanner;\n",
+                    "use crate::worker::Worker;\n",
+                    "pub fn direct_worker(w: &Worker) -> u32 { w.scan() }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    use super::*;\n",
+                    "    #[test]\n",
+                    "    fn test_direct() { assert_eq!(direct_worker(&Worker), 42); }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        // 1. Target `Scanner::scan` -> reaches callers (`via_dyn`, `via_generic`),
+        //    concrete impls (`Worker::scan`, `OtherWorker::scan`), `direct_worker`, and all 3 tests!
+        let method_seeds = resolve(&index, "Scanner::scan").unwrap().into_seeds();
+        let method_walk = walk(&index, &method_seeds, 2);
+        let reached_names = |w: &Walk<'_>| -> Vec<&str> {
+            w.levels
+                .iter()
+                .flatten()
+                .filter_map(|r| match r.dependent {
+                    Dependent::Symbol(id) => Some(name(&index.definitions[id])),
+                    Dependent::Scope(_) => None,
+                })
+                .collect()
+        };
+        let reached = reached_names(&method_walk);
+        for expected in [
+            "runner::via_dyn",
+            "runner::via_generic",
+            "worker::Worker::scan",
+            "other::OtherWorker::scan",
+            "direct::direct_worker",
+        ] {
+            assert!(
+                reached.contains(&expected),
+                "affected Scanner::scan missed {expected}: {reached:?}"
+            );
+        }
+        let secs = distance_sections(&index, &method_walk, Some(method_seeds[0]));
+        assert!(
+            secs[0]
+                .lines
+                .iter()
+                .any(|l| l.contains("Worker::scan") && l.contains("dispatch")),
+            "distance section must label trait dispatch cleanly: {:?}",
+            secs[0].lines
+        );
+        let (found_tests, _, _) = tests(
+            &workspace,
+            &index,
+            &method_seeds,
+            &BTreeSet::new(),
+            &method_walk,
+        );
+        let test_names: Vec<&str> = found_tests
+            .iter()
+            .map(|&(id, _, _)| name(&index.definitions[id]))
+            .collect();
+        for expected in ["test_dyn", "test_generic", "test_direct"] {
+            assert!(
+                test_names.iter().any(|n| n.ends_with(expected)),
+                "affected Scanner::scan tests missed {expected}: {test_names:?}"
+            );
+        }
+
+        // 2. Target `Scanner` trait itself -> reaches callers, concrete impls, and all 3 tests!
+        let trait_seeds = resolve(&index, "Scanner").unwrap().into_seeds();
+        let trait_walk = walk(&index, &trait_seeds, 2);
+        let trait_reached = reached_names(&trait_walk);
+        for expected in [
+            "runner::via_dyn",
+            "runner::via_generic",
+            "worker::Worker::scan",
+            "other::OtherWorker::scan",
+            "direct::direct_worker",
+        ] {
+            assert!(
+                trait_reached.contains(&expected),
+                "affected Scanner missed {expected}: {trait_reached:?}"
+            );
+        }
+        assert!(
+            !trait_reached.contains(&"scanner::Scanner::scan"),
+            "trait's own nested method must not be listed as dependent: {trait_reached:?}"
+        );
+        let (trait_tests, _, _) = tests(
+            &workspace,
+            &index,
+            &trait_seeds,
+            &BTreeSet::new(),
+            &trait_walk,
+        );
+        let trait_test_names: Vec<&str> = trait_tests
+            .iter()
+            .map(|&(id, _, _)| name(&index.definitions[id]))
+            .collect();
+        for expected in ["test_dyn", "test_generic", "test_direct"] {
+            assert!(
+                trait_test_names.iter().any(|n| n.ends_with(expected)),
+                "affected Scanner tests missed {expected}: {trait_test_names:?}"
+            );
+        }
+
+        // 3. SOUNDNESS: targeting `Worker::scan` reaches `direct_worker`, `Scanner::scan`,
+        //    `via_dyn`, `via_generic` without leaking into sibling `OtherWorker::scan`!
+        let impl_seeds = resolve(&index, "Worker::scan").unwrap().into_seeds();
+        let impl_walk = walk(&index, &impl_seeds, 2);
+        let impl_reached = reached_names(&impl_walk);
+        for expected in [
+            "direct::direct_worker",
+            "scanner::Scanner::scan",
+            "runner::via_dyn",
+            "runner::via_generic",
+        ] {
+            assert!(
+                impl_reached.contains(&expected),
+                "affected Worker::scan missed {expected}: {impl_reached:?}"
+            );
+        }
+        assert!(
+            !impl_reached.contains(&"other::OtherWorker::scan"),
+            "affected Worker::scan must NOT bleed into sibling OtherWorker::scan: {impl_reached:?}"
+        );
+    }
+
+    #[test]
+    fn affected_external_trait_impl_reaches_type_callers_and_tests_soundly() {
+        let (_dir, workspace, index) = write_canonical_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"extaff\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", "pub mod report;\npub mod api;\n"),
+            (
+                "src/report.rs",
+                concat!(
+                    "use std::fmt;\n",
+                    "pub struct Report { pub count: usize }\n",
+                    "impl Report {\n",
+                    "    pub fn new(count: usize) -> Self { Self { count } }\n",
+                    "    fn format_detail(&self) -> usize { self.count * 2 }\n",
+                    "    pub fn dead_helper(&self) -> usize { 999 }\n",
+                    "}\n",
+                    "impl fmt::Display for Report {\n",
+                    "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n",
+                    "        write!(f, \"{}\", self.format_detail())\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/api.rs",
+                concat!(
+                    "use crate::report::Report;\n",
+                    "pub fn render_report(r: &Report) -> String { format!(\"{r}\") }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    use super::*;\n",
+                    "    #[test]\n",
+                    "    fn test_render_report() {\n",
+                    "        let r = Report::new(3);\n",
+                    "        assert_eq!(render_report(&r), \"6\");\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        // External trait impl `Report::fmt` and its private helper `Report::format_detail`
+        // bridge to `Report` -> `render_report` and `test_render_report`.
+        for sym in ["Report::fmt", "Report::format_detail"] {
+            let seeds = resolve(&index, sym).unwrap().into_seeds();
+            let w = walk_with_external_traits(&index, &seeds, 2);
+            let reached: Vec<&str> = w
+                .levels
+                .iter()
+                .flatten()
+                .filter_map(|r| match r.dependent {
+                    Dependent::Symbol(id) => Some(name(&index.definitions[id])),
+                    Dependent::Scope(_) => None,
+                })
+                .collect();
+            assert!(
+                reached.contains(&"api::render_report"),
+                "affected {sym} missed api::render_report: {reached:?}"
+            );
+            let (found_tests, _, _) = tests(&workspace, &index, &seeds, &BTreeSet::new(), &w);
+            assert!(
+                found_tests
+                    .iter()
+                    .any(|&(id, _, _)| name(&index.definitions[id]).ends_with("test_render_report")),
+                "affected {sym} missed test_render_report: {found_tests:?}"
+            );
+        }
+
+        // SOUNDNESS: inherent `Report::dead_helper` must NEVER bridge through `Report`!
+        let dead_seeds = resolve(&index, "Report::dead_helper").unwrap().into_seeds();
+        let dead_walk = walk_with_external_traits(&index, &dead_seeds, 2);
+        assert!(
+            dead_walk.levels.is_empty(),
+            "inherent dead_helper must have 0 dependents"
+        );
+        let (dead_tests, _, _) = tests(
+            &workspace,
+            &index,
+            &dead_seeds,
+            &BTreeSet::new(),
+            &dead_walk,
+        );
+        assert!(
+            dead_tests.is_empty(),
+            "inherent dead_helper must have 0 tests: {dead_tests:?}"
+        );
     }
 }
