@@ -136,7 +136,16 @@ impl Shebang {
         let line = &line[..line.iter().position(|&b| b == b'\n').unwrap_or(line.len())];
         let line = String::from_utf8_lossy(line);
         let mut words = line.trim_end_matches('\r').split_whitespace();
-        let basename = |word: &str| word.rsplit('/').next().unwrap_or(word).to_owned();
+        let basename = |word: &str| {
+            let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+            let stripped = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe")
+            {
+                &base[..base.len() - 4]
+            } else {
+                base
+            };
+            stripped.to_owned()
+        };
         let mut program = basename(words.next()?);
         let mut env = Vec::new();
         if program == "env" {
@@ -631,5 +640,27 @@ mod tests {
             let err = read_regular_text_capped_nofollow(&link, 100).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn shebang_handles_windows_paths_and_exe_suffixes() {
+        assert_eq!(
+            Shebang::parse(b"#!C:\\Python312\\python3.exe -u\r\n").unwrap(),
+            Shebang {
+                program: "python3".into(),
+                options: vec!["-u".into()],
+                env: Vec::new(),
+            }
+        );
+        assert_eq!(
+            Shebang::parse(b"#!/usr/bin/env python3.EXE\n").unwrap(),
+            Shebang {
+                program: "python3".into(),
+                options: Vec::new(),
+                env: Vec::new(),
+            }
+        );
+        // Bare `.exe` stays non-empty.
+        assert_eq!(Shebang::parse(b"#!.exe\n").unwrap().program, ".exe");
     }
 }

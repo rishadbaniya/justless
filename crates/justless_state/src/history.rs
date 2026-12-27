@@ -3179,6 +3179,7 @@ mod tests {
         assert_eq!(recalls.proxy_bytes, 3_400);
     }
 
+    #[cfg(unix)]
     #[test]
     fn referenced_file_bytes_rejects_intermediate_directory_symlinks() {
         let (_dir, ws) = temp_workspace();

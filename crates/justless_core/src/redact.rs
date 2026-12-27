@@ -222,14 +222,14 @@ struct Spec {
 const SPECS: &[Spec] = &[
     Spec {
         kind: "private-key",
-        pattern: r"(?-u)-----BEGIN[ A-Z0-9_-]{0,40}PRIVATE KEY(?: BLOCK)?-----(?P<s>(?:\\[nr]|[A-Za-z0-9+/=\s])+?)-----END[ A-Z0-9_-]{0,40}PRIVATE KEY(?: BLOCK)?-----",
+        pattern: r#"(?-u)-----BEGIN[ A-Z0-9_-]{0,40}PRIVATE KEY(?: BLOCK)?-----(?P<s>(?:(?:\\[nr]|\s)*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID):[^\\"\r\n]*)*(?:\\[nr]|[A-Za-z0-9+/=\s])+?)-----END[ A-Z0-9_-]{0,40}PRIVATE KEY(?: BLOCK)?-----"#,
         check: Check::PemBody,
         tail: r"[A-Za-z0-9+/=\\]",
     },
     // A header followed by key material on the same line with no END after it.
     Spec {
         kind: "private-key",
-        pattern: r"(?-u)-----BEGIN[ A-Z0-9_-]{0,40}PRIVATE KEY(?: BLOCK)?-----(?P<s>(?:\\[nr]|[A-Za-z0-9+/=])+)",
+        pattern: r#"(?-u)-----BEGIN[ A-Z0-9_-]{0,40}PRIVATE KEY(?: BLOCK)?-----(?P<s>(?:(?:\\[nr])*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID):[^\\"\r\n]*(?:\\[nr])+)*(?:\\[nr]|[A-Za-z0-9+/=])+)"#,
         check: Check::PemBody,
         tail: r"[A-Za-z0-9+/=\\]",
     },
@@ -561,7 +561,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         kind: "authorization",
-        pattern: r#"(?i-u)\b(?:proxy-)?authorization(?:\\?["'])?\s{0,3}[:=]\s{0,3}(?:\\?["'])?(?:bearer|token|basic|digest)\s{1,3}(?P<s>[A-Za-z0-9._~+/=-]{8,})"#,
+        pattern: r#"(?i-u)\b(?:(?:http_)?(?:proxy[-_])?)?authorization(?:\\?["'])?\s{0,3}[:=]\s{0,3}(?:\\?["'])?(?:bearer|token|basic|digest)\s{1,3}(?P<s>[A-Za-z0-9._~+/=-]{8,})"#,
         check: Check::None,
         tail: r"[A-Za-z0-9._~+/=-]",
     },
@@ -576,7 +576,7 @@ const SPECS: &[Spec] = &[
     // `q` an opening quote; `Check::Generic` reads them.
     Spec {
         kind: "secret",
-        pattern: r#"(?i-u)(?:password|passwd|pass[_.-]?phrase|secret|token|api[_.-]?key|apikey|access[_.-]?key|private[_.-]?key|signing[_.-]?key|encryption[_.-]?key|master[_.-]?key|service[_.-]?role[_.-]?key|auth[_.-]?key|credentials?)(?P<n>[A-Za-z0-9_.-]{0,20})(?:\\?["'])?\s{0,3}(?P<sep>:=|=>|=|:)\s{0,3}(?P<q>\\?["'`])?(?P<s>[^\s"'`\\]{12,})"#,
+        pattern: r#"(?i-u)(?:password|passwd|pass[_.-]?phrase|secret|token|api[_.-]?key|apikey|access[_.-]?key|private[_.-]?key|signing[_.-]?key|encryption[_.-]?key|master[_.-]?key|service[_.-]?role[_.-]?key|auth[_.-]?key|credentials?)(?P<n>[A-Za-z0-9_.-]{0,20})(?:\\?["'])?\s{0,3}(?P<sep>:=|=>|=|:|%3[dD])\s{0,3}(?P<q>\\?["'`])?(?P<s>[^\s"'`\\]{12,})"#,
         check: Check::Generic(3.5),
         tail: r#"[^\s"'`\\]"#,
     },
@@ -652,6 +652,23 @@ fn contains_any_ascii_icase(hay: &[u8], needles_lower: &[&[u8]]) -> bool {
     needles_lower
         .iter()
         .any(|needle| find_ascii_icase(hay, needle).is_some())
+}
+
+#[inline]
+fn rfind_ascii_icase(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || hay.len() < needle_lower.len() {
+        return None;
+    }
+    let mut i = hay.len() - needle_lower.len();
+    loop {
+        if hay[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+            return Some(i);
+        }
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+    }
 }
 
 #[inline]
@@ -987,17 +1004,24 @@ fn candidate_rules(tail: &[u8]) -> u64 {
     {
         mask |= 1u64 << 57;
     }
-    // 58: Generic secret assignment (`keyword` >=5 bytes, `=`/`:`, value >=12 bytes).
-    if len >= 18
-        && let Some(r) = tail[5..len - 12]
+    // 58: Generic secret assignment (`keyword` >=5 bytes, `=`/`:`/`%3D`, value >=12 bytes).
+    if len >= 18 {
+        let mid = &tail[5..len - 12];
+        let sep_pos = mid
             .iter()
             .rposition(|&b| b == b'=' || b == b':')
-        && contains_any_ascii_icase(
-            &tail[..5 + r],
-            &[b"token", b"secret", b"pass", b"key", b"credential"],
-        )
-    {
-        mask |= 1u64 << 58;
+            .map(|r| 5 + r);
+        let pct_pos = (len >= 20 && mid.contains(&b'%'))
+            .then(|| rfind_ascii_icase(mid, b"%3d").map(|r| 5 + r))
+            .flatten();
+        if let Some(sep_end) = sep_pos.max(pct_pos)
+            && contains_any_ascii_icase(
+                &tail[..sep_end],
+                &[b"token", b"secret", b"pass", b"key", b"credential"],
+            )
+        {
+            mask |= 1u64 << 58;
+        }
     }
     // 59: CLI secret flag (`--...keyword... <12+ chars>`).
     if len >= 20
@@ -1043,11 +1067,12 @@ static PEM_END: LazyLock<Regex> =
 /// What may follow a header that opens a block on the next lines: string syntax only.
 static PEM_TAIL: LazyLock<Regex> =
     LazyLock::new(|| compile(r#"(?-u)^(?:\s|\\[nr]|\\|["'`,+;().])*$"#));
-/// A body line: optional string syntax around base64 or an RFC 1421 header. The
-/// length of the base64 is checked in code, so an unwrapped body still matches.
+/// A body line: optional string syntax around base64 or an RFC 1421 / RFC 4880
+/// armor header. The length of the base64 is checked in code, so an unwrapped
+/// body still matches.
 static PEM_BODY: LazyLock<Regex> = LazyLock::new(|| {
     compile(
-        r#"(?-u)^(\s*["'`]?)([A-Za-z0-9+/=]+|(?:Proc-Type|DEK-Info|Comment|Version|Hash):[^"'`\\]*|)((?:\\[nr])*\\?["'`]?\s*[,+;)]*\s*\\?)\s*$"#,
+        r#"(?-u)^(\s*["'`]?)([A-Za-z0-9+/=]+|(?:Proc-Type|DEK-Info|Comment|Version|Hash|Charset|MessageID):[^"'`\\]*(?:'[A-Za-z][^"'`\\]*)*|)((?:\\[nr])*\\?["'`]?\s*[,+;)]*\s*\\?)\s*$"#,
     )
 });
 /// Base64 ending a line, before any string syntax: what a key body line holds after
@@ -1545,19 +1570,36 @@ fn trim(hay: &[u8], mut range: Range<usize>, quoted: bool) -> Range<usize> {
     range
 }
 
-/// Base64 bytes in a value, not counting `\n` and `\r` escapes.
+/// Base64 bytes in a value, ignoring `\n`/`\r` escapes and RFC 1421 / RFC 4880
+/// armor header lines (which contain `:`).
 fn base64_bytes(value: &[u8]) -> usize {
     let mut count = 0;
+    let mut seg_start = 0;
     let mut index = 0;
+    let flush = |seg: &[u8], count: &mut usize| {
+        if !seg.contains(&b':') {
+            *count += seg
+                .iter()
+                .filter(|&&b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+                .count();
+        }
+    };
     while index < value.len() {
         if value[index] == b'\\' && matches!(value.get(index + 1), Some(b'n' | b'r')) {
+            flush(&value[seg_start..index], &mut count);
             index += 2;
+            seg_start = index;
             continue;
         }
-        count +=
-            usize::from(value[index].is_ascii_alphanumeric() || b"+/=".contains(&value[index]));
+        if matches!(value[index], b'\n' | b'\r') {
+            flush(&value[seg_start..index], &mut count);
+            index += 1;
+            seg_start = index;
+            continue;
+        }
         index += 1;
     }
+    flush(&value[seg_start..], &mut count);
     count
 }
 
@@ -1788,8 +1830,11 @@ impl Pem {
 struct Tail {
     lines: Vec<Vec<u8>>,
     bytes: usize,
-    /// The last line was short, so it can only have been the body's last.
+    /// The last line was short, so it can only have been the body's last
+    /// (possibly followed by one RFC 4880 `=XXXX` CRC-24 checksum line).
     closed: bool,
+    /// One RFC 4880 `=XXXX` CRC-24 checksum line already closed the tail.
+    crc_seen: bool,
 }
 
 impl Tail {
@@ -2043,8 +2088,11 @@ impl<'r> Engine<'r> {
             return true;
         }
         let length = tail_material(&text).unwrap_or(0);
-        let continues =
-            length > 0 && !self.tail.lines.is_empty() && !self.tail.closed && !self.tail.full(line);
+        let is_crc = length == 5 && tail_is_pgp_crc24(&text);
+        let continues = length > 0
+            && !self.tail.lines.is_empty()
+            && !self.tail.full(line)
+            && (!self.tail.closed || (is_crc && !self.tail.crc_seen));
         if !continues {
             self.flush_tail(out);
             // A short line can end a body but starts none, and a held line may have
@@ -2054,6 +2102,9 @@ impl<'r> Engine<'r> {
             }
         }
         self.tail.bytes += line.len();
+        if is_crc && self.tail.closed {
+            self.tail.crc_seen = true;
+        }
         self.tail.closed = length < 16;
         self.tail.lines.push(line.to_vec());
         true
@@ -2076,6 +2127,7 @@ impl<'r> Engine<'r> {
         let held = std::mem::take(&mut self.tail).lines;
         let prefix = Prefix::new(&text[..footer]);
         let mut body = Vec::new();
+        let mut crc_tail = false;
         for (index, held_line) in held.iter().enumerate().rev() {
             let content = &held_line[..content_len(held_line)];
             let plain = without_colors(content);
@@ -2086,9 +2138,15 @@ impl<'r> Engine<'r> {
                         .map(|(range, m)| (range.start + start..range.end + start, m))
                 })
                 .or_else(|| pem_body(&plain));
-            // Wrapped base64 is as wide on every line but the last.
+            // Wrapped base64 is as wide on every line but the last (and an optional
+            // trailing RFC 4880 `=XXXX` CRC-24 checksum line).
             let Some((range, true)) = found else { break };
-            if index + 1 < held.len() && range.len() < 16 {
+            if index + 1 == held.len() && is_pgp_crc24_slice(&plain[range.clone()]) {
+                crc_tail = true;
+            } else if range.len() < 16
+                && index + 1 < held.len()
+                && !(crc_tail && index + 2 == held.len())
+            {
                 break;
             }
             let plain = matches!(plain, Cow::Owned(_))
@@ -2414,6 +2472,22 @@ fn tail_material(text: &[u8]) -> Option<usize> {
     (length <= PEM_LINE_BYTES).then_some(length)
 }
 
+/// Whether `value` is an RFC 4880 PGP ASCII-armor CRC-24 checksum (`=XXXX`).
+fn is_pgp_crc24_slice(value: &[u8]) -> bool {
+    value.len() == 5
+        && value[0] == b'='
+        && value[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+}
+
+fn tail_is_pgp_crc24(text: &[u8]) -> bool {
+    TAIL_BODY
+        .captures(text)
+        .and_then(|c| c.get(1))
+        .is_some_and(|m| is_pgp_crc24_slice(m.as_bytes()))
+}
+
 /// Where the lines before a key footer that could be the key's body start, so a
 /// redaction begins where `Engine` would start holding them.
 fn tail_start(input: &[u8], mut start: usize) -> usize {
@@ -2472,12 +2546,19 @@ fn line_end(data: &[u8]) -> usize {
         .map_or(data.len(), |index| index + 1)
 }
 
-/// Whether `start` begins a URL or form query parameter name following `?` or `&`
-/// (allowing a prefix such as `access_` in `?access_token=…`, and never `&&`).
+/// Whether `start` begins a URL or form query parameter name following `?`, `&`
+/// (never `&&`), or URL-encoded `%3F` / `%26` (allowing a prefix such as `access_`
+/// in `?access_token=…`).
 fn is_query_param(hay: &[u8], start: usize) -> bool {
     let floor = start.saturating_sub(64);
     let mut i = start;
     while i > floor {
+        if i >= 3
+            && hay[i - 3] == b'%'
+            && (hay[i - 3..i].eq_ignore_ascii_case(b"%3f") || &hay[i - 3..i] == b"%26")
+        {
+            return true;
+        }
         let byte = hay[i - 1];
         if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.') {
             i -= 1;
@@ -2491,6 +2572,20 @@ fn is_query_param(hay: &[u8], start: usize) -> bool {
             b'&' => i == 1 || hay[i - 2] != b'&',
             _ => false,
         }
+}
+
+/// First query-parameter terminator in `slice`: `&`, `#`, or URL-encoded `%26` / `%23`.
+fn query_param_cut(slice: &[u8]) -> Option<usize> {
+    for i in 0..slice.len() {
+        match slice[i] {
+            b'&' | b'#' => return Some(i),
+            b'%' if i + 2 < slice.len() && matches!(&slice[i + 1..i + 3], b"26" | b"23") => {
+                return Some(i);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Visit every rule match from `from` in rule order, stopping early when `visit`
@@ -2523,7 +2618,7 @@ fn scan_hits(
             let name = captures.name("n").map_or(&b""[..], |name| name.as_bytes());
             let sep = captures.name("sep").map(|sep| sep.as_bytes());
             let colon = sep == Some(b":");
-            let eq = sep == Some(b"=");
+            let eq = sep == Some(b"=") || sep.is_some_and(|s| s.eq_ignore_ascii_case(b"%3d"));
             let mut start = found.start();
             let mut found_end = found.end();
             let mut hit_end = whole.end();
@@ -2535,13 +2630,23 @@ fn scan_hits(
                 && eq
                 && !quoted
                 && is_query_param(hay, whole.start())
-                && let Some(amp) = hay[start..found_end].iter().position(|&b| b == b'&')
+                && let Some(cut) = query_param_cut(&hay[start..found_end])
             {
-                // In a URL query string (`?key=VALUE&limit=50`), stop before `&` so
-                // trailing non-secret parameters stay visible and subsequent secret
-                // parameters are matched separately.
-                found_end = start + amp;
+                // In a URL query string (`?key=VALUE&limit=50`, `?key=VALUE#frag`, or
+                // URL-encoded `%3Fkey%3DVALUE%26limit%3D50`), stop before the next
+                // delimiter so trailing non-secret params/fragments stay visible and
+                // subsequent secret params are matched separately.
+                found_end = start + cut;
                 hit_end = found_end;
+            }
+            // Drop trailing sentence-ending `.` from un-trimmed Authorization header values.
+            let mut auth_short = false;
+            if !generic && rule.kind == "authorization" && !(open_end && found_end == hay.len()) {
+                while found_end > start && hay[found_end - 1] == b'.' {
+                    found_end -= 1;
+                }
+                hit_end = hit_end.min(found_end);
+                auth_short = found_end - start < 8;
             }
             let secret = if generic && !(open_end && found_end == hay.len()) {
                 trim(hay, start..found_end, quoted)
@@ -2555,7 +2660,8 @@ fn scan_hits(
             };
             let value = &hay[secret.clone()];
             // An `x` group marks a match to leave alone, such as an image digest.
-            let ok = captures.name("x").is_none()
+            let ok = !auth_short
+                && captures.name("x").is_none()
                 && redactor.accepts(rule.check, value, context)
                 && !inside_marker(hay, whole.start())
                 && !inside_marker(hay, secret.start)
@@ -4905,5 +5011,266 @@ mod tests {
             candidate_rules(b"Basic authentication is enabled by default"),
             0
         );
+    }
+
+    #[test]
+    fn wave31_pem_variants_url_encoded_query_params_and_authorization_edge_cases() {
+        let redactor = redactor();
+        assert_eq!(SPECS.len(), 60);
+        assert!(redactor.fingerprint().starts_with("r8-"));
+
+        // 1. All 5 multi-line PEM private key types: OpenSSH, PGP (with Version,
+        //    Comment with apostrophe, Charset, blank line, and =XXXX CRC-24),
+        //    PKCS#8 ENCRYPTED, EC (with Proc-Type/DEK-Info), and RSA (encrypted).
+        let openssh_body = pem_body("w31-openssh", 4);
+        let openssh_multi = format!(
+            "{}BEGIN OPENSSH PRIVATE KEY-----\n{}\n{}END OPENSSH PRIVATE KEY-----\n",
+            "-----",
+            openssh_body.join("\n"),
+            "-----"
+        );
+        let pgp_body = pem_body("w31-pgp", 4);
+        let pgp_multi = format!(
+            "{}BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\nComment: Alice's release key\nCharset: UTF-8\n\n{}\n=aB3d\n{}END PGP PRIVATE KEY BLOCK-----\n",
+            "-----",
+            pgp_body.join("\n"),
+            "-----"
+        );
+        let enc_body = pem_body("w31-encrypted", 3);
+        let enc_multi = format!(
+            "{}BEGIN ENCRYPTED PRIVATE KEY-----\n{}\n{}END ENCRYPTED PRIVATE KEY-----\n",
+            "-----",
+            enc_body.join("\n"),
+            "-----"
+        );
+        let ec_body = pem_body("w31-ec", 3);
+        let ec_multi = format!(
+            "{}BEGIN EC PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,1A2B3C4D5E6F7A8B9C0D1E2F3A4B5C6D\n\n{}\n{}END EC PRIVATE KEY-----\n",
+            "-----",
+            ec_body.join("\n"),
+            "-----"
+        );
+        let rsa_body = pem_body("w31-rsa", 3);
+        let rsa_multi = format!(
+            "{}BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,AABBCCDDEEFF00112233445566778899\n\n{}\n{}END RSA PRIVATE KEY-----\n",
+            "-----",
+            rsa_body.join("\n"),
+            "-----"
+        );
+
+        for (name, pem, body_lines) in [
+            ("openssh", &openssh_multi, &openssh_body),
+            ("pgp", &pgp_multi, &pgp_body),
+            ("encrypted", &enc_multi, &enc_body),
+            ("ec", &ec_multi, &ec_body),
+            ("rsa", &rsa_multi, &rsa_body),
+        ] {
+            let (out, count) = redact(&redactor, pem.as_bytes());
+            let shown = String::from_utf8(out).unwrap();
+            assert_eq!(count, 1, "{name}: {shown}");
+            assert!(shown.contains("[redacted:private-key:"), "{name}: {shown}");
+            assert_eq!(
+                shown.lines().count(),
+                pem.lines().count(),
+                "{name}: line count changed"
+            );
+            for line in body_lines {
+                assert!(
+                    !shown.contains(&line[..16]),
+                    "{name}: key material leaked in {shown}"
+                );
+            }
+            assert!(!shown.contains("DEK-Info"), "{name}: DEK-Info leaked");
+            assert!(!shown.contains("=aB3d"), "{name}: PGP CRC leaked");
+            assert_eq!(
+                redactor.bytes(pem.as_bytes()).as_ref(),
+                shown.as_bytes(),
+                "{name}: bytes() diverged"
+            );
+            assert!(
+                matches!(redactor.bytes(shown.as_bytes()), Cow::Borrowed(_)),
+                "{name}: not idempotent"
+            );
+            // Byte-by-byte streaming parity.
+            let mut engine = Engine::new(&redactor, WINDOW, HOLD);
+            let mut streamed = Vec::new();
+            for chunk in pem.as_bytes().chunks(7) {
+                engine.feed(chunk, &mut streamed);
+            }
+            engine.finish(&mut streamed);
+            assert_eq!(streamed, shown.as_bytes(), "{name}: chunk=7 diverged");
+        }
+
+        // Single-line JSON-escaped encrypted RSA & PGP private keys with armor headers!
+        let json_rsa = format!(
+            r#"{{"key":"{}BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,1A2B3C4D\n\n{}\n{}END RSA PRIVATE KEY-----"}}"#,
+            "-----",
+            rsa_body.join(r"\n"),
+            "-----"
+        ) + "\n";
+        let json_pgp = format!(
+            r#"{{"pgp":"{}BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\nCharset: UTF-8\n\n{}\n=aB3d\n{}END PGP PRIVATE KEY BLOCK-----"}}"#,
+            "-----",
+            pgp_body.join(r"\n"),
+            "-----"
+        ) + "\n";
+        for (name, line, sample) in [
+            ("json-rsa-enc", &json_rsa, &rsa_body[0][..16]),
+            ("json-pgp", &json_pgp, &pgp_body[0][..16]),
+        ] {
+            let (out, count) = redact(&redactor, line.as_bytes());
+            let shown = String::from_utf8(out).unwrap();
+            assert_eq!(count, 1, "{name}: {shown}");
+            assert!(shown.contains("[redacted:private-key:"), "{name}: {shown}");
+            assert!(!shown.contains(sample), "{name}: leaked in {shown}");
+            assert_eq!(redactor.bytes(line.as_bytes()).as_ref(), shown.as_bytes());
+        }
+
+        // Header-only armor stub with NO base64 material must NOT trigger false positive.
+        let header_only = format!(
+            "{}BEGIN PGP PRIVATE KEY BLOCK-----\\nVersion: GnuPG v2\\nComment: long comment text without key material at all\\n{}END PGP PRIVATE KEY BLOCK-----\n",
+            "-----", "-----"
+        );
+        assert_eq!(redact(&redactor, header_only.as_bytes()).1, 0);
+
+        // Tailed PGP private key without header (short final base64 line + `=XXXX` CRC-24).
+        let mut pgp_tail_lines = pem_body("w31-pgp-tail", 4);
+        pgp_tail_lines[3].truncate(12);
+        let pgp_tailed = format!(
+            "$ tail key.asc\n{}\n=xY9Z\n{}END PGP PRIVATE KEY BLOCK-----\n",
+            pgp_tail_lines.join("\n"),
+            "-----"
+        );
+        let (out, count) = redact(&redactor, pgp_tailed.as_bytes());
+        let shown = String::from_utf8(out).unwrap();
+        assert_eq!(count, 1, "pgp tail: {shown}");
+        assert!(shown.contains("[redacted:private-key:"), "{shown}");
+        assert!(!shown.contains(&pgp_tail_lines[0][..16]), "{shown}");
+        assert!(!shown.contains(&pgp_tail_lines[3]), "{shown}");
+        assert!(!shown.contains("=xY9Z"), "{shown}");
+        assert_eq!(
+            redactor.bytes(pgp_tailed.as_bytes()).as_ref(),
+            shown.as_bytes()
+        );
+
+        // 2. URL-encoded & query-param credentials (`#fragment`, `%2F`/`%2B`/`%3D`,
+        //    nested URL-encoded `?next=https%3A%2F%2F...%3Fapi_key%3D...%26limit%3D50`).
+        let s1 = base62("w31-qp-1", 22);
+        let s2 = base62("w31-qp-2", 22);
+        let m1 = String::from_utf8(redactor.marker("secret", s1.as_bytes())).unwrap();
+        let m2 = String::from_utf8(redactor.marker("secret", s2.as_bytes())).unwrap();
+        let pct_val = format!("{}%2F{}%2B{}%3D", &s1[..8], &s1[8..16], &s1[16..]);
+        let m_pct = String::from_utf8(redactor.marker("secret", pct_val.as_bytes())).unwrap();
+
+        let query_cases = [
+            (
+                format!("https://api.example.com/v1?access_token={s1}#dashboard\n"),
+                format!("https://api.example.com/v1?access_token={m1}#dashboard\n"),
+                1u64,
+            ),
+            (
+                format!("https://api.example.com/v1?api_key={pct_val}&limit=50\n"),
+                format!("https://api.example.com/v1?api_key={m_pct}&limit=50\n"),
+                1u64,
+            ),
+            (
+                format!(
+                    "https://auth.example.com/login?foo=1&next=https%3A%2F%2Fapp.example.com%2Fv1%3Fapi_key%3D{s1}%26access_token%3D{s2}%26limit%3D50\n"
+                ),
+                format!(
+                    "https://auth.example.com/login?foo=1&next=https%3A%2F%2Fapp.example.com%2Fv1%3Fapi_key%3D{m1}%26access_token%3D{m2}%26limit%3D50\n"
+                ),
+                2u64,
+            ),
+            (
+                format!(
+                    "https://auth.example.com/cb?redirect=https%3A%2F%2Fapp%3Fapi_key%3D{s1}%23top\n"
+                ),
+                format!(
+                    "https://auth.example.com/cb?redirect=https%3A%2F%2Fapp%3Fapi_key%3D{m1}%23top\n"
+                ),
+                1u64,
+            ),
+            (
+                format!(
+                    r#"{{"url":"https://api.example.com/v1?page=1\u0026access_token={s1}\u0026limit=50"}}"#
+                ) + "\n",
+                format!(
+                    r#"{{"url":"https://api.example.com/v1?page=1\u0026access_token={m1}\u0026limit=50"}}"#
+                ) + "\n",
+                1u64,
+            ),
+        ];
+        for (input, expected, expected_count) in query_cases {
+            let (out, count) = redact(&redactor, input.as_bytes());
+            assert_eq!(count, expected_count, "{input}");
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "{input}");
+            assert_eq!(
+                redactor.bytes(input.as_bytes()).as_ref(),
+                expected.as_bytes(),
+                "{input}"
+            );
+        }
+
+        // 3. `Authorization: Basic` / `Bearer` edge cases (CGI/WSGI `HTTP_AUTHORIZATION`,
+        //    `HTTP_PROXY_AUTHORIZATION`, `X-Authorization`, trailing sentence `.`,
+        //    short 8-char Basic creds, and zero-FP negatives).
+        let basic_long = base64(format!("svc_bot:{}", base62("w31-basic", 16)).as_bytes());
+        let basic_8 = "YTpiMTIz"; // base64("a:b123") = 8 bytes
+        let bearer_hex = hex_lower("w31-bearer-hex", 32);
+        let auth_cases = [
+            (
+                format!("HTTP_AUTHORIZATION=Basic {basic_long}\n"),
+                basic_long.as_str(),
+                "",
+            ),
+            (
+                format!("HTTP_PROXY_AUTHORIZATION=\"Basic {basic_long}\"\n"),
+                basic_long.as_str(),
+                "\"\n",
+            ),
+            (format!("X-Authorization: Basic {basic_8}\n"), basic_8, "\n"),
+            (
+                format!("Sent Authorization: Basic {basic_long}.\n"),
+                basic_long.as_str(),
+                ".\n",
+            ),
+            (
+                format!("token header: Bearer {bearer_hex}.\n"),
+                bearer_hex.as_str(),
+                ".\n",
+            ),
+        ];
+        for (input, secret, expected_suffix) in auth_cases {
+            let (out, count) = redact(&redactor, input.as_bytes());
+            let shown = String::from_utf8(out).unwrap();
+            assert_eq!(count, 1, "{input} -> {shown}");
+            assert!(shown.contains("[redacted:authorization:"), "{shown}");
+            assert!(!shown.contains(secret), "{shown}");
+            if !expected_suffix.is_empty() {
+                assert!(shown.ends_with(expected_suffix), "{shown:?}");
+            }
+            assert_eq!(
+                redactor.bytes(input.as_bytes()).as_ref(),
+                shown.as_bytes(),
+                "{input}"
+            );
+        }
+
+        // Negative controls for Authorization edge cases (0 false positives).
+        for clean in [
+            "Authorization: Basic short...\n",
+            "HTTP_AUTHORIZATION=Basic ${CREDS}\n",
+            "Bearer placeholder_token_123456\n",
+        ] {
+            let (out, count) = redact(&redactor, clean.as_bytes());
+            assert_eq!(
+                count,
+                0,
+                "false positive on {clean:?} -> {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            assert!(matches!(redactor.bytes(clean.as_bytes()), Cow::Borrowed(_)));
+        }
     }
 }

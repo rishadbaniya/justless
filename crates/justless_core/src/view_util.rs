@@ -291,13 +291,31 @@ pub const KUBECTL_VALUE_FLAGS: &[&str] = &[
     "--v",
 ];
 
-/// File-name basename of a CLI program invocation (falling back to `program`).
+/// File-name basename of a CLI program invocation, normalizing both POSIX `/`
+/// and Windows `\` separators and stripping a trailing `.exe`/`.cmd`/`.bat`
+/// suffix when non-empty (falling back to `program`).
 #[inline]
 pub fn program_name(program: &str) -> &str {
-    std::path::Path::new(program)
+    let base = std::path::Path::new(program)
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(program)
+        .unwrap_or(program);
+    let base = base
+        .trim_end_matches('\\')
+        .rsplit('\\')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(base);
+    if base.len() > 4 {
+        let suffix = &base[base.len() - 4..];
+        if suffix.eq_ignore_ascii_case(".exe")
+            || suffix.eq_ignore_ascii_case(".cmd")
+            || suffix.eq_ignore_ascii_case(".bat")
+        {
+            return &base[..base.len() - 4];
+        }
+    }
+    base
 }
 
 /// Skip leading global CLI options (`-f val`, `--flag=val`, or boolean flags)
@@ -440,6 +458,7 @@ pub fn is_indent_significant_path(path: &str) -> bool {
     let Some(name) = std::path::Path::new(path)
         .file_name()
         .and_then(|n| n.to_str())
+        .map(|n| n.rsplit('\\').next().unwrap_or(n))
     else {
         return false;
     };
@@ -1191,5 +1210,22 @@ mod tests {
         let (name, mode) = tabular::decode_col_spec(&spec).expect("valid spec");
         assert_eq!(name, "a=b?c");
         assert_eq!(mode, tabular::ColMode::Default(Cow::Borrowed("ok\t1")));
+    }
+
+    #[test]
+    fn program_name_and_indent_path_normalize_windows_separators_and_extensions() {
+        assert_eq!(program_name("/usr/bin/kubectl"), "kubectl");
+        assert_eq!(program_name(r"C:\Program Files\Git\cmd\git.exe"), "git");
+        assert_eq!(program_name(r"C:\Tools\npm.CMD"), "npm");
+        assert_eq!(program_name(r"C:\Tools\pytest.bat"), "pytest");
+        assert_eq!(program_name("terraform.exe"), "terraform");
+        assert_eq!(program_name(".exe"), ".exe");
+        assert_eq!(program_name("/"), "/");
+        assert_eq!(program_name(""), "");
+
+        assert!(is_indent_significant_path(r"infra\Makefile"));
+        assert!(is_indent_significant_path(r"src\app\orders.py"));
+        assert!(is_indent_significant_path("deploy/chart.yaml"));
+        assert!(!is_indent_significant_path(r"src\main.rs"));
     }
 }

@@ -987,7 +987,10 @@ impl Workspace {
                 .all(|part| matches!(part, Component::Normal(_))),
             "expected a workspace-relative file path"
         );
-        let path = self.root.join(relative);
+        let mut path = self.root.clone();
+        for part in relative.components() {
+            path.push(part);
+        }
         let canonical = path
             .canonicalize()
             .with_context(|| format!("open {file}"))?;
@@ -1037,7 +1040,11 @@ impl Workspace {
         let relative = path.strip_prefix(&self.root).ok()?;
         let name = relative.to_str()?;
         self.source_path(name).ok()?;
-        Some(name.to_owned())
+        #[cfg(windows)]
+        let name = name.replace('\\', "/");
+        #[cfg(not(windows))]
+        let name = name.to_owned();
+        Some(name)
     }
 
     pub fn prepare_state(&self) -> Result<()> {
@@ -1533,9 +1540,13 @@ mod tests {
         // Git 2.48's `worktree.useRelativePaths` writes the pointer relative.
         let relative = add("relative", "../../../../relative/.git");
         // A worktree whose state is a link to another state.
-        let linked = add("linked", &base.join("linked/.git").display().to_string());
-        fs::remove_dir(linked.join(".justless")).unwrap();
-        std::os::unix::fs::symlink(absolute.join(".justless"), linked.join(".justless")).unwrap();
+        #[cfg(unix)]
+        {
+            let linked = add("linked", &base.join("linked/.git").display().to_string());
+            fs::remove_dir(linked.join(".justless")).unwrap();
+            std::os::unix::fs::symlink(absolute.join(".justless"), linked.join(".justless"))
+                .unwrap();
+        }
         // An entry whose checkout was removed, and one whose checkout names
         // another entry.
         let removed = add("removed", &base.join("removed/.git").display().to_string());
@@ -1549,6 +1560,7 @@ mod tests {
         )
         .unwrap();
         // A link among the entries, and a worktree without state.
+        #[cfg(unix)]
         std::os::unix::fs::symlink(admin.join("absolute"), admin.join("alias")).unwrap();
         let stateless = add(
             "stateless",

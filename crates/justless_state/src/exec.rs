@@ -372,9 +372,12 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<i32> {
             merge: false,
             // Shape long redacted stdout via lossless deep-schema `jsonview`,
             // `tableview`, `csvview`, unified diffs, 15-ecosystem `deptree`,
-            // `buildkit`, structured `logview` folding (JSON/klog/logfmt/CLF),
-            // 10-runtime `stacktrace` collapsing, failure-first diagnostics,
-            // dedup-aware `--intent` ranking, or whole-line `focus::outline`.
+            // `buildkit`, structured `logview` folding (JSON/Serilog CLEF/OTLP/
+            // klog/logfmt/Rust tracing/env_logger/Python uvicorn/gunicorn/
+            // structlog/CLF), 12-runtime `stacktrace` collapsing (including
+            // Swift/Apple and native C/C++ ASan/TSan/UBSan/GDB), failure-first
+            // diagnostics, dedup-aware `--intent` ranking, or whole-line
+            // `focus::outline`.
             stdout_preview: Some(Box::new(move |stdout: &Path, id: &str| {
                 shape_stdout_with_mode(
                     stdout,
@@ -489,7 +492,9 @@ fn find_on_path(names: &[&str]) -> Option<PathBuf> {
             };
             let mut candidates = vec![directory.join(name)];
             if cfg!(windows) {
-                candidates.push(directory.join(format!("{name}.exe")));
+                for ext in ["exe", "cmd", "bat"] {
+                    candidates.push(directory.join(format!("{name}.{ext}")));
+                }
             }
             candidates
                 .into_iter()
@@ -767,10 +772,10 @@ fn wait(
     })
 }
 
-/// Leading ISO-8601 / RFC3339 / Go slash-dated timestamp, optionally bracketed.
+/// Leading ISO-8601 / RFC3339 / Go slash-dated / Gunicorn timestamp, optionally bracketed.
 static LOG_ISO_TS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^\[?\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?(?:\s+(?:UTC|GMT))?\]?(?:\s+|$)",
+        r"^\[?\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|\s?[+-]\d{2}:?\d{2})?(?:\s+(?:UTC|GMT))?\]?(?:\s+|$)",
     )
     .expect("iso log timestamp pattern")
 });
@@ -790,10 +795,11 @@ static LOG_KLOG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+(?:0x[0-9a-fA-F]+|\d+)\s+\S+\]")
         .expect("klog pattern")
 });
-/// Explicit log level prefix (`[INFO]`, `(WARN)`, `ERROR:`, `WARN `, etc.).
+/// Explicit log level prefix (`[INFO]`, `[info     ]` structlog, `[12001] [INFO]`
+/// gunicorn, `(WARN)`, `ERROR:`, `INFO:app.orders:`, `WARN `, etc.).
 static LOG_LEVEL_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:[\[(](?i:trace|trc|debug|dbg|info|inf|notice|warn|warning|wrn|error|err|erro|fatal|fata|crit|critical|panic|emerg|alert|severe)[\])](?:\s*[:|\-]\s*|\s+)|(?:TRACE|TRC|DEBUG|DBG|INFO|INF|NOTICE|WARN|WARNING|WRN|ERROR|ERR|ERRO|FATAL|FATA|CRIT|CRITICAL|PANIC|EMERG|ALERT|SEVERE)(?:\s*[:|\-]\s*|\s+))",
+        r"^(?:\[\d+\]\s+)?(?:[\[(]\s*(?i:trace|trc|debug|dbg|info|inf|notice|warn|warning|wrn|error|err|erro|fatal|fata|crit|critical|panic|emerg|alert|severe)\s*[\])](?:\s*[:|\-]\s*|\s+)|(?:TRACE|TRC|DEBUG|DBG|INFO|INF|NOTICE|WARN|WARNING|WRN|ERROR|ERR|ERRO|FATAL|FATA|CRIT|CRITICAL|PANIC|EMERG|ALERT|SEVERE)(?:\s*[:|\-]\s*|\s+))",
     )
     .expect("log level prefix pattern")
 });
@@ -811,9 +817,10 @@ static LOG_LOGFMT_TS: LazyLock<Regex> = LazyLock::new(|| {
 static LOG_LOGFMT_MSG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|\s)(?:msg|message|err|error|event)=\S").expect("logfmt msg pattern")
 });
-/// Kubernetes `--prefix` pod/container prefix (`[pod/container] ...`).
+/// Kubernetes `--prefix` pod/container prefix (`[pod/container]` or `[pod/web-1/app]`).
 static LOG_K8S_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\[([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)\]\s+(.*)$").expect("k8s prefix pattern")
+    Regex::new(r"^\[([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){1,2})\]\s+(.*)$")
+        .expect("k8s prefix pattern")
 });
 /// Docker Compose prefix (`service-1 | ...`).
 static LOG_COMPOSE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
@@ -1702,8 +1709,16 @@ fn has_json_key(line: &str, quoted_key: &str) -> bool {
 fn is_json_log_line(line: &str) -> bool {
     const LEVEL_KEYS: &[&str] = &[
         "\"level\"",
+        "\"@l\"",
+        "\"Level\"",
         "\"lvl\"",
         "\"severity\"",
+        "\"SeverityText\"",
+        "\"severityText\"",
+        "\"severity_text\"",
+        "\"SeverityNumber\"",
+        "\"severityNumber\"",
+        "\"severity_number\"",
         "\"levelname\"",
         "\"log.level\"",
         "\"priority\"",
@@ -1712,18 +1727,33 @@ fn is_json_log_line(line: &str) -> bool {
     const TS_KEYS: &[&str] = &[
         "\"ts\"",
         "\"timestamp\"",
+        "\"Timestamp\"",
+        "\"ObservedTimestamp\"",
         "\"time\"",
         "\"@timestamp\"",
+        "\"@t\"",
+        "\"timeUnixNano\"",
+        "\"observedTimeUnixNano\"",
         "\"datetime\"",
         "\"t\"",
     ];
     const MSG_KEYS: &[&str] = &[
         "\"msg\"",
         "\"message\"",
+        "\"@m\"",
+        "\"@mt\"",
+        "\"RenderedMessage\"",
+        "\"MessageTemplate\"",
         "\"event\"",
         "\"error\"",
         "\"err\"",
     ];
+    const OTEL_TS_KEYS: &[&str] = &[
+        "\"timeUnixNano\"",
+        "\"observedTimeUnixNano\"",
+        "\"ObservedTimestamp\"",
+    ];
+    const OTEL_BODY_KEYS: &[&str] = &["\"body\"", "\"Body\""];
 
     let trimmed = line.trim();
     let candidate = if trimmed.starts_with('{') && trimmed.ends_with('}') {
@@ -1739,8 +1769,14 @@ fn is_json_log_line(line: &str) -> bool {
     if LEVEL_KEYS.iter().any(|k| has_json_key(candidate, k)) {
         return true;
     }
-    TS_KEYS.iter().any(|k| has_json_key(candidate, k))
+    if TS_KEYS.iter().any(|k| has_json_key(candidate, k))
         && MSG_KEYS.iter().any(|k| has_json_key(candidate, k))
+    {
+        return true;
+    }
+    (OTEL_TS_KEYS.iter().any(|k| has_json_key(candidate, k))
+        && OTEL_BODY_KEYS.iter().any(|k| has_json_key(candidate, k)))
+        || (has_json_key(candidate, "\"Timestamp\"") && has_json_key(candidate, "\"Body\""))
 }
 
 /// Whether `text` is NDJSON structured logs (at least 8 non-empty lines, mostly JSON
@@ -1823,7 +1859,37 @@ fn is_clf_access_log_line(line: &str) -> bool {
     )
 }
 
-/// Whether `text` looks like repetitive timestamped, JSON, klog, `logfmt`,
+/// Whether `line` looks like an un-timestamped Rust `tracing-subscriber` line
+/// (`info my_crate::orders: msg` or `INFO req{id=1}: my_crate::http: msg`).
+fn is_rust_tracing_log_line(line: &str) -> bool {
+    let Some((lvl, rest)) = line.split_once(' ') else {
+        return false;
+    };
+    if !matches!(
+        lvl,
+        "TRACE"
+            | "DEBUG"
+            | "INFO"
+            | "WARN"
+            | "ERROR"
+            | "trace"
+            | "debug"
+            | "info"
+            | "warn"
+            | "error"
+    ) {
+        return false;
+    }
+    let rest = rest.trim_start_matches(' ');
+    let Some((target_part, msg)) = rest.split_once(": ") else {
+        return false;
+    };
+    !msg.trim().is_empty() && (target_part.contains("::") || target_part.contains('{'))
+}
+
+/// Whether `text` looks like repetitive timestamped, JSON (Zap/Pino/Bunyan/
+/// Serilog CLEF/OpenTelemetry OTLP), klog, `logfmt`, Rust (`tracing-subscriber`,
+/// `env_logger`), Python (`uvicorn`, `gunicorn`, `logging`, `structlog`),
 /// CLF/Combined/Envoy HTTP access, level-prefixed, or container-prefixed
 /// structured logs eligible for `logview` folding. Plain numbered lines, CSV
 /// rows, and data exports return `false`.
@@ -1865,6 +1931,7 @@ fn looks_like_structured_logs(text: &str) -> bool {
                 || LOG_SYSLOG_TS.is_match(body)
                 || LOG_CLOCK_TS.is_match(body)
                 || LOG_LEVEL_PREFIX.is_match(body)
+                || is_rust_tracing_log_line(body)
                 || is_logfmt_log_line(body)
                 || is_clf_access_log_line(body);
             if is_structured {
@@ -1878,8 +1945,54 @@ fn looks_like_structured_logs(text: &str) -> bool {
     non_empty >= 8 && structured >= 4 && structured * 5 >= sampled * 2
 }
 
+fn is_sanitizer_header(trimmed: &str) -> bool {
+    (trimmed.starts_with("==") && (trimmed.contains("==ERROR:") || trimmed.contains("==WARNING:")))
+        || trimmed.starts_with("WARNING: ThreadSanitizer:")
+        || (trimmed.starts_with("SUMMARY: ") && trimmed.contains("Sanitizer:"))
+        || trimmed.contains(": runtime error:")
+        || trimmed.starts_with("Program received signal ")
+}
+
+fn is_sanitizer_sub_header(trimmed: &str) -> bool {
+    trimmed.starts_with("READ of size ")
+        || trimmed.starts_with("WRITE of size ")
+        || trimmed.starts_with("Read of size ")
+        || trimmed.starts_with("Write of size ")
+        || trimmed.starts_with("Previous read of size ")
+        || trimmed.starts_with("Previous write of size ")
+        || trimmed.starts_with("freed by thread ")
+        || trimmed.starts_with("previously allocated by thread ")
+        || trimmed.starts_with("Location is ")
+        || (trimmed.starts_with("0x") && trimmed.contains(" is located "))
+        || (trimmed.starts_with("SUMMARY: ") && trimmed.contains("Sanitizer:"))
+}
+
+fn is_swift_crash_header(trimmed: &str) -> bool {
+    trimmed.starts_with("Fatal error:")
+        || trimmed.contains(": Fatal error:")
+        || (trimmed.starts_with("Thread ") && trimmed.ends_with("Crashed:"))
+        || trimmed == "Backtrace:"
+        || trimmed.starts_with("Exception Type:")
+        || trimmed.starts_with("Termination Reason:")
+}
+
+fn is_python_chain_divider(trimmed: &str) -> bool {
+    trimmed.starts_with("The above exception was the direct cause")
+        || trimmed.starts_with("During handling of the above exception")
+}
+
+fn is_chained_cause_line(trimmed: &str) -> bool {
+    trimmed.starts_with("Caused by:")
+        || trimmed.starts_with("Suppressed:")
+        || trimmed.starts_with("--->")
+        || trimmed.starts_with("--- End of ")
+        || trimmed.starts_with("[cause]:")
+        || is_python_chain_divider(trimmed)
+}
+
 /// Whether an unindented or diagnostic line starts a multi-runtime failure block
-/// (covering .NET, PHP, Elixir, Ruby, Dart, Python, Node, Java, Go, Rust, and compilers).
+/// (covering .NET, PHP, Elixir, Ruby, Dart, Python, Node, Java, Go, Rust,
+/// Swift/Apple, native C/C++ ASan/TSan/UBSan/GDB, and compilers).
 fn is_failure_header_line(plain: &str) -> bool {
     let trimmed = plain.trim_start();
     if trimmed.is_empty() {
@@ -1907,6 +2020,8 @@ fn is_failure_header_line(plain: &str) -> bool {
         || trimmed.starts_with("[ERROR]")
         || trimmed.starts_with("FATAL")
         || trimmed.starts_with("[FATAL]")
+        || is_sanitizer_header(trimmed)
+        || is_swift_crash_header(trimmed)
     {
         return true;
     }
@@ -1958,9 +2073,10 @@ fn clip_failure_line(line: &str, max_len: usize) -> Cow<'_, str> {
 }
 
 /// Compacts already-redacted error/diagnostic/stacktrace output failure-first
-/// within `max_bytes`, collapsing external stack frames across all 10 runtimes,
-/// pinning failure blocks and stack traces before trailing context, and tagging
-/// each block with exact 1-based `[stream:A-B]` archive pointers.
+/// within `max_bytes`, collapsing external stack frames across all 12 runtimes
+/// (including Swift/Apple, native C/C++ ASan/TSan/UBSan/GDB, and 3-level
+/// chained exceptions), pinning failure blocks and stack traces before trailing
+/// context, and tagging each block with exact 1-based `[stream:A-B]` pointers.
 fn shape_failure_first(
     text: &str,
     max_bytes: usize,
@@ -1988,6 +2104,8 @@ fn shape_failure_first(
     let mut blocks: Vec<(usize, usize, Vec<usize>)> = Vec::new();
     let mut open_idx: Option<usize> = None;
     let mut open_follow = 0usize;
+    let mut expect_chain_trace = false;
+    let mut in_python_trace = false;
     let mut in_failure_block = vec![false; lines.len()];
 
     for (idx, item) in lines.iter().enumerate() {
@@ -1999,6 +2117,10 @@ fn shape_failure_first(
             .checked_sub(1)
             .and_then(|i| capture_flags.get(i).copied())
             .unwrap_or(false);
+        let is_chain = is_chained_cause_line(trimmed);
+        let is_bridge = (trimmed.starts_with("Thread ") && trimmed.ends_with("Crashed:"))
+            || trimmed == "Backtrace:"
+            || is_sanitizer_sub_header(trimmed);
         let is_frame = item.summary
             || justless_views::stacktrace::is_inline_frame(plain)
             || justless_views::stacktrace::is_rust_at_line(plain)
@@ -2007,25 +2129,69 @@ fn shape_failure_first(
             || (open_idx.is_some() && justless_views::stacktrace::is_go_func_line(plain))
             || trimmed.starts_with("File \"")
             || trimmed.starts_with("Stack trace:")
-            || trimmed.starts_with("Caused by:")
-            || trimmed.starts_with("Suppressed:")
-            || trimmed.starts_with("goroutine ");
+            || trimmed.starts_with("goroutine ")
+            || is_chain
+            || (open_idx.is_some() && is_bridge);
         let is_header = is_failure_header_line(plain) || is_capture_fail;
 
         if let Some(b_idx) = open_idx {
+            // Keep chained Python tracebacks and multi-stack sanitizer reports
+            // open across intervening blank lines.
+            if trimmed.is_empty() {
+                let next_non_empty = lines[idx + 1..].iter().find_map(|next| {
+                    let s = strip_ansi(&next.text);
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                });
+                let keep_open = next_non_empty.as_deref().is_some_and(|next| {
+                    is_python_chain_divider(next)
+                        || (expect_chain_trace && next.starts_with("Traceback"))
+                        || is_sanitizer_sub_header(next)
+                });
+                if keep_open {
+                    in_failure_block[idx] = true;
+                    continue;
+                }
+                open_idx = None;
+                open_follow = 0;
+                expect_chain_trace = false;
+                in_python_trace = false;
+                continue;
+            }
+            let python_chain_tb = expect_chain_trace && trimmed.starts_with("Traceback");
+            let python_exc_line = in_python_trace
+                && trimmed.len() == plain.len()
+                && !trimmed.starts_with("Traceback")
+                && trimmed.contains(':');
             let indented_follow =
                 !trimmed.is_empty() && trimmed.len() < plain.len() && open_follow < 4;
-            if is_frame || indented_follow || (is_capture_fail && !is_failure_header_line(plain)) {
+            if is_frame
+                || python_chain_tb
+                || python_exc_line
+                || indented_follow
+                || (is_capture_fail && !is_failure_header_line(plain))
+            {
                 blocks[b_idx].1 = item.range.1;
                 blocks[b_idx].2.push(idx);
                 in_failure_block[idx] = true;
-                if !is_frame {
+                if is_python_chain_divider(trimmed) {
+                    expect_chain_trace = true;
+                    in_python_trace = false;
+                } else if python_chain_tb || trimmed.starts_with("File \"") {
+                    expect_chain_trace = false;
+                    in_python_trace = true;
+                } else if python_exc_line {
+                    in_python_trace = false;
+                }
+                if !is_frame && !python_chain_tb && !python_exc_line {
                     open_follow += 1;
                 }
                 continue;
             }
             open_idx = None;
             open_follow = 0;
+            expect_chain_trace = false;
+            in_python_trace = false;
         }
 
         if is_header || is_frame {
@@ -2034,6 +2200,8 @@ fn shape_failure_first(
             in_failure_block[idx] = true;
             open_idx = Some(b_idx);
             open_follow = 0;
+            expect_chain_trace = is_python_chain_divider(trimmed);
+            in_python_trace = trimmed.starts_with("Traceback") || trimmed.starts_with("File \"");
         }
     }
 
@@ -2069,15 +2237,29 @@ fn shape_failure_first(
 
     let mut out = String::with_capacity(max_bytes);
     let mut emitted_indices: HashSet<usize> = HashSet::new();
-    let mut seen_headers: HashSet<String> = HashSet::new();
+    let mut seen_blocks: HashSet<String> = HashSet::new();
     let mut omitted_blocks = 0usize;
 
     for (first_line, last_line, member_indices) in &blocks {
-        let Some(&first_idx) = member_indices.first() else {
+        if member_indices.is_empty() {
             continue;
-        };
-        let header_key = strip_ansi(&lines[first_idx].text).trim().to_owned();
-        if !seen_headers.insert(header_key) {
+        }
+        // Key on normalized block content (ignoring collapsed summary line
+        // numbers and leading timestamps) so distinct tracebacks sharing a
+        // generic header (`Traceback (most recent call last):` / `Backtrace:`)
+        // never collide, while identical repeated failures still deduplicate.
+        let mut block_key = String::new();
+        for &m_idx in member_indices {
+            let stripped = strip_ansi(&lines[m_idx].text);
+            let trimmed = stripped.trim();
+            if let Some(norm) = justless_views::stacktrace::normalize_summary_for_dedup(trimmed) {
+                block_key.push_str(&norm);
+            } else {
+                block_key.push_str(strip_leading_timestamp(trimmed).trim());
+            }
+            block_key.push('\n');
+        }
+        if !seen_blocks.insert(block_key) {
             omitted_blocks += 1;
             continue;
         }
@@ -5251,5 +5433,374 @@ done
             Some(0),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn wave29_logview_routes_rust_tracing_python_uvicorn_structlog_serilog_clef_and_otel_json() {
+        let root = Path::new("/workspace");
+        let redactor = test_redactor();
+        let secret = format!("ghp_{}", "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wX2");
+
+        // 1. Rust `tracing-subscriber` (with and without timestamps) & `env_logger`
+        let mut rust_logs = String::new();
+        for i in 1..=60 {
+            let ss = i % 60;
+            rust_logs.push_str(&format!(
+                "2026-12-27T10:00:{ss:02}.{i:06}Z  INFO request{{req_id=req-{i:04}}}: orders_svc::http: handled GET /api/orders/{} status=200 latency_ms=1.{i}\n",
+                1000 + i
+            ));
+            if i <= 20 {
+                rust_logs.push_str(&format!(
+                    "[2026-12-27T10:00:{ss:02}Z INFO  orders_svc::worker] synced batch id={i} elapsed=5ms\n"
+                ));
+            }
+        }
+        rust_logs.push_str(&format!(
+            "[2026-12-27T10:01:23Z ERROR orders_svc::db] pool exhausted auth={secret}\n"
+        ));
+        assert!(looks_like_structured_logs(&rust_logs));
+        let shaped_rust =
+            match shape_text_preview(&rust_logs, 2048, root, "stdout", false, Some(redactor)) {
+                ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+                _ => panic!("expected logview for Rust tracing/env_logger"),
+            };
+        assert!(shaped_rust.len() <= 2048 && shaped_rust.len() * 4 < rust_logs.len());
+        assert!(shaped_rust.contains("pool exhausted"), "{shaped_rust}");
+        assert!(shaped_rust.contains("[stdout:81]"), "{shaped_rust}");
+        assert!(
+            !shaped_rust.contains(&secret),
+            "secret leaked:\n{shaped_rust}"
+        );
+        assert!(shaped_rust.contains("[redacted:"), "{shaped_rust}");
+
+        // Un-timestamped Rust `tracing-subscriber` (`without_time()`).
+        let mut nots_tracing = String::new();
+        for i in 1..=40 {
+            nots_tracing.push_str(&format!(
+                "  info orders_svc::http: handled GET /health/{i} status=200 latency_ms={i}ms\n"
+            ));
+        }
+        nots_tracing.push_str("  error orders_svc::db: write timeout shard=4\n");
+        assert!(looks_like_structured_logs(&nots_tracing));
+        let shaped_nots = match shape_text_preview(&nots_tracing, 2048, root, "stdout", false, None)
+        {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected logview for untimestamped tracing-subscriber"),
+        };
+        assert!(shaped_nots.contains("write timeout"), "{shaped_nots}");
+        assert!(shaped_nots.contains("[stdout:41]"), "{shaped_nots}");
+
+        // 2. Python `uvicorn` + `gunicorn` + `logging` + un-timestamped `structlog` ConsoleRenderer
+        let mut py_logs = String::new();
+        for i in 1..=50 {
+            py_logs.push_str(&format!(
+                "INFO:     127.0.0.1:{} - \"GET /health HTTP/1.1\" 200 OK\n",
+                50000 + i
+            ));
+        }
+        for i in 1..=25 {
+            py_logs.push_str(&format!(
+                "[2026-12-27 10:00:{:02} +0000] [12001] [INFO] Worker heartbeat ok\n",
+                i % 60
+            ));
+        }
+        py_logs.push_str(
+            "INFO:     10.0.0.9:51125 - \"POST /api/orders HTTP/1.1\" 500 Internal Server Error\n",
+        );
+        py_logs.push_str("[2026-12-27 10:01:15 +0000] [12001] [CRITICAL] WORKER TIMEOUT\n");
+        assert!(looks_like_structured_logs(&py_logs));
+        let shaped_py = match shape_text_preview(&py_logs, 2048, root, "stdout", false, None) {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected logview for Python uvicorn/gunicorn"),
+        };
+        assert!(
+            shaped_py.contains("500 Internal Server Error"),
+            "{shaped_py}"
+        );
+        assert!(shaped_py.contains("WORKER TIMEOUT"), "{shaped_py}");
+        assert!(shaped_py.contains("×50"), "{shaped_py}");
+
+        // Un-timestamped `structlog` ConsoleRenderer (`[info     ]`) + Python `logging.basicConfig()`
+        let mut structlog = String::new();
+        for i in 1..=40 {
+            structlog.push_str(&format!(
+                "[info     ] order_synced                   order_id={i} latency_ms=2.{i}\n"
+            ));
+            structlog.push_str(&format!("INFO:app.orders:processed order {}\n", 9000 + i));
+        }
+        structlog
+            .push_str("[error    ] payment_failed                 order_id=9999 err=declined\n");
+        assert!(looks_like_structured_logs(&structlog));
+        let shaped_sl = match shape_text_preview(&structlog, 2048, root, "stdout", false, None) {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected logview for untimestamped structlog/logging"),
+        };
+        assert!(shaped_sl.contains("payment_failed"), "{shaped_sl}");
+        assert!(shaped_sl.contains("[stdout:81]"), "{shaped_sl}");
+
+        // 3. Serilog CLEF NDJSON (both with `@l` and default-Info without `@l`) routes to logview, NOT jsonview!
+        let mut clef = String::new();
+        for i in 1..=40 {
+            clef.push_str(&format!(
+                r#"{{"@t":"2026-12-27T10:01:{:02}.0000000Z","@mt":"Processed invoice {{Id}}","@m":"Processed invoice {i}","SourceContext":"Billing.Worker","Id":{i}}}"#,
+                i % 60
+            ));
+            clef.push('\n');
+        }
+        clef.push_str(&format!(
+            r#"{{"@t":"2026-12-27T10:01:45.0000000Z","@m":"Failed to settle invoice 99 token={secret}","@l":"Error","SourceContext":"Billing.Worker"}}"#
+        ));
+        clef.push('\n');
+        assert!(looks_like_json_logs(&clef));
+        assert!(looks_like_structured_logs(&clef));
+        let shaped_clef =
+            match shape_text_preview(&clef, 2048, root, "stdout", false, Some(redactor)) {
+                ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+                _ => panic!("expected logview for Serilog CLEF NDJSON"),
+            };
+        assert!(
+            shaped_clef.contains("Errors & warnings:")
+                && shaped_clef.contains("Failed to settle invoice 99"),
+            "expected logview folding (not jsonview):\n{shaped_clef}"
+        );
+        assert!(shaped_clef.contains("[stdout:41]"), "{shaped_clef}");
+        assert!(!shaped_clef.contains(&secret), "{shaped_clef}");
+        assert!(shaped_clef.contains("[redacted:"), "{shaped_clef}");
+
+        // 4. OpenTelemetry OTLP JSON NDJSON routes to logview, NOT jsonview!
+        let mut otlp = String::new();
+        for i in 1..=40 {
+            let ns = 1_766_829_600_000_000_000u64 + (i as u64) * 1_000_000_000;
+            otlp.push_str(&format!(
+                r#"{{"timeUnixNano":"{ns}","severityNumber":9,"body":{{"stringValue":"synced span batch {i}"}},"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"otel-ingest"}}}}]}}}}"#
+            ));
+            otlp.push('\n');
+        }
+        otlp.push_str(
+            r#"{"timeUnixNano":"1766829645000000000","severityText":"ERROR","severityNumber":17,"body":{"stringValue":"exporter dropped batch"},"resource":{"service.name":"otel-ingest"},"attributes":{"http.response.status_code":503}}"#,
+        );
+        otlp.push('\n');
+        assert!(looks_like_json_logs(&otlp));
+        let shaped_otlp = match shape_text_preview(&otlp, 2048, root, "stdout", false, None) {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected logview for OTLP JSON NDJSON"),
+        };
+        assert!(
+            shaped_otlp.contains("Errors & warnings:")
+                && shaped_otlp.contains("exporter dropped batch"),
+            "expected logview folding (not jsonview):\n{shaped_otlp}"
+        );
+        assert!(shaped_otlp.contains("[stdout:41]"), "{shaped_otlp}");
+
+        // Negative control: plain non-log NDJSON data must NOT route to logview.
+        let mut plain_ndjson = String::new();
+        for i in 1..=20 {
+            plain_ndjson.push_str(&format!(
+                r#"{{"id":{i},"sku":"SKU-{i:04}","qty":{}}}"#,
+                i * 2
+            ));
+            plain_ndjson.push('\n');
+        }
+        assert!(!looks_like_json_logs(&plain_ndjson));
+        assert!(!looks_like_structured_logs(&plain_ndjson));
+    }
+
+    #[test]
+    fn wave29_swift_asan_tsan_ubsan_gdb_and_3level_chained_exceptions_in_exec() {
+        let root = Path::new("/workspace");
+        let redactor = test_redactor();
+        let secret = format!("ghp_{}", "zY9xW8vU7tS6rQ5pO4nM3lK2jI1hG0fE9dC8");
+
+        // 1. Swift/Apple crash backtrace through native collapse AND oversized failure-first
+        let mut swift_big = String::new();
+        for i in 1..=80 {
+            swift_big.push_str(&format!(
+                "setup step {i:03} padding_text_for_swift_crash_test_0123456789\n"
+            ));
+        }
+        swift_big.push_str(&format!(
+            "Fatal error: Unexpectedly found nil while unwrapping an Optional value token={secret}\n"
+        ));
+        swift_big.push_str("Thread 0 Crashed:\n");
+        swift_big.push_str("0   libswiftCore.dylib              0x0000000190011223 _assertionFailure(_:_:file:line:flags:) + 264\n");
+        swift_big.push_str("1   MyApp                           0x0000000104a2b3c4 OrderService.create(_:) + 124 (OrderService.swift:42)\n");
+        for i in 2..=12 {
+            swift_big.push_str(&format!(
+                "{i:<3} SwiftUI                         0x00000001a23456{i:02} ViewGraph.step{i}() + 44\n"
+            ));
+        }
+        swift_big.push_str("13  MyApp                           0x0000000104a10004 main + 32\n");
+        for i in 1..=40 {
+            swift_big.push_str(&format!(
+                "teardown step {i:03} trailing_noise_padding_0123456789\n"
+            ));
+        }
+        let swift_shaped =
+            match shape_text_preview(&swift_big, 1536, root, "stderr", false, Some(redactor)) {
+                ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+                _ => panic!("expected failure-first Swift crash compaction"),
+            };
+        assert!(swift_shaped.len() <= 1536, "len={}", swift_shaped.len());
+        assert!(
+            swift_shaped.contains("Fatal error: Unexpectedly found nil"),
+            "{swift_shaped}"
+        );
+        assert!(swift_shaped.contains("Thread 0 Crashed:"), "{swift_shaped}");
+        assert!(
+            swift_shaped.contains("OrderService.swift:42"),
+            "{swift_shaped}"
+        );
+        assert!(swift_shaped.contains("SwiftUI"), "{swift_shaped}");
+        assert!(!swift_shaped.contains(&secret), "{swift_shaped}");
+        assert!(swift_shaped.contains("[redacted:"), "{swift_shaped}");
+
+        // 2. C/C++ ASan + UBSan + GDB backtrace through failure-first stderr compaction
+        let mut asan_big = String::new();
+        for i in 1..=80 {
+            asan_big.push_str(&format!(
+                "running native suite step {i:03} padding_0123456789abcdef\n"
+            ));
+        }
+        asan_big.push_str(
+            "==12345==ERROR: AddressSanitizer: heap-use-after-free on address 0x602000000010\n",
+        );
+        asan_big.push_str("READ of size 8 at 0x602000000010 thread T0\n");
+        asan_big.push_str(
+            "    #0 0x55a123456789 in OrderService::create() /workspace/src/orders.cpp:42:5\n",
+        );
+        for i in 1..=10 {
+            asan_big.push_str(&format!(
+                "    #{i} 0x7f8a123450{i:02} in std::__invoke_impl<void> (/usr/lib/x86_64-linux-gnu/libstdc++.so.6+0x123{i:02})\n"
+            ));
+        }
+        asan_big.push_str("    #11 0x55a123450001 in main /workspace/src/main.cpp:18:3\n");
+        asan_big.push_str(
+            "SUMMARY: AddressSanitizer: heap-use-after-free /workspace/src/orders.cpp:42:5 in OrderService::create()\n",
+        );
+        let asan_shaped = match shape_text_preview(&asan_big, 1536, root, "stderr", false, None) {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected failure-first ASan compaction"),
+        };
+        assert!(asan_shaped.len() <= 1536, "len={}", asan_shaped.len());
+        assert!(
+            asan_shaped.contains("==12345==ERROR: AddressSanitizer: heap-use-after-free"),
+            "{asan_shaped}"
+        );
+        assert!(
+            asan_shaped.contains("/workspace/src/orders.cpp:42:5"),
+            "{asan_shaped}"
+        );
+        assert!(
+            asan_shaped.contains("runtime/dependency frames (libstdc++)"),
+            "{asan_shaped}"
+        );
+        assert!(
+            asan_shaped.contains("/workspace/src/main.cpp:18:3"),
+            "{asan_shaped}"
+        );
+
+        // 3. 3-level Python chained exception inside oversized stderr keeps ALL 3 causes!
+        let mut py_chain = String::new();
+        for i in 1..=80 {
+            py_chain.push_str(&format!(
+                "worker preflight line {i:03} padding_0123456789abcdef\n"
+            ));
+        }
+        py_chain.push_str(concat!(
+            "Traceback (most recent call last):\n",
+            "  File \"/workspace/.venv/lib/python3.11/site-packages/sqlalchemy/engine/base.py\", line 1418, in execute\n",
+            "    return meth(self, params)\n",
+            "  File \"/workspace/.venv/lib/python3.11/site-packages/sqlalchemy/engine/base.py\", line 1638, in _exec\n",
+            "    return self._ctx()\n",
+            "  File \"/workspace/.venv/lib/python3.11/site-packages/sqlalchemy/engine/base.py\", line 1967, in _single\n",
+            "    self.dialect.do_execute()\n",
+            "  File \"/workspace/src/db.py\", line 29, in insert_order\n",
+            "    cursor.execute(sql)\n",
+            "psycopg.errors.UniqueViolation: duplicate key value\n",
+            "\n",
+            "The above exception was the direct cause of the following exception:\n",
+            "\n",
+            "Traceback (most recent call last):\n",
+            "  File \"/workspace/src/orders.py\", line 42, in create_order\n",
+            "    return insert_order(order)\n",
+            "RuntimeError: failed to create order\n",
+            "\n",
+            "During handling of the above exception, another exception occurred:\n",
+            "\n",
+            "Traceback (most recent call last):\n",
+            "  File \"/workspace/src/api.py\", line 18, in post_order\n",
+            "    return create_order(body)\n",
+            "ValueError: request rejected\n",
+        ));
+        let py_shaped = match shape_text_preview(&py_chain, 2048, root, "stderr", false, None) {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected failure-first 3-level Python chained exception"),
+        };
+        assert!(py_shaped.len() <= 2048, "len={}", py_shaped.len());
+        assert!(
+            py_shaped.contains("psycopg.errors.UniqueViolation: duplicate key value"),
+            "level 1 cause missing:\n{py_shaped}"
+        );
+        assert!(
+            py_shaped.contains("RuntimeError: failed to create order"),
+            "level 2 cause missing:\n{py_shaped}"
+        );
+        assert!(
+            py_shaped.contains("ValueError: request rejected"),
+            "level 3 cause missing:\n{py_shaped}"
+        );
+        assert!(py_shaped.contains("/workspace/src/db.py"), "{py_shaped}");
+        assert!(
+            py_shaped.contains("/workspace/src/orders.py"),
+            "{py_shaped}"
+        );
+        assert!(py_shaped.contains("/workspace/src/api.py"), "{py_shaped}");
+        assert!(
+            py_shaped.contains("runtime/dependency frames (sqlalchemy)"),
+            "{py_shaped}"
+        );
+
+        // 4. 3-level Java `Caused by:` and `.NET` `---> System.*` chains stay intact!
+        let mut dotnet_big = String::new();
+        for i in 1..=80 {
+            dotnet_big.push_str(&format!(
+                "dotnet startup line {i:03} padding_0123456789abcdef\n"
+            ));
+        }
+        dotnet_big.push_str(concat!(
+            "System.InvalidOperationException: Order processing failed\n",
+            " ---> System.Net.Http.HttpRequestException: Connection refused (payments:443)\n",
+            " ---> System.Net.Sockets.SocketException (111): Connection refused\n",
+            "   at System.Net.Sockets.Socket.ThrowException(SocketError error)\n",
+            "   at System.Net.Sockets.Socket.GetResult(Int16 token)\n",
+            "   at System.Net.Sockets.Socket.Wait(Task connectTask)\n",
+            "   at System.Net.Http.HttpConnectionPool.ConnectToTcpHostAsync(String host)\n",
+            "   --- End of inner exception stack trace ---\n",
+            "   at MyApp.Clients.PaymentClient.ChargeAsync(Order order) in /workspace/src/PaymentClient.cs:line 54\n",
+            "   --- End of inner exception stack trace ---\n",
+            "   at MyApp.Api.OrdersController.Post() in /workspace/src/OrdersController.cs:line 28\n",
+        ));
+        let dn_shaped = match shape_text_preview(&dotnet_big, 2048, root, "stderr", false, None) {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected failure-first 3-level .NET chained exception"),
+        };
+        assert!(dn_shaped.len() <= 2048);
+        assert!(
+            dn_shaped.contains("System.InvalidOperationException: Order processing failed"),
+            "{dn_shaped}"
+        );
+        assert!(
+            dn_shaped.contains("---> System.Net.Http.HttpRequestException:"),
+            "{dn_shaped}"
+        );
+        assert!(
+            dn_shaped.contains("---> System.Net.Sockets.SocketException"),
+            "{dn_shaped}"
+        );
+        assert!(
+            dn_shaped.contains("PaymentClient.cs:line 54")
+                && dn_shaped.contains("OrdersController.cs:line 28"),
+            "{dn_shaped}"
+        );
     }
 }

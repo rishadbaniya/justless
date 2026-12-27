@@ -31,7 +31,7 @@ static TYPESCRIPT_SOURCE: LazyLock<Regex> = LazyLock::new(|| {
 /// A compiler or checker error after a `path:line[:col]:` or `path(line,col):` prefix.
 static LOCATED_ERROR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^\s*(?:[A-Za-z]:)?[^\s:()]+(?:(?::[0-9]+){1,2}:|\([0-9]+(?:,\s*[0-9]+)?\):)\s*(?:fatal error|error)(?-u:\b)",
+        r"^\s*(?:[A-Za-z]:)?[^\s:()]+(?:(?::[0-9]+){1,2}:|\([0-9]+(?:,\s*[0-9]+)?\):)\s*(?:fatal error|runtime error|error)(?-u:\b)",
     )
     .expect("located error pattern")
 });
@@ -671,7 +671,7 @@ fn supervise(command: &mut Command) -> io::Result<io::Result<ExitStatus>> {
 fn spawn_failure(program: &OsStr, error: &io::Error) -> i32 {
     let program = program.to_string_lossy();
     if error.kind() == io::ErrorKind::NotFound {
-        if program.contains('/') {
+        if program.contains('/') || (cfg!(windows) && program.contains('\\')) {
             eprintln!("justless: {program}: No such file or directory");
         } else {
             eprintln!("justless: {program}: command not found");
@@ -1550,7 +1550,17 @@ impl Capture<'_> {
             cwd: workspace
                 .cwd
                 .strip_prefix(&workspace.root)
-                .map(|dir| dir.to_string_lossy().into_owned())
+                .map(|dir| {
+                    let s = dir.to_string_lossy();
+                    #[cfg(windows)]
+                    {
+                        s.replace('\\', "/")
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        s.into_owned()
+                    }
+                })
                 .unwrap_or_default(),
             session: session.to_owned(),
             redaction: redactor.map(|r| justless_core::redact::Found::new(r.fingerprint())),
@@ -2117,8 +2127,7 @@ impl Capture<'_> {
             previews[1].1.clear();
             report = true;
             run.replaced = Some("both".to_owned());
-        } else if !merged
-            && run.produced_bytes.is_empty()
+        } else if run.produced_bytes.is_empty()
             && selection.profile.is_none()
             && run.summary.kind.is_empty()
         {
@@ -2128,75 +2137,119 @@ impl Capture<'_> {
                 v.filter(|s| better(s.len()))
                     .map(|s| (s.into_bytes(), true))
             };
+            let cli_tag = justless_views::cli_views::kind_tag(words);
+            let cloud_tag = justless_views::cloud_views::kind_tag(words);
+            let is_tf_validate = matches!(
+                cloud_tag,
+                Some("terraform validate" | "tofu validate" | "terragrunt validate")
+            );
+            let allow_merged_cli = cli_tag == Some("security_audit");
+            let allow_merged_cloud = is_tf_validate;
             // JSON/tables/CSV reformatted for reading would break a program that parses them, so
             // only output that reaches the agent directly, or that is clipped anyway, is shown
             // as tables/CSV. A stream that fits takes a view only when it saves more than the footer.
-            let can_data = !selection.custom
+            let can_data = !merged
+                && !selection.custom
                 && origin.is_none_or(|o| o.outline.is_none())
                 && (direct || !stdout_fits);
-            let picked = try_rep(
-                justless_views::deptree::is_supported(words)
+            let picked =
+                (!merged)
                     .then(|| {
-                        read_stdout(VIEW_LIMIT).and_then(|t| {
-                            justless_views::deptree::format_words(words, &t, max_bytes)
-                        })
-                    })
-                    .flatten(),
-            )
-            .or_else(|| try_rep(extra_inventory_view(words, &read_stdout, max_bytes)))
-            .or_else(|| {
-                try_rep(
-                    justless_views::cli_views::kind_tag(words)
-                        .and_then(|_| read_stdout(VIEW_LIMIT))
-                        .and_then(|t| justless_views::cli_views::format(words, &t, max_bytes)),
-                )
-            })
-            .or_else(|| {
-                try_rep(
-                    justless_views::cloud_views::kind_tag(words)
-                        .and_then(|_| read_stdout(VIEW_LIMIT))
-                        .and_then(|t| justless_views::cloud_views::format(words, &t, max_bytes)),
-                )
-            })
-            .or_else(|| {
-                can_data
-                    .then(|| {
-                        json_view(
-                            &archive.readers[0],
-                            lengths[0],
-                            redactor.filter(|_| secrets[0] > 0),
-                            Some(max_bytes),
-                            json_grouping,
+                        try_rep(
+                            justless_views::deptree::is_supported(words)
+                                .then(|| {
+                                    read_stdout(VIEW_LIMIT).and_then(|t| {
+                                        justless_views::deptree::format_words(words, &t, max_bytes)
+                                    })
+                                })
+                                .flatten(),
                         )
-                        .filter(|v| better(v.len()))
-                        .map(|v| (v, false))
                     })
                     .flatten()
-            })
-            .or_else(|| {
-                (can_data && !prints_file)
-                    .then(|| {
-                        read_stdout(justless_views::tableview::LIMIT as u64)
-                            .and_then(|t| justless_views::tableview::format(&t, max_bytes))
-                            .filter(|v| better(v.len()))
-                            .map(|v| (v.into_bytes(), false))
+                    .or_else(|| {
+                        (!merged)
+                            .then(|| try_rep(extra_inventory_view(words, &read_stdout, max_bytes)))
+                            .flatten()
                     })
-                    .flatten()
-            })
-            .or_else(|| {
-                (can_data && !prints_file)
-                    .then(|| {
-                        read_stdout(justless_views::csvview::LIMIT as u64)
-                            .and_then(|t| justless_views::csvview::format(&t, max_bytes))
-                            .filter(|v| better(v.len()))
-                            .map(|v| (v.into_bytes(), false))
+                    .or_else(|| {
+                        (!merged || allow_merged_cli)
+                            .then(|| {
+                                try_rep(cli_tag.and_then(|_| read_stdout(VIEW_LIMIT)).and_then(
+                                    |t| justless_views::cli_views::format(words, &t, max_bytes),
+                                ))
+                            })
+                            .flatten()
                     })
-                    .flatten()
-            });
+                    .or_else(|| {
+                        (!merged || allow_merged_cloud)
+                            .then(|| {
+                                try_rep(cloud_tag.and_then(|_| read_stdout(VIEW_LIMIT)).and_then(
+                                    |t| justless_views::cloud_views::format(words, &t, max_bytes),
+                                ))
+                            })
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        can_data
+                            .then(|| {
+                                json_view(
+                                    &archive.readers[0],
+                                    lengths[0],
+                                    redactor.filter(|_| secrets[0] > 0),
+                                    Some(max_bytes),
+                                    json_grouping,
+                                )
+                                .filter(|v| better(v.len()))
+                                .map(|v| (v, false))
+                            })
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        (can_data && !prints_file)
+                            .then(|| {
+                                read_stdout(justless_views::tableview::LIMIT as u64)
+                                    .and_then(|t| justless_views::tableview::format(&t, max_bytes))
+                                    .filter(|v| better(v.len()))
+                                    .map(|v| (v.into_bytes(), false))
+                            })
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        (can_data && !prints_file)
+                            .then(|| {
+                                read_stdout(justless_views::csvview::LIMIT as u64)
+                                    .and_then(|t| justless_views::csvview::format(&t, max_bytes))
+                                    .filter(|v| better(v.len()))
+                                    .map(|v| (v.into_bytes(), false))
+                            })
+                            .flatten()
+                    });
             if let Some((bytes, is_report)) = picked {
                 previews[0].1 = bytes;
                 report = is_report;
-                run.replaced = Some("stdout".to_owned());
+                run.replaced = Some(if merged { "both" } else { "stdout" }.to_owned());
+            }
+            // Real `terraform validate` / `tofu validate` emits diagnostic boxes on
+            // stderr when invalid (or warnings on stderr alongside `Success!` on stdout).
+            if !merged
+                && is_tf_validate
+                && lengths[1] > 0
+                && let Some(err_text) = read_redacted_text(
+                    &archive.readers[1],
+                    lengths[1],
+                    VIEW_LIMIT,
+                    redactor,
+                    secrets[1] > 0,
+                )
+                && let Some(err_view) =
+                    justless_views::cloud_views::format(words, &err_text, max_bytes)
+            {
+                let err_view = rewrite_trailing_stdout_tags_to_stderr(&err_view);
+                if !fit_whole[1] || err_view.len() + 64 < previews[1].1.len() {
+                    previews[1].1 = err_view.into_bytes();
+                    report = true;
+                    run.replaced = Some("both".to_owned());
+                }
             }
         }
         if let Some(view) = lock_view
@@ -2504,6 +2557,36 @@ fn read_text(mut file: &File, length: u64, limit: u64) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Rewrite exact trailing `[stdout:N]` / `[stdout:A-B]` archive pointers on
+/// each line of a stderr-sourced view to `[stderr:N]` / `[stderr:A-B]`, without
+/// touching literal text inside diagnostic bodies.
+fn rewrite_trailing_stdout_tags_to_stderr(view: &str) -> String {
+    let mut out = String::with_capacity(view.len());
+    for raw in view.split_inclusive('\n') {
+        let (body, nl) = match raw.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (raw, ""),
+        };
+        if let Some(before_bracket) = body.strip_suffix(']')
+            && let Some((head, span)) = before_bracket.rsplit_once("[stdout:")
+            && !span.is_empty()
+            && span.split('-').count() <= 2
+            && span
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            out.push_str(head);
+            out.push_str("[stderr:");
+            out.push_str(span);
+            out.push(']');
+            out.push_str(nl);
+            continue;
+        }
+        out.push_str(raw);
+    }
+    out
+}
+
 /// Whether `words` / `profile` runs a structured container, Kubernetes or
 /// systemd log command eligible for `logview` template folding.
 fn is_log_stream(words: &[&str], profile: Option<justless_shell::filters::Profile>) -> bool {
@@ -2516,7 +2599,7 @@ fn is_log_stream(words: &[&str], profile: Option<justless_shell::filters::Profil
     let refs: Vec<&str> = unwrapped.iter().map(String::as_str).collect();
     let tool = justless_shell::filters::unwrap_tool(&refs);
     tool.first()
-        .and_then(|p| Path::new(p).file_name()?.to_str())
+        .map(|p| justless_core::view_util::program_name(p))
         == Some("journalctl")
 }
 
@@ -3872,7 +3955,9 @@ impl Block {
                     && (justless_views::stacktrace::is_inline_frame(line)
                         || trimmed.starts_with("Caused by:")
                         || trimmed.starts_with("Suppressed:")
-                        || trimmed.starts_with("[cause]:"))
+                        || trimmed.starts_with("[cause]:")
+                        || trimmed.starts_with("--->")
+                        || is_trace_bridge_line(trimmed))
                 {
                     self.push_trace(line_no, shown);
                     return Extend::More;
@@ -3882,6 +3967,11 @@ impl Block {
             Follow::Indented => {
                 if !blank && justless_views::stacktrace::is_inline_frame(line) {
                     self.kind = Follow::StackFrames;
+                    self.compiler_located = false;
+                    self.push_trace(line_no, shown);
+                    return Extend::More;
+                }
+                if !blank && is_trace_bridge_line(trimmed) {
                     self.compiler_located = false;
                     self.push_trace(line_no, shown);
                     return Extend::More;
@@ -4193,6 +4283,27 @@ fn failure_tier(line: &str) -> Option<Tier> {
     })
 }
 
+/// Bridge/sub-header lines sitting between a crash/sanitizer headline and its
+/// stack frames (Swift `Thread N Crashed:` / `Backtrace:`, ASan/TSan `READ/WRITE
+/// of size ...`, `freed by thread ...`, `previously allocated by thread ...`,
+/// `SUMMARY: ...Sanitizer:`, and PHP `Stack trace:`).
+fn is_trace_bridge_line(trimmed: &str) -> bool {
+    (trimmed.starts_with("Thread ") && trimmed.ends_with("Crashed:"))
+        || trimmed == "Backtrace:"
+        || trimmed == "Stack trace:"
+        || trimmed.starts_with("READ of size ")
+        || trimmed.starts_with("WRITE of size ")
+        || trimmed.starts_with("Read of size ")
+        || trimmed.starts_with("Write of size ")
+        || trimmed.starts_with("Previous read of size ")
+        || trimmed.starts_with("Previous write of size ")
+        || trimmed.starts_with("freed by thread ")
+        || trimmed.starts_with("previously allocated by thread ")
+        || trimmed.starts_with("Location is ")
+        || (trimmed.starts_with("0x") && trimmed.contains(" is located "))
+        || (trimmed.starts_with("SUMMARY: ") && trimmed.contains("Sanitizer:"))
+}
+
 fn failure_tier_segment(line: &str) -> Option<Tier> {
     let trimmed = line.trim_start();
     let body = justless_shell::filters::log_dedup_key(trimmed);
@@ -4211,12 +4322,18 @@ fn failure_tier_segment(line: &str) -> Option<Tier> {
         "right:",
         "panic:",
         "fatal error:",
+        "Fatal error:",
         "Exception in thread ",
         "Caused by:",
+        "WARNING: ThreadSanitizer:",
+        "Program received signal ",
     ]
     .iter()
     .any(|prefix| body.starts_with(prefix))
         || body.trim_end().ends_with("... FAILED")
+        || body.contains(": Fatal error:")
+        || (body.starts_with("==") && (body.contains("==ERROR:") || body.contains("==WARNING:")))
+        || (body.starts_with("SUMMARY: ") && body.contains("Sanitizer:"))
         || is_located_error(line)
     {
         return Some(Tier::Failure);
@@ -4338,13 +4455,19 @@ fn source_location(
     if name.contains("[redacted:") {
         return None;
     }
-    locate(
-        workspace,
-        locations,
-        name.strip_prefix("file://").unwrap_or(name),
-        start,
-        start,
-    )
+    let uri_stripped = match name.strip_prefix("file://") {
+        Some(rest)
+            if rest.len() >= 3
+                && rest.starts_with('/')
+                && rest.as_bytes()[1].is_ascii_alphabetic()
+                && rest.as_bytes()[2] == b':' =>
+        {
+            &rest[1..]
+        }
+        Some(rest) => rest,
+        None => name,
+    };
+    locate(workspace, locations, uri_stripped, start, start)
 }
 
 fn locate(
@@ -5560,7 +5683,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     fn test_workspace(root: &Path) -> Workspace {
         Workspace {
             root: root.to_path_buf(),
@@ -7280,5 +7402,520 @@ tail = 2
         );
         let archived = fs::read(ws.state.join("runs").join(&rec.run.id).join("stdout")).unwrap();
         assert_eq!(archived, huge_utf8.as_bytes());
+    }
+
+    #[test]
+    fn wave27_28_29_views_wire_through_capture_with_redaction_before_compaction_and_exact_recall() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+        let secret = format!("{}{}", "gh", "p_") + "R1s2T3u4V5w6X7y8Z9a0B1c2D3e4F5g6H7i8";
+
+        // 1. `pip-audit` (Wave 28-6 cli_views) with redaction BEFORE compaction + exact archive recall
+        let mut pip_raw = String::from(
+            "Name            Version  ID                  Fix Versions  Aliases        Description\n\
+             --------------  -------  ------------------  ------------  -------------  ------------------------------------------------------------------\n",
+        );
+        for i in 1..=25 {
+            let _ = writeln!(
+                pip_raw,
+                "low-pkg-{i:02}      1.0.{i:<3}  PYSEC-2025-{i:04}     1.0.{:<8}  CVE-2025-{i:04}  Minor issue in package {i} with verbose remediation guidance text",
+                i + 1
+            );
+        }
+        let _ = writeln!(
+            pip_raw,
+            "cryptography    41.0.1   GHSA-xxxx-yyyy-9999 42.0.5        CVE-2024-9999  Critical remote auth bypass when token={secret} is reused"
+        );
+        let pip_rec = record_cut(
+            &ws,
+            &[
+                OsString::from("pip-audit"),
+                OsString::from("--desc"),
+                OsString::from("--aliases"),
+            ],
+            pip_raw.as_bytes(),
+            1,
+            1536,
+            "w31-pip-audit",
+            (
+                &Origin {
+                    command: "pip-audit --desc --aliases".into(),
+                    label: "pip-audit".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(pip_rec.report, "pip-audit must compact via cli_views");
+        let pip_view = String::from_utf8(pip_rec.previews[0].1.clone()).unwrap();
+        assert!(
+            pip_view.len() <= 1536 && pip_view.len() < pip_raw.len(),
+            "{pip_view}"
+        );
+        assert!(pip_view.contains("cryptography"), "{pip_view}");
+        assert!(pip_view.contains("[stdout:"), "{pip_view}");
+        assert!(!pip_view.contains(&secret), "secret leaked:\n{pip_view}");
+        assert!(pip_view.contains("[redacted:github-token:"), "{pip_view}");
+        assert_eq!(
+            fs::read(ws.state.join("runs").join(&pip_rec.run.id).join("stdout")).unwrap(),
+            pip_raw.as_bytes()
+        );
+
+        // 2. `bundle-audit` / `bundle audit` (Wave 28-6 cli_views) with redaction BEFORE compaction
+        let mut ba_raw = String::new();
+        for i in 1..=18 {
+            let _ = write!(
+                ba_raw,
+                "Name: gem-low-{i:02}\nVersion: 1.0.{i}\nCVE: CVE-2025-{i:04}\nCriticality: Low\nURL: https://nvd.nist.gov/vuln/detail/CVE-2025-{i:04}\nTitle: Minor warning in gem {i} during parsing\nSolution: upgrade to >= 1.0.{}\n\n",
+                i + 1
+            );
+        }
+        let _ = write!(
+            ba_raw,
+            "Name: actionpack\nVersion: 7.0.4\nCVE: CVE-2024-55555\nCriticality: Critical\nURL: https://nvd.nist.gov/vuln/detail/CVE-2024-55555\nTitle: Critical XSS leaking token={secret}\nSolution: upgrade to ~> 7.0.8\n\nVulnerabilities found!\n"
+        );
+        let ba_rec = record_cut(
+            &ws,
+            &[OsString::from("bundle"), OsString::from("audit")],
+            ba_raw.as_bytes(),
+            1,
+            1024,
+            "w31-bundle-audit",
+            (
+                &Origin {
+                    command: "bundle audit".into(),
+                    label: "bundle audit".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(ba_rec.report, "bundle audit must compact via cli_views");
+        let ba_view = String::from_utf8(ba_rec.previews[0].1.clone()).unwrap();
+        assert!(
+            ba_view.len() <= 1024 && ba_view.len() < ba_raw.len(),
+            "{ba_view}"
+        );
+        assert!(ba_view.contains("actionpack"), "{ba_view}");
+        assert!(ba_view.contains("[stdout:"), "{ba_view}");
+        assert!(!ba_view.contains(&secret), "secret leaked:\n{ba_view}");
+        assert!(ba_view.contains("[redacted:github-token:"), "{ba_view}");
+        assert_eq!(
+            fs::read(ws.state.join("runs").join(&ba_rec.run.id).join("stdout")).unwrap(),
+            ba_raw.as_bytes()
+        );
+
+        // 3. `terraform validate` / `tofu validate` (Wave 27-7 cloud_views) on stdout AND stderr!
+        let mut tf_raw = String::new();
+        for i in 1..=14 {
+            let _ = write!(
+                tf_raw,
+                "╷\n│ Error: Missing required argument\n│ \n│   on main.tf line {}, in resource \"aws_instance\" \"web_{i}\":\n│   {}: resource \"aws_instance\" \"web_{i}\" {{\n│ \n│ The argument \"ami\" is required, but no definition was found. ref={secret}\n╵\n",
+                i * 10,
+                i * 10
+            );
+        }
+        let tf_rec = record_cut(
+            &ws,
+            &[OsString::from("tofu"), OsString::from("validate")],
+            tf_raw.as_bytes(),
+            1,
+            1024,
+            "w31-tofu-validate",
+            (
+                &Origin {
+                    command: "tofu validate".into(),
+                    label: "tofu validate".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(tf_rec.report, "tofu validate must compact via cloud_views");
+        let tf_view = String::from_utf8(tf_rec.previews[0].1.clone()).unwrap();
+        assert!(tf_view.starts_with("tofu validate:"), "{tf_view}");
+        assert!(
+            tf_view.contains("Missing required argument ×14"),
+            "{tf_view}"
+        );
+        assert!(tf_view.contains("[stdout:"), "{tf_view}");
+        assert!(!tf_view.contains(&secret), "secret leaked:\n{tf_view}");
+        assert!(tf_view.contains("[redacted:github-token:"), "{tf_view}");
+
+        // 4. `kubectl rollout history` & `aws ec2 describe-instances` (Wave 27-7 cloud_views)
+        let mut rollout_raw = String::from("deployment.apps/api\nREVISION  CHANGE-CAUSE\n");
+        for i in 1..=50 {
+            if i == 50 {
+                let _ = writeln!(rollout_raw, "{i}        deploy sha-abc123 token={secret}");
+            } else {
+                let _ = writeln!(rollout_raw, "{i}        <none>");
+            }
+        }
+        let rollout_rec = record_cut(
+            &ws,
+            &[
+                OsString::from("kubectl"),
+                OsString::from("rollout"),
+                OsString::from("history"),
+                OsString::from("deploy/api"),
+            ],
+            rollout_raw.as_bytes(),
+            0,
+            1024,
+            "w31-rollout-history",
+            (
+                &Origin {
+                    command: "kubectl rollout history deploy/api".into(),
+                    label: "kubectl rollout".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(rollout_rec.report);
+        let rollout_view = String::from_utf8(rollout_rec.previews[0].1.clone()).unwrap();
+        assert!(
+            rollout_view.contains("kubectl rollout history: deployment.apps/api (50 revisions"),
+            "{rollout_view}"
+        );
+        assert!(!rollout_view.contains(&secret), "{rollout_view}");
+        assert!(
+            rollout_view.contains("[redacted:github-token:"),
+            "{rollout_view}"
+        );
+
+        let mut ec2_raw = String::new();
+        for i in 1..=35 {
+            let id = format!("i-{i:017x}");
+            let state = if i == 35 { "stopped" } else { "running" };
+            let _ = writeln!(
+                ec2_raw,
+                "INSTANCES\t0\t{id}\tm6i.large\t10.0.1.{i}\t2026-12-27T00:00:00Z"
+            );
+            let _ = writeln!(ec2_raw, "STATE\t16\t{state}");
+            let _ = writeln!(ec2_raw, "TAGS\tName\tweb-{i:02}");
+        }
+        let ec2_rec = record_cut(
+            &ws,
+            &[
+                OsString::from("aws"),
+                OsString::from("ec2"),
+                OsString::from("describe-instances"),
+                OsString::from("--output"),
+                OsString::from("text"),
+            ],
+            ec2_raw.as_bytes(),
+            0,
+            1536,
+            "w31-ec2",
+            (
+                &Origin {
+                    command: "aws ec2 describe-instances --output text".into(),
+                    label: "aws ec2".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(ec2_rec.report);
+        let ec2_view = String::from_utf8(ec2_rec.previews[0].1.clone()).unwrap();
+        assert!(
+            ec2_view.contains("aws ec2 describe-instances: 35 instance(s)"),
+            "{ec2_view}"
+        );
+        assert!(ec2_view.contains("stopped"), "{ec2_view}");
+        assert_eq!(
+            fs::read(ws.state.join("runs").join(&ec2_rec.run.id).join("stdout")).unwrap(),
+            ec2_raw.as_bytes()
+        );
+
+        // 5. Wave 29-3 `logview` (tracing + uvicorn + OTel JSON) via `kubectl logs` + secret redaction
+        let mut logs_raw = String::new();
+        for i in 1..=50 {
+            let _ = writeln!(
+                logs_raw,
+                "2026-12-27T10:00:{:02}.{i:06}Z  INFO orders_svc::http: handled GET /api/orders/{i} status=200",
+                i % 60
+            );
+            let _ = writeln!(
+                logs_raw,
+                "INFO:     127.0.0.1:{} - \"GET /health HTTP/1.1\" 200 OK",
+                50000 + i
+            );
+        }
+        let _ = writeln!(
+            logs_raw,
+            r#"{{"timeUnixNano":"1766829645000000000","severityText":"ERROR","severityNumber":17,"body":{{"stringValue":"exporter failed auth={secret}"}},"resource":{{"service.name":"otel-ingest"}}}}"#
+        );
+        let log_rec = record_cut(
+            &ws,
+            &[
+                OsString::from("kubectl"),
+                OsString::from("logs"),
+                OsString::from("deploy/api"),
+            ],
+            logs_raw.as_bytes(),
+            0,
+            2048,
+            "w31-wave29-logs",
+            (
+                &Origin {
+                    command: "kubectl logs deploy/api".into(),
+                    label: "kubectl logs".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(log_rec.report);
+        let log_view = String::from_utf8(log_rec.previews[0].1.clone()).unwrap();
+        assert!(log_view.contains("exporter failed"), "{log_view}");
+        assert!(log_view.contains("×50"), "{log_view}");
+        assert!(!log_view.contains(&secret), "{log_view}");
+        assert!(log_view.contains("[redacted:github-token:"), "{log_view}");
+
+        // 6. Wave 29-3 Swift/Apple & ASan backtraces in clipped `[diagnostics]`
+        let mut asan_clip = String::new();
+        for i in 1..=60 {
+            let _ = writeln!(
+                asan_clip,
+                "step {i:03} build_and_run_padding_0123456789abcdefghijklmnopqrstuvwxyz"
+            );
+        }
+        asan_clip.push_str(
+            "==12345==ERROR: AddressSanitizer: heap-use-after-free on address 0x602000000010\n\
+             READ of size 8 at 0x602000000010 thread T0\n\
+                 #0 0x55a123456789 in OrderService::create() /workspace/src/orders.cpp:42:5\n\
+                 #1 0x7f8a12345001 in std::__invoke_impl<void> (/usr/lib/x86_64-linux-gnu/libstdc++.so.6+0x12301)\n\
+                 #2 0x7f8a12345002 in std::__invoke_impl<void> (/usr/lib/x86_64-linux-gnu/libstdc++.so.6+0x12302)\n\
+                 #3 0x7f8a12345003 in std::__invoke_impl<void> (/usr/lib/x86_64-linux-gnu/libstdc++.so.6+0x12303)\n\
+                 #4 0x7f8a12345004 in __libc_start_call_main (/lib/x86_64-linux-gnu/libc.so.6+0x29d90)\n\
+                 #5 0x55a123450001 in main /workspace/src/main.cpp:18:3\n",
+        );
+        for i in 1..=60 {
+            let _ = writeln!(
+                asan_clip,
+                "after {i:03} post_crash_padding_0123456789abcdefghijklmnopqrstuvwxyz"
+            );
+        }
+        let asan_rec = record_cut(
+            &ws,
+            &[OsString::from("./a.out")],
+            asan_clip.as_bytes(),
+            1,
+            2048,
+            "w31-asan-diag",
+            (
+                &Origin {
+                    command: "./a.out".into(),
+                    label: "./a.out".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        let asan_view = String::from_utf8(asan_rec.previews[0].1.clone()).unwrap();
+        assert!(asan_view.contains("[diagnostics]"), "{asan_view}");
+        assert!(
+            asan_view.contains("==12345==ERROR: AddressSanitizer: heap-use-after-free"),
+            "{asan_view}"
+        );
+        assert!(
+            asan_view.contains("runtime/dependency frames (libstdc++, libc)"),
+            "{asan_view}"
+        );
+        assert!(
+            asan_view.contains("/workspace/src/orders.cpp:42:5"),
+            "{asan_view}"
+        );
+
+        // Helper test: trailing stdout->stderr tag rewrite never corrupts literal body text.
+        assert_eq!(
+            rewrite_trailing_stdout_tags_to_stderr(
+                "terraform validate: 2 diagnostic(s) [stdout:1-20]\n  detail mentions [stdout:foo] [stdout:3-9]\n"
+            ),
+            "terraform validate: 2 diagnostic(s) [stderr:1-20]\n  detail mentions [stdout:foo] [stderr:3-9]\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terraform_validate_on_stderr_and_merged_pip_audit_compact_with_exact_archive_recall() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+        let settings = ws.settings().unwrap();
+        let redactor = justless_core::redact::for_run(&ws).unwrap();
+        let secret = format!("{}{}", "gh", "p_") + "T9u8V7w6X5y4Z3a2B1c0D9e8F7g6H5i4J3k2";
+
+        // 1. Real `terraform validate` writes error boxes to stderr with empty stdout.
+        let mut tf_err = String::new();
+        for i in 1..=12 {
+            let _ = write!(
+                tf_err,
+                "╷\n│ Error: Unsupported argument\n│ \n│   on infra.tf line {}, in resource \"aws_s3_bucket\" \"b_{i}\":\n│   {}:   bad_key = \"{secret}\"\n│ \n│ An argument named \"bad_key\" is not expected here.\n╵\n",
+                i * 10,
+                i * 10
+            );
+        }
+        let tf_fixture = dir.path().join("tf_stderr.txt");
+        fs::write(&tf_fixture, &tf_err).unwrap();
+        let tf_stub = fake_script(
+            dir.path(),
+            "terraform",
+            &format!("cat '{}' >&2\nexit 1", tf_fixture.display()),
+        );
+        let args = vec![OsString::from("terraform"), OsString::from("validate")];
+        let words: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        let selection =
+            justless_shell::filters::Selection::for_run(&args, &settings.filters).unwrap();
+        let mut archive = Archive::create(&ws, "other", "terraform validate", true).unwrap();
+        let mut cmd = Command::new(&tf_stub);
+        cmd.current_dir(&ws.cwd);
+        let status = exit_code(
+            archive
+                .run(&mut cmd, settings.max_run_bytes, false)
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(status, 1);
+        let capture = Capture {
+            workspace: &ws,
+            args: &args,
+            words: &words,
+            selection: &selection,
+            max_bytes: 1024,
+            explicit_budget: true,
+            session: "w31-tf-stderr",
+            subagent: None,
+            fresh: true,
+            window: false,
+            hook: true,
+            agent_footer: true,
+            merge: false,
+            merged: false,
+            redactor,
+            retention: (settings.max_runs, settings.max_archive_bytes),
+            origin: None,
+            pieces: &[],
+            json_grouping: false,
+            lossless_only: false,
+            ends_early: false,
+        };
+        let ((previews, report), _footer, run) = capture
+            .record(&mut archive, "other".into(), status, None)
+            .unwrap();
+        assert!(report, "stderr terraform validate must compact");
+        assert_eq!(run.replaced.as_deref(), Some("both"));
+        assert!(previews[0].1.is_empty());
+        let shown_err = String::from_utf8(previews[1].1.clone()).unwrap();
+        assert!(shown_err.starts_with("terraform validate:"), "{shown_err}");
+        assert!(
+            shown_err.contains("[stderr:"),
+            "must link to stderr:\n{shown_err}"
+        );
+        assert!(
+            !shown_err.contains("[stdout:"),
+            "must not emit stdout tags:\n{shown_err}"
+        );
+        assert!(!shown_err.contains(&secret), "{shown_err}");
+        assert_eq!(
+            fs::read(ws.state.join("runs").join(&run.id).join("stderr")).unwrap(),
+            tf_err.as_bytes()
+        );
+
+        // 2. Merged `pip-audit 2>&1` (`merged = true`) still compacts via `cli_views`.
+        let mut pip_out = String::from(
+            "Name            Version  ID                  Fix Versions  Description\n\
+             --------------  -------  ------------------  ------------  ------------------------------------------------------\n",
+        );
+        for i in 1..=20 {
+            let _ = writeln!(
+                pip_out,
+                "pkg-{i:02}          1.0.{i:<3}  PYSEC-2025-{i:04}     1.0.{:<8}  Long verbose advisory description for package {i}",
+                i + 1
+            );
+        }
+        let pip_fixture = dir.path().join("pip_merged.txt");
+        fs::write(&pip_fixture, &pip_out).unwrap();
+        let pip_stub = fake_script(
+            dir.path(),
+            "pip-audit",
+            &format!(
+                "cat '{}'\necho 'Found 20 known vulnerabilities in 20 packages' >&2\nexit 1",
+                pip_fixture.display()
+            ),
+        );
+        let pip_args = vec![OsString::from("pip-audit"), OsString::from("--desc")];
+        let pip_words: Vec<&str> = pip_args.iter().map(|a| a.to_str().unwrap()).collect();
+        let pip_sel =
+            justless_shell::filters::Selection::for_run(&pip_args, &settings.filters).unwrap();
+        let merged = justless_shell::merge::joins(true, pip_sel.profile);
+        assert!(merged);
+        let mut pip_archive = Archive::create(&ws, "other", "pip-audit", true).unwrap();
+        let mut pip_cmd = Command::new(&pip_stub);
+        pip_cmd.current_dir(&ws.cwd);
+        let pip_status = exit_code(
+            pip_archive
+                .run(&mut pip_cmd, settings.max_run_bytes, merged)
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(pip_status, 1);
+        let pip_cap = Capture {
+            workspace: &ws,
+            args: &pip_args,
+            words: &pip_words,
+            selection: &pip_sel,
+            max_bytes: 1024,
+            explicit_budget: true,
+            session: "w31-pip-merged",
+            subagent: None,
+            fresh: true,
+            window: false,
+            hook: true,
+            agent_footer: true,
+            merge: true,
+            merged,
+            redactor,
+            retention: (settings.max_runs, settings.max_archive_bytes),
+            origin: None,
+            pieces: &[],
+            json_grouping: false,
+            lossless_only: false,
+            ends_early: false,
+        };
+        let ((pip_previews, pip_report), _footer, pip_run) = pip_cap
+            .record(&mut pip_archive, "other".into(), pip_status, None)
+            .unwrap();
+        assert!(pip_report, "merged pip-audit must compact");
+        assert_eq!(pip_run.replaced.as_deref(), Some("both"));
+        let pip_shown = String::from_utf8(pip_previews[0].1.clone()).unwrap();
+        assert!(pip_shown.contains("pip-audit:"), "{pip_shown}");
+        assert!(pip_shown.contains("[stdout:"), "{pip_shown}");
     }
 }
