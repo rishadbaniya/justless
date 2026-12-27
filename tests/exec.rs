@@ -2003,13 +2003,11 @@ exit 1"#,
     install_stub(
         stubs.path(),
         "bundle",
-        &format!(
-            r#"case "$1" in
+        r#"case "$1" in
   exec) shift; exec "$@" ;;
   audit) shift; exec bundle-audit "$@" ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
-esac"#
-        ),
+esac"#,
     );
 
     // 1. Direct & wrapped `pip-audit` and `bundle-audit`/`bundler-audit`/`bundle audit`.
