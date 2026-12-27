@@ -433,9 +433,19 @@ fn lint_display(args: &[&str]) -> bool {
                     args.next();
                 }
             }
+            // Cargo's human and short message formats are recognized shapes;
+            // JSON machine formats keep the ordinary preview.
+            "--message-format" => {
+                let val = value.or_else(|| args.next().copied()).unwrap_or("");
+                if !matches!(val, "human" | "short") {
+                    return false;
+                }
+            }
             "-f" | "--format" | "--output-format" | "--formatter" | "--reporter" | "--out"
-            | "--output" | "-o" | "--json" | "--watch" | "-w" | "--serve" | "--statistics"
-            | "--show-source" | "--pretty" | "--help" | "--version" => return false,
+            | "--output" | "-o" | "--json" | "-json" | "--watch" | "-w" | "--serve"
+            | "--statistics" | "--show-source" | "--pretty" | "-h" | "--help" | "--version" => {
+                return false;
+            }
             _ => {}
         }
     }
@@ -5184,6 +5194,40 @@ mod tests {
         ] {
             let words: Vec<&str> = cmd.split(' ').collect();
             assert!(!approvable(&words), "must never auto-approve: {cmd}");
+        }
+    }
+
+    #[test]
+    fn lint_display_gates_cargo_message_format_json_while_allowing_human_and_short() {
+        for allowed in [
+            "cargo clippy",
+            "cargo clippy --message-format=short",
+            "cargo clippy --message-format short",
+            "cargo check --message-format=human",
+            "cargo build --message-format=short",
+            "tsc --noEmit",
+            "go build ./...",
+            "go vet ./...",
+        ] {
+            let words: Vec<&str> = allowed.split(' ').collect();
+            assert_eq!(profile(&words), Some(Profile::Lint), "allowed: {allowed}");
+        }
+
+        for rejected in [
+            "cargo clippy --message-format=json",
+            "cargo clippy --message-format json",
+            "cargo check --message-format=json-render-diagnostics",
+            "cargo build --message-format=json-diagnostic-short",
+            "cargo clippy --message-format",
+            "cargo clippy -h",
+            "cargo clippy --help",
+            "tsc --version",
+            "tsc -h",
+            "go build -json ./...",
+            "go vet -json ./...",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert_eq!(profile(&words), None, "rejected: {rejected}");
         }
     }
 }

@@ -392,6 +392,13 @@ pub fn runner_for_words(words: &[&str]) -> Option<Runner> {
         "--fixtures",
         "--markers",
         "--junitxml",
+        "--pdb",
+        "--pdbcls",
+        "--trace",
+        "--json",
+        "--json-report",
+        "--watch",
+        "-w",
     ];
     let has_flag = |slice: &[&str], blocked: &[&str]| {
         slice.iter().take_while(|&&a| a != "--").any(|&arg| {
@@ -418,7 +425,7 @@ pub fn runner_for_words(words: &[&str]) -> Option<Runner> {
             let ["test", tail @ ..] = args else {
                 return None;
             };
-            if has_flag(tail, &["-json", "-list"]) {
+            if has_flag(tail, &["-json", "--json", "-list", "--list"]) {
                 return None;
             }
             Some(Runner::GoTest)
@@ -427,7 +434,7 @@ pub fn runner_for_words(words: &[&str]) -> Option<Runner> {
             let ["test", tail @ ..] = args else {
                 return None;
             };
-            if has_flag(tail, &["--list-tests", "-t"])
+            if has_flag(tail, &["--list-tests", "-t", "--json", "--interactive"])
                 || tail
                     .iter()
                     .any(|a| a.starts_with("--logger:trx") || a.starts_with("--logger=trx"))
@@ -437,6 +444,9 @@ pub fn runner_for_words(words: &[&str]) -> Option<Runner> {
             Some(Runner::Dotnet)
         }
         "mvn" | "mvnd" | "mvnw" => {
+            if has_flag(args, &["--json"]) {
+                return None;
+            }
             let runs_test = args.iter().any(|&a| {
                 matches!(
                     a,
@@ -446,6 +456,9 @@ pub fn runner_for_words(words: &[&str]) -> Option<Runner> {
             runs_test.then_some(Runner::Maven)
         }
         "gradle" | "gradlew" => {
+            if has_flag(args, &["--continuous", "-t", "--dry-run", "-m", "--json"]) {
+                return None;
+            }
             let runs_test = args
                 .iter()
                 .any(|&a| a == "test" || a == "check" || a.ends_with(":test"));
@@ -455,13 +468,13 @@ pub fn runner_for_words(words: &[&str]) -> Option<Runner> {
             let ["test", tail @ ..] = args else {
                 return None;
             };
-            if has_flag(tail, &["list", "--list-tests", "--xunit-output"]) {
+            if has_flag(tail, &["list", "--list-tests", "--xunit-output", "--json"]) {
                 return None;
             }
             Some(Runner::Swift)
         }
         "ctest" => {
-            if has_flag(args, &["-N", "--show-only", "--output-junit"]) {
+            if has_flag(args, &["-N", "--show-only", "--output-junit", "--json"]) {
                 return None;
             }
             Some(Runner::Ctest)
@@ -470,7 +483,7 @@ pub fn runner_for_words(words: &[&str]) -> Option<Runner> {
             let ["test", tail @ ..] = args else {
                 return None;
             };
-            if has_flag(tail, &["--formatter"]) {
+            if has_flag(tail, &["--formatter", "--watch", "--json"]) {
                 return None;
             }
             Some(Runner::Mix)
@@ -479,7 +492,7 @@ pub fn runner_for_words(words: &[&str]) -> Option<Runner> {
             let ["test", tail @ ..] = args else {
                 return None;
             };
-            if has_flag(tail, &["--junit-path", "--reporter"]) {
+            if has_flag(tail, &["--junit-path", "--reporter", "--watch", "--json"]) {
                 return None;
             }
             Some(Runner::Deno)

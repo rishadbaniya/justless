@@ -180,6 +180,461 @@ pub struct Item {
     pub file_first: usize,
 }
 
+fn git_log_has_patch(args: &[&str]) -> bool {
+    args.iter().take_while(|&&w| w != "--").any(|&w| {
+        matches!(w, "-p" | "-u" | "--patch") || w.starts_with("-U") || w.starts_with("--unified=")
+    })
+}
+
+fn playwright_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        match flag {
+            "--list" | "--ui" | "--debug" | "--headed" | "-h" | "--help" | "--version"
+            | "--json" => {
+                return false;
+            }
+            "--reporter" => {
+                let val = inline.or_else(|| iter.next()).unwrap_or("");
+                if !matches!(val, "list" | "line" | "dot") {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn rspec_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        match flag {
+            "-h" | "--help" | "-v" | "--version" | "--dry-run" | "--init" | "--json" => {
+                return false;
+            }
+            "-f" | "--format" => {
+                let val = inline.or_else(|| iter.next()).unwrap_or("");
+                if !matches!(
+                    val,
+                    "p" | "progress" | "d" | "doc" | "documentation" | "f" | "failures"
+                ) {
+                    return false;
+                }
+            }
+            _ if arg.starts_with("-f") && arg.len() > 2 => {
+                let val = &arg[2..];
+                if !matches!(
+                    val,
+                    "p" | "progress" | "d" | "doc" | "documentation" | "f" | "failures"
+                ) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn phpunit_display(args: &[&str]) -> bool {
+    for &arg in args {
+        if arg == "--" {
+            break;
+        }
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if matches!(
+            flag,
+            "-h" | "--help"
+                | "--version"
+                | "--json"
+                | "--list-tests"
+                | "--list-suites"
+                | "--list-groups"
+                | "--teamcity"
+                | "--testdox-html"
+                | "--testdox-xml"
+                | "--log-junit"
+                | "--log-teamcity"
+                | "--log-events-text"
+                | "--log-events-verbose-text"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn terraform_plan_display(args: &[&str], stop_at_dashdash: bool) -> bool {
+    !args
+        .iter()
+        .take_while(|&&a| !stop_at_dashdash || a != "--")
+        .any(|&arg| {
+            let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+            matches!(
+                flag,
+                "-json" | "--json" | "-h" | "-help" | "--help" | "-version" | "--version" | "show"
+            )
+        })
+}
+
+fn pulumi_display(args: &[&str]) -> bool {
+    !args.iter().take_while(|&&a| a != "--").any(|&arg| {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        matches!(flag, "-j" | "--json" | "-h" | "--help" | "--version")
+    })
+}
+
+fn pulumi_dry_run(args: &[&str]) -> bool {
+    args.iter()
+        .take_while(|&&arg| arg != "--")
+        .any(|&arg| arg == "--dry-run" || arg == "--dry-run=true")
+}
+
+fn xcodebuild_display(args: &[&str]) -> bool {
+    !args.iter().take_while(|&&a| a != "--").any(|&arg| {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        matches!(
+            flag,
+            "-h" | "-help"
+                | "--help"
+                | "-usage"
+                | "-version"
+                | "-showsdks"
+                | "-showdestinations"
+                | "-showBuildSettings"
+                | "-showBuildSettingsForIndex"
+                | "-showBuildTimingSummary"
+                | "-showTestPlans"
+                | "-dry-run"
+                | "-n"
+                | "-list"
+                | "-json"
+                | "-exportLocalizations"
+                | "-importLocalizations"
+                | "-checkFirstLaunchStatus"
+                | "-runFirstLaunch"
+                | "-downloadPlatform"
+                | "-downloadAllPlatforms"
+        )
+    })
+}
+
+fn cargo_test_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().copied();
+    let mut after_dashdash = false;
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            after_dashdash = true;
+            continue;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if after_dashdash {
+            if matches!(flag, "-h" | "--help" | "--list" | "--json") {
+                return false;
+            }
+            if flag == "--format" {
+                let val = inline.or_else(|| iter.next()).unwrap_or("");
+                if !matches!(val, "pretty" | "terse") {
+                    return false;
+                }
+            }
+        } else {
+            if matches!(
+                flag,
+                "-h" | "--help" | "-V" | "--version" | "--no-run" | "--json" | "-json"
+            ) {
+                return false;
+            }
+            if flag == "--message-format" {
+                let val = inline.or_else(|| iter.next()).unwrap_or("");
+                if !matches!(val, "human" | "short") {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn cargo_nextest_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if matches!(
+            flag,
+            "-h" | "--help" | "-V" | "--version" | "--no-run" | "--list" | "--json"
+        ) {
+            return false;
+        }
+        if flag == "--message-format" {
+            let val = inline.or_else(|| iter.next()).unwrap_or("");
+            if val != "human" {
+                return false;
+            }
+        } else if flag == "--cargo-message-format" {
+            let val = inline.or_else(|| iter.next()).unwrap_or("");
+            if !matches!(val, "human" | "short") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn git_patch_display(args: &[&str], reject_pretty: bool) -> bool {
+    for &arg in args.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if matches!(
+            flag,
+            "--name-only"
+                | "--name-status"
+                | "--numstat"
+                | "--shortstat"
+                | "--stat"
+                | "--compact-summary"
+                | "--dirstat"
+                | "--summary"
+                | "--raw"
+                | "--no-patch"
+                | "-s"
+                | "-q"
+                | "--quiet"
+                | "--check"
+                | "-z"
+                | "--null"
+                | "--ext-diff"
+                | "--textconv"
+                | "--output"
+                | "--json"
+                | "-h"
+                | "--help"
+                | "--version"
+        ) {
+            return false;
+        }
+        if reject_pretty && matches!(flag, "--format" | "--pretty" | "--oneline" | "--graph") {
+            return false;
+        }
+    }
+    true
+}
+
+fn forge_diff_display(args: &[&str]) -> bool {
+    for &arg in args.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if matches!(
+            flag,
+            "--name-only" | "--web" | "-w" | "--json" | "-h" | "--help" | "--version"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn journalctl_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if matches!(
+            flag,
+            "-f" | "--follow" | "-h" | "--help" | "--version" | "--list-boots" | "--fields"
+        ) {
+            return false;
+        }
+        if matches!(flag, "-o" | "--output") {
+            let val = inline.or_else(|| iter.next()).unwrap_or("");
+            if matches!(
+                val,
+                "json" | "json-pretty" | "json-sse" | "json-seq" | "cat" | "export"
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn buildkit_label(words: &[&str]) -> Option<&'static str> {
+    if !justless_views::buildkit::is_build_command(words) {
+        return None;
+    }
+    let owned = justless_shell::wrappers::effective(words);
+    let refs: Vec<&str> = match &owned {
+        Some(w) => w.iter().map(String::as_str).collect(),
+        None => words.to_vec(),
+    };
+    let tool = justless_shell::filters::unwrap_tool(&refs);
+    let base = tool
+        .first()
+        .copied()
+        .map(justless_core::view_util::program_name);
+    Some(match base {
+        Some("podman" | "podman-compose") => "container build (podman)",
+        Some("buildah") => "container build (buildah)",
+        Some("nerdctl") => "container build (nerdctl)",
+        _ => "container build (docker)",
+    })
+}
+
+fn cloud_view_label(words: &[&str]) -> Option<&'static str> {
+    match justless_views::cloud_views::kind_tag(words)? {
+        "kube_diff" => Some("kubectl diff"),
+        "helm_manifest" => Some("helm manifest"),
+        "aws_s3_ls" => Some("aws s3 ls"),
+        "gcloud_list" => Some("gcloud list"),
+        "az_list" => Some("az list"),
+        "aws_stack_events" => Some("aws stack events"),
+        other => Some(other),
+    }
+}
+
+/// Built-in structured summary/compactor label for display-oriented commands
+/// handled by `summary.rs`, `polyglot_tests.rs`, `buildkit`, `cloud_views`,
+/// and `logview` (`journalctl`). Shared with `justless_analytics::filters_cli`
+/// so `filters show` and `filters eject` reflect the live compactor pipeline.
+pub fn compactor_label(words: &[&str]) -> Option<&'static str> {
+    if let Some(runner) = crate::polyglot_tests::runner_for_words(words) {
+        let label = match runner {
+            crate::polyglot_tests::Runner::Pytest => "test summary (pytest)",
+            crate::polyglot_tests::Runner::Unittest => "test summary (unittest)",
+            crate::polyglot_tests::Runner::GoTest => "test summary (go)",
+            crate::polyglot_tests::Runner::Dotnet => "test summary (dotnet)",
+            crate::polyglot_tests::Runner::Maven => "test summary (maven)",
+            crate::polyglot_tests::Runner::Gradle => "test summary (gradle)",
+            crate::polyglot_tests::Runner::Swift => "test summary (swift)",
+            crate::polyglot_tests::Runner::Ctest => "test summary (ctest)",
+            crate::polyglot_tests::Runner::Mix => "test summary (mix)",
+            crate::polyglot_tests::Runner::Deno => "test summary (deno)",
+            crate::polyglot_tests::Runner::DartTest => {
+                let owned = justless_shell::wrappers::effective(words);
+                let refs: Vec<&str> = match &owned {
+                    Some(w) => w.iter().map(String::as_str).collect(),
+                    None => words.to_vec(),
+                };
+                let tool = justless_shell::filters::unwrap_tool(&refs);
+                if tool
+                    .first()
+                    .copied()
+                    .map(justless_core::view_util::program_name)
+                    == Some("flutter")
+                {
+                    "test summary (flutter)"
+                } else {
+                    "test summary (dart)"
+                }
+            }
+            crate::polyglot_tests::Runner::Bazel => "test summary (bazel)",
+            crate::polyglot_tests::Runner::Minitest => "test summary (minitest)",
+            crate::polyglot_tests::Runner::Zig => "test summary (zig)",
+            crate::polyglot_tests::Runner::Mocha => "test summary (mocha)",
+        };
+        return Some(label);
+    }
+
+    let owned = justless_shell::wrappers::effective(words);
+    let refs: Vec<&str> = match &owned {
+        Some(w) => w.iter().map(String::as_str).collect(),
+        None => words.to_vec(),
+    };
+    let tool = justless_shell::filters::unwrap_tool(&refs);
+    let (&program, args) = tool.split_first()?;
+    let base = justless_core::view_util::program_name(program);
+
+    match (base, args) {
+        ("cargo", args) => match justless_shell::filters::cargo_args(args) {
+            ["test", tail @ ..] if cargo_test_display(tail) => {
+                return Some("test summary (cargo)");
+            }
+            ["nextest", "run", tail @ ..] if cargo_nextest_display(tail) => {
+                return Some("test summary (cargo nextest)");
+            }
+            _ => {}
+        },
+        ("rspec", tail) if rspec_display(tail) => {
+            return Some("test summary (rspec)");
+        }
+        ("phpunit" | "paratest" | "pest", tail) if phpunit_display(tail) => {
+            return Some("test summary (phpunit)");
+        }
+        ("php", ["artisan", "test", tail @ ..]) if phpunit_display(tail) => {
+            return Some("test summary (phpunit)");
+        }
+        ("playwright", ["test", tail @ ..]) if playwright_display(tail) => {
+            return Some("test summary (playwright)");
+        }
+        ("git", ["diff", tail @ ..]) if git_patch_display(tail, false) => {
+            return Some("diff summary (git diff)");
+        }
+        ("git", ["show", tail @ ..])
+            if !justless_views::floor::prints_file(words) && git_patch_display(tail, true) =>
+        {
+            return Some("diff summary (git show)");
+        }
+        ("git", ["log", tail @ ..]) if git_log_has_patch(tail) && git_patch_display(tail, true) => {
+            return Some("diff summary (git log -p)");
+        }
+        ("gh", ["pr", "diff", tail @ ..]) if forge_diff_display(tail) => {
+            return Some("diff summary (gh pr diff)");
+        }
+        ("glab", ["mr", "diff", tail @ ..]) if forge_diff_display(tail) => {
+            return Some("diff summary (glab mr diff)");
+        }
+        ("terraform", ["plan", tail @ ..]) if terraform_plan_display(tail, true) => {
+            return Some("plan summary (terraform)");
+        }
+        ("tofu", ["plan", tail @ ..]) if terraform_plan_display(tail, true) => {
+            return Some("plan summary (tofu)");
+        }
+        ("terragrunt", ["plan", tail @ ..]) if terraform_plan_display(tail, false) => {
+            return Some("plan summary (terragrunt)");
+        }
+        ("terragrunt", ["run-all", "plan", tail @ ..]) if terraform_plan_display(tail, false) => {
+            return Some("plan summary (terragrunt)");
+        }
+        ("pulumi", ["preview", tail @ ..]) if pulumi_display(tail) => {
+            return Some("plan summary (pulumi)");
+        }
+        ("pulumi", ["up", tail @ ..]) if pulumi_dry_run(tail) && pulumi_display(tail) => {
+            return Some("plan summary (pulumi)");
+        }
+        ("xcodebuild", tail) if xcodebuild_display(tail) => {
+            return Some("build/test summary (xcodebuild)");
+        }
+        ("journalctl", tail) if journalctl_display(tail) => {
+            return Some("system logs (journalctl)");
+        }
+        _ => {}
+    }
+
+    if let Some(label) = buildkit_label(words) {
+        return Some(label);
+    }
+    cloud_view_label(words)
+}
+
 pub fn family(args: &[OsString]) -> String {
     let all: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
     let owned = justless_shell::wrappers::effective(&all);
@@ -208,165 +663,16 @@ pub fn family(args: &[OsString]) -> String {
     }
     words.truncate(3);
     // `git log` prints patches only when asked; other logs stay in `git`.
-    let patch = || {
-        tool.iter().skip(2).take_while(|w| **w != "--").any(|w| {
-            matches!(*w, "-p" | "-u" | "--patch")
-                || w.starts_with("-U")
-                || w.starts_with("--unified=")
-        })
-    };
-    let playwright_display = || {
-        let mut iter = tool.iter().skip(2);
-        while let Some(&arg) = iter.next() {
-            let (flag, inline) = arg
-                .split_once('=')
-                .map_or((arg, None), |(f, v)| (f, Some(v)));
-            match flag {
-                "--list" | "--ui" | "--debug" | "--headed" | "--help" | "--version" => {
-                    return false;
-                }
-                "--reporter" => {
-                    let val = inline.or_else(|| iter.next().copied()).unwrap_or("");
-                    if !matches!(val, "list" | "line" | "dot") {
-                        return false;
-                    }
-                }
-                _ => {}
-            }
-        }
-        true
-    };
-    let rspec_display = || {
-        let mut iter = tool.iter().skip(1);
-        while let Some(&arg) = iter.next() {
-            if arg == "--" {
-                break;
-            }
-            let (flag, inline) = arg
-                .split_once('=')
-                .map_or((arg, None), |(f, v)| (f, Some(v)));
-            match flag {
-                "-h" | "--help" | "-v" | "--version" | "--dry-run" | "--init" => {
-                    return false;
-                }
-                "-f" | "--format" => {
-                    let val = inline.or_else(|| iter.next().copied()).unwrap_or("");
-                    if !matches!(
-                        val,
-                        "p" | "progress" | "d" | "doc" | "documentation" | "f" | "failures"
-                    ) {
-                        return false;
-                    }
-                }
-                _ if arg.starts_with("-f") && arg.len() > 2 => {
-                    let val = &arg[2..];
-                    if !matches!(
-                        val,
-                        "p" | "progress" | "d" | "doc" | "documentation" | "f" | "failures"
-                    ) {
-                        return false;
-                    }
-                }
-                _ => {}
-            }
-        }
-        true
-    };
-    let phpunit_display = |skip: usize| {
-        for &arg in tool.iter().skip(skip) {
-            if arg == "--" {
-                break;
-            }
-            let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
-            if matches!(
-                flag,
-                "-h" | "--help"
-                    | "--version"
-                    | "--list-tests"
-                    | "--list-suites"
-                    | "--list-groups"
-                    | "--teamcity"
-                    | "--testdox-html"
-                    | "--testdox-xml"
-                    | "--log-junit"
-                    | "--log-teamcity"
-                    | "--log-events-text"
-                    | "--log-events-verbose-text"
-            ) {
-                return false;
-            }
-        }
-        true
-    };
-    let terraform_plan_display = |skip: usize, stop_at_dashdash: bool| {
-        !tool
-            .iter()
-            .skip(skip)
-            .take_while(|&&a| !stop_at_dashdash || a != "--")
-            .any(|&arg| {
-                let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
-                matches!(
-                    flag,
-                    "-json"
-                        | "--json"
-                        | "-h"
-                        | "-help"
-                        | "--help"
-                        | "-version"
-                        | "--version"
-                        | "show"
-                )
-            })
-    };
-    let pulumi_display = || {
-        !tool.iter().skip(2).take_while(|&&a| a != "--").any(|&arg| {
-            let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
-            matches!(flag, "-j" | "--json" | "-h" | "--help" | "--version")
-        })
-    };
-    let pulumi_dry_run = || {
-        tool.iter()
-            .skip(2)
-            .take_while(|&&arg| arg != "--")
-            .any(|&arg| arg == "--dry-run" || arg == "--dry-run=true")
-    };
-    let xcodebuild_display = || {
-        !tool.iter().skip(1).take_while(|&&a| a != "--").any(|&arg| {
-            let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
-            matches!(
-                flag,
-                "-h" | "-help"
-                    | "--help"
-                    | "-usage"
-                    | "-version"
-                    | "-showsdks"
-                    | "-showdestinations"
-                    | "-showBuildSettings"
-                    | "-showBuildSettingsForIndex"
-                    | "-showBuildTimingSummary"
-                    | "-showTestPlans"
-                    | "-dry-run"
-                    | "-n"
-                    | "-list"
-                    | "-json"
-                    | "-exportLocalizations"
-                    | "-importLocalizations"
-                    | "-checkFirstLaunchStatus"
-                    | "-runFirstLaunch"
-                    | "-downloadPlatform"
-                    | "-downloadAllPlatforms"
-            )
-        })
-    };
+    let tail_from = |skip: usize| tool.get(skip..).unwrap_or(&[]);
     match words.as_slice() {
         ["git", "diff", ..] | ["gh", "pr", "diff", ..] | ["glab", "mr", "diff", ..] => "git diff",
         ["git", "show", ..] => "git show",
-        ["git", "log", ..] if patch() => "git log",
+        ["git", "log", ..] if git_log_has_patch(tail_from(2)) => "git log",
         ["cargo", "test", ..] => "cargo test",
         ["cargo", "nextest", "run", ..] => "cargo nextest",
         ["go", "test", ..] => "go test",
         ["npm", "test", ..] => "npm test",
-        ["playwright", "test", ..] if playwright_display() => "playwright test",
+        ["playwright", "test", ..] if playwright_display(tail_from(2)) => "playwright test",
         ["pytest", ..] | ["python" | "python3", "-m", "pytest"] => "pytest",
         ["python" | "python3" | "py", "-m", "unittest"] => "unittest",
         ["dotnet", "test", ..] => "dotnet test",
@@ -397,15 +703,23 @@ pub fn family(args: &[OsString]) -> String {
         ["zig", ..] if justless_shell::known::is_zig_test_args(&tool[1..]) => "zig test",
         ["mocha", ..] if justless_shell::known::is_mocha_display_args(&tool[1..]) => "mocha",
         ["yarn", ..] if justless_shell::known::is_yarn_mocha_args(&tool[1..]) => "mocha",
-        ["rspec", ..] if rspec_display() => "rspec",
-        ["phpunit" | "paratest" | "pest", ..] if phpunit_display(1) => "phpunit",
-        ["php", "artisan", "test", ..] if phpunit_display(3) => "phpunit",
-        ["terraform" | "tofu", "plan", ..] if terraform_plan_display(2, true) => "terraform plan",
-        ["terragrunt", "plan", ..] if terraform_plan_display(2, false) => "terraform plan",
-        ["terragrunt", "run-all", "plan"] if terraform_plan_display(3, false) => "terraform plan",
-        ["pulumi", "preview", ..] if pulumi_display() => "pulumi preview",
-        ["pulumi", "up", ..] if pulumi_dry_run() && pulumi_display() => "pulumi preview",
-        ["xcodebuild", ..] if xcodebuild_display() => "xcodebuild",
+        ["rspec", ..] if rspec_display(tail_from(1)) => "rspec",
+        ["phpunit" | "paratest" | "pest", ..] if phpunit_display(tail_from(1)) => "phpunit",
+        ["php", "artisan", "test", ..] if phpunit_display(tail_from(3)) => "phpunit",
+        ["terraform" | "tofu", "plan", ..] if terraform_plan_display(tail_from(2), true) => {
+            "terraform plan"
+        }
+        ["terragrunt", "plan", ..] if terraform_plan_display(tail_from(2), false) => {
+            "terraform plan"
+        }
+        ["terragrunt", "run-all", "plan"] if terraform_plan_display(tail_from(3), false) => {
+            "terraform plan"
+        }
+        ["pulumi", "preview", ..] if pulumi_display(tail_from(2)) => "pulumi preview",
+        ["pulumi", "up", ..] if pulumi_dry_run(tail_from(2)) && pulumi_display(tail_from(2)) => {
+            "pulumi preview"
+        }
+        ["xcodebuild", ..] if xcodebuild_display(tail_from(1)) => "xcodebuild",
         [cmd @ ("cargo" | "git" | "go" | "npm" | "rg"), ..] => cmd,
         _ => "other",
     }

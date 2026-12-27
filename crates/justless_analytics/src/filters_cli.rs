@@ -24,12 +24,14 @@ use justless_core::text::{
     human_bytes, open_regular, read_regular_capped, read_regular_to_string_nofollow, rounded,
     signed_bytes, signed_percent,
 };
-use justless_core::view_util::strip_ansi_cow;
+use justless_core::view_util::{program_name, strip_ansi_cow};
 use justless_core::workspace::{
     DedupeMode, OutcomeRule, ReplaceRule, Rule, Settings, Workspace, user_filters_path,
 };
 use justless_reports::gitview;
 use justless_reports::inventory::{self, ExtraInventory};
+use justless_reports::lint;
+use justless_reports::summary;
 use justless_shell::filters::{
     LineFilter, Profile, Selection, diagnostic, json_output, legacy_hook, log_dedup_key, profile,
     unwrap_tool,
@@ -1383,9 +1385,27 @@ fn git_subcommand_name<'a>(words: &'a [&'a str]) -> Option<&'a str> {
     None
 }
 
+fn js_test_profile_label(words: &[&str]) -> &'static str {
+    let slice = hook_effective_slice(words).unwrap_or(words);
+    let unwrapped = unwrap_tool(slice);
+    match unwrapped.first().copied().map(program_name) {
+        Some("jest") => "test summary (jest)",
+        Some("vitest") => "test summary (vitest)",
+        Some("bun") => "test summary (bun)",
+        Some("node") => "test summary (node)",
+        _ => "test summary (js)",
+    }
+}
+
 fn structured_profile_label(words: &[&str], raw_words: &[&str], budget: usize) -> Option<String> {
     if let Some(found) = profile(words) {
+        if found == Profile::JsTests {
+            return Some(js_test_profile_label(words).to_owned());
+        }
         return Some(found.label().to_owned());
+    }
+    if lint::known_tool_for_words(words).is_some() {
+        return Some("lint".to_owned());
     }
     if let Some(view) = gitview::View::select(words, budget) {
         let label = match view {
@@ -1404,6 +1424,9 @@ fn structured_profile_label(words: &[&str], raw_words: &[&str], budget: usize) -
             gitview::View::Worktree(_) => "git worktree list",
             gitview::View::Submodule(_) => "git submodule status",
         };
+        return Some(label.to_owned());
+    }
+    if let Some(label) = summary::compactor_label(words) {
         return Some(label.to_owned());
     }
     if let Some(extra) = inventory::extra_inventory_kind(words) {
@@ -1783,7 +1806,7 @@ fn render_show_text(report: &ShowReport) -> String {
             if let Some(profile_label) = &report.profile {
                 let _ = writeln!(
                     out,
-                    "Profile:         {profile_label} (built-in structured profile also applies)"
+                    "Structured view: {profile_label} (built-in structured profile also applies)"
                 );
             }
         }
@@ -1800,6 +1823,12 @@ fn render_show_text(report: &ShowReport) -> String {
                     toml_string_array(&progress.command)
                 );
                 let _ = writeln!(out, "  omit:          {}", progress.omit);
+            }
+            if let Some(profile_label) = &report.profile {
+                let _ = writeln!(
+                    out,
+                    "Structured view: {profile_label} (built-in structured profile also applies)"
+                );
             }
         }
         ShowMatchKind::BuiltinProfile => {
@@ -1995,7 +2024,11 @@ fn render_custom_rule_toml(tagged: &TaggedRule) -> String {
     out
 }
 
-fn render_builtin_progress_toml(prefix: &[&str], pattern: &str) -> String {
+fn render_builtin_progress_toml(
+    prefix: &[&str],
+    pattern: &str,
+    profile_label: Option<&str>,
+) -> String {
     let command: Vec<String> = prefix.iter().map(|word| (*word).to_owned()).collect();
     let mut out = String::new();
     let _ = writeln!(
@@ -2003,6 +2036,13 @@ fn render_builtin_progress_toml(prefix: &[&str], pattern: &str) -> String {
         "# Ejected built-in progress filter for: {}",
         sanitize_comment_line(&format_command(&command))
     );
+    if let Some(label) = profile_label {
+        let _ = writeln!(
+            out,
+            "# Note: this command also matches built-in structured profile: {}",
+            sanitize_comment_line(label)
+        );
+    }
     let _ = writeln!(
         out,
         "# Paste into .justless.toml (project) or ~/.config/justless/filters.toml (user-global)"
@@ -2107,12 +2147,12 @@ fn run_eject(
         .collect();
     let (words, _) = normalize_command_words(&raw_words);
 
+    let profile_label = structured_profile_label(&words, &raw_words, config.default_budget);
     let toml = if let Some(matched) = match_custom_rule(&command_args, &config.tagged_rules) {
         render_custom_rule_toml(matched)
     } else if let Some((prefix, pattern)) = known::progress_match(&words) {
-        render_builtin_progress_toml(prefix, pattern)
+        render_builtin_progress_toml(prefix, pattern, profile_label.as_deref())
     } else {
-        let profile_label = structured_profile_label(&words, &raw_words, config.default_budget);
         render_starter_template_toml(&command_strings, profile_label.as_deref())
     };
 
@@ -4319,6 +4359,362 @@ replace = []
         let npm_json: Value = serde_json::from_str(&npm_json_raw).unwrap();
         assert_eq!(npm_json["match_kind"], "builtin_profile");
         assert_eq!(npm_json["profile"], "json");
+        assert!(!project.join(".justless").exists());
+    }
+
+    #[test]
+    fn show_and_eject_report_all_builtin_test_diff_diagnostic_and_linter_compactors() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let missing_user = base.join("missing.toml");
+        let ws = test_workspace(&project);
+        let before = snapshot_tree(&base);
+
+        // 1. Test runners (pure built-in structured compactors without a progress rule).
+        for (cmd, expected_profile, expected_routed) in [
+            (vec!["cargo", "test"], "test summary (cargo)", true),
+            (
+                vec!["cargo", "+nightly", "test", "--workspace"],
+                "test summary (cargo)",
+                true,
+            ),
+            (
+                vec!["cargo", "nextest", "run"],
+                "test summary (cargo nextest)",
+                true,
+            ),
+            (vec!["pytest"], "test summary (pytest)", true),
+            (vec!["uv", "run", "pytest"], "test summary (pytest)", true),
+            (
+                vec!["poetry", "run", "pytest", "tests/"],
+                "test summary (pytest)",
+                true,
+            ),
+            (
+                vec!["python", "-m", "pytest"],
+                "test summary (pytest)",
+                true,
+            ),
+            (
+                vec!["python", "-m", "unittest"],
+                "test summary (unittest)",
+                true,
+            ),
+            (vec!["go", "test", "./..."], "test summary (go)", true),
+            (vec!["bazel", "test", "//..."], "test summary (bazel)", true),
+            (vec!["rails", "test"], "test summary (minitest)", true),
+            (
+                vec!["bundle", "exec", "rails", "test"],
+                "test summary (minitest)",
+                true,
+            ),
+            (vec!["rake", "test"], "test summary (minitest)", true),
+            (
+                vec!["zig", "test", "src/main.zig"],
+                "test summary (zig)",
+                true,
+            ),
+            (vec!["zig", "build", "test"], "test summary (zig)", true),
+            (vec!["npx", "mocha"], "test summary (mocha)", true),
+            (vec!["rspec"], "test summary (rspec)", true),
+            (
+                vec!["bundle", "exec", "rspec"],
+                "test summary (rspec)",
+                true,
+            ),
+            (
+                vec!["php", "artisan", "test"],
+                "test summary (phpunit)",
+                true,
+            ),
+            (vec!["dotnet", "test"], "test summary (dotnet)", true),
+            (vec!["mvn", "test"], "test summary (maven)", true),
+            (vec!["gradle", "test"], "test summary (gradle)", true),
+            (vec!["./gradlew", "test"], "test summary (gradle)", true),
+            (vec!["swift", "test"], "test summary (swift)", true),
+            (vec!["mix", "test"], "test summary (mix)", true),
+            (vec!["dart", "test"], "test summary (dart)", true),
+            (vec!["flutter", "test"], "test summary (flutter)", true),
+            (
+                vec!["npx", "playwright", "test"],
+                "test summary (playwright)",
+                true,
+            ),
+            (vec!["npx", "jest"], "test summary (jest)", true),
+            (vec!["npx", "vitest", "run"], "test summary (vitest)", true),
+            (vec!["bun", "test"], "test summary (bun)", true),
+            (vec!["node", "--test"], "test summary (node)", true),
+            (vec!["npm", "test"], "test summary (js)", true),
+        ] {
+            let mut argv = vec!["show", "--json", "--"];
+            argv.extend_from_slice(&cmd);
+            let raw = exec_cli(&ws, Some(&missing_user), &argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                parsed["match_kind"], "builtin_profile",
+                "{cmd:?} => {parsed}"
+            );
+            assert_eq!(parsed["profile"], expected_profile, "{cmd:?} => {parsed}");
+            assert_eq!(
+                parsed["routed_by_hooks"], expected_routed,
+                "{cmd:?} => {parsed}"
+            );
+
+            let mut text_argv = vec!["show", "--"];
+            text_argv.extend_from_slice(&cmd);
+            let text = exec_cli(&ws, Some(&missing_user), &text_argv, b"").unwrap();
+            assert!(
+                text.contains(&format!("built-in structured profile ({expected_profile})")),
+                "{cmd:?} => {text}"
+            );
+        }
+
+        // 2. Diff & lockfile summaries.
+        for (cmd, expected_profile, expected_routed) in [
+            (vec!["git", "diff"], "diff summary (git diff)", true),
+            (
+                vec!["git", "--no-pager", "diff", "--cached"],
+                "diff summary (git diff)",
+                true,
+            ),
+            (vec!["git", "show", "HEAD"], "diff summary (git show)", true),
+            (
+                vec!["git", "log", "-p", "-n", "2"],
+                "diff summary (git log -p)",
+                true,
+            ),
+            (vec!["gh", "pr", "diff"], "diff summary (gh pr diff)", true),
+            (
+                vec!["glab", "mr", "diff", "42"],
+                "diff summary (glab mr diff)",
+                false,
+            ),
+        ] {
+            let mut argv = vec!["show", "--json", "--"];
+            argv.extend_from_slice(&cmd);
+            let raw = exec_cli(&ws, Some(&missing_user), &argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                parsed["match_kind"], "builtin_profile",
+                "{cmd:?} => {parsed}"
+            );
+            assert_eq!(parsed["profile"], expected_profile, "{cmd:?} => {parsed}");
+            assert_eq!(
+                parsed["routed_by_hooks"], expected_routed,
+                "{cmd:?} => {parsed}"
+            );
+        }
+
+        // 3. Compiler, build, IaC, cloud, and linter compactors (pure structured profiles).
+        for (cmd, expected_profile, expected_routed) in [
+            (vec!["cargo", "clippy"], "lint", true),
+            (vec!["cargo", "check"], "lint", true),
+            (vec!["cargo", "build"], "lint", true),
+            (vec!["tsc", "--noEmit"], "lint", true),
+            (vec!["go", "build", "./..."], "lint", true),
+            (vec!["go", "vet", "./..."], "lint", true),
+            (vec!["tflint"], "lint", true),
+            (vec!["bandit", "-r", "."], "lint", true),
+            (vec!["semgrep", "--config", "auto"], "lint", true),
+            (vec!["helm", "lint", "."], "lint", true),
+            (vec!["cargo", "deny", "check"], "lint", true),
+            (vec!["phpstan", "analyse"], "lint", true),
+            (vec!["clang-tidy", "src/main.cpp"], "lint", true),
+            (vec!["yamllint", "."], "lint", true),
+            (vec!["dart", "analyze"], "lint", true),
+            (
+                vec!["podman", "build", "."],
+                "container build (podman)",
+                true,
+            ),
+            (vec!["pulumi", "preview"], "plan summary (pulumi)", true),
+            (vec!["kubectl", "diff", "-f", "k8s/"], "kubectl diff", true),
+            (
+                vec!["journalctl", "-u", "nginx", "-n", "50"],
+                "system logs (journalctl)",
+                true,
+            ),
+        ] {
+            let mut argv = vec!["show", "--json", "--"];
+            argv.extend_from_slice(&cmd);
+            let raw = exec_cli(&ws, Some(&missing_user), &argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                parsed["match_kind"], "builtin_profile",
+                "{cmd:?} => {parsed}"
+            );
+            assert_eq!(parsed["profile"], expected_profile, "{cmd:?} => {parsed}");
+            assert_eq!(
+                parsed["routed_by_hooks"], expected_routed,
+                "{cmd:?} => {parsed}"
+            );
+        }
+
+        // 4. Commands where BOTH a built-in progress rule AND a structured compactor apply:
+        //    JSON sets both `builtin_progress` and `profile`, text displays `Structured view:`,
+        //    and `filters eject` notes the built-in structured profile.
+        for (cmd, expected_profile) in [
+            (vec!["terraform", "plan"], "plan summary (terraform)"),
+            (vec!["tofu", "plan"], "plan summary (tofu)"),
+            (vec!["docker", "build", "."], "container build (docker)"),
+            (vec!["phpunit"], "test summary (phpunit)"),
+            (vec!["ctest"], "test summary (ctest)"),
+            (vec!["deno", "test"], "test summary (deno)"),
+            (vec!["deno", "lint"], "lint"),
+            (
+                vec!["xcodebuild", "-scheme", "App", "build"],
+                "build/test summary (xcodebuild)",
+            ),
+        ] {
+            let mut json_argv = vec!["show", "--json", "--"];
+            json_argv.extend_from_slice(&cmd);
+            let raw = exec_cli(&ws, Some(&missing_user), &json_argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                parsed["match_kind"], "builtin_progress",
+                "{cmd:?} => {parsed}"
+            );
+            assert_eq!(parsed["profile"], expected_profile, "{cmd:?} => {parsed}");
+            assert_eq!(parsed["routed_by_hooks"], true, "{cmd:?} => {parsed}");
+
+            let mut text_argv = vec!["show", "--"];
+            text_argv.extend_from_slice(&cmd);
+            let text = exec_cli(&ws, Some(&missing_user), &text_argv, b"").unwrap();
+            assert!(text.contains("built-in progress rule"), "{cmd:?} => {text}");
+            assert!(
+                text.contains(&format!(
+                    "Structured view: {expected_profile} (built-in structured profile also applies)"
+                )),
+                "{cmd:?} => {text}"
+            );
+
+            let mut eject_argv = vec!["eject", "--"];
+            eject_argv.extend_from_slice(&cmd);
+            let ejected = exec_cli(&ws, Some(&missing_user), &eject_argv, b"").unwrap();
+            assert!(
+                ejected.contains(&format!(
+                    "# Note: this command also matches built-in structured profile: {expected_profile}"
+                )),
+                "{cmd:?} => {ejected}"
+            );
+        }
+
+        // 5. `filters eject` starter templates carry the exact built-in compactor hint.
+        for (cmd, expected_profile) in [
+            (vec!["cargo", "test"], "test summary (cargo)"),
+            (vec!["pytest"], "test summary (pytest)"),
+            (vec!["bazel", "test", "//..."], "test summary (bazel)"),
+            (vec!["rails", "test"], "test summary (minitest)"),
+            (vec!["zig", "test", "src/main.zig"], "test summary (zig)"),
+            (vec!["npx", "mocha"], "test summary (mocha)"),
+            (vec!["git", "diff"], "diff summary (git diff)"),
+        ] {
+            let mut argv = vec!["eject", "--"];
+            argv.extend_from_slice(&cmd);
+            let ejected = exec_cli(&ws, Some(&missing_user), &argv, b"").unwrap();
+            assert!(
+                ejected.contains(&format!(
+                    "# Note: this command already matches built-in structured profile: {expected_profile}"
+                )),
+                "{cmd:?} => {ejected}"
+            );
+        }
+
+        // 6. Negative display-oriented gating: machine formats, interactive debuggers,
+        //    watch modes, non-patch diff stats, file-printing `git show`, and help/version
+        //    flags MUST report `Match: none (ordinary preview)` (`match_kind == "none"`).
+        for negative in [
+            vec!["go", "test", "-json", "./..."],
+            vec!["go", "test", "--json", "./..."],
+            vec!["pytest", "--pdb"],
+            vec!["uv", "run", "pytest", "--pdb"],
+            vec!["pytest", "--collect-only"],
+            vec!["pytest", "--help"],
+            vec!["git", "diff", "--name-only"],
+            vec!["git", "diff", "--name-status"],
+            vec!["git", "diff", "--numstat"],
+            vec!["git", "diff", "--stat"],
+            vec!["git", "diff", "--raw"],
+            vec!["git", "diff", "-z"],
+            vec!["git", "diff", "--json"],
+            vec!["git", "show", "HEAD:src/main.rs"],
+            vec!["git", "show", "--stat", "HEAD"],
+            vec!["git", "show", "--name-only", "HEAD"],
+            vec!["gh", "pr", "diff", "--name-only"],
+            vec!["npx", "mocha", "--reporter", "json"],
+            vec!["mocha", "--watch"],
+            vec!["cargo", "test", "--", "--format", "json"],
+            vec!["cargo", "test", "--", "--format=json"],
+            vec!["cargo", "test", "--message-format=json"],
+            vec!["cargo", "test", "--", "--list"],
+            vec!["cargo", "test", "--no-run"],
+            vec![
+                "cargo",
+                "nextest",
+                "run",
+                "--message-format",
+                "libtest-json",
+            ],
+            vec!["cargo", "nextest", "list"],
+            vec!["bazel", "test", "--help"],
+            vec!["tsc", "--version"],
+            vec!["cargo", "clippy", "--message-format=json"],
+            vec!["cargo", "check", "--message-format", "json"],
+            vec!["go", "build", "-json", "./..."],
+            vec!["tflint", "--format", "json"],
+            vec!["bandit", "-f", "json", "-r", "."],
+            vec!["semgrep", "--json"],
+            vec!["cargo", "deny", "check", "--format", "json"],
+            vec!["rspec", "--format", "json"],
+            vec!["npx", "playwright", "test", "--reporter=json"],
+            vec!["journalctl", "-f"],
+            vec!["journalctl", "-o", "json"],
+        ] {
+            let mut json_argv = vec!["show", "--json", "--"];
+            json_argv.extend_from_slice(&negative);
+            let raw = exec_cli(&ws, Some(&missing_user), &json_argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["match_kind"], "none", "{negative:?} => {parsed}");
+            assert!(parsed["profile"].is_null(), "{negative:?} => {parsed}");
+
+            let mut text_argv = vec!["show", "--"];
+            text_argv.extend_from_slice(&negative);
+            let text = exec_cli(&ws, Some(&missing_user), &text_argv, b"").unwrap();
+            assert!(
+                text.contains("Match:           none (ordinary preview)"),
+                "{negative:?} => {text}"
+            );
+        }
+
+        // 7. Custom rule shadowing a profiled command still displays `Structured view:`.
+        fs::write(
+            project.join(".justless.toml"),
+            "[[filters]]\ncommand = [\"cargo\", \"test\"]\nomit = \"^running 0 tests$\"\n",
+        )
+        .unwrap();
+        let custom_text = exec_cli(
+            &ws,
+            Some(&missing_user),
+            &["show", "--", "cargo", "test"],
+            b"",
+        )
+        .unwrap();
+        assert!(
+            custom_text.contains("Match:           custom project rule #1"),
+            "{custom_text}"
+        );
+        assert!(
+            custom_text.contains(
+                "Structured view: test summary (cargo) (built-in structured profile also applies)"
+            ),
+            "{custom_text}"
+        );
+        fs::remove_file(project.join(".justless.toml")).unwrap();
+
+        // Strictly read-only: zero files created or modified.
+        assert_eq!(snapshot_tree(&base), before);
         assert!(!project.join(".justless").exists());
     }
 }

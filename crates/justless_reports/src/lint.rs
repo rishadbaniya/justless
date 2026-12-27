@@ -148,6 +148,42 @@ impl Tool {
     }
 }
 
+/// Match display-oriented Wave-6 ecosystem linters routed via `known::ROUTED`
+/// (shared with `justless_analytics::filters_cli` so `filters show` stays in
+/// lockstep with `justless_state::capture`).
+pub fn known_tool_for_words(words: &[&str]) -> Option<Tool> {
+    let owned = justless_shell::wrappers::effective(words);
+    let refs: Vec<&str> = match &owned {
+        Some(w) => w.iter().map(String::as_str).collect(),
+        None => words.to_vec(),
+    };
+    let tool = justless_shell::filters::unwrap_tool(&refs);
+    let (&program, args) = tool.split_first()?;
+    let base = justless_core::view_util::program_name(program);
+    if justless_core::view_util::has_non_human_lint_flag(args, false) {
+        return None;
+    }
+    match (base, args) {
+        ("phpstan", ["analyse" | "analyze", ..]) => Some(Tool::Phpstan),
+        ("clang-tidy", _) => Some(Tool::ClangTidy),
+        ("cppcheck", _) => Some(Tool::Cppcheck),
+        ("yamllint", _) => Some(Tool::Yamllint),
+        ("markdownlint" | "markdownlint-cli2", _) => Some(Tool::Markdownlint),
+        ("sqlfluff", ["lint", ..]) => Some(Tool::Sqlfluff),
+        ("ktlint", _) => Some(Tool::Ktlint),
+        ("stylelint", _) => Some(Tool::Stylelint),
+        ("deno", ["lint" | "check", ..]) => Some(Tool::Deno),
+        ("ansible-lint", _) => Some(Tool::AnsibleLint),
+        ("actionlint", _) => Some(Tool::Actionlint),
+        ("mix", ["credo", ..]) => Some(Tool::Credo),
+        ("dart" | "flutter", ["analyze", tail @ ..]) => {
+            (!justless_core::view_util::has_non_human_lint_flag(tail, true))
+                .then_some(Tool::DartAnalyze)
+        }
+        _ => None,
+    }
+}
+
 const MAX_FINDINGS: usize = 20_000;
 const EXCERPT_LINES: usize = 10;
 const SHOWN_LOCATIONS: usize = 4;
