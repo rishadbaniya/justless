@@ -369,7 +369,7 @@ pub fn compact_live_zone(
         && let Ok(blocks) = serde_json::from_str::<Vec<&RawValue>>(raw_content.get())
     {
         prior_msg_count = last_idx;
-        let eligible_len = after_last_cache_control(&blocks).len();
+        let eligible_len = after_last_anthropic_protected_block(&blocks).len();
         let split = blocks.len() - eligible_len;
         earlier_last_blocks = blocks[..split].to_vec();
         live_blocks = blocks[split..].to_vec();
@@ -674,7 +674,8 @@ pub fn compact_openai_responses_live_zone(
 
     let has_prev_response = body
         .raw("previous_response_id")
-        .is_some_and(|raw| raw.get().trim() != "null");
+        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        .is_some_and(|id| !id.is_empty());
 
     let mut run_start = items.len();
     while run_start > 0 {
@@ -844,12 +845,13 @@ pub fn compact_gemini_live_zone(
         && let Some(last_members) = plan::parse_members(contents[last_idx].get())
         && is_gemini_response_role(&last_members)
         && !has_non_null_member(&last_members, "cache_control")
+        && !is_gemini_thought_part(&last_members)
         && let Some(raw_parts) = member(&last_members, "parts")
         && raw_parts.get().trim_start().starts_with('[')
         && let Ok(parts) = serde_json::from_str::<Vec<&RawValue>>(raw_parts.get())
     {
         prior_content_count = last_idx;
-        let eligible_len = after_last_cache_control(&parts).len();
+        let eligible_len = after_last_gemini_protected_part(&parts).len();
         let split = parts.len() - eligible_len;
         earlier_last_parts = parts[..split].to_vec();
         live_parts = parts[split..].to_vec();
@@ -956,10 +958,10 @@ pub fn compact_gemini_live_zone(
                 continue;
             }
             let resp_path_hint = envelope_file_hint(&resp_members);
-            let file_hint = matched
-                .as_ref()
-                .and_then(|m| m.file_path.as_deref())
-                .or(resp_path_hint.as_deref());
+            let file_hint = merge_envelope_file_hint(
+                matched.as_ref().and_then(|m| m.file_path.as_deref()),
+                resp_path_hint.as_deref(),
+            );
             let cmd_hint = matched.as_ref().and_then(|m| m.command.as_deref());
             let has_binary_mime = member_str(&resp_members, "mimeType")
                 .or_else(|| member_str(&resp_members, "mime_type"))
@@ -973,7 +975,13 @@ pub fn compact_gemini_live_zone(
                 if key == "cache_control"
                     || matches!(
                         key.as_str(),
-                        "inlineData" | "inline_data" | "fileData" | "file_data"
+                        "inlineData"
+                            | "inline_data"
+                            | "fileData"
+                            | "file_data"
+                            | "thought"
+                            | "thoughtSignature"
+                            | "thought_signature"
                     )
                     || (has_binary_mime && key == "data")
                 {
@@ -1021,6 +1029,7 @@ pub fn compact_gemini_live_zone(
                 && resp_raw.get().len() >= options.compact_live_min_bytes
                 && !raw_has_cache_control(resp_raw.get())
                 && !raw_has_gemini_media(resp_raw.get())
+                && !raw_has_gemini_thought(resp_raw.get())
                 && !response_has_justless_marker(&resp_members)
             {
                 let obj_locator = match &call_id {
@@ -1041,6 +1050,8 @@ pub fn compact_gemini_live_zone(
                     resp_raw,
                     options,
                     obj_locator.as_ref(),
+                    file_hint,
+                    cmd_hint,
                     last_idx,
                     sticky,
                     Some(&earlier_raw_unkeyed),
@@ -1234,6 +1245,30 @@ fn raw_has_gemini_media(raw: &str) -> bool {
     ["inlineData", "inline_data", "fileData", "file_data"]
         .iter()
         .any(|k| raw.contains(k))
+}
+
+fn raw_has_gemini_thought(raw: &str) -> bool {
+    if !raw.contains("thought") && !raw.contains("\\u") {
+        return false;
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) => value_has_gemini_thought(&value),
+        Err(_) => true,
+    }
+}
+
+fn value_has_gemini_thought(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            (k == "thought" && v.as_bool() == Some(true))
+                || (matches!(k.as_str(), "thoughtSignature" | "thought_signature")
+                    && !v.is_null()
+                    && v.as_str() != Some(""))
+                || value_has_gemini_thought(v)
+        }),
+        Value::Array(items) => items.iter().any(value_has_gemini_thought),
+        _ => false,
+    }
 }
 
 fn response_has_justless_marker(resp_members: &[(String, &RawValue)]) -> bool {
@@ -1946,6 +1981,32 @@ fn after_last_cache_control<'a>(items: &'a [&'a RawValue]) -> &'a [&'a RawValue]
     &items[last_breakpoint.map_or(0, |idx| idx + 1)..]
 }
 
+/// Returns the trailing slice strictly after the last Anthropic block carrying
+/// a `cache_control` breakpoint or a signed `thinking` / `redacted_thinking` block.
+fn after_last_anthropic_protected_block<'a>(items: &'a [&'a RawValue]) -> &'a [&'a RawValue] {
+    let last_protected = items.iter().enumerate().rev().find_map(|(idx, raw)| {
+        let protected = raw_has_cache_control(raw.get())
+            || plan::parse_members(raw.get()).is_some_and(|m| {
+                member_str(&m, "type")
+                    .is_some_and(|t| matches!(t.as_str(), "thinking" | "redacted_thinking"))
+            });
+        protected.then_some(idx)
+    });
+    &items[last_protected.map_or(0, |idx| idx + 1)..]
+}
+
+/// Returns the trailing slice strictly after the last Gemini part carrying a
+/// `cache_control` breakpoint or a `thought` / `thoughtSignature` field so
+/// signed reasoning prefixes are never mutated.
+fn after_last_gemini_protected_part<'a>(parts: &'a [&'a RawValue]) -> &'a [&'a RawValue] {
+    let last_protected = parts.iter().enumerate().rev().find_map(|(idx, raw)| {
+        let protected = raw_has_cache_control(raw.get())
+            || plan::parse_members(raw.get()).is_some_and(|m| is_gemini_thought_part(&m));
+        protected.then_some(idx)
+    });
+    &parts[last_protected.map_or(0, |idx| idx + 1)..]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replay_field_raw(
     body: &Body<'_>,
@@ -2099,9 +2160,10 @@ fn compact_field_raw(
         let Ok(inner_blocks) = serde_json::from_str::<Vec<&RawValue>>(field_raw.get()) else {
             return;
         };
-        // Only compact plain text parts; images, documents, files, and other
-        // block types stay byte-for-byte untouched.
-        for inner in inner_blocks {
+        // Only compact plain text parts strictly after any nested `cache_control`;
+        // images, documents, files, thinking blocks, and other block types stay
+        // byte-for-byte untouched.
+        for inner in after_last_cache_control(&inner_blocks) {
             let Some(inner_members) = plan::parse_members(inner.get()) else {
                 continue;
             };
@@ -2233,12 +2295,27 @@ fn compact_string_raw(
     redactor: &mut Option<Option<&'static justless_core::redact::Redactor>>,
     pending_sticky: &mut Vec<(StickyKey, StickyEntry)>,
 ) -> Option<Replacement> {
+    // Strict secret-path & explicit machine/mutating command fail-open guard:
+    // secret files (`.tfvars`, `*.auto.tfvars`, `*.tfvars.json`, `terraform.tfstate*`,
+    // `.env*`, `*.pem`, `*.key`, `.npmrc`, `.netrc`, `.ssh/`, `.aws/`, etc.) and
+    // explicit machine/mutating bypass commands (`pip-audit -fjson`, `pip-audit --fix`,
+    // `bundle-audit check -Fjson`, `bundle-audit check -lu`, `bundle-audit update`,
+    // `helm history -ojson`, `docker compose ps --format json`, etc.) are NEVER
+    // outlined, NEVER compacted, and NEVER value-cached in `StickyCache`.
+    if file_hint.is_some_and(is_secret_path)
+        || cmd_hint.is_some_and(tool_views::cmd_hint_rejects_live_compaction)
+    {
+        return None;
+    }
     let raw_text: String = serde_json::from_str(raw_string.get()).ok()?;
     let before = raw_text.len();
     if before < options.compact_live_min_bytes {
         return None;
     }
     if already_justless_payload(&raw_text) || raw_text.contains('\0') {
+        return None;
+    }
+    if envelope_has_secret_path(&raw_text) {
         return None;
     }
 
@@ -2376,12 +2453,19 @@ fn compact_gemini_structured_response_raw(
     resp_raw: &RawValue,
     options: &Options,
     locator: Option<&StickyLocator>,
+    file_hint: Option<&str>,
+    cmd_hint: Option<&str>,
     turn_idx: usize,
     sticky: Option<&Mutex<StickyCache>>,
     earlier_raw_unkeyed: Option<&HashSet<StickyKey>>,
     redactor: &mut Option<Option<&'static justless_core::redact::Redactor>>,
     pending_sticky: &mut Vec<(StickyKey, StickyEntry)>,
 ) -> Option<Replacement> {
+    if file_hint.is_some_and(is_secret_path)
+        || cmd_hint.is_some_and(tool_views::cmd_hint_rejects_live_compaction)
+    {
+        return None;
+    }
     let raw_obj = resp_raw.get();
     let before = raw_obj.len();
     if before < options.compact_live_min_bytes || raw_obj.contains('\0') {
@@ -2951,12 +3035,51 @@ fn strip_line_number_gutter(text: &str) -> (String, usize) {
     (clean, start_line)
 }
 
-/// Whether `path` names a credential or dotenv file (`.env`, `.env.*`, `.env-*`,
-/// `.env_*`, `*.env`, `.ssh/`, `.aws/`, `.kube/`, `.docker/`, `.gnupg/`, `.git/`,
-/// `*.pem`, `*.key`, `.npmrc`, `.netrc`, etc.) that must NEVER be outlined in the
-/// proxy live zone.
+/// Whether `path` names a credential, dotenv, or Terraform variable/state file
+/// (`.env`, `.env.*`, `.env-*`, `.env_*`, `*.env`, `.tfvars`, `*.tfvars`,
+/// `*.auto.tfvars`, `*.tfvars.json`, `terraform.tfstate*`, `*.tfstate*`,
+/// `.ssh/`, `.aws/`, `.kube/`, `.docker/`, `.gnupg/`, `.git/`, `*.pem`, `*.key`,
+/// `.npmrc`, `.netrc`, etc.) that must NEVER be outlined, compacted, or
+/// value-cached in `StickyCache` (parity with `integrations/opencode.js`).
 fn is_secret_path(path: &str) -> bool {
-    justless_core::text::secret_path(Path::new(path))
+    let trimmed = path.trim();
+    let cleaned = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    if justless_core::text::secret_path(Path::new(cleaned)) {
+        return true;
+    }
+    let parts: Vec<String> = cleaned
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let Some(name) = parts.last() else {
+        return false;
+    };
+    parts.iter().any(|part| part == "terraform.tfstate.d")
+        || name == ".tfvars"
+        || name.ends_with(".tfvars")
+        || name.ends_with(".tfvars.json")
+        || name == "terraform.tfstate"
+        || name.starts_with("terraform.tfstate.")
+        || name.ends_with(".tfstate")
+        || name.ends_with(".tfstate.backup")
+}
+
+/// Whether `raw_text` is a JSON tool-output envelope carrying a secret path in
+/// one of its path metadata fields (`file_path`, `path`, `TargetFile`, etc.).
+fn envelope_has_secret_path(raw_text: &str) -> bool {
+    let trimmed = raw_text.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return false;
+    }
+    let Some(env) = find_json_envelope_raw(trimmed, 1) else {
+        return false;
+    };
+    envelope_file_hint(&env.members).is_some_and(|p| is_secret_path(&p))
 }
 
 /// Preserves any secret path hint across a tool call and its JSON envelope so a
@@ -3049,7 +3172,6 @@ fn is_outline_supported_path(path: &str) -> bool {
                 | "tf"
                 | "tofu"
                 | "hcl"
-                | "tfvars"
                 | "nix"
                 | "conf"
                 | "cfg"
@@ -3313,36 +3435,6 @@ fn compact_payload_depth(
         {
             return Some(CompactedPayload::plain(normalized));
         }
-        if text.len() <= justless_views::jsonview::LIMIT {
-            let views = justless_views::jsonview::views(text, true);
-            if let Some(best) = views.into_iter().next() {
-                if best.len() <= budget {
-                    return Some(CompactedPayload::plain(best));
-                }
-                if let Some(unwrapped) = try_compact_json_envelope_inner(
-                    text,
-                    budget,
-                    workspace_root,
-                    depth,
-                    file_hint,
-                    cmd_hint,
-                ) {
-                    return Some(CompactedPayload::plain(unwrapped));
-                }
-                if let Some(path) = file_hint
-                    && let Some(outline) =
-                        compact_openapi_json_outline(path, text, budget, workspace_root)
-                {
-                    return Some(CompactedPayload {
-                        body: outline,
-                        recall_range_hint: depth == 0,
-                    });
-                }
-                if let Some(clipped) = bound_json_view(&best, budget) {
-                    return Some(CompactedPayload::plain(clipped));
-                }
-            }
-        }
         if let Some(unwrapped) = try_compact_json_envelope_inner(
             text,
             budget,
@@ -3360,6 +3452,17 @@ fn compact_payload_depth(
                 body: outline,
                 recall_range_hint: depth == 0,
             });
+        }
+        if text.len() <= justless_views::jsonview::LIMIT {
+            let views = justless_views::jsonview::views(text, true);
+            if let Some(best) = views.into_iter().next() {
+                if best.len() <= budget {
+                    return Some(CompactedPayload::plain(best));
+                }
+                if let Some(clipped) = bound_json_view(&best, budget) {
+                    return Some(CompactedPayload::plain(clipped));
+                }
+            }
         }
     } else if let Some(path) = file_hint
         && let Some(outline) = compact_openapi_json_outline(path, text, budget, workspace_root)
@@ -3381,15 +3484,22 @@ fn compact_payload_depth(
         .is_some_and(|p| is_outline_supported_path(p) || is_secret_path(p))
         && text.len() <= MAX_STRUCTURED_BYTES;
 
-    // 3. Cloud/K8s/IaC views (`cloud_views`) and security audits (`cli_views`)
-    //    run before generic diff/table/CSV/lint compactors so cloud tables,
-    //    Terraform validate boxes, rollout histories, and audit reports keep
-    //    domain-specific failure/severity pinning and `[LA-LB]` pointers.
+    // 3. Cloud/K8s/IaC views (`cloud_views`), compose ps (`cli_views::ComposePs`),
+    //    and security audits (`cli_views::SecurityAudit`) run before generic
+    //    diff/table/CSV/lint compactors so cloud tables, Helm history/status,
+    //    compose container lists, Terraform validate boxes, rollout histories,
+    //    and audit reports keep domain-specific failure/severity pinning and
+    //    `[LA-LB]` pointers.
     if allow_tool_views {
         if let Some(cloud) = tool_views::compact_cloud_view(text, budget, cmd_hint)
             && cloud.len() <= budget
         {
             return Some(CompactedPayload::plain(cloud));
+        }
+        if let Some(compose) = tool_views::compact_compose_ps(text, budget, cmd_hint)
+            && compose.len() <= budget
+        {
+            return Some(CompactedPayload::plain(compose));
         }
         if let Some(audit) = tool_views::compact_security_audit(text, budget, cmd_hint)
             && audit.len() <= budget
@@ -6477,7 +6587,6 @@ mod tests {
             "infra/main.tf",
             "infra/main.tofu",
             "infra/terragrunt.hcl",
-            "infra/prod.tfvars",
             "flake.nix",
             "Dockerfile",
             "Containerfile",
@@ -6506,6 +6615,11 @@ mod tests {
             "config/.env.toml",
             "config/.env.json5",
             "config/.env.sh",
+            "infra/prod.tfvars",
+            "infra/secrets.auto.tfvars",
+            "infra/prod.tfvars.json",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
             "public/index.html",
             "data/payload.json",
         ] {
@@ -6633,7 +6747,8 @@ mod tests {
         }
 
         // Commit Turn 1 -> Turn 2 replays all 5 outlines verbatim via StickyCache AND
-        // verifies a `.env` read is NEVER outlined and always redacts secrets!
+        // verifies a `.env` read passes through untouched (NEVER outlined, NEVER cached
+        // in `StickyCache`, parity with `integrations/opencode.js`)!
         sticky.lock().unwrap().commit_all(r1.pending_sticky);
 
         let fake_gh = format!("{}{}Q9mK2wP7xR4vL8nT3yJ6cF5bH0dZ1gS8qW2e", "gh", "p_");
@@ -6661,9 +6776,13 @@ mod tests {
             &live_options(),
             Some(&sticky),
         )
-        .expect("Turn 2 should replay all 5 sticky outlines and redact+compact .env");
+        .expect("Turn 2 should replay all 5 sticky outlines while passing .env through untouched");
         assert_eq!(r2.sticky_replayed, 5);
-        assert_eq!(r2.stats.results, 1);
+        assert_eq!(r2.stats.results, 0);
+        assert!(
+            r2.pending_sticky.is_empty(),
+            ".env must never be value-cached in StickyCache"
+        );
 
         let out2: Value = serde_json::from_slice(&r2.body).unwrap();
         for (idx, expected) in t1_outlines.iter().enumerate() {
@@ -6675,23 +6794,12 @@ mod tests {
                 "Turn 2 sticky replay mismatch at index {idx}"
             );
         }
-        let env_compacted = out2["messages"][3]["content"][0]["content"]
+        let env_out = out2["messages"][3]["content"][0]["content"]
             .as_str()
             .unwrap();
-        assert!(
-            !env_compacted.starts_with("[outline:"),
-            ".env must never be outlined in proxy live-zone:\n{env_compacted}"
-        );
-        assert!(
-            !env_compacted.contains(&fake_gh) && !env_compacted.contains(&fake_vault),
-            ".env secrets leaked into compacted output:\n{env_compacted}"
-        );
-        assert!(
-            (env_compacted.contains("[redacted:github-token]")
-                || env_compacted.contains("[redacted:github-token:"))
-                && (env_compacted.contains("[redacted:vault-token]")
-                    || env_compacted.contains("[redacted:vault-token:")),
-            ".env secrets must be redacted before compaction:\n{env_compacted}"
+        assert_eq!(
+            env_out, env_raw,
+            ".env must pass through untouched without outlining or caching"
         );
     }
 
@@ -6887,9 +6995,11 @@ mod tests {
             &live_options(),
             Some(&sticky),
         )
-        .expect("Turn 2 should replay Turn 1 sticky entries and compact Turn 2");
+        .expect("Turn 2 should replay Turn 1 sticky entries and compact structured object");
         assert_eq!(r2.sticky_replayed, 3);
-        assert_eq!(r2.stats.results, 2);
+        // Only the structured JSON object compacts; `.env` passes through untouched (never cached)!
+        assert_eq!(r2.stats.results, 1);
+        assert_eq!(r2.pending_sticky.len(), 1);
         let out2: Value = serde_json::from_slice(&r2.body).unwrap();
 
         // Turn 1 replayed 100% byte-identically!
@@ -6933,36 +7043,15 @@ mod tests {
             "structured JSON object recall must reproduce exact original object"
         );
 
-        // `.env` was NEVER outlined and redacted all secrets while archiving exact original!
+        // `.env` passed through untouched (NEVER outlined, NEVER cached in StickyCache)!
         let env_out = out2["contents"][4]["parts"][1]["functionResponse"]["response"]["content"]
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(!env_out.starts_with("[outline:"), "{env_out}");
-        assert!(
-            !env_out.contains(&fake_gh) && !env_out.contains(&fake_vault),
-            "secrets leaked into Gemini compacted output:\n{env_out}"
+        assert_eq!(
+            env_out, env_raw,
+            ".env must pass through untouched without outlining or caching"
         );
-        assert!(
-            (env_out.contains("[redacted:github-token]")
-                || env_out.contains("[redacted:github-token:"))
-                && (env_out.contains("[redacted:vault-token]")
-                    || env_out.contains("[redacted:vault-token:")),
-            "secrets must be redacted:\n{env_out}"
-        );
-        let env_id = env_out
-            .lines()
-            .last()
-            .unwrap()
-            .strip_prefix("[justless recall ")
-            .and_then(|s| s.split_once(" · compacted "))
-            .expect("env recall footer")
-            .0;
-        let recovered_env: String = serde_json::from_slice(
-            &std::fs::read(ws.state.join(format!("observations/{env_id}.json"))).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(recovered_env, env_raw);
 
         // Binary `mimeType: "image/png"` + `inlineData` stayed 100% untouched!
         assert_eq!(
@@ -6970,7 +7059,8 @@ mod tests {
             t2_req["contents"][4]["parts"][2]
         );
 
-        // 3. Commit Turn 2 -> Turn 3 replays BOTH structured JSON object AND `.env` verbatim!
+        // 3. Commit Turn 2 -> Turn 3 replays Turn 1 (3) + Turn 2 structured object (1) verbatim,
+        //    while `.env` stays untouched (zero StickyCache entry, zero prefix drift)!
         sticky.lock().unwrap().commit_all(r2.pending_sticky);
         let mut t3_req = t2_req.clone();
         t3_req["contents"].as_array_mut().unwrap().push(json!({
@@ -6987,8 +7077,8 @@ mod tests {
             &live_options(),
             Some(&sticky),
         )
-        .expect("Turn 3 must replay all 5 sticky Gemini results");
-        assert_eq!(r3.sticky_replayed, 5);
+        .expect("Turn 3 must replay all 4 non-secret sticky Gemini results");
+        assert_eq!(r3.sticky_replayed, 4);
         assert_eq!(r3.stats.results, 0);
         let out3: Value = serde_json::from_slice(&r3.body).unwrap();
         assert_eq!(
@@ -6997,7 +7087,7 @@ mod tests {
         );
         assert_eq!(
             out3["contents"][4]["parts"][1]["functionResponse"]["response"]["content"],
-            env_out
+            env_raw
         );
     }
 
@@ -7577,9 +7667,13 @@ mod tests {
             &live_options(),
             Some(&sticky),
         )
-        .expect("Turn 2 should replay 7 sticky items and redact+compact 4 secret files");
+        .expect("Turn 2 should replay 7 sticky items and pass 4 secret files through untouched");
         assert_eq!(r2.sticky_replayed, 7);
-        assert_eq!(r2.stats.results, 4);
+        assert_eq!(r2.stats.results, 0);
+        assert!(
+            r2.pending_sticky.is_empty(),
+            "secret files must never be value-cached in StickyCache"
+        );
 
         let out2: Value = serde_json::from_slice(&r2.body).unwrap();
         for (idx, expected) in t1_wire.iter().enumerate() {
@@ -7591,37 +7685,49 @@ mod tests {
                 "Turn 2 sticky replay mismatch at index {idx}"
             );
         }
-        for (idx, (_, path, orig, secret_val, marker_kind)) in secret_cases.iter().enumerate() {
-            let compacted = out2["messages"][3]["content"][idx]["content"]
+        for (idx, (_, path, orig, _, _)) in secret_cases.iter().enumerate() {
+            let passed = out2["messages"][3]["content"][idx]["content"]
                 .as_str()
                 .unwrap();
-            assert!(
-                !compacted.starts_with("[outline:"),
-                "{path} must NEVER be outlined:\n{compacted}"
-            );
-            assert!(
-                !compacted.contains(secret_val),
-                "{path} leaked raw secret `{secret_val}`:\n{compacted}"
-            );
-            let bare = format!("[redacted:{marker_kind}]");
-            let hashed = format!("[redacted:{marker_kind}:");
-            assert!(
-                compacted.contains(&bare) || compacted.contains(&hashed),
-                "{path} missing redaction marker {bare}/{hashed}:\n{compacted}"
-            );
-            let footer = compacted.lines().last().unwrap();
-            let id = footer
-                .strip_prefix("[justless recall ")
-                .and_then(|s| s.split_once(" · compacted "))
-                .unwrap_or_else(|| panic!("{path} missing recall footer:\n{compacted}"))
-                .0;
-            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
-            let recovered: String = serde_json::from_slice(&archived).unwrap();
             assert_eq!(
-                &recovered, orig,
-                "{path} recall must reproduce exact unredacted original"
+                passed, orig,
+                "{path} must pass through untouched (never outlined or cached)"
             );
         }
+
+        // Non-secret Bash output containing a token still redacts before compaction and recalls verbatim!
+        let mut bash_secret_log =
+            format!("2026-12-27T10:00:00Z ERROR auth failed token={fake_gh}\n");
+        for i in 0..220 {
+            bash_secret_log.push_str(&format!(
+                "2026-12-27T10:01:{:02}Z INFO worker processed batch_{i:03} status=200\n",
+                i % 60
+            ));
+        }
+        let bash_req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_log_sec", "name": "Bash", "input": {"command": "docker logs auth"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_log_sec", "content": bash_secret_log}]}
+            ]
+        });
+        let r_bash = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&bash_req).unwrap()).unwrap(),
+            &live_options(),
+            None,
+        )
+        .expect("non-secret log must still compact with redaction");
+        let bash_out_json: Value = serde_json::from_slice(&r_bash.body).unwrap();
+        let bash_compacted = bash_out_json["messages"][1]["content"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(!bash_compacted.contains(&fake_gh), "{bash_compacted}");
+        assert!(
+            bash_compacted.contains("[redacted:github-token]")
+                || bash_compacted.contains("[redacted:github-token:"),
+            "{bash_compacted}"
+        );
     }
 
     #[test]
@@ -8527,8 +8633,9 @@ mod tests {
             &live_options(),
             None,
         )
-        .expect("compose, tf, tfvars, psql table, and csv must all compact live");
-        assert_eq!(res.stats.results, 5);
+        .expect("compose, tf, psql table, and csv must all compact live while prod.tfvars passes through");
+        assert_eq!(res.stats.results, 4);
+        assert_eq!(res.pending_sticky.len(), 4);
         let out: Value = serde_json::from_slice(&res.body).unwrap();
         let blocks = out["messages"][1]["content"].as_array().unwrap();
 
@@ -8543,15 +8650,14 @@ mod tests {
         assert!(tf_out.starts_with("[outline: infra/main.tf"), "{tf_out}");
         assert!(tf_out.contains("aws_s3_bucket.ledger_shard_00"), "{tf_out}");
 
+        // `infra/prod.tfvars` is protected by `is_secret_path`: NEVER outlined, NEVER
+        // cached in `StickyCache`, passes through untouched!
         let tfvars_out = blocks[2]["content"].as_str().unwrap();
-        assert!(
-            !tfvars_out.contains(&fake_gh) && !tfvars_out.contains(fake_pw),
-            "prod.tfvars leaked secret value:\n{tfvars_out}"
+        assert_eq!(
+            tfvars_out, tfvars,
+            "prod.tfvars must pass through untouched without outlining or caching"
         );
-        assert!(
-            tfvars_out.contains("var db_password") && tfvars_out.contains("var github_token"),
-            "prod.tfvars should retain variable names without secret values:\n{tfvars_out}"
-        );
+        assert!(!tfvars_out.starts_with("[outline:"), "{tfvars_out}");
 
         let psql_out = blocks[3]["content"].as_str().unwrap();
         assert!(
@@ -8573,17 +8679,13 @@ mod tests {
             "csvview leaked [stdout:\n{csv_out}"
         );
 
-        // Exact unredacted recall for all 5 (including `prod.tfvars` original secrets!)
-        for (idx, (label, orig)) in [
-            ("compose", &compose),
-            ("tf", &tf_main),
-            ("tfvars", &tfvars),
-            ("psql", &psql_table),
-            ("csv", &csv_data),
-        ]
-        .iter()
-        .enumerate()
-        {
+        // Exact recall for the 4 compacted non-secret results!
+        for (idx, label, orig) in [
+            (0usize, "compose", &compose),
+            (1, "tf", &tf_main),
+            (3, "psql", &psql_table),
+            (4, "csv", &csv_data),
+        ] {
             let compacted = blocks[idx]["content"].as_str().unwrap();
             let footer = compacted.lines().last().unwrap();
             let id = footer
@@ -8596,7 +8698,959 @@ mod tests {
                 .0;
             let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
             let recovered: String = serde_json::from_slice(&archived).unwrap();
-            assert_eq!(&recovered, *orig, "{label} exact recall mismatch");
+            assert_eq!(&recovered, orig, "{label} exact recall mismatch");
         }
+    }
+
+    #[test]
+    fn wave33_outlines_asyncapi_compose_tf_and_strict_tfvars_secret_isolation() {
+        // 1. Secret-path & outline-path classification parity with `integrations/opencode.js`.
+        for secret in [
+            ".tfvars",
+            "terraform.tfvars",
+            "infra/prod.tfvars",
+            "infra/secrets.auto.tfvars",
+            "terraform.tfvars.json",
+            "infra/secrets.auto.tfvars.json",
+            "file:///workspace/infra/prod.tfvars",
+            r"C:\repo\infra\secrets.auto.tfvars.json",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+            "infra/terraform.tfstate.d/prod/terraform.tfstate",
+            "state/prod.tfstate",
+            "state/prod.tfstate.backup",
+            ".env",
+            ".env.local",
+            "deploy/.env-prod",
+            "deploy/.env_staging",
+            "config/prod.env",
+            "certs/server.pem",
+            "tls/private.key",
+            ".npmrc",
+            ".netrc",
+            ".aws/credentials",
+            ".ssh/id_ed25519",
+        ] {
+            assert!(is_secret_path(secret), "must classify as secret: {secret}");
+            assert!(
+                !is_outline_supported_path(secret),
+                "must NEVER outline secret path: {secret}"
+            );
+        }
+        for supported in [
+            "asyncapi.yaml",
+            "specs/events-asyncapi.yml",
+            "docker-compose.yml",
+            "docker-compose.yaml",
+            "docker-compose.prod.yml",
+            "compose.yml",
+            "compose.yaml",
+            "compose.override.yml",
+            "infra/main.tf",
+            "infra/network.tofu",
+            "infra/terragrunt.hcl",
+        ] {
+            assert!(
+                !is_secret_path(supported),
+                "must not be secret: {supported}"
+            );
+            assert!(
+                is_outline_supported_path(supported),
+                "must outline Wave 31-4 path: {supported}"
+            );
+        }
+
+        // 2. Build realistic >8 KiB Wave 31-4 fixtures (AsyncAPI 2.6 YAML, AsyncAPI 3.0 YAML,
+        //    AsyncAPI 3.0 JSON, docker-compose.yml, compose.yaml, infra/main.tf) AND secret
+        //    fixtures (.tfvars, *.auto.tfvars, *.tfvars.json, terraform.tfstate).
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+
+        let mut asyncapi_v2_yaml = String::from(
+            "asyncapi: '2.6.0'\ninfo:\n  title: Billing Event Bus\n  version: 2.1.0\nchannels:\n",
+        );
+        for i in 0..34 {
+            asyncapi_v2_yaml.push_str(&format!(
+                "  billing/shard/{i:02}/settled:\n\
+                 \x20   description: Settlement notifications for partition {i:02}\n\
+                 \x20   publish:\n\
+                 \x20     operationId: onShard{i:02}Settled\n\
+                 \x20     summary: Consume shard {i:02} settlement event\n\
+                 \x20     message:\n\
+                 \x20       name: Shard{i:02}Settled\n\
+                 \x20       payload:\n\
+                 \x20         type: object\n\
+                 \x20         properties:\n\
+                 \x20           invoiceId:\n\
+                 \x20             type: string\n\
+                 \x20           amountCents:\n\
+                 \x20             type: integer\n"
+            ));
+        }
+
+        let mut asyncapi_v3_yaml = String::from(
+            "asyncapi: 3.0.0\ninfo:\n  title: Orders Async API\n  version: 3.0.0\nchannels:\n",
+        );
+        for i in 0..28 {
+            asyncapi_v3_yaml.push_str(&format!(
+                "  orderEvents{i:02}:\n\
+                 \x20   address: orders.v3.shard.{i:02}\n\
+                 \x20   messages:\n\
+                 \x20     orderCreated{i:02}:\n\
+                 \x20       payload:\n\
+                 \x20         type: object\n\
+                 \x20         properties:\n\
+                 \x20           orderId:\n\
+                 \x20             type: string\n"
+            ));
+        }
+        asyncapi_v3_yaml.push_str("operations:\n");
+        for i in 0..28 {
+            asyncapi_v3_yaml.push_str(&format!(
+                "  sendOrderCreated{i:02}:\n\
+                 \x20   action: send\n\
+                 \x20   channel:\n\
+                 \x20     $ref: '#/channels/orderEvents{i:02}'\n\
+                 \x20   summary: Emit order created event for shard {i:02}\n"
+            ));
+        }
+
+        let mut asyncapi_channels = serde_json::Map::new();
+        let mut asyncapi_ops = serde_json::Map::new();
+        for i in 0..24 {
+            asyncapi_channels.insert(
+                format!("paymentChannel{i:02}"),
+                json!({
+                    "address": format!("payments.events.{i:02}"),
+                    "description": format!("Payment stream partition {i:02}"),
+                    "messages": {
+                        "settled": {
+                            "payload": {
+                                "type": "object",
+                                "properties": {
+                                    "paymentId": {"type": "string"},
+                                    "cents": {"type": "integer"}
+                                }
+                            }
+                        }
+                    }
+                }),
+            );
+            asyncapi_ops.insert(
+                format!("receivePayment{i:02}"),
+                json!({
+                    "action": "receive",
+                    "channel": {"$ref": format!("#/channels/paymentChannel{i:02}")},
+                    "summary": format!("Process incoming payment on shard {i:02}")
+                }),
+            );
+        }
+        let asyncapi_v3_json = serde_json::to_string_pretty(&json!({
+            "asyncapi": "3.0.0",
+            "info": {"title": "Payments Stream", "version": "1.0.0"},
+            "channels": asyncapi_channels,
+            "operations": asyncapi_ops
+        }))
+        .unwrap();
+
+        let mut compose_yml = String::from("services:\n");
+        for i in 0..56 {
+            compose_yml.push_str(&format!(
+                "  svc_{i:02}:\n\
+                 \x20   image: ghcr.io/acme/svc:2.{i}.0\n\
+                 \x20   ports:\n\
+                 \x20     - \"{}:8080\"\n\
+                 \x20   depends_on:\n\
+                 \x20     - postgres\n\
+                 \x20   environment:\n\
+                 \x20     LOG_LEVEL: info\n",
+                8100 + i
+            ));
+        }
+
+        let mut tf_main = String::new();
+        for i in 0..52 {
+            tf_main.push_str(&format!(
+                "resource \"aws_sqs_queue\" \"orders_dlq_{i:02}\" {{\n\
+                 \x20 name = \"acme-orders-dlq-{i:02}\"\n\
+                 \x20 message_retention_seconds = 1209600\n\
+                 \x20 tags = {{\n\
+                 \x20   Service = \"orders\"\n\
+                 \x20   Shard   = \"{i:02}\"\n\
+                 \x20 }}\n\
+                 }}\n\n"
+            ));
+        }
+
+        let mut tfvars_hcl =
+            String::from("region = \"us-east-1\"\ndb_password = \"SensitiveDbPass\"\n");
+        let mut tfvars_json_map = serde_json::Map::new();
+        tfvars_json_map.insert("region".into(), json!("us-east-1"));
+        tfvars_json_map.insert("db_password".into(), json!("SensitiveJsonDbPass"));
+        for i in 0..220 {
+            tfvars_hcl.push_str(&format!(
+                "secret_setting_{i:03} = \"internal_value_shard_{i:03}_east\"\n"
+            ));
+            tfvars_json_map.insert(
+                format!("secret_setting_{i:03}"),
+                json!(format!("internal_value_shard_{i:03}_east")),
+            );
+        }
+        let tfvars_json =
+            serde_json::to_string_pretty(&Value::Object(tfvars_json_map.clone())).unwrap();
+        let tfvars_envelope = serde_json::to_string(&json!({
+            "file_path": "infra/secrets.auto.tfvars",
+            "content": tfvars_hcl
+        }))
+        .unwrap();
+        let tfstate_json = serde_json::to_string_pretty(&json!({
+            "version": 4,
+            "terraform_version": "1.9.0",
+            "outputs": tfvars_json_map
+        }))
+        .unwrap();
+
+        for (label, s) in [
+            ("asyncapi_v2_yaml", &asyncapi_v2_yaml),
+            ("asyncapi_v3_yaml", &asyncapi_v3_yaml),
+            ("asyncapi_v3_json", &asyncapi_v3_json),
+            ("compose_yml", &compose_yml),
+            ("tf_main", &tf_main),
+            ("tfvars_hcl", &tfvars_hcl),
+            ("tfvars_json", &tfvars_json),
+            ("tfstate_json", &tfstate_json),
+        ] {
+            assert!(s.len() > 8_192, "{label} too small: {}", s.len());
+        }
+
+        // Turn 1: 5 safe Wave 31-4 reads + 5 secret reads (including envelope-wrapped auto.tfvars!).
+        let t1 = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_a2", "name": "Read", "input": {"file_path": "asyncapi.yaml"}},
+                    {"type": "tool_use", "id": "tu_a3y", "name": "Read", "input": {"file_path": "specs/orders-asyncapi.yml"}},
+                    {"type": "tool_use", "id": "tu_a3j", "name": "Read", "input": {"file_path": "specs/payments-asyncapi.json"}},
+                    {"type": "tool_use", "id": "tu_comp", "name": "Read", "input": {"file_path": "docker-compose.yml"}},
+                    {"type": "tool_use", "id": "tu_tf", "name": "Read", "input": {"file_path": "infra/main.tf"}},
+                    {"type": "tool_use", "id": "tu_tfvars", "name": "Read", "input": {"file_path": "infra/prod.tfvars"}},
+                    {"type": "tool_use", "id": "tu_auto", "name": "Read", "input": {"file_path": "infra/secrets.auto.tfvars"}},
+                    {"type": "tool_use", "id": "tu_tfvars_json", "name": "Read", "input": {"file_path": "infra/prod.tfvars.json"}},
+                    {"type": "tool_use", "id": "tu_env_wrap", "name": "Read", "input": {}},
+                    {"type": "tool_use", "id": "tu_state", "name": "Read", "input": {"file_path": "terraform.tfstate"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_a2", "content": asyncapi_v2_yaml},
+                    {"type": "tool_result", "tool_use_id": "tu_a3y", "content": asyncapi_v3_yaml},
+                    {"type": "tool_result", "tool_use_id": "tu_a3j", "content": asyncapi_v3_json},
+                    {"type": "tool_result", "tool_use_id": "tu_comp", "content": compose_yml},
+                    {"type": "tool_result", "tool_use_id": "tu_tf", "content": tf_main},
+                    {"type": "tool_result", "tool_use_id": "tu_tfvars", "content": tfvars_hcl},
+                    {"type": "tool_result", "tool_use_id": "tu_auto", "content": tfvars_hcl},
+                    {"type": "tool_result", "tool_use_id": "tu_tfvars_json", "content": tfvars_json},
+                    {"type": "tool_result", "tool_use_id": "tu_env_wrap", "content": tfvars_envelope},
+                    {"type": "tool_result", "tool_use_id": "tu_state", "content": tfstate_json}
+                ]}
+            ]
+        });
+
+        let r1 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t1).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("all 5 safe Wave 31-4 files must outline while all 5 secret files pass through");
+        assert_eq!(r1.stats.results, 5);
+        assert_eq!(
+            r1.pending_sticky.len(),
+            5,
+            "ZERO secret files may enter StickyCache"
+        );
+        // Verify none of the pending sticky keys belong to the 5 secret calls.
+        for (key, _) in &r1.pending_sticky {
+            if let StickyLocator::CallId { call_id, .. } = &key.locator {
+                assert!(
+                    !matches!(
+                        call_id.as_str(),
+                        "tu_tfvars" | "tu_auto" | "tu_tfvars_json" | "tu_env_wrap" | "tu_state"
+                    ),
+                    "secret call_id `{call_id}` leaked into StickyCache"
+                );
+            }
+        }
+
+        let out1: Value = serde_json::from_slice(&r1.body).unwrap();
+        let blocks = out1["messages"][1]["content"].as_array().unwrap();
+        let safe_checks = [
+            (
+                0usize,
+                "asyncapi.yaml",
+                &asyncapi_v2_yaml,
+                "onShard00Settled",
+            ),
+            (
+                1,
+                "specs/orders-asyncapi.yml",
+                &asyncapi_v3_yaml,
+                "sendOrderCreated00",
+            ),
+            (
+                2,
+                "specs/payments-asyncapi.json",
+                &asyncapi_v3_json,
+                "receivePayment00",
+            ),
+            (3, "docker-compose.yml", &compose_yml, "svc_00"),
+            (4, "infra/main.tf", &tf_main, "aws_sqs_queue.orders_dlq_00"),
+        ];
+        let mut t1_wire = Vec::new();
+        for (idx, path, orig, sym) in safe_checks {
+            let compacted = blocks[idx]["content"].as_str().unwrap().to_owned();
+            assert!(
+                compacted.starts_with(&format!("[outline: {path} · ")),
+                "{path} header mismatch:\n{compacted}"
+            );
+            assert!(
+                compacted.contains(sym),
+                "{path} missing `{sym}`:\n{compacted}"
+            );
+            assert!(
+                compacted.contains(" --from A --to B · compacted "),
+                "{compacted}"
+            );
+            let id = compacted
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("[justless recall ")
+                .and_then(|s| s.split_once(" --from A --to B · compacted "))
+                .expect("recall footer")
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(&recovered, orig, "{path} recall mismatch");
+            t1_wire.push(compacted);
+        }
+        // All 5 secret reads passed through 100% byte-for-byte untouched!
+        assert_eq!(blocks[5]["content"].as_str().unwrap(), tfvars_hcl);
+        assert_eq!(blocks[6]["content"].as_str().unwrap(), tfvars_hcl);
+        assert_eq!(blocks[7]["content"].as_str().unwrap(), tfvars_json);
+        assert_eq!(blocks[8]["content"].as_str().unwrap(), tfvars_envelope);
+        assert_eq!(blocks[9]["content"].as_str().unwrap(), tfstate_json);
+
+        // Exactly 5 observation files were written — ZERO secret files archived!
+        let obs_count = std::fs::read_dir(ws.state.join("observations"))
+            .unwrap()
+            .count();
+        assert_eq!(obs_count, 5, "secret files must not write observations");
+
+        // Turn 2: StickyCache replays ONLY the 5 safe outlines; all 5 secret reads stay untouched!
+        sticky.lock().unwrap().commit_all(r1.pending_sticky);
+        let mut t2 = t1.clone();
+        t2["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "assistant", "content": "Reviewed configs."}));
+        t2["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "Continue."}));
+        let r2 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t2).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 2 must replay the 5 safe outlines");
+        assert_eq!(r2.sticky_replayed, 5);
+        assert_eq!(r2.stats.results, 0);
+        let out2: Value = serde_json::from_slice(&r2.body).unwrap();
+        for (idx, expected) in t1_wire.iter().enumerate() {
+            assert_eq!(out2["messages"][1]["content"][idx]["content"], *expected);
+        }
+        assert_eq!(out2["messages"][1]["content"][5]["content"], tfvars_hcl);
+        assert_eq!(out2["messages"][1]["content"][7]["content"], tfvars_json);
+
+        // Gemini structured-object read of `infra/prod.tfvars.json` must ALSO pass through untouched!
+        let gem_tfvars = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "gem_tfvars", "name": "read_file", "args": {"file_path": "infra/prod.tfvars.json"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "gem_tfvars", "name": "read_file", "response": Value::Object(tfvars_json_map)}}
+                ]}
+            ]
+        });
+        assert!(
+            compact_gemini_live_zone(
+                &ws,
+                &Body::parse(&serde_json::to_vec(&gem_tfvars).unwrap()).unwrap(),
+                &live_options(),
+                Some(&sticky),
+            )
+            .is_none(),
+            "Gemini structured-object read of prod.tfvars.json must never compact or cache"
+        );
+    }
+
+    #[test]
+    fn wave33_devops_cloud_audit_views_and_bypass_flags_across_all_four_providers() {
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+
+        // Oversized (> 8 KiB) fixtures for all Wave 31-8 views.
+        let mut helm_hist = String::from(
+            "REVISION\tUPDATED                 \tSTATUS         \tCHART        \tAPP VERSION\tDESCRIPTION\n",
+        );
+        for r in 1..=105 {
+            helm_hist.push_str(&format!(
+                "{r:<8}\tMon Jan {:2} 10:00:00 2026\tsuperseded     \tapi-1.0.{:<5}\t1.0.{:<7}\tUpgrade complete for shard {r}\n",
+                (r % 28) + 1,
+                r,
+                r
+            ));
+        }
+        helm_hist.push_str(
+            "106     \tTue Jan 28 14:22:00 2026\tfailed         \tapi-1.1.0    \t1.1.0      \tUpgrade \"api\" failed: deadline exceeded\n",
+        );
+        helm_hist.push_str(
+            "107     \tThu Jan 30 09:12:00 2026\tdeployed       \tapi-1.1.1    \t1.1.1      \tUpgrade complete\n",
+        );
+
+        let mut helm_status = String::from(
+            "NAME: billing\nLAST DEPLOYED: Thu Jan 30 09:12:00 2026\nNAMESPACE: prod\nSTATUS: deployed\nREVISION: 107\nRESOURCES:\n==> v1/Pod(related)\nNAME                             READY   STATUS             RESTARTS   AGE\n",
+        );
+        for i in 1..=115 {
+            helm_status.push_str(&format!(
+                "billing-api-7f9b8c-pod{i:03}        1/1     Running            0          2d\n"
+            ));
+        }
+        helm_status.push_str(
+            "billing-api-7f9b8c-bad99         0/1     CrashLoopBackOff   9          8m\n\nNOTES:\nService URL: https://billing.internal.example.com\n",
+        );
+
+        let mut compose_ps = String::from(
+            "NAME                 IMAGE                  COMMAND                   SERVICE     CREATED       STATUS                       PORTS\n",
+        );
+        for i in 1..=80 {
+            compose_ps.push_str(&format!(
+                "shop-worker-{i:<3}      ghcr.io/acme/wrk:1.4   \"worker --queues=all\"     worker      3 hours ago   Up 3 hours (healthy)         8080/tcp\n"
+            ));
+        }
+        compose_ps.push_str(
+            "shop-migrate-1       ghcr.io/acme/api:1.4   \"./migrate up\"            migrate     6 min ago     Exited (1) 5 minutes ago\n",
+        );
+
+        let mut grun = String::from(
+            "   SERVICE              REGION       URL                                              LAST DEPLOYED BY        LAST DEPLOYED AT\n",
+        );
+        for i in 1..=70 {
+            grun.push_str(&format!(
+                "✓  svc-edge-{i:03}         us-central1  https://svc-edge-{i:03}-abc-uc.a.run.app         deploy@acme.iam         2026-01-29T09:00:00Z\n"
+            ));
+        }
+        grun.push_str(
+            "!  svc-checkout-err     us-central1  https://svc-checkout-err-abc-uc.a.run.app      deploy@acme.iam         2026-01-29T09:05:00Z\n",
+        );
+
+        let mut az_ca = String::from(
+            "Name               Location    ResourceGroup    ProvisioningState    RunningStatus    Fqdn\n\
+             -----------------  ----------  ---------------  -------------------  ---------------  ----------------------------------------------------------\n",
+        );
+        for i in 1..=70 {
+            az_ca.push_str(&format!(
+                "ca-worker-{i:03}      eastus      rg-prod          Succeeded            Running          ca-worker-{i:03}.eastus.azurecontainerapps.io\n"
+            ));
+        }
+        az_ca.push_str(
+            "ca-jobs-stopped    eastus      rg-prod          Succeeded            Stopped          ca-jobs-stopped.eastus.azurecontainerapps.io\n",
+        );
+
+        let mut pip_raw = String::from(
+            "Found 65 known vulnerabilities in 65 packages\n\
+             Name             Version  ID                  Fix Versions  Aliases         Description\n\
+             ---------------- -------- ------------------- ------------- --------------- --------------------------------------------------------------------\n\
+             cryptography     41.0.3   PYSEC-2023-254      41.0.6        CVE-2023-49083  NULL-dereference when loading PKCS7 certificates\n",
+        );
+        for i in 0..64 {
+            pip_raw.push_str(&format!(
+                "urllib3-{i:02}       1.26.{:<2}  GHSA-aaaa-bbbb-{i:04} 1.26.19       CVE-2024-{i:05}   Proxy header leak across cross-origin redirects in urllib3\n",
+                i % 20
+            ));
+        }
+
+        let mut ba_raw = String::new();
+        for i in 0..45 {
+            ba_raw.push_str(&format!(
+                "Name: lowgem-{i:02}\nVersion: 1.0.{i}\nAdvisory: CVE-2024-10{i:02}\nCriticality: Low\nURL: https://example.test/adv/{i}\nTitle: Minor low-impact disclosure in lowgem-{i:02}\nSolution: upgrade to >= 1.0.99\n\n"
+            ));
+        }
+        ba_raw.push_str(
+            "Name: rack\nVersion: 2.2.6\nCVE: CVE-2024-99999\nCriticality: Critical\nTitle: RCE in Rack\nSolution: upgrade to >= 2.2.9\n\nVulnerabilities found!\n",
+        );
+
+        let pip_json_raw = serde_json::to_string_pretty(&json!({
+            "dependencies": (0..180).map(|i| json!({"name": format!("pkg-{i:03}"), "version": "1.0.0", "vulns": []})).collect::<Vec<_>>()
+        })).unwrap();
+
+        for (label, s) in [
+            ("helm_hist", &helm_hist),
+            ("helm_status", &helm_status),
+            ("compose_ps", &compose_ps),
+            ("grun", &grun),
+            ("az_ca", &az_ca),
+            ("pip_raw", &pip_raw),
+            ("ba_raw", &ba_raw),
+            ("pip_json_raw", &pip_json_raw),
+        ] {
+            assert!(s.len() > 8_192, "{label} too small: {}", s.len());
+        }
+
+        // 1. Anthropic: Wave 31-8 display views compact cleanly, while attached short flags
+        //    (`-fjson`, `-Fjson`, `-lu`, `--fix`, `update`, `-ojson`, `--format json`) pass through UNCOMPACTED!
+        let anth = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_hh", "name": "Bash", "input": {"command": "helm history api"}},
+                    {"type": "tool_use", "id": "tu_hs", "name": "Bash", "input": {"command": "helm status billing --show-resources"}},
+                    {"type": "tool_use", "id": "tu_cps", "name": "Bash", "input": {"command": "docker compose ps -a"}},
+                    {"type": "tool_use", "id": "tu_grun", "name": "Bash", "input": {"command": "gcloud run services list"}},
+                    {"type": "tool_use", "id": "tu_azca", "name": "Bash", "input": {"command": "az containerapp list -o table"}},
+                    {"type": "tool_use", "id": "tu_pip_fjson", "name": "Bash", "input": {"command": "pip-audit -fjson"}},
+                    {"type": "tool_use", "id": "tu_pip_fix", "name": "Bash", "input": {"command": "pip-audit --fix"}},
+                    {"type": "tool_use", "id": "tu_ba_lu", "name": "Bash", "input": {"command": "bundle-audit check -lu"}},
+                    {"type": "tool_use", "id": "tu_ba_Fjson", "name": "Bash", "input": {"command": "bundle exec bundle audit -Fjson"}},
+                    {"type": "tool_use", "id": "tu_ba_upd", "name": "Bash", "input": {"command": "bundle-audit update"}},
+                    {"type": "tool_use", "id": "tu_hh_ojson", "name": "Bash", "input": {"command": "helm history api -ojson"}},
+                    {"type": "tool_use", "id": "tu_cps_json", "name": "Bash", "input": {"command": "docker compose ps --format json"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_hh", "content": helm_hist},
+                    {"type": "tool_result", "tool_use_id": "tu_hs", "content": helm_status},
+                    {"type": "tool_result", "tool_use_id": "tu_cps", "content": compose_ps},
+                    {"type": "tool_result", "tool_use_id": "tu_grun", "content": grun},
+                    {"type": "tool_result", "tool_use_id": "tu_azca", "content": az_ca},
+                    {"type": "tool_result", "tool_use_id": "tu_pip_fjson", "content": pip_json_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_pip_fix", "content": pip_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_ba_lu", "content": ba_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_ba_Fjson", "content": pip_json_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_ba_upd", "content": ba_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_hh_ojson", "content": pip_json_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_cps_json", "content": pip_json_raw}
+                ]}
+            ]
+        });
+        let ra = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&anth).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("5 Wave 31-8 display views must compact while 7 bypass commands pass through");
+        assert_eq!(ra.stats.results, 5);
+        assert_eq!(ra.pending_sticky.len(), 5);
+        let out_a: Value = serde_json::from_slice(&ra.body).unwrap();
+        let ab = out_a["messages"][1]["content"].as_array().unwrap();
+        for (idx, prefix, needle) in [
+            (0usize, "helm history:", "#106  failed"),
+            (1, "helm status: billing", "CrashLoopBackOff"),
+            (2, "docker compose ps:", "shop-migrate-1 (migrate)"),
+            (3, "gcloud run services list:", "svc-checkout-err"),
+            (4, "az containerapp list:", "ca-jobs-stopped"),
+        ] {
+            let s = ab[idx]["content"].as_str().unwrap();
+            assert!(
+                s.starts_with(prefix) && s.contains(needle),
+                "idx {idx}:\n{s}"
+            );
+            assert!(
+                s.contains("[L") && !s.contains("[stdout:"),
+                "idx {idx}:\n{s}"
+            );
+        }
+        // All 7 bypass commands passed through 100% UNCOMPACTED!
+        assert_eq!(ab[5]["content"].as_str().unwrap(), pip_json_raw);
+        assert_eq!(ab[6]["content"].as_str().unwrap(), pip_raw);
+        assert_eq!(ab[7]["content"].as_str().unwrap(), ba_raw);
+        assert_eq!(ab[8]["content"].as_str().unwrap(), pip_json_raw);
+        assert_eq!(ab[9]["content"].as_str().unwrap(), ba_raw);
+        assert_eq!(ab[10]["content"].as_str().unwrap(), pip_json_raw);
+        assert_eq!(ab[11]["content"].as_str().unwrap(), pip_json_raw);
+
+        // 2. OpenAI Chat Completions: `docker-compose ps` + `uv run --frozen pip-audit`
+        let oai_chat = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": "Check stack."},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "c_cps", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"docker-compose ps -a\"}"}},
+                    {"id": "c_pip", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"uv run --frozen pip-audit\"}"}},
+                    {"id": "c_bypass", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"uv run pip-audit --fix\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c_cps", "content": compose_ps},
+                {"role": "tool", "tool_call_id": "c_pip", "content": pip_raw},
+                {"role": "tool", "tool_call_id": "c_bypass", "content": pip_raw}
+            ]
+        });
+        let rc = compact_openai_chat_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&oai_chat).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("OpenAI Chat Wave 31-8 views compact");
+        assert_eq!(rc.stats.results, 2);
+        let out_c: Value = serde_json::from_slice(&rc.body).unwrap();
+        let c_cps = out_c["messages"][2]["content"].as_str().unwrap();
+        let c_pip = out_c["messages"][3]["content"].as_str().unwrap();
+        assert!(
+            c_cps.starts_with("docker compose ps:") && !c_cps.contains("[stdout:"),
+            "{c_cps}"
+        );
+        assert!(
+            c_pip.starts_with("pip-audit:") && !c_pip.contains("[stdout:"),
+            "{c_pip}"
+        );
+        assert_eq!(out_c["messages"][4]["content"].as_str().unwrap(), pip_raw);
+
+        // 3. OpenAI Responses (stateful delta `previous_response_id` -> hintless content detection!)
+        let oai_delta = json!({
+            "model": "o3",
+            "previous_response_id": "resp_prev_01",
+            "input": [
+                {"type": "function_call_output", "call_id": "fc_hh", "output": helm_hist},
+                {"type": "function_call_output", "call_id": "fc_cps", "output": compose_ps}
+            ]
+        });
+        let rd = compact_openai_responses_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&oai_delta).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("OpenAI Responses stateful delta compacts via hintless detection");
+        assert_eq!(rd.stats.results, 2);
+        let out_d: Value = serde_json::from_slice(&rd.body).unwrap();
+        assert!(
+            out_d["input"][0]["output"]
+                .as_str()
+                .unwrap()
+                .starts_with("helm history:")
+                && !out_d["input"][0]["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("[stdout:")
+        );
+        assert!(
+            out_d["input"][1]["output"]
+                .as_str()
+                .unwrap()
+                .starts_with("docker compose ps:")
+                && !out_d["input"][1]["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("[stdout:")
+        );
+
+        // 4. Google Gemini `:generateContent`
+        let gem = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "g_hs", "name": "run_shell", "args": {"command": "helm status billing"}}},
+                    {"functionCall": {"id": "g_ba", "name": "run_shell", "args": {"command": "bundle exec bundle audit"}}},
+                    {"functionCall": {"id": "g_ba_lu", "name": "run_shell", "args": {"command": "bundle-audit check -lu"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "g_hs", "name": "run_shell", "response": {"output": helm_status}}},
+                    {"functionResponse": {"id": "g_ba", "name": "run_shell", "response": {"output": ba_raw}}},
+                    {"functionResponse": {"id": "g_ba_lu", "name": "run_shell", "response": {"output": ba_raw}}}
+                ]}
+            ]
+        });
+        let rg = compact_gemini_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&gem).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Gemini Wave 31-8 views compact while -lu passes through");
+        assert_eq!(rg.stats.results, 2);
+        let out_g: Value = serde_json::from_slice(&rg.body).unwrap();
+        let g_hs = out_g["contents"][1]["parts"][0]["functionResponse"]["response"]["output"]
+            .as_str()
+            .unwrap();
+        let g_ba = out_g["contents"][1]["parts"][1]["functionResponse"]["response"]["output"]
+            .as_str()
+            .unwrap();
+        let g_lu = out_g["contents"][1]["parts"][2]["functionResponse"]["response"]["output"]
+            .as_str()
+            .unwrap();
+        assert!(
+            g_hs.starts_with("helm status: billing") && !g_hs.contains("[stdout:"),
+            "{g_hs}"
+        );
+        assert!(
+            g_ba.starts_with("bundle-audit:") && !g_ba.contains("[stdout:"),
+            "{g_ba}"
+        );
+        assert_eq!(
+            g_lu, ba_raw,
+            "bundle-audit check -lu must pass through uncompacted"
+        );
+    }
+
+    #[test]
+    fn provider_block_resilience_anthropic_thinking_openai_reasoning_gemini_thought_signature() {
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+        let big_json = large_json_array();
+        let big_log = large_structured_log();
+
+        // 1. Anthropic: `thinking` (`signature`) + `redacted_thinking` (`data`) + multi-point
+        //    `cache_control` (system, tools, prior turn, earlier block in final turn, sliding Turn 2).
+        let anth_t1 = json!({
+            "model": "claude-opus-5-5",
+            "thinking": {"type": "enabled", "budget_tokens": 8192},
+            "system": [{"type": "text", "text": "Be precise.", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            "tools": [{"name": "Bash", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral"}}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Check cluster."}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Inspecting health first.", "signature": "sig_exact_anth_001"},
+                    {"type": "redacted_thinking", "data": "opaque_redacted_payload_001=="},
+                    {"type": "tool_use", "id": "tu_cc_guard", "name": "Bash", "input": {"command": "curl /a"}},
+                    {"type": "tool_use", "id": "tu_live_1", "name": "Bash", "input": {"command": "curl /b"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_cc_guard", "content": big_json, "cache_control": {"type": "ephemeral"}},
+                    {"type": "tool_result", "tool_use_id": "tu_live_1", "content": big_log}
+                ]}
+            ]
+        });
+        let ra1 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&anth_t1).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("block after cache_control must compact");
+        assert_eq!(ra1.stats.results, 1);
+        let out_a1: Value = serde_json::from_slice(&ra1.body).unwrap();
+        assert_eq!(out_a1["thinking"], anth_t1["thinking"]);
+        assert_eq!(out_a1["system"], anth_t1["system"]);
+        assert_eq!(out_a1["tools"], anth_t1["tools"]);
+        assert_eq!(out_a1["messages"][1], anth_t1["messages"][1]);
+        assert_eq!(
+            out_a1["messages"][2]["content"][0], anth_t1["messages"][2]["content"][0],
+            "cache_control-protected tool_result must stay byte-identical"
+        );
+        let compacted_live_1 = out_a1["messages"][2]["content"][1]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            compacted_live_1.contains("[justless recall "),
+            "{compacted_live_1}"
+        );
+
+        // Turn 2: `cache_control` slides onto `tu_live_1`, new `thinking` + `redacted_thinking`
+        // added -> StickyCache replays `tu_live_1` verbatim while preserving ALL thinking blocks & cache_control!
+        sticky.lock().unwrap().commit_all(ra1.pending_sticky);
+        let anth_t2 = json!({
+            "model": "claude-opus-5-5",
+            "thinking": {"type": "enabled", "budget_tokens": 8192},
+            "system": anth_t1["system"],
+            "tools": anth_t1["tools"],
+            "messages": [
+                anth_t1["messages"][0],
+                anth_t1["messages"][1],
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_cc_guard", "content": big_json},
+                    {"type": "tool_result", "tool_use_id": "tu_live_1", "content": big_log, "cache_control": {"type": "ephemeral"}}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Root cause isolated.", "signature": "sig_exact_anth_002"},
+                    {"type": "redacted_thinking", "data": "opaque_redacted_payload_002=="},
+                    {"type": "tool_use", "id": "tu_live_2", "name": "Bash", "input": {"command": "curl /c"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_live_2", "content": big_json}
+                ]}
+            ]
+        });
+        let ra2 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&anth_t2).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 2 replays tu_live_1 and compacts tu_live_2");
+        assert_eq!(ra2.sticky_replayed, 1);
+        assert_eq!(ra2.stats.results, 1);
+        let out_a2: Value = serde_json::from_slice(&ra2.body).unwrap();
+        assert_eq!(out_a2["messages"][1], anth_t2["messages"][1]);
+        assert_eq!(out_a2["messages"][3], anth_t2["messages"][3]);
+        assert_eq!(
+            out_a2["messages"][2]["content"][1]["content"]
+                .as_str()
+                .unwrap(),
+            compacted_live_1
+        );
+        assert_eq!(
+            out_a2["messages"][2]["content"][1]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+
+        // 2. OpenAI Responses: `reasoning` items (`encrypted_content` + `summary`) preserved verbatim
+        //    across Turn 1 -> Turn 2; trailing `reasoning` blocks prior compaction; empty `previous_response_id` fails closed.
+        let resp_t1 = json!({
+            "model": "o3",
+            "input": [
+                {"type": "message", "role": "user", "content": "Inspect build."},
+                {"type": "reasoning", "id": "rs_01", "status": "completed", "summary": [{"type": "summary_text", "text": "Checking output"}], "encrypted_content": "enc_reasoning_blob_001=="},
+                {"type": "function_call", "call_id": "fc_r1", "name": "shell", "arguments": "{\"command\":\"curl /metrics\"}"},
+                {"type": "function_call_output", "call_id": "fc_r1", "output": big_json}
+            ]
+        });
+        let rr1 = compact_openai_responses_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&resp_t1).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Responses Turn 1 compacts paired function_call_output");
+        let out_r1: Value = serde_json::from_slice(&rr1.body).unwrap();
+        assert_eq!(
+            out_r1["input"][1], resp_t1["input"][1],
+            "reasoning item must be verbatim"
+        );
+        assert_eq!(
+            out_r1["input"][2], resp_t1["input"][2],
+            "function_call must be verbatim"
+        );
+        let r1_compacted = out_r1["input"][3]["output"].as_str().unwrap().to_owned();
+        sticky.lock().unwrap().commit_all(rr1.pending_sticky);
+
+        let mut resp_t2 = resp_t1.clone();
+        resp_t2["input"].as_array_mut().unwrap().push(json!({
+            "type": "reasoning",
+            "id": "rs_02",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": "Digging into logs"}],
+            "encrypted_content": "enc_reasoning_blob_002=="
+        }));
+        resp_t2["input"].as_array_mut().unwrap().push(json!({
+            "type": "function_call",
+            "call_id": "fc_r2",
+            "name": "shell",
+            "arguments": "{\"command\":\"docker logs api\"}"
+        }));
+        resp_t2["input"].as_array_mut().unwrap().push(json!({
+            "type": "function_call_output",
+            "call_id": "fc_r2",
+            "output": big_log
+        }));
+        let rr2 = compact_openai_responses_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&resp_t2).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Responses Turn 2 replays fc_r1 and compacts fc_r2");
+        assert_eq!(rr2.sticky_replayed, 1);
+        assert_eq!(rr2.stats.results, 1);
+        let out_r2: Value = serde_json::from_slice(&rr2.body).unwrap();
+        assert_eq!(out_r2["input"][1], resp_t2["input"][1]);
+        assert_eq!(out_r2["input"][3]["output"].as_str().unwrap(), r1_compacted);
+        assert_eq!(out_r2["input"][4], resp_t2["input"][4]);
+        assert_eq!(out_r2["input"][5], resp_t2["input"][5]);
+
+        // Empty `previous_response_id: ""` must NOT enable single-item delta compaction.
+        let empty_prev = json!({
+            "model": "o3",
+            "previous_response_id": "",
+            "input": [{"type": "function_call_output", "call_id": "fc_solo", "output": big_json}]
+        });
+        assert!(
+            compact_openai_responses_live_zone(
+                &ws,
+                &Body::parse(&serde_json::to_vec(&empty_prev).unwrap()).unwrap(),
+                &live_options(),
+                None,
+            )
+            .is_none()
+        );
+
+        // Trailing `reasoning` item AFTER `function_call_output` protects earlier output from live mutation.
+        let trailing_reasoning = json!({
+            "model": "o3",
+            "input": [
+                {"type": "message", "role": "user", "content": "Go."},
+                {"type": "function_call", "call_id": "fc_x", "name": "shell", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "fc_x", "output": big_json},
+                {"type": "reasoning", "id": "rs_tail", "encrypted_content": "enc_tail"}
+            ]
+        });
+        assert!(
+            compact_openai_responses_live_zone(
+                &ws,
+                &Body::parse(&serde_json::to_vec(&trailing_reasoning).unwrap()).unwrap(),
+                &live_options(),
+                None,
+            )
+            .is_none()
+        );
+
+        // 3. Google Gemini: `thought: true` + `thoughtSignature` on `model` parts AND a
+        //    `thoughtSignature` part inside the final turn protects everything before it while
+        //    preserving FIFO pairing for parts strictly after it!
+        let gem_req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"thought": true, "text": "Inspecting first and second results."},
+                    {"thoughtSignature": "sig_gem_model_001", "functionCall": {"name": "read_file", "args": {"file_path": "src/first.rs"}}},
+                    {"thought_signature": "sig_gem_model_002", "functionCall": {"name": "read_file", "args": {"file_path": "src/second.rs"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "read_file", "response": {"content": large_rust_source()}}},
+                    {"thought": true, "text": "signed boundary", "thoughtSignature": "sig_gem_mid_003"},
+                    {"functionResponse": {"name": "read_file", "response": {"content": large_rust_source()}, "parts": [{"inlineData": {"mimeType": "image/png", "data": "AA=="}}]}}
+                ]}
+            ]
+        });
+        let rg = compact_gemini_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&gem_req).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("part strictly after thoughtSignature should compact with aligned FIFO pairing");
+        assert_eq!(rg.stats.results, 1);
+        let out_g: Value = serde_json::from_slice(&rg.body).unwrap();
+        assert_eq!(out_g["contents"][0], gem_req["contents"][0]);
+        assert_eq!(
+            out_g["contents"][1]["parts"][0], gem_req["contents"][1]["parts"][0],
+            "functionResponse BEFORE thoughtSignature in final turn must stay byte-identical"
+        );
+        assert_eq!(
+            out_g["contents"][1]["parts"][1], gem_req["contents"][1]["parts"][1],
+            "thoughtSignature part must stay byte-identical"
+        );
+        assert_eq!(
+            out_g["contents"][1]["parts"][2]["functionResponse"]["parts"],
+            gem_req["contents"][1]["parts"][2]["functionResponse"]["parts"],
+            "multimodal sibling functionResponse.parts must stay byte-identical"
+        );
+        let second_out =
+            out_g["contents"][1]["parts"][2]["functionResponse"]["response"]["content"]
+                .as_str()
+                .unwrap();
+        assert!(
+            second_out.starts_with("[outline: src/second.rs · "),
+            "FIFO call context must align to src/second.rs after skipped protected part:\n{second_out}"
+        );
     }
 }

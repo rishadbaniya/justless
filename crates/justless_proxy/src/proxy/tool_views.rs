@@ -352,18 +352,21 @@ static AUDIT_ADVISORY_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Attempts to compact recognized cloud / Kubernetes / IaC display outputs
 /// (`terraform validate` / `tofu validate`, `kubectl rollout history` /
-/// `oc rollout history`, `aws ec2 describe-instances --output text|table`,
-/// `gcloud sql instances list` and other allowlisted `gcloud ... list`,
-/// `az aks nodepool list` and other allowlisted `az ... list -o table`,
-/// `aws cloudformation describe-stack-events`, `aws s3 ls`, and `kubectl diff`
-/// / `helm template` when paired via `cmd_hint`) by delegating directly to
-/// `justless_views::cloud_views` and rewriting `[stdout:A-B]` pointers to
-/// proxy-native `[LA-LB]` spans.
+/// `oc rollout history`, `helm history`, `helm status`,
+/// `aws ec2 describe-instances --output text|table`,
+/// `gcloud sql instances list`, `gcloud run services list`,
+/// `gcloud container clusters list`, and other allowlisted `gcloud ... list`,
+/// `az aks nodepool list`, `az webapp list`, `az containerapp list`, and other
+/// allowlisted `az ... list -o table`, `aws cloudformation describe-stack-events`,
+/// `aws s3 ls`, and `kubectl diff` / `helm template` when paired via `cmd_hint`)
+/// by delegating directly to `justless_views::cloud_views` and rewriting
+/// `[stdout:A-B]` pointers to proxy-native `[LA-LB]` spans.
 ///
 /// Strictly fail-closed: rejects JSON/XML/YAML machine payloads, explicit
-/// machine-mode flags (`-json`, `--output json|yaml`, `--revision`, `--query`),
-/// secret-bearing cloud subcommands (`aws sts`, `gcloud secrets`, `az keyvault`),
-/// ordinary prose, source code, and generic SQL/CLI tables.
+/// machine-mode flags (`-json`, `-o json|yaml`, `-ojson`, `-oyaml`, `--output`,
+/// `--format json|yaml`, `--uri`, `--raw-links`, `--debug`, `--revision`,
+/// `--query`), secret-bearing cloud subcommands (`aws sts`, `gcloud secrets`,
+/// `az keyvault`), ordinary prose, source code, and generic SQL/CLI tables.
 pub(super) fn compact_cloud_view(
     text: &str,
     budget: usize,
@@ -405,6 +408,74 @@ pub(super) fn compact_cloud_view(
     }
 
     None
+}
+
+/// Attempts to compact `docker compose ps`, `podman compose ps`,
+/// `docker-compose ps`, and `podman-compose ps` outputs by delegating directly
+/// to `justless_views::cli_views` (`ViewKind::ComposePs`) and rewriting
+/// `[stdout:A-B]` pointers to proxy-native `[LA-LB]` spans.
+///
+/// Strictly fail-closed: rejects JSON/YAML machine payloads, `--format`,
+/// `-q`/`--quiet`, `-aq`, `--services`, `--json`, out-of-workspace `-f` paths,
+/// Kubernetes tables, prose, and source code.
+pub(super) fn compact_compose_ps(
+    text: &str,
+    budget: usize,
+    cmd_hint: Option<&str>,
+) -> Option<String> {
+    if !eligible_input(text, budget) || looks_like_machine_lint_payload(text) {
+        return None;
+    }
+    let first_trimmed = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if first_trimmed == "---" || first_trimmed.starts_with("--- ") {
+        return None;
+    }
+
+    if let Some(cmd) = cmd_hint {
+        match classify_compose_ps_cmd_hint(cmd) {
+            ComposePsCmdHint::Supported(words) => {
+                let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                let report = justless_views::cli_views::format(&refs, text, budget)?;
+                let normalized = normalize_proxy_refs(&report);
+                return (!normalized.is_empty()
+                    && normalized.len() <= budget
+                    && normalized.len() < text.len())
+                .then_some(normalized);
+            }
+            ComposePsCmdHint::ExplicitMachineMode => return None,
+            ComposePsCmdHint::Unknown => {}
+        }
+    }
+
+    if let Some(words) = detect_compose_ps_candidate(text)
+        && let Some(report) = justless_views::cli_views::format(words, text, budget)
+    {
+        let normalized = normalize_proxy_refs(&report);
+        if !normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len() {
+            return Some(normalized);
+        }
+    }
+
+    None
+}
+
+/// Returns `true` when `cmd_hint` explicitly invokes a cloud, compose-ps, or
+/// security-audit command in a machine-formatted, mutating, debug, quiet, or
+/// secret-bearing mode (such as `pip-audit -fjson`, `pip-audit --fix`,
+/// `bundle-audit check -Fjson`, `bundle-audit check -lu`, `bundle-audit update`,
+/// `helm history web -ojson`, `helm status web --debug`,
+/// `docker compose ps --format json`, `docker compose ps -q`,
+/// `gcloud run services list --format json`, `az webapp list -ojson`,
+/// `aws sts ...`, `gcloud secrets ...`, `az keyvault ...`) so proxy live
+/// compaction fails closed and passes the output through completely untouched.
+pub(super) fn cmd_hint_rejects_live_compaction(cmd: &str) -> bool {
+    matches!(
+        classify_security_audit_cmd_hint(cmd),
+        AuditCmdHint::ExplicitMachineMode
+    ) || matches!(
+        classify_compose_ps_cmd_hint(cmd),
+        ComposePsCmdHint::ExplicitMachineMode
+    ) || is_strictly_rejected_cloud_cmd_hint(cmd)
 }
 
 /// Attempts to compact recognized security audit outputs (`pip-audit`,
@@ -4228,6 +4299,34 @@ enum CloudCmdHint {
 }
 
 fn skip_leading_cmd_wrappers<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+    const RUNNER_VALUED_FLAGS: [&str; 26] = [
+        "-C",
+        "--directory",
+        "--project",
+        "-p",
+        "--python",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--from",
+        "--env-file",
+        "--group",
+        "--extra",
+        "--package",
+        "--index",
+        "--index-url",
+        "--extra-index-url",
+        "--default-index",
+        "--resolution",
+        "--prerelease",
+        "--python-preference",
+        "--python-fetch",
+        "--exclude-newer",
+        "--cache-dir",
+        "--config-file",
+        "--color",
+        "-e",
+    ];
     let mut idx = 0usize;
     while idx < words.len() {
         let w = words[idx];
@@ -4240,8 +4339,36 @@ fn skip_leading_cmd_wrappers<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
             idx += 1;
             continue;
         }
-        if matches!(w, "bundle" | "bundler") && words.get(idx + 1) == Some(&"exec") {
+        let is_exec_runner = matches!(
+            (w, words.get(idx + 1).copied()),
+            (
+                "bundle" | "bundler" | "fnm" | "asdf" | "pyenv" | "rbenv",
+                Some("exec")
+            ) | (
+                "uv" | "poetry" | "pipenv" | "pdm" | "pixi" | "volta" | "dotenvx" | "doppler",
+                Some("run")
+            )
+        );
+        if is_exec_runner {
             idx += 2;
+            while idx < words.len() {
+                let flag = words[idx];
+                if flag == "--" {
+                    idx += 1;
+                    break;
+                }
+                if !flag.starts_with('-') {
+                    break;
+                }
+                idx += 1;
+                if !flag.contains('=')
+                    && (RUNNER_VALUED_FLAGS.contains(&flag)
+                        || matches!(flag, "--environment" | "--gemfile"))
+                    && idx < words.len()
+                {
+                    idx += 1;
+                }
+            }
             continue;
         }
         break;
@@ -4276,7 +4403,75 @@ fn classify_cloud_cmd_hint(cmd: &str) -> CloudCmdHint {
     CloudCmdHint::Unknown
 }
 
+fn is_secret_bearing_cloud_command(words: &[&str]) -> bool {
+    let tail = skip_leading_cmd_wrappers(words);
+    let Some((&prog_raw, rest)) = tail.split_first() else {
+        return false;
+    };
+    match normalized_prog_name(prog_raw).as_str() {
+        "aws" => rest
+            .iter()
+            .any(|&a| matches!(a, "sts" | "secretsmanager" | "ssm" | "kms")),
+        "gcloud" => rest.iter().any(|&a| matches!(a, "secrets" | "auth")),
+        "az" => rest.iter().any(|&a| matches!(a, "keyvault" | "ad")),
+        _ => false,
+    }
+}
+
+fn is_allowlisted_gcloud_list(rest: &[&str]) -> bool {
+    let pos: Vec<&str> = rest
+        .iter()
+        .copied()
+        .take_while(|&a| a != "--")
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    matches!(
+        pos.as_slice(),
+        ["compute", "instances", "list", ..]
+            | ["compute", "disks", "list", ..]
+            | ["compute", "forwarding-rules", "list", ..]
+            | ["compute", "addresses", "list", ..]
+            | ["compute", "backend-services", "list", ..]
+            | ["run", "services", "list", ..]
+            | ["run", "jobs", "list", ..]
+            | ["run", "revisions", "list", ..]
+            | ["container", "clusters", "list", ..]
+            | ["container", "node-pools", "list", ..]
+            | ["sql", "instances", "list", ..]
+            | ["redis", "instances", "list", ..]
+            | ["functions", "list", ..]
+            | ["builds", "list", ..]
+            | ["projects", "list", ..]
+    )
+}
+
+fn is_allowlisted_az_list(rest: &[&str]) -> bool {
+    let pos: Vec<&str> = rest
+        .iter()
+        .copied()
+        .take_while(|&a| a != "--")
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    matches!(
+        pos.as_slice(),
+        ["vm", "list", ..]
+            | ["aks", "list", ..]
+            | ["aks", "nodepool", "list", ..]
+            | ["webapp", "list", ..]
+            | ["functionapp", "list", ..]
+            | ["containerapp", "list", ..]
+            | ["container", "list", ..]
+            | ["group", "list", ..]
+            | ["resource", "list", ..]
+            | ["network", "vnet", "list", ..]
+            | ["network", "lb", "list", ..]
+    )
+}
+
 fn is_rejected_cloud_command(words: &[&str]) -> bool {
+    if is_secret_bearing_cloud_command(words) {
+        return true;
+    }
     let tail = skip_leading_cmd_wrappers(words);
     let Some((&prog_raw, rest)) = tail.split_first() else {
         return false;
@@ -4286,20 +4481,66 @@ fn is_rejected_cloud_command(words: &[&str]) -> bool {
         "kubectl" | "oc" => {
             rest.contains(&"diff") || rest.windows(2).any(|w| w == ["rollout", "history"])
         }
-        "helm" => rest.contains(&"template") || rest.windows(2).any(|w| w == ["get", "manifest"]),
-        "aws" => {
-            rest.windows(2).any(|w| {
-                matches!(
-                    w,
-                    ["ec2", "describe-instances"]
-                        | ["s3", "ls"]
-                        | ["cloudformation", "describe-stack-events"]
-                )
-            }) || rest
-                .iter()
-                .any(|&a| matches!(a, "sts" | "secretsmanager" | "ssm" | "kms"))
+        "helm" => {
+            rest.contains(&"template")
+                || rest.contains(&"history")
+                || rest.contains(&"hist")
+                || rest.contains(&"status")
+                || rest.windows(2).any(|w| w == ["get", "manifest"])
         }
+        "aws" => rest.windows(2).any(|w| {
+            matches!(
+                w,
+                ["ec2", "describe-instances"]
+                    | ["s3", "ls"]
+                    | ["cloudformation", "describe-stack-events"]
+            )
+        }),
         "gcloud" | "az" => rest.contains(&"list"),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `cmd` is either a secret-bearing cloud command or an
+/// allowlisted cloud display command invoked with explicit machine/debug/query
+/// flags rejected by `cloud_views::kind_tag`.
+fn is_strictly_rejected_cloud_cmd_hint(cmd: &str) -> bool {
+    let Some(words) = extract_final_simple_command(cmd, 0) else {
+        return false;
+    };
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    if justless_views::cloud_views::kind_tag(&refs).is_some() {
+        return false;
+    }
+    if is_secret_bearing_cloud_command(&refs) {
+        return true;
+    }
+    let tail = skip_leading_cmd_wrappers(&refs);
+    let Some((&prog_raw, rest)) = tail.split_first() else {
+        return false;
+    };
+    match normalized_prog_name(prog_raw).as_str() {
+        "terraform" | "tofu" | "terragrunt" => rest.contains(&"validate"),
+        "kubectl" | "oc" => {
+            rest.contains(&"diff") || rest.windows(2).any(|w| w == ["rollout", "history"])
+        }
+        "helm" => {
+            rest.contains(&"template")
+                || rest.contains(&"history")
+                || rest.contains(&"hist")
+                || rest.contains(&"status")
+                || rest.windows(2).any(|w| w == ["get", "manifest"])
+        }
+        "aws" => rest.windows(2).any(|w| {
+            matches!(
+                w,
+                ["ec2", "describe-instances"]
+                    | ["s3", "ls"]
+                    | ["cloudformation", "describe-stack-events"]
+            )
+        }),
+        "gcloud" => is_allowlisted_gcloud_list(rest),
+        "az" => is_allowlisted_az_list(rest),
         _ => false,
     }
 }
@@ -4569,12 +4810,20 @@ fn detect_cloud_view_candidates(text: &str) -> Vec<&'static [&'static str]> {
         out.push(&["aws", "cloudformation", "describe-stack-events"]);
     }
 
-    // 6. `az ... list -o table` (header + dashed underline + Azure-specific column names)
+    // 6. `helm history` & `helm status` (strictly fail-closed against rollout history / describe / YAML)
+    if detect_helm_history(&clean_lines) {
+        out.push(&["helm", "history", "release"]);
+    }
+    if detect_helm_status(&clean_lines) {
+        out.push(&["helm", "status", "release"]);
+    }
+
+    // 7. `az ... list -o table` (header + dashed underline + Azure-specific column names)
     if let Some(az_cmd) = detect_az_table_command(&clean_lines) {
         out.push(az_cmd);
     }
 
-    // 7. `gcloud ... list` (ALL-CAPS header + Cloud-specific column names)
+    // 8. `gcloud ... list` (ALL-CAPS header + Cloud-specific column names)
     if let Some(gcloud_cmd) = detect_gcloud_table_command(&clean_lines) {
         out.push(gcloud_cmd);
     }
@@ -4589,6 +4838,111 @@ fn detect_cloud_view_candidates(text: &str) -> Vec<&'static [&'static str]> {
     }
 
     out
+}
+
+fn is_helm_history_status_token(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "deployed"
+            | "superseded"
+            | "failed"
+            | "uninstalled"
+            | "uninstalling"
+            | "pending-install"
+            | "pending-upgrade"
+            | "pending-rollback"
+            | "unknown"
+    )
+}
+
+fn detect_helm_history(clean_lines: &[Cow<'_, str>]) -> bool {
+    let mut header_idx = None;
+    for (idx, line) in clean_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_cloud_warning_line(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("REVISION")
+            && trimmed.contains("STATUS")
+            && trimmed.contains("CHART")
+        {
+            header_idx = Some(idx);
+            break;
+        }
+        return false;
+    }
+    let Some(h_idx) = header_idx else {
+        return false;
+    };
+    let mut matched = 0usize;
+    let mut total = 0usize;
+    for line in &clean_lines[h_idx + 1..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_cloud_warning_line(trimmed) {
+            continue;
+        }
+        total += 1;
+        let first_tok = trimmed.split_whitespace().next().unwrap_or_default();
+        let has_rev = !first_tok.is_empty() && first_tok.bytes().all(|b| b.is_ascii_digit());
+        let has_status = trimmed
+            .split_whitespace()
+            .skip(1)
+            .any(is_helm_history_status_token);
+        if has_rev && has_status {
+            matched += 1;
+        }
+    }
+    matched >= 3 && matched.saturating_mul(5) >= total.saturating_mul(4)
+}
+
+fn detect_helm_status(clean_lines: &[Cow<'_, str>]) -> bool {
+    let mut saw_name = false;
+    let mut saw_status = false;
+    let mut saw_revision = false;
+    let mut saw_helm_marker = false;
+    let mut in_meta = true;
+
+    for line in clean_lines {
+        let raw = line.as_ref();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if in_meta {
+            if is_cloud_warning_line(trimmed) {
+                continue;
+            }
+            if !raw.starts_with([' ', '\t'])
+                && matches!(trimmed, "HOOKS:" | "RESOURCES:" | "NOTES:")
+            {
+                saw_helm_marker = true;
+                in_meta = false;
+                continue;
+            }
+            if raw.starts_with("NAME:") {
+                saw_name = true;
+            } else if raw.starts_with("STATUS:") {
+                saw_status = true;
+            } else if raw.starts_with("REVISION:") {
+                saw_revision = true;
+            } else if raw.starts_with("LAST DEPLOYED:") || raw.starts_with("TEST SUITE:") {
+                saw_helm_marker = true;
+            } else if raw.starts_with("NAMESPACE:") || raw.starts_with("DESCRIPTION:") {
+                // Valid Helm status metadata fields.
+            } else if !saw_name {
+                return false;
+            } else {
+                // Unexpected non-metadata line before any Helm section.
+                return false;
+            }
+        } else if !raw.starts_with([' ', '\t'])
+            && matches!(trimmed, "HOOKS:" | "RESOURCES:" | "NOTES:")
+        {
+            saw_helm_marker = true;
+        }
+    }
+
+    saw_name && saw_status && saw_revision && saw_helm_marker
 }
 
 fn detect_az_table_command(clean_lines: &[Cow<'_, str>]) -> Option<&'static [&'static str]> {
@@ -4639,6 +4993,9 @@ fn detect_az_table_command(clean_lines: &[Cow<'_, str>]) -> Option<&'static [&'s
         }
         if has("DefaultHostName") {
             return Some(&["az", "webapp", "list", "-o", "table"]);
+        }
+        if has("RunningStatus") || has("Fqdn") {
+            return Some(&["az", "containerapp", "list", "-o", "table"]);
         }
         if has("PowerState") || has("HardwareProfile") {
             return Some(&["az", "vm", "list", "-o", "table"]);
@@ -4695,7 +5052,167 @@ fn detect_gcloud_table_command(clean_lines: &[Cow<'_, str>]) -> Option<&'static 
 }
 
 // ---------------------------------------------------------------------------
-// 7. Security audit views (`justless_views::cli_views`)
+// 7. Compose ps views (`justless_views::cli_views::ViewKind::ComposePs`)
+
+enum ComposePsCmdHint {
+    Supported(Vec<String>),
+    ExplicitMachineMode,
+    Unknown,
+}
+
+fn classify_compose_ps_cmd_hint(cmd: &str) -> ComposePsCmdHint {
+    let Some(words) = extract_final_simple_command(cmd, 0) else {
+        return ComposePsCmdHint::Unknown;
+    };
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    if justless_views::cli_views::kind_tag(&refs) == Some("compose_ps") {
+        return ComposePsCmdHint::Supported(words);
+    }
+    if is_rejected_compose_ps_command(&refs) {
+        return ComposePsCmdHint::ExplicitMachineMode;
+    }
+    ComposePsCmdHint::Unknown
+}
+
+fn is_rejected_compose_ps_command(words: &[&str]) -> bool {
+    let tail = skip_leading_cmd_wrappers(words);
+    let Some((&prog_raw, rest)) = tail.split_first() else {
+        return false;
+    };
+    match normalized_prog_name(prog_raw).as_str() {
+        "docker" | "podman" => rest.first() == Some(&"compose") && rest.contains(&"ps"),
+        "docker-compose" | "podman-compose" => rest.contains(&"ps"),
+        _ => false,
+    }
+}
+
+fn is_compose_ps_status(status: &str) -> bool {
+    let lower = status.trim().to_ascii_lowercase();
+    lower == "up"
+        || lower.starts_with("up ")
+        || lower == "running"
+        || lower.starts_with("running ")
+        || lower.starts_with("exited")
+        || lower.starts_with("exit ")
+        || lower.starts_with("restarting")
+        || lower.starts_with("dead")
+        || lower.starts_with("created")
+        || lower.starts_with("paused")
+        || lower.starts_with("removing")
+        || lower.starts_with("removal")
+}
+
+fn detect_compose_ps_candidate(text: &str) -> Option<&'static [&'static str]> {
+    let clean_lines: Vec<Cow<'_, str>> = text
+        .lines()
+        .map(|l| strip_ansi_cow(l.trim_end_matches('\r')))
+        .collect();
+    let mut header_idx = None;
+    for (idx, line) in clean_lines.iter().enumerate() {
+        if !line.trim().is_empty() {
+            header_idx = Some(idx);
+            break;
+        }
+    }
+    let h_idx = header_idx?;
+    let header_raw = clean_lines[h_idx].as_ref().trim_end();
+    let use_tabs = header_raw.contains('\t');
+    let cols: Vec<(String, usize)> = if use_tabs {
+        header_raw
+            .split('\t')
+            .enumerate()
+            .map(|(i, h)| (h.trim().to_ascii_uppercase(), i))
+            .collect()
+    } else {
+        let mut parsed = Vec::new();
+        let ascii = header_raw.is_ascii();
+        for m in CLOUD_TABLE_COL_RE.find_iter(header_raw) {
+            let c = m.as_str();
+            let valid = c.bytes().any(|b| b.is_ascii_uppercase())
+                && c.bytes().all(|b| {
+                    b.is_ascii_uppercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'_' | b'-' | b' ' | b'/')
+                });
+            if !valid {
+                return None;
+            }
+            let pos = if ascii {
+                m.start()
+            } else {
+                header_raw[..m.start()].chars().count()
+            };
+            parsed.push((c.to_ascii_uppercase(), pos));
+        }
+        parsed
+    };
+    if cols.len() < 3 {
+        return None;
+    }
+    let find_col = |names: &[&str]| cols.iter().position(|(h, _)| names.iter().any(|n| h == n));
+    if find_col(&["READY", "RESTARTS", "NAMESPACE", "DESIRED", "AVAILABLE"]).is_some() {
+        return None;
+    }
+    let name_idx = find_col(&["NAME", "NAMES"])?;
+    let status_idx = find_col(&["STATUS", "STATE"])?;
+    let has_service = find_col(&["SERVICE"]).is_some();
+    let has_container_id = find_col(&["CONTAINER ID"]).is_some();
+    let has_image = find_col(&["IMAGE"]).is_some();
+    let has_cmd_ports_created = find_col(&["COMMAND", "PORTS", "CREATED"]).is_some();
+    if !(has_service || has_container_id || (has_image && has_cmd_ports_created)) {
+        return None;
+    }
+
+    let mut rows = 0usize;
+    for line in clean_lines.iter().skip(h_idx + 1) {
+        let raw = line.as_ref().trim_end();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t')) {
+            continue;
+        }
+        let field = |ci: usize| -> Option<&str> {
+            if use_tabs && raw.contains('\t') {
+                return raw.split('\t').nth(ci).map(str::trim);
+            }
+            let start = cols.get(ci)?.1;
+            let end = cols.get(ci + 1).map(|(_, p)| *p);
+            if raw.is_ascii() {
+                let s = start.min(raw.len());
+                let e = end.map_or(raw.len(), |c| c.min(raw.len()));
+                raw.get(s..e).map(str::trim)
+            } else {
+                let s = raw.char_indices().nth(start).map(|(b, _)| b)?;
+                let e = match end {
+                    Some(c) => raw.char_indices().nth(c).map_or(raw.len(), |(b, _)| b),
+                    None => raw.len(),
+                };
+                raw.get(s..e).map(str::trim)
+            }
+        };
+        let name = field(name_idx)?;
+        let status = field(status_idx)?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || !is_compose_ps_status(status)
+        {
+            return None;
+        }
+        rows += 1;
+    }
+    if rows < 3 {
+        return None;
+    }
+    if has_container_id && !has_service {
+        Some(&["podman", "compose", "ps"])
+    } else {
+        Some(&["docker", "compose", "ps"])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Security audit views (`justless_views::cli_views`)
 
 enum AuditCmdHint {
     Supported(Vec<String>),
@@ -4707,10 +5224,8 @@ fn rewrite_python_pip_audit(words: &[String]) -> Option<Vec<String>> {
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
     let tail = skip_leading_cmd_wrappers(&refs);
     let (&prog_raw, rest) = tail.split_first()?;
-    if !matches!(
-        normalized_prog_name(prog_raw).as_str(),
-        "python" | "python3"
-    ) {
+    let prog = normalized_prog_name(prog_raw);
+    if !(prog == "python" || prog == "python3" || prog.starts_with("python3.")) {
         return None;
     }
     let ["-m", "pip_audit", args @ ..] = rest else {
@@ -7076,5 +7591,441 @@ stderr: err line [stderr:42]
         assert!(compact_security_audit(&kube_desc, 4096, None).is_none());
         let pip_show = "Name: requests\nVersion: 2.31.0\nSummary: Python HTTP for Humans.\nHome-page: https://requests.readthedocs.io\n---\n".repeat(12);
         assert!(compact_security_audit(&pip_show, 4096, None).is_none());
+    }
+
+    #[test]
+    fn wave31_8_helm_compose_ps_cloud_lists_and_audit_short_flags_fail_closed() {
+        // 1. `helm history` (tab-delimited + space-aligned, cmd_hint + hintless content detection)
+        let mut helm_hist = String::from(
+            "REVISION\tUPDATED                 \tSTATUS         \tCHART        \tAPP VERSION\tDESCRIPTION\n",
+        );
+        for r in 1..=18 {
+            helm_hist.push_str(&format!(
+                "{r:<8}\tMon Jan {r:2} 10:00:00 2026\tsuperseded     \tapi-1.0.{:<5}\t1.0.{:<7}\tUpgrade complete\n",
+                r - 1,
+                r - 1
+            ));
+        }
+        helm_hist.push_str(
+            "19      \tTue Jan 19 14:22:00 2026\tfailed         \tapi-1.1.0    \t1.1.0      \tUpgrade \"api\" failed: timed out\n",
+        );
+        for r in 20..=30 {
+            helm_hist.push_str(&format!(
+                "{r:<8}\tWed Jan {:2} 11:00:00 2026\tsuperseded     \tapi-1.1.{:<5}\t1.1.{:<7}\tUpgrade complete\n",
+                (r % 28) + 1,
+                r - 19,
+                r - 19
+            ));
+        }
+        helm_hist.push_str(
+            "31      \tThu Jan 31 09:10:00 2026\tpending-upgrade\tapi-1.2.0    \t1.2.0      \tPreparing upgrade\n",
+        );
+        helm_hist.push_str(
+            "32      \tThu Jan 31 09:12:00 2026\tdeployed       \tapi-1.2.1    \t1.2.1      \tUpgrade complete\n",
+        );
+
+        let hh_hint = compact_cloud_view(&helm_hist, 4096, Some("helm -n prod history api"))
+            .expect("helm history cmd_hint");
+        assert!(
+            hh_hint.starts_with("helm history: 32 revisions"),
+            "{hh_hint}"
+        );
+        assert!(hh_hint.contains("#1..#18  superseded ×18"), "{hh_hint}");
+        assert!(hh_hint.contains("#19  failed  api-1.1.0"), "{hh_hint}");
+        assert!(hh_hint.contains("#31  pending-upgrade"), "{hh_hint}");
+        assert!(hh_hint.contains("#32  deployed  api-1.2.1"), "{hh_hint}");
+        assert!(hh_hint.contains("[L"), "{hh_hint}");
+        assert!(!hh_hint.contains("[stdout:"), "{hh_hint}");
+
+        let hh_content =
+            compact_cloud_view(&helm_hist, 4096, None).expect("helm history content-only");
+        assert!(
+            hh_content.starts_with("helm history: 32 revisions"),
+            "{hh_content}"
+        );
+        assert!(!hh_content.contains("[stdout:"), "{hh_content}");
+        let hh_space = compact_cloud_view(&helm_hist.replace('\t', "  "), 4096, None)
+            .expect("space-aligned helm history content-only");
+        assert!(hh_space.contains("#19  failed"), "{hh_space}");
+        assert!(!hh_space.contains("[stdout:"), "{hh_space}");
+
+        // 2. `helm status` (cmd_hint + hintless content detection, pins failed hook + CrashLoopBackOff)
+        let mut helm_status = String::from(
+            "\
+NAME: payments
+LAST DEPLOYED: Thu Jan 31 09:12:00 2026
+NAMESPACE: prod
+STATUS: deployed
+REVISION: 32
+TEST SUITE: None
+HOOKS:
+---
+NAME: payments-smoke
+PHASE: Succeeded
+---
+NAME: payments-migrate
+PHASE: Failed
+RESOURCES:
+==> v1/Pod(related)
+NAME                             READY   STATUS             RESTARTS   AGE
+",
+        );
+        for i in 1..=22 {
+            helm_status.push_str(&format!(
+                "payments-api-7f9b8c-pod{i:02}        1/1     Running            0          2d\n"
+            ));
+        }
+        helm_status.push_str(
+            "payments-api-7f9b8c-bad99        0/1     CrashLoopBackOff   9          8m\n\n\
+NOTES:\n\
+Service URL: https://payments.internal.example.com\n\
+WARNING: Legacy webhook endpoint /v1/hook is deprecated.\n",
+        );
+        for i in 1..=20 {
+            helm_status.push_str(&format!(
+                "Step {i:02}: run kubectl -n prod port-forward svc/payments-api 8080:80 to inspect local diagnostics section {i}.\n"
+            ));
+        }
+        let hs_hint = compact_cloud_view(
+            &helm_status,
+            4096,
+            Some("helm -n prod status payments --show-resources"),
+        )
+        .expect("helm status cmd_hint");
+        assert!(hs_hint.starts_with("helm status: payments"), "{hs_hint}");
+        assert!(
+            hs_hint.contains("hook payments-migrate phase=Failed"),
+            "{hs_hint}"
+        );
+        assert!(hs_hint.contains("CrashLoopBackOff"), "{hs_hint}");
+        assert!(hs_hint.contains("[L"), "{hs_hint}");
+        assert!(!hs_hint.contains("[stdout:"), "{hs_hint}");
+
+        let hs_content =
+            compact_cloud_view(&helm_status, 4096, None).expect("helm status content-only");
+        assert!(
+            hs_content.starts_with("helm status: payments"),
+            "{hs_content}"
+        );
+        assert!(hs_content.contains("CrashLoopBackOff"), "{hs_content}");
+        assert!(!hs_content.contains("[stdout:"), "{hs_content}");
+
+        // 3. `docker compose ps`, `podman compose ps`, `docker-compose ps`, `podman-compose ps`
+        let mut docker_ps = String::from(
+            "NAME                 IMAGE                  COMMAND                   SERVICE     CREATED       STATUS                       PORTS\n",
+        );
+        for i in 1..=14 {
+            docker_ps.push_str(&format!(
+                "shop-worker-{i:<2}       ghcr.io/acme/wrk:1.4   \"worker --queues=all\"     worker      3 hours ago   Up 3 hours (healthy)         8080/tcp\n"
+            ));
+        }
+        docker_ps.push_str(
+            "shop-migrate-1       ghcr.io/acme/api:1.4   \"./migrate up\"            migrate     6 min ago     Exited (1) 5 minutes ago\n",
+        );
+        docker_ps.push_str(
+            "shop-billing-1       ghcr.io/acme/bill:1.4  \"./billing-srv\"           billing     2 hours ago   Up 2 hours (unhealthy)       9000/tcp\n",
+        );
+        for cmd in [
+            "docker compose ps",
+            "docker compose -f compose.yml ps -a",
+            "docker-compose ps -a",
+        ] {
+            let out = compact_compose_ps(&docker_ps, 4096, Some(cmd))
+                .unwrap_or_else(|| panic!("{cmd} should compact"));
+            assert!(
+                out.starts_with("docker compose ps: 16 containers (2 need attention, 14 healthy)"),
+                "{cmd}:\n{out}"
+            );
+            assert!(out.contains("shop-migrate-1 (migrate)"), "{out}");
+            assert!(out.contains("shop-billing-1 (billing)"), "{out}");
+            assert!(out.contains("worker ×14"), "{out}");
+            assert!(out.contains("[L"), "{out}");
+            assert!(!out.contains("[stdout:"), "{out}");
+        }
+        let ps_content =
+            compact_compose_ps(&docker_ps, 4096, None).expect("docker compose ps content");
+        assert!(
+            ps_content.contains("shop-migrate-1 (migrate)"),
+            "{ps_content}"
+        );
+        assert!(!ps_content.contains("[stdout:"), "{ps_content}");
+
+        let mut podman_ps = String::from(
+            "CONTAINER ID  IMAGE                  COMMAND           CREATED       STATUS                     PORTS      NAMES\n",
+        );
+        for i in 1..=14 {
+            podman_ps.push_str(&format!(
+                "a1b2c3d4e5{i:02}  ghcr.io/acme/api:1.4   \"./api-server\"    2 hours ago   Up 2 hours (healthy)       8080/tcp   app_api_{i}\n"
+            ));
+        }
+        podman_ps.push_str(
+            "f9e8d7c6b5a4  ghcr.io/acme/cron:1.4  \"./cron-runner\"   1 hour ago    Exited (137) 4 minutes ago            app_cron_1\n",
+        );
+        for cmd in ["podman compose ps -a", "podman-compose ps -a"] {
+            let out = compact_compose_ps(&podman_ps, 4096, Some(cmd))
+                .unwrap_or_else(|| panic!("{cmd} should compact"));
+            assert!(
+                out.starts_with("podman compose ps: 15 containers (1 need attention, 14 healthy)"),
+                "{cmd}:\n{out}"
+            );
+            assert!(out.contains("app_cron_1"), "{out}");
+            assert!(!out.contains("[stdout:"), "{out}");
+        }
+        let podman_content =
+            compact_compose_ps(&podman_ps, 4096, None).expect("podman compose ps content");
+        assert!(
+            podman_content.starts_with("podman compose ps:"),
+            "{podman_content}"
+        );
+        assert!(!podman_content.contains("[stdout:"), "{podman_content}");
+
+        // `kubectl get pods` must NEVER be misclassified as `compose ps`.
+        let mut kube_pods =
+            String::from("NAME                  READY   STATUS    RESTARTS   AGE\n");
+        for i in 1..=12 {
+            kube_pods.push_str(&format!(
+                "web-pod-{i:02}            1/1     Running   0          2d\n"
+            ));
+        }
+        assert!(compact_compose_ps(&kube_pods, 4096, None).is_none());
+
+        // 4. `gcloud run services list`, `gcloud container clusters list`, `az webapp list`, `az containerapp list`
+        let mut grun = String::from(
+            "   SERVICE              REGION       URL                                              LAST DEPLOYED BY        LAST DEPLOYED AT\n",
+        );
+        for i in 1..=16 {
+            grun.push_str(&format!(
+                "✓  svc-edge-{i:02}          us-central1  https://svc-edge-{i:02}-abc-uc.a.run.app          deploy@acme.iam         2026-01-29T09:00:00Z\n"
+            ));
+        }
+        grun.push_str(
+            "!  svc-checkout-err     us-central1  https://svc-checkout-err-abc-uc.a.run.app      deploy@acme.iam         2026-01-29T09:05:00Z\n",
+        );
+        let gr_hint = compact_cloud_view(&grun, 4096, Some("gcloud run services list"))
+            .expect("gcloud run services cmd_hint");
+        assert!(
+            gr_hint.contains("svc-checkout-err") && !gr_hint.contains("[stdout:"),
+            "{gr_hint}"
+        );
+        let gr_content =
+            compact_cloud_view(&grun, 4096, None).expect("gcloud run services content");
+        assert!(
+            gr_content.starts_with("gcloud run services list:") && !gr_content.contains("[stdout:"),
+            "{gr_content}"
+        );
+
+        let mut gke = String::from(
+            "NAME            LOCATION       MASTER_VERSION   MASTER_IP     MACHINE_TYPE   NODE_VERSION     NUM_NODES  STATUS\n",
+        );
+        for i in 1..=14 {
+            gke.push_str(&format!(
+                "prod-gke-{i:02}     us-central1-a  1.30.5-gke.1000  34.10.0.{i:<3}   e2-standard-4  1.30.5-gke.1000  6          RUNNING\n"
+            ));
+        }
+        gke.push_str(
+            "staging-gke-01  us-central1-b  1.30.5-gke.1000  34.10.1.9     e2-standard-4  1.30.5-gke.1000  3          DEGRADED\n",
+        );
+        let gke_out = compact_cloud_view(&gke, 4096, Some("gcloud container clusters list"))
+            .expect("gcloud container clusters list");
+        assert!(
+            gke_out.contains("staging-gke-01") && !gke_out.contains("[stdout:"),
+            "{gke_out}"
+        );
+        let gke_content =
+            compact_cloud_view(&gke, 4096, None).expect("gcloud container clusters content");
+        assert!(
+            gke_content.starts_with("gcloud container clusters list:"),
+            "{gke_content}"
+        );
+
+        let mut az_wa = String::from(
+            "Name               Location    State      AvailabilityState    ResourceGroup    DefaultHostName\n\
+             -----------------  ----------  ---------  -------------------  ---------------  -----------------------------------------\n",
+        );
+        for i in 1..=16 {
+            az_wa.push_str(&format!(
+                "web-frontend-{i:02}    eastus      Running    Normal               rg-prod          web-frontend-{i:02}.azurewebsites.net\n"
+            ));
+        }
+        az_wa.push_str(
+            "web-checkout-01    eastus      Stopped    Normal               rg-prod          web-checkout-01.azurewebsites.net\n",
+        );
+        let wa_out = compact_cloud_view(&az_wa, 4096, Some("az webapp list -o table"))
+            .expect("az webapp list");
+        assert!(
+            wa_out.contains("web-checkout-01") && !wa_out.contains("[stdout:"),
+            "{wa_out}"
+        );
+        let wa_content = compact_cloud_view(&az_wa, 4096, None).expect("az webapp list content");
+        assert!(wa_content.starts_with("az webapp list:"), "{wa_content}");
+
+        let mut az_ca = String::from(
+            "Name               Location    ResourceGroup    ProvisioningState    RunningStatus    Fqdn\n\
+             -----------------  ----------  ---------------  -------------------  ---------------  ----------------------------------------------------------\n",
+        );
+        for i in 1..=16 {
+            az_ca.push_str(&format!(
+                "ca-worker-{i:02}       eastus      rg-prod          Succeeded            Running          ca-worker-{i:02}.eastus.azurecontainerapps.io\n"
+            ));
+        }
+        az_ca.push_str(
+            "ca-jobs-stopped    eastus      rg-prod          Succeeded            Stopped          ca-jobs-stopped.eastus.azurecontainerapps.io\n",
+        );
+        let ca_out = compact_cloud_view(&az_ca, 4096, Some("az containerapp list -o table"))
+            .expect("az containerapp list");
+        assert!(
+            ca_out.contains("ca-jobs-stopped") && !ca_out.contains("[stdout:"),
+            "{ca_out}"
+        );
+        let ca_content =
+            compact_cloud_view(&az_ca, 4096, None).expect("az containerapp list content");
+        assert!(
+            ca_content.starts_with("az containerapp list:"),
+            "{ca_content}"
+        );
+
+        // 5. Strict fail-closed on attached short flags & bypass flags across all Wave 31-8 commands!
+        for rejected_audit in [
+            "pip-audit --fix",
+            "pip-audit -f json",
+            "pip-audit -fjson",
+            "pip-audit --format=cyclonedx-json",
+            "pip-audit -o report.json",
+            "pip-audit -oreport.json",
+            "pip-audit --json",
+            "pip-audit --help",
+            "uv run pip-audit --fix",
+            "uv run --frozen pip-audit -fjson",
+            "poetry run pip-audit -f json",
+            "python3 -m pip_audit -fjson",
+            "uv run python3 -m pip_audit --fix",
+            "bundle-audit update",
+            "bundle-audit stats",
+            "bundle-audit version",
+            "bundle-audit help",
+            "bundle-audit check --update",
+            "bundle-audit check -u",
+            "bundle-audit check -lu",
+            "bundle-audit check -F json",
+            "bundle-audit check -Fjson",
+            "bundle-audit check -fjson",
+            "bundle-audit check --format=json",
+            "bundle-audit check -o report.json",
+            "bundle-audit check -oreport.json",
+            "bundler-audit check -lu",
+            "bundle audit update",
+            "bundle audit stats",
+            "bundle exec bundle-audit update",
+            "bundle exec bundle-audit check -lu",
+            "bundle exec bundle audit -Fjson",
+        ] {
+            assert!(
+                cmd_hint_rejects_live_compaction(rejected_audit),
+                "must reject live compaction for `{rejected_audit}`"
+            );
+        }
+        for rejected_cloud in [
+            "helm history api -o json",
+            "helm history api -o yaml",
+            "helm history api --output json",
+            "helm history api --output=yaml",
+            "helm history api -ojson",
+            "helm history api -oyaml",
+            "helm history api --debug",
+            "helm history api --help",
+            "helm -n prod history api -ojson",
+            "helm status payments -o json",
+            "helm status payments -o yaml",
+            "helm status payments --output=json",
+            "helm status payments -ojson",
+            "helm status payments --debug",
+            "helm status payments -h",
+            "gcloud run services list --format json",
+            "gcloud run services list --format=yaml",
+            "gcloud run services list --uri",
+            "gcloud run services list --raw-links",
+            "gcloud run services list --format table --format json",
+            "gcloud container clusters list --format=json",
+            "gcloud secrets list",
+            "az webapp list -o json",
+            "az webapp list -o yaml",
+            "az webapp list -o tsv",
+            "az webapp list -ojson",
+            "az webapp list -oyaml",
+            "az webapp list -o",
+            "az webapp list --output json",
+            "az webapp list --output=yaml",
+            "az webapp list --query [].name",
+            "az webapp list -o table -o json",
+            "az containerapp list -o json",
+            "az containerapp list --output=yaml",
+            "az containerapp list --query [].name",
+            "az containerapp list --debug",
+            "az keyvault secret list -o table",
+            "aws sts get-caller-identity",
+        ] {
+            assert!(
+                compact_cloud_view(&helm_hist, 4096, Some(rejected_cloud)).is_none(),
+                "compact_cloud_view must fail closed for `{rejected_cloud}`"
+            );
+            assert!(
+                compact_cloud_view(&helm_status, 4096, Some(rejected_cloud)).is_none(),
+                "compact_cloud_view must fail closed on helm_status for `{rejected_cloud}`"
+            );
+            assert!(
+                cmd_hint_rejects_live_compaction(rejected_cloud),
+                "must reject live compaction for `{rejected_cloud}`"
+            );
+        }
+        for rejected_compose in [
+            "docker compose ps --format json",
+            "docker compose ps --format=json",
+            "docker compose ps -q",
+            "docker compose ps --quiet",
+            "docker compose ps -aq",
+            "docker compose ps --services",
+            "docker compose -f /tmp/compose.yml ps",
+            "podman compose ps --format json",
+            "podman compose ps -q",
+            "podman compose ps --services",
+            "podman compose -f ../outside.yml ps",
+            "docker-compose ps --format json",
+            "docker-compose ps -q",
+            "docker-compose ps --services",
+            "podman-compose ps --format json",
+            "podman-compose ps --services",
+        ] {
+            assert!(
+                compact_compose_ps(&docker_ps, 4096, Some(rejected_compose)).is_none(),
+                "compact_compose_ps must fail closed for `{rejected_compose}`"
+            );
+            assert!(
+                cmd_hint_rejects_live_compaction(rejected_compose),
+                "must reject live compaction for `{rejected_compose}`"
+            );
+        }
+        // Supported display invocations MUST NOT be rejected!
+        for allowed in [
+            "helm history api",
+            "helm -n prod status payments --show-resources",
+            "docker compose ps -a",
+            "podman compose -f compose.yml ps",
+            "docker-compose ps",
+            "podman-compose ps -a",
+            "gcloud run services list",
+            "gcloud container clusters list",
+            "az webapp list -o table",
+            "az containerapp list -o table",
+            "pip-audit --desc --aliases",
+            "uv run --frozen pip-audit -r requirements.txt",
+            "bundle-audit check",
+            "bundle exec bundle audit",
+            "bundle exec bundle-audit check",
+        ] {
+            assert!(
+                !cmd_hint_rejects_live_compaction(allowed),
+                "allowed display command must NOT be rejected: `{allowed}`"
+            );
+        }
     }
 }

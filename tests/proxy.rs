@@ -4901,18 +4901,13 @@ fn gemini_multi_turn_parity_fifo_keyed_thoughts_env_guard_structured_object_and_
     contains(&struct_out, "failed");
     let struct_id = extract_recall_id(&struct_out);
 
-    // `.env` was never outlined and redacted the GitHub token!
+    // `.env` is protected by `secret_path`: never outlined, never value-cached in StickyCache,
+    // and passes through untouched (zero prefix drift on Turn 3)!
     let env_out = sent2["contents"][4]["parts"][1]["functionResponse"]["response"]["content"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(!env_out.starts_with("[outline:"), "{env_out}");
-    assert!(!env_out.contains(&fake_gh), "secret leaked:\n{env_out}");
-    assert!(
-        env_out.contains("[redacted:github-token]") || env_out.contains("[redacted:github-token:"),
-        "missing redaction marker:\n{env_out}"
-    );
-    let env_id = extract_recall_id(&env_out);
+    assert_eq!(env_out, env_raw, ".env must pass through untouched");
 
     // Turn 3 over Vertex AI path verifies path preservation and StickyCache replay for both turns!
     let mut t3 = t2.clone();
@@ -4940,11 +4935,10 @@ fn gemini_multi_turn_parity_fifo_keyed_thoughts_env_guard_structured_object_and_
 
     proxy.stop();
 
-    // Verify exact byte-for-byte recall for every archived result (including JSON object & raw .env)!
+    // Verify exact byte-for-byte recall for every archived non-secret result!
     assert_eq!(recall(root, &rs_id).stdout, rs_src.as_bytes());
     assert_eq!(recall(root, &test_id).stdout, cargo_test_raw.as_bytes());
     assert_eq!(recall(root, &tree_id).stdout, cargo_tree_raw.as_bytes());
-    assert_eq!(recall(root, &env_id).stdout, env_raw.as_bytes());
     let recalled_struct: Value =
         serde_json::from_slice(&recall(root, &format!("{struct_id} --json")).stdout).unwrap();
     assert_eq!(recalled_struct, structured_resp);
@@ -5576,42 +5570,27 @@ fn live_zone_wave28_outlines_sticky_replay_and_secret_path_redaction_e2e() {
     }
 
     let secret_assertions = [
-        (0, ".env-prod", fake_gh.as_str(), "github-token", &env_raw),
-        (1, ".npmrc", fake_npm.as_str(), "npm-token", &npmrc_raw),
-        (2, "server.pem", fake_pem_body, "private-key", &pem_raw),
+        (0, ".env-prod", &env_raw),
+        (1, ".npmrc", &npmrc_raw),
+        (2, "server.pem", &pem_raw),
     ];
-    let mut secret_recalls = Vec::new();
-    for (idx, label, raw_secret, kind, orig) in secret_assertions {
+    for (idx, label, orig) in secret_assertions {
         let out = sent2["messages"][3]["content"][idx]["content"]
             .as_str()
             .unwrap();
-        assert!(
-            !out.starts_with("[outline:"),
-            "{label} must NEVER be outlined:\n{out}"
+        assert_eq!(
+            out, orig,
+            "{label} must pass through untouched (never outlined or cached)"
         );
-        assert!(!out.contains(raw_secret), "{label} leaked secret:\n{out}");
-        assert!(
-            out.contains(&format!("[redacted:{kind}]"))
-                || out.contains(&format!("[redacted:{kind}:")),
-            "{label} missing redaction marker {kind}:\n{out}"
-        );
-        secret_recalls.push((label, extract_recall_id(out), orig.as_bytes().to_vec()));
     }
 
     proxy.stop();
 
-    // 3. Exact byte-for-byte recall for all Wave 28-3 outlines, plain JSON, and unredacted secrets!
+    // 3. Exact byte-for-byte recall for all Wave 28-3 outlines and plain JSON!
     for (path, id, orig) in &recall_ids {
         assert_eq!(recall(root, id).stdout, *orig, "recall mismatch for {path}");
     }
     assert_eq!(recall(root, &plain_id).stdout, plain_json.as_bytes());
-    for (label, id, orig) in &secret_recalls {
-        assert_eq!(
-            recall(root, id).stdout,
-            *orig,
-            "exact unredacted recall mismatch for {label}"
-        );
-    }
     // Verify `--from A --to B` range recall against the Justfile outline!
     let range = justless(
         root,
@@ -6557,6 +6536,935 @@ fn live_zone_wave31_cloud_audits_and_wave29_logs_stacktraces_anthropic_and_gemin
     // 5. Verify ZERO `prefix_drift` across all 4 turns (2 Anthropic + 2 Gemini)!
     let records = ledger(root);
     assert_eq!(records.len(), 4);
+    for (idx, rec) in records.iter().enumerate() {
+        assert!(
+            rec.get("prefix_drift").is_none(),
+            "record {idx} reported unexpected prefix_drift: {rec}"
+        );
+    }
+}
+
+#[test]
+fn live_zone_wave33_outlines_secret_tfvars_and_devops_cloud_audit_all_providers_e2e() {
+    let reply = |req: &Message| {
+        if req.target().contains("generateContent") {
+            Reply::Json(
+                200,
+                json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]}),
+            )
+        } else if req.target().ends_with("/chat/completions") {
+            Reply::Json(
+                200,
+                json!({"id":"chatcmpl-w33","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}),
+            )
+        } else if req.target().ends_with("/responses") {
+            Reply::Json(
+                200,
+                json!({"id":"resp_w33","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}),
+            )
+        } else {
+            ok_json()
+        }
+    };
+    let (dir, mock, proxy) = session(reply, "--compact-live");
+    let root = dir.path();
+
+    let anth_headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-wave33"),
+    ];
+    let oai_headers = [
+        ("content-type", "application/json"),
+        ("authorization", "Bearer oai-wave33-test"),
+    ];
+    let gem_headers = [
+        ("content-type", "application/json"),
+        ("x-goog-api-key", "gem-wave33-test"),
+    ];
+
+    // --- Wave 31-4 outline fixtures (>8 KiB each) ---
+    let mut asyncapi_yaml = String::from(
+        "asyncapi: 3.0.0\ninfo:\n  title: Orders Stream\n  version: 3.0.0\nchannels:\n",
+    );
+    for i in 0..28 {
+        asyncapi_yaml.push_str(&format!(
+            "  orderEvents{i:02}:\n\
+             \x20   address: orders.v3.shard.{i:02}\n\
+             \x20   messages:\n\
+             \x20     orderCreated{i:02}:\n\
+             \x20       payload:\n\
+             \x20         type: object\n\
+             \x20         properties:\n\
+             \x20           orderId:\n\
+             \x20             type: string\n"
+        ));
+    }
+    asyncapi_yaml.push_str("operations:\n");
+    for i in 0..28 {
+        asyncapi_yaml.push_str(&format!(
+            "  sendOrderCreated{i:02}:\n\
+             \x20   action: send\n\
+             \x20   channel:\n\
+             \x20     $ref: '#/channels/orderEvents{i:02}'\n\
+             \x20   summary: Emit order created event for shard {i:02}\n"
+        ));
+    }
+
+    let mut asyncapi_channels = Map::new();
+    let mut asyncapi_ops = Map::new();
+    for i in 0..24 {
+        asyncapi_channels.insert(
+            format!("paymentChannel{i:02}"),
+            json!({
+                "address": format!("payments.events.{i:02}"),
+                "description": format!("Payment stream partition {i:02}"),
+                "messages": {"settled": {"payload": {"type": "object", "properties": {"id": {"type": "string"}}}}}
+            }),
+        );
+        asyncapi_ops.insert(
+            format!("receivePayment{i:02}"),
+            json!({
+                "action": "receive",
+                "channel": {"$ref": format!("#/channels/paymentChannel{i:02}")},
+                "summary": format!("Process payment on shard {i:02}")
+            }),
+        );
+    }
+    let asyncapi_json = serde_json::to_string_pretty(&json!({
+        "asyncapi": "3.0.0",
+        "info": {"title": "Payments Stream", "version": "1.0.0"},
+        "channels": asyncapi_channels,
+        "operations": asyncapi_ops
+    }))
+    .unwrap();
+
+    let mut compose_yml = String::from("services:\n");
+    for i in 0..56 {
+        compose_yml.push_str(&format!(
+            "  svc_{i:02}:\n\
+             \x20   image: ghcr.io/acme/svc:2.{i}.0\n\
+             \x20   ports:\n\
+             \x20     - \"{}:8080\"\n\
+             \x20   depends_on:\n\
+             \x20     - postgres\n\
+             \x20   environment:\n\
+             \x20     LOG_LEVEL: info\n",
+            8100 + i
+        ));
+    }
+
+    let mut tf_main = String::new();
+    for i in 0..52 {
+        tf_main.push_str(&format!(
+            "resource \"aws_sqs_queue\" \"orders_dlq_{i:02}\" {{\n\
+             \x20 name = \"acme-orders-dlq-{i:02}\"\n\
+             \x20 message_retention_seconds = 1209600\n\
+             \x20 tags = {{\n\
+             \x20   Service = \"orders\"\n\
+             \x20   Shard   = \"{i:02}\"\n\
+             \x20 }}\n\
+             }}\n\n"
+        ));
+    }
+
+    // Secret fixtures (MUST pass through untouched, NEVER outlined, NEVER cached!)
+    let mut tfvars_hcl = String::from("region = \"us-east-1\"\ndb_password = \"PlaintextPass\"\n");
+    let mut tfvars_json_map = Map::new();
+    tfvars_json_map.insert("region".into(), json!("us-east-1"));
+    tfvars_json_map.insert("db_password".into(), json!("PlaintextJsonPass"));
+    for i in 0..220 {
+        tfvars_hcl.push_str(&format!(
+            "secret_var_{i:03} = \"internal_cluster_value_{i:03}_east\"\n"
+        ));
+        tfvars_json_map.insert(
+            format!("secret_var_{i:03}"),
+            json!(format!("internal_cluster_value_{i:03}_east")),
+        );
+    }
+    let tfvars_json =
+        serde_json::to_string_pretty(&Value::Object(tfvars_json_map.clone())).unwrap();
+
+    // --- Wave 31-8 DevOps / Cloud / Audit fixtures (>8 KiB each) ---
+    let mut helm_hist = String::from(
+        "REVISION\tUPDATED                 \tSTATUS         \tCHART        \tAPP VERSION\tDESCRIPTION\n",
+    );
+    for r in 1..=105 {
+        helm_hist.push_str(&format!(
+            "{r:<8}\tMon Jan {:2} 10:00:00 2026\tsuperseded     \tapi-1.0.{:<5}\t1.0.{:<7}\tUpgrade complete for shard {r}\n",
+            (r % 28) + 1,
+            r,
+            r
+        ));
+    }
+    helm_hist.push_str(
+        "106     \tTue Jan 28 14:22:00 2026\tfailed         \tapi-1.1.0    \t1.1.0      \tUpgrade \"api\" failed: deadline exceeded\n",
+    );
+    helm_hist.push_str(
+        "107     \tThu Jan 30 09:12:00 2026\tdeployed       \tapi-1.1.1    \t1.1.1      \tUpgrade complete\n",
+    );
+
+    let mut helm_status = String::from(
+        "NAME: billing\nLAST DEPLOYED: Thu Jan 30 09:12:00 2026\nNAMESPACE: prod\nSTATUS: deployed\nREVISION: 107\nRESOURCES:\n==> v1/Pod(related)\nNAME                             READY   STATUS             RESTARTS   AGE\n",
+    );
+    for i in 1..=115 {
+        helm_status.push_str(&format!(
+            "billing-api-7f9b8c-pod{i:03}        1/1     Running            0          2d\n"
+        ));
+    }
+    helm_status.push_str(
+        "billing-api-7f9b8c-bad99         0/1     CrashLoopBackOff   9          8m\n\nNOTES:\nService URL: https://billing.internal.example.com\n",
+    );
+
+    let mut docker_ps = String::from(
+        "NAME                 IMAGE                  COMMAND                   SERVICE     CREATED       STATUS                       PORTS\n",
+    );
+    for i in 1..=80 {
+        docker_ps.push_str(&format!(
+            "shop-worker-{i:<3}      ghcr.io/acme/wrk:1.4   \"worker --queues=all\"     worker      3 hours ago   Up 3 hours (healthy)         8080/tcp\n"
+        ));
+    }
+    docker_ps.push_str(
+        "shop-migrate-1       ghcr.io/acme/api:1.4   \"./migrate up\"            migrate     6 min ago     Exited (1) 5 minutes ago\n",
+    );
+
+    let mut podman_ps = String::from(
+        "CONTAINER ID  IMAGE                  COMMAND           CREATED       STATUS                     PORTS      NAMES\n",
+    );
+    for i in 1..=85 {
+        podman_ps.push_str(&format!(
+            "a1b2c3d4e{i:03}  ghcr.io/acme/api:1.4   \"./api-server\"    2 hours ago   Up 2 hours (healthy)       8080/tcp   app_api_{i}\n"
+        ));
+    }
+    podman_ps.push_str(
+        "f9e8d7c6b5a4  ghcr.io/acme/cron:1.4  \"./cron-runner\"   1 hour ago    Exited (137) 4 minutes ago            app_cron_1\n",
+    );
+
+    let mut grun = String::from(
+        "   SERVICE              REGION       URL                                              LAST DEPLOYED BY        LAST DEPLOYED AT\n",
+    );
+    for i in 1..=70 {
+        grun.push_str(&format!(
+            "✓  svc-edge-{i:03}         us-central1  https://svc-edge-{i:03}-abc-uc.a.run.app         deploy@acme.iam         2026-01-29T09:00:00Z\n"
+        ));
+    }
+    grun.push_str(
+        "!  svc-checkout-err     us-central1  https://svc-checkout-err-abc-uc.a.run.app      deploy@acme.iam         2026-01-29T09:05:00Z\n",
+    );
+
+    let mut gke = String::from(
+        "NAME            LOCATION       MASTER_VERSION   MASTER_IP     MACHINE_TYPE   NODE_VERSION     NUM_NODES  STATUS\n",
+    );
+    for i in 1..=75 {
+        gke.push_str(&format!(
+            "prod-gke-{i:03}    us-central1-a  1.30.5-gke.1000  34.10.0.{:<3}   e2-standard-4  1.30.5-gke.1000  6          RUNNING\n",
+            (i % 250) + 1
+        ));
+    }
+    gke.push_str(
+        "staging-gke-01  us-central1-b  1.30.5-gke.1000  34.10.1.9     e2-standard-4  1.30.5-gke.1000  3          DEGRADED\n",
+    );
+
+    let mut az_wa = String::from(
+        "Name               Location    State      AvailabilityState    ResourceGroup    DefaultHostName\n\
+         -----------------  ----------  ---------  -------------------  ---------------  -----------------------------------------\n",
+    );
+    for i in 1..=75 {
+        az_wa.push_str(&format!(
+            "web-frontend-{i:03}   eastus      Running    Normal               rg-prod          web-frontend-{i:03}.azurewebsites.net\n"
+        ));
+    }
+    az_wa.push_str(
+        "web-checkout-01    eastus      Stopped    Normal               rg-prod          web-checkout-01.azurewebsites.net\n",
+    );
+
+    let mut az_ca = String::from(
+        "Name               Location    ResourceGroup    ProvisioningState    RunningStatus    Fqdn\n\
+         -----------------  ----------  ---------------  -------------------  ---------------  ----------------------------------------------------------\n",
+    );
+    for i in 1..=70 {
+        az_ca.push_str(&format!(
+            "ca-worker-{i:03}      eastus      rg-prod          Succeeded            Running          ca-worker-{i:03}.eastus.azurecontainerapps.io\n"
+        ));
+    }
+    az_ca.push_str(
+        "ca-jobs-stopped    eastus      rg-prod          Succeeded            Stopped          ca-jobs-stopped.eastus.azurecontainerapps.io\n",
+    );
+
+    let mut pip_raw = String::from(
+        "Found 65 known vulnerabilities in 65 packages\n\
+         Name             Version  ID                  Fix Versions  Aliases         Description\n\
+         ---------------- -------- ------------------- ------------- --------------- --------------------------------------------------------------------\n\
+         cryptography     41.0.3   PYSEC-2023-254      41.0.6        CVE-2023-49083  NULL-dereference when loading PKCS7 certificates\n",
+    );
+    for i in 0..64 {
+        pip_raw.push_str(&format!(
+            "urllib3-{i:02}       1.26.{:<2}  GHSA-aaaa-bbbb-{i:04} 1.26.19       CVE-2024-{i:05}   Proxy header leak across cross-origin redirects in urllib3\n",
+            i % 20
+        ));
+    }
+
+    let mut ba_raw = String::new();
+    for i in 0..45 {
+        ba_raw.push_str(&format!(
+            "Name: lowgem-{i:02}\nVersion: 1.0.{i}\nAdvisory: CVE-2024-10{i:02}\nCriticality: Low\nURL: https://example.test/adv/{i}\nTitle: Minor low-impact disclosure in lowgem-{i:02}\nSolution: upgrade to >= 1.0.99\n\n"
+        ));
+    }
+    ba_raw.push_str(
+        "Name: rack\nVersion: 2.2.6\nCVE: CVE-2024-99999\nCriticality: Critical\nTitle: RCE in Rack\nSolution: upgrade to >= 2.2.9\n\nVulnerabilities found!\n",
+    );
+
+    let json_machine_raw = serde_json::to_string_pretty(&json!({
+        "items": (0..220).map(|i| json!({"name": format!("svc-{i:03}"), "status": "ok"})).collect::<Vec<_>>()
+    }))
+    .unwrap();
+
+    let mut recalls: Vec<(&str, String, &[u8])> = Vec::new();
+
+    // -----------------------------------------------------------------------
+    // 1. Anthropic `/v1/messages`: Outlines + Wave 31-8 views + secret tfvars + bypass flags + Turn 2 StickyCache
+    let anth_t1 = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "Reading configs and checking stack.", "signature": "sig_w33_anth_01"},
+                {"type": "redacted_thinking", "data": "redacted_w33_01=="},
+                {"type": "tool_use", "id": "a_aa_yml", "name": "Read", "input": {"file_path": "asyncapi.yaml"}},
+                {"type": "tool_use", "id": "a_aa_json", "name": "Read", "input": {"file_path": "specs/payments-asyncapi.json"}},
+                {"type": "tool_use", "id": "a_compose", "name": "Read", "input": {"file_path": "docker-compose.yml"}},
+                {"type": "tool_use", "id": "a_tf", "name": "Read", "input": {"file_path": "infra/main.tf"}},
+                {"type": "tool_use", "id": "a_tfvars", "name": "Read", "input": {"file_path": "infra/prod.tfvars"}},
+                {"type": "tool_use", "id": "a_auto_tfvars", "name": "Read", "input": {"file_path": "infra/secrets.auto.tfvars"}},
+                {"type": "tool_use", "id": "a_tfvars_json", "name": "Read", "input": {"file_path": "infra/prod.tfvars.json"}},
+                {"type": "tool_use", "id": "a_hh", "name": "Bash", "input": {"command": "helm history api"}},
+                {"type": "tool_use", "id": "a_cps", "name": "Bash", "input": {"command": "docker compose ps -a"}},
+                {"type": "tool_use", "id": "a_grun", "name": "Bash", "input": {"command": "gcloud run services list"}},
+                {"type": "tool_use", "id": "a_azwa", "name": "Bash", "input": {"command": "az webapp list -o table"}},
+                {"type": "tool_use", "id": "a_pip_fjson", "name": "Bash", "input": {"command": "pip-audit -fjson"}},
+                {"type": "tool_use", "id": "a_ba_lu", "name": "Bash", "input": {"command": "bundle-audit check -lu"}},
+                {"type": "tool_use", "id": "a_ba_upd", "name": "Bash", "input": {"command": "bundle-audit update"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "a_aa_yml", "content": asyncapi_yaml},
+                {"type": "tool_result", "tool_use_id": "a_aa_json", "content": asyncapi_json},
+                {"type": "tool_result", "tool_use_id": "a_compose", "content": compose_yml},
+                {"type": "tool_result", "tool_use_id": "a_tf", "content": tf_main},
+                {"type": "tool_result", "tool_use_id": "a_tfvars", "content": tfvars_hcl},
+                {"type": "tool_result", "tool_use_id": "a_auto_tfvars", "content": tfvars_hcl},
+                {"type": "tool_result", "tool_use_id": "a_tfvars_json", "content": tfvars_json},
+                {"type": "tool_result", "tool_use_id": "a_hh", "content": helm_hist},
+                {"type": "tool_result", "tool_use_id": "a_cps", "content": docker_ps},
+                {"type": "tool_result", "tool_use_id": "a_grun", "content": grun},
+                {"type": "tool_result", "tool_use_id": "a_azwa", "content": az_wa},
+                {"type": "tool_result", "tool_use_id": "a_pip_fjson", "content": json_machine_raw},
+                {"type": "tool_result", "tool_use_id": "a_ba_lu", "content": ba_raw},
+                {"type": "tool_result", "tool_use_id": "a_ba_upd", "content": ba_raw}
+            ]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_a1 = mock.seen().pop().unwrap().json();
+    // Thinking & redacted_thinking blocks untouched!
+    assert_eq!(sent_a1["messages"][0], anth_t1["messages"][0]);
+    let ab1 = sent_a1["messages"][1]["content"].as_array().unwrap();
+    for (idx, label, prefix, needle, orig) in [
+        (
+            0usize,
+            "asyncapi.yaml",
+            "[outline: asyncapi.yaml · ",
+            "sendOrderCreated00",
+            asyncapi_yaml.as_bytes(),
+        ),
+        (
+            1,
+            "asyncapi.json",
+            "[outline: specs/payments-asyncapi.json · ",
+            "receivePayment00",
+            asyncapi_json.as_bytes(),
+        ),
+        (
+            2,
+            "docker-compose.yml",
+            "[outline: docker-compose.yml · ",
+            "svc_00",
+            compose_yml.as_bytes(),
+        ),
+        (
+            3,
+            "infra/main.tf",
+            "[outline: infra/main.tf · ",
+            "aws_sqs_queue.orders_dlq_00",
+            tf_main.as_bytes(),
+        ),
+        (
+            7,
+            "helm history",
+            "helm history:",
+            "#106  failed",
+            helm_hist.as_bytes(),
+        ),
+        (
+            8,
+            "docker compose ps",
+            "docker compose ps:",
+            "shop-migrate-1 (migrate)",
+            docker_ps.as_bytes(),
+        ),
+        (
+            9,
+            "gcloud run services",
+            "gcloud run services list:",
+            "svc-checkout-err",
+            grun.as_bytes(),
+        ),
+        (
+            10,
+            "az webapp list",
+            "az webapp list:",
+            "web-checkout-01",
+            az_wa.as_bytes(),
+        ),
+    ] {
+        let s = ab1[idx]["content"].as_str().unwrap();
+        assert!(s.starts_with(prefix), "{label}:\n{s}");
+        contains(s, needle);
+        assert!(
+            !s.contains("[stdout:") && !s.contains("[stderr:"),
+            "{label} leaked stream ref:\n{s}"
+        );
+        recalls.push((label, extract_recall_id(s), orig));
+    }
+    // All 3 secret `.tfvars*` files AND all 3 bypass audit commands passed through 100% untouched!
+    assert_eq!(ab1[4]["content"].as_str().unwrap(), tfvars_hcl);
+    assert_eq!(ab1[5]["content"].as_str().unwrap(), tfvars_hcl);
+    assert_eq!(ab1[6]["content"].as_str().unwrap(), tfvars_json);
+    assert_eq!(ab1[11]["content"].as_str().unwrap(), json_machine_raw);
+    assert_eq!(ab1[12]["content"].as_str().unwrap(), ba_raw);
+    assert_eq!(ab1[13]["content"].as_str().unwrap(), ba_raw);
+
+    // Anthropic Turn 2: StickyCache replays all 8 compacted entries verbatim, secrets/bypasses stay untouched!
+    let mut anth_t2 = anth_t1.clone();
+    anth_t2["messages"].as_array_mut().unwrap().push(json!({"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "All checks verified.", "signature": "sig_w33_anth_02"},
+        {"type": "text", "text": "Proceeding."}
+    ]}));
+    anth_t2["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Next."}));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_a2 = mock.seen().pop().unwrap().json();
+    assert_eq!(sent_a2["messages"][1], sent_a1["messages"][1]);
+    assert_eq!(sent_a2["messages"][2], anth_t2["messages"][2]);
+
+    // -----------------------------------------------------------------------
+    // 2. OpenAI Chat `/v1/chat/completions`: `podman compose ps`, `gcloud container clusters list`, `az containerapp list`
+    let chat_t1 = json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": "Inspect cloud services."},
+            {"role": "assistant", "tool_calls": [
+                {"id": "oc_podman", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"podman compose ps -a\"}"}},
+                {"id": "oc_gke", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"gcloud container clusters list\"}"}},
+                {"id": "oc_azca", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"az containerapp list -o table\"}"}},
+                {"id": "oc_pip", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"uv run --frozen pip-audit\"}"}},
+                {"id": "oc_bypass", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"az containerapp list -o json\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "oc_podman", "content": podman_ps},
+            {"role": "tool", "tool_call_id": "oc_gke", "content": gke},
+            {"role": "tool", "tool_call_id": "oc_azca", "content": az_ca},
+            {"role": "tool", "tool_call_id": "oc_pip", "content": pip_raw},
+            {"role": "tool", "tool_call_id": "oc_bypass", "content": json_machine_raw}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/chat/completions",
+                &oai_headers,
+                &serde_json::to_vec(&chat_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_c1 = mock.seen().pop().unwrap().json();
+    for (idx, label, prefix, needle, orig) in [
+        (
+            2usize,
+            "podman compose ps",
+            "podman compose ps:",
+            "app_cron_1",
+            podman_ps.as_bytes(),
+        ),
+        (
+            3,
+            "gcloud container clusters",
+            "gcloud container clusters list:",
+            "staging-gke-01",
+            gke.as_bytes(),
+        ),
+        (
+            4,
+            "az containerapp list",
+            "az containerapp list:",
+            "ca-jobs-stopped",
+            az_ca.as_bytes(),
+        ),
+        (
+            5,
+            "uv run pip-audit",
+            "pip-audit:",
+            "cryptography 41.0.3",
+            pip_raw.as_bytes(),
+        ),
+    ] {
+        let s = sent_c1["messages"][idx]["content"].as_str().unwrap();
+        assert!(s.starts_with(prefix), "{label}:\n{s}");
+        contains(s, needle);
+        assert!(!s.contains("[stdout:"), "{label} leaked [stdout:\n{s}");
+        recalls.push((label, extract_recall_id(s), orig));
+    }
+    assert_eq!(
+        sent_c1["messages"][6]["content"].as_str().unwrap(),
+        json_machine_raw
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. OpenAI Responses `/v1/responses`: `reasoning` item preserved verbatim + paired `helm status` / `docker-compose ps` / `bundle audit` + Turn 2 StickyCache
+    let resp_t1 = json!({
+        "model": "o3",
+        "input": [
+            {"type": "message", "role": "user", "content": "Audit deployment."},
+            {"type": "reasoning", "id": "rs_w33_1", "status": "completed", "summary": [{"type": "summary_text", "text": "Checking helm status and gems"}], "encrypted_content": "enc_w33_blob_001=="},
+            {"type": "function_call", "call_id": "fc_hs", "name": "shell", "arguments": "{\"command\":\"helm status billing --show-resources\"}"},
+            {"type": "function_call", "call_id": "fc_dc", "name": "shell", "arguments": "{\"command\":\"docker-compose ps -a\"}"},
+            {"type": "function_call", "call_id": "fc_ba", "name": "shell", "arguments": "{\"command\":\"bundle exec bundle audit\"}"},
+            {"type": "function_call_output", "call_id": "fc_hs", "output": helm_status},
+            {"type": "function_call_output", "call_id": "fc_dc", "output": docker_ps},
+            {"type": "function_call_output", "call_id": "fc_ba", "output": ba_raw}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/responses",
+                &oai_headers,
+                &serde_json::to_vec(&resp_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_r1 = mock.seen().pop().unwrap().json();
+    assert_eq!(
+        sent_r1["input"][1], resp_t1["input"][1],
+        "reasoning item must stay verbatim"
+    );
+    for (idx, label, prefix, needle, orig) in [
+        (
+            5usize,
+            "responses helm status",
+            "helm status: billing",
+            "CrashLoopBackOff",
+            helm_status.as_bytes(),
+        ),
+        (
+            6,
+            "responses docker-compose ps",
+            "docker compose ps:",
+            "shop-migrate-1 (migrate)",
+            docker_ps.as_bytes(),
+        ),
+        (
+            7,
+            "responses bundle audit",
+            "bundle-audit:",
+            "[critical] rack 2.2.6",
+            ba_raw.as_bytes(),
+        ),
+    ] {
+        let s = sent_r1["input"][idx]["output"].as_str().unwrap();
+        assert!(s.starts_with(prefix), "{label}:\n{s}");
+        contains(s, needle);
+        assert!(!s.contains("[stdout:"), "{label} leaked [stdout:\n{s}");
+        recalls.push((label, extract_recall_id(s), orig));
+    }
+
+    let mut resp_t2 = resp_t1.clone();
+    resp_t2["input"].as_array_mut().unwrap().push(json!({
+        "type": "reasoning",
+        "id": "rs_w33_2",
+        "status": "completed",
+        "encrypted_content": "enc_w33_blob_002=="
+    }));
+    resp_t2["input"].as_array_mut().unwrap().push(json!({
+        "type": "message",
+        "role": "user",
+        "content": "Summarize."
+    }));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/responses",
+                &oai_headers,
+                &serde_json::to_vec(&resp_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_r2 = mock.seen().pop().unwrap().json();
+    assert_eq!(sent_r2["input"][1], resp_t2["input"][1]);
+    assert_eq!(sent_r2["input"][5], sent_r1["input"][5]);
+    assert_eq!(sent_r2["input"][6], sent_r1["input"][6]);
+    assert_eq!(sent_r2["input"][7], sent_r1["input"][7]);
+    assert_eq!(sent_r2["input"][8], resp_t2["input"][8]);
+
+    // -----------------------------------------------------------------------
+    // 4. Google Gemini `:generateContent`: `thought: true` + `thoughtSignature` + `podman-compose ps` + `helm history` + secret `prod.tfvars.json` structured object
+    let gem_t1 = json!({
+        "contents": [
+            {"role": "model", "parts": [
+                {"thought": true, "text": "Checking helm history, podman-compose, compose.yaml, and tfvars."},
+                {"thoughtSignature": "sig_w33_gem_01", "functionCall": {"id": "g_hh", "name": "run_shell", "args": {"command": "helm history api"}}},
+                {"functionCall": {"id": "g_pcps", "name": "run_shell", "args": {"command": "podman-compose ps -a"}}},
+                {"functionCall": {"id": "g_comp", "name": "read_file", "args": {"file_path": "compose.yaml"}}},
+                {"functionCall": {"id": "g_tfvars", "name": "read_file", "args": {"file_path": "infra/prod.tfvars.json"}}},
+                {"functionCall": {"id": "g_bypass", "name": "run_shell", "args": {"command": "pip-audit -fjson"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"id": "g_hh", "name": "run_shell", "response": {"output": helm_hist}}},
+                {"functionResponse": {"id": "g_pcps", "name": "run_shell", "response": {"output": podman_ps}}},
+                {"functionResponse": {"id": "g_comp", "name": "read_file", "response": {"content": compose_yml}}},
+                {"functionResponse": {"id": "g_tfvars", "name": "read_file", "response": Value::Object(tfvars_json_map.clone())}},
+                {"functionResponse": {"id": "g_bypass", "name": "run_shell", "response": {"output": json_machine_raw}}}
+            ]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                &gem_headers,
+                &serde_json::to_vec(&gem_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_g1 = mock.seen().pop().unwrap().json();
+    assert_eq!(
+        sent_g1["contents"][0], gem_t1["contents"][0],
+        "Gemini thought + thoughtSignature untouched"
+    );
+    let g_hh = sent_g1["contents"][1]["parts"][0]["functionResponse"]["response"]["output"]
+        .as_str()
+        .unwrap();
+    let g_pcps = sent_g1["contents"][1]["parts"][1]["functionResponse"]["response"]["output"]
+        .as_str()
+        .unwrap();
+    let g_comp = sent_g1["contents"][1]["parts"][2]["functionResponse"]["response"]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        g_hh.starts_with("helm history:") && !g_hh.contains("[stdout:"),
+        "{g_hh}"
+    );
+    assert!(
+        g_pcps.starts_with("podman compose ps:") && !g_pcps.contains("[stdout:"),
+        "{g_pcps}"
+    );
+    assert!(
+        g_comp.starts_with("[outline: compose.yaml · ") && g_comp.contains("svc_00"),
+        "{g_comp}"
+    );
+    // Secret `prod.tfvars.json` structured object AND `pip-audit -fjson` passed through untouched!
+    assert_eq!(
+        sent_g1["contents"][1]["parts"][3]["functionResponse"]["response"],
+        Value::Object(tfvars_json_map)
+    );
+    assert_eq!(
+        sent_g1["contents"][1]["parts"][4]["functionResponse"]["response"]["output"]
+            .as_str()
+            .unwrap(),
+        json_machine_raw
+    );
+    recalls.push((
+        "gemini helm history",
+        extract_recall_id(g_hh),
+        helm_hist.as_bytes(),
+    ));
+    recalls.push((
+        "gemini podman-compose ps",
+        extract_recall_id(g_pcps),
+        podman_ps.as_bytes(),
+    ));
+    recalls.push((
+        "gemini compose.yaml",
+        extract_recall_id(g_comp),
+        compose_yml.as_bytes(),
+    ));
+
+    let mut gem_t2 = gem_t1.clone();
+    gem_t2["contents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "model", "parts": [{"text": "Done."}]}));
+    gem_t2["contents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "parts": [{"text": "Next."}]}));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                &gem_headers,
+                &serde_json::to_vec(&gem_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_g2 = mock.seen().pop().unwrap().json();
+    assert_eq!(sent_g2["contents"][1], sent_g1["contents"][1]);
+
+    proxy.stop();
+
+    // Exact byte-for-byte recall for EVERY compacted result across all 4 providers!
+    for (label, id, orig) in &recalls {
+        assert_eq!(
+            recall(root, id).stdout,
+            *orig,
+            "exact recall mismatch for {label}"
+        );
+    }
+    // Range recall on `asyncapi.yaml` outline!
+    let range = justless(root, &["recall", &recalls[0].1, "--from", "1", "--to", "4"]);
+    assert!(range.status.success(), "{}", text(&range.stderr));
+    contains(&text(&range.stdout), "asyncapi: 3.0.0");
+
+    // ZERO prefix_drift across all 7 requests (Anthropic 2 + Chat 1 + Responses 2 + Gemini 2)!
+    let records = ledger(root);
+    assert_eq!(records.len(), 7);
+    for (idx, rec) in records.iter().enumerate() {
+        assert!(
+            rec.get("prefix_drift").is_none(),
+            "record {idx} reported unexpected prefix_drift: {rec}"
+        );
+    }
+}
+
+#[test]
+fn provider_block_resilience_thinking_redacted_clearing_fallback_and_cache_control_e2e() {
+    let (dir, mock, proxy) = session(
+        |request| {
+            if text(&request.body).contains("clear_tool_uses_20250919") {
+                Reply::Json(
+                    400,
+                    json!({"type":"error","error":{"type":"invalid_request_error",
+                        "message":"claude-x-think does not support 'clear_tool_uses_20250919'"}}),
+                )
+            } else {
+                ok_json()
+            }
+        },
+        &format!("{CLEARING} --compact-live"),
+    );
+    let root = dir.path();
+    let headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-think-fallback"),
+    ];
+
+    let big_json = live_json_payload();
+    let big_log = live_structured_log_payload();
+
+    // Turn 1: below clearing threshold -> live compaction compacts `tu_00` while preserving
+    // `thinking` (`signature`), `redacted_thinking` (`data`), and `cache_control` breakpoints verbatim!
+    let t1 = json!({
+        "model": "claude-x-think",
+        "max_tokens": 4096,
+        "thinking": {"type": "enabled", "budget_tokens": 8192},
+        "system": [{"type": "text", "text": "Coding agent.", "cache_control": {"type": "ephemeral"}}],
+        "messages": [
+            {"role": "user", "content": "Diagnose cluster."},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "Step 1 reasoning.", "signature": "sig_fallback_001"},
+                {"type": "redacted_thinking", "data": "redacted_fallback_001=="},
+                {"type": "tool_use", "id": "tu_00", "name": "Bash", "input": {"command": "curl /items"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_00", "content": big_json}
+            ]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_t1 = mock.seen().pop().unwrap().json();
+    assert_eq!(sent_t1["thinking"], t1["thinking"]);
+    assert_eq!(sent_t1["messages"][1], t1["messages"][1]);
+    let t1_compacted = sent_t1["messages"][2]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&t1_compacted, "[justless recall ");
+    let t1_recall_id = extract_recall_id(&t1_compacted);
+
+    // Turn 2: grows past clearing threshold (6 uses) so proxy adds `clear_tool_uses_20250919`,
+    // upstream refuses with 400 -> fallback retries WITHOUT clearing edit while KEEPING
+    // Turn 1's sticky-replayed prefix, Turn 2's live compaction, AND all signed thinking blocks intact!
+    let mut t2_msgs = t1["messages"].as_array().unwrap().clone();
+    // Slide `cache_control` onto Turn 1's tool_result as Claude Code does.
+    t2_msgs[2]["content"][0]["cache_control"] = json!({"type": "ephemeral"});
+    for i in 1..5 {
+        let id = format!("tu_{i:02}");
+        t2_msgs.push(json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": format!("Step {i} reasoning."), "signature": format!("sig_fallback_{i:03}")},
+                {"type": "redacted_thinking", "data": format!("redacted_fallback_{i:03}==")},
+                {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": format!("cmd_{i}")}}
+            ]
+        }));
+        t2_msgs.push(json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": id, "content": tool_output(2000)}]
+        }));
+    }
+    t2_msgs.push(json!({
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "Inspecting live logs.", "signature": "sig_fallback_005"},
+            {"type": "tool_use", "id": "tu_05", "name": "Bash", "input": {"command": "docker logs api"}}
+        ]
+    }));
+    t2_msgs.push(json!({
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "tu_05", "content": big_log}]
+    }));
+    let t2 = json!({
+        "model": "claude-x-think",
+        "max_tokens": 4096,
+        "thinking": {"type": "enabled", "budget_tokens": 8192},
+        "system": t1["system"],
+        "messages": t2_msgs
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let seen = mock.seen();
+    assert_eq!(
+        seen.len(),
+        3,
+        "Turn 1 + refused Turn 2 + fallback retry Turn 2"
+    );
+    assert!(our_edit(&seen[1].json()).is_some());
+    let fallback_sent = seen[2].json();
+    assert!(our_edit(&fallback_sent).is_none());
+    assert!(seen[2].header("anthropic-beta").is_none());
+    // Turn 1's sticky compaction MUST survive the clearing fallback so `sig_fallback_001`..`005` stay valid!
+    assert_eq!(
+        fallback_sent["messages"][2]["content"][0]["content"]
+            .as_str()
+            .unwrap(),
+        t1_compacted
+    );
+    assert_eq!(
+        fallback_sent["messages"][2]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    // Every `thinking` (`signature`) and `redacted_thinking` (`data`) block survived verbatim!
+    for idx in [1usize, 3, 5, 7, 9, 11] {
+        assert_eq!(fallback_sent["messages"][idx], t2["messages"][idx]);
+    }
+    let t2_compacted = fallback_sent["messages"][12]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&t2_compacted, "[justless recall ");
+    let t2_recall_id = extract_recall_id(&t2_compacted);
+
+    // Turn 3: model is remembered as refused; BOTH Turn 1 and Turn 2 replay verbatim with ZERO prefix_drift!
+    let mut t3 = t2.clone();
+    t3["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "assistant", "content": "Root cause identified."}));
+    t3["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Apply fix."}));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&t3).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_t3 = mock.seen().pop().unwrap().json();
+    assert!(our_edit(&sent_t3).is_none());
+    assert_eq!(
+        sent_t3["messages"][2]["content"][0]["content"]
+            .as_str()
+            .unwrap(),
+        t1_compacted
+    );
+    assert_eq!(
+        sent_t3["messages"][12]["content"][0]["content"]
+            .as_str()
+            .unwrap(),
+        t2_compacted
+    );
+
+    proxy.stop();
+
+    assert_eq!(recall(root, &t1_recall_id).stdout, big_json.as_bytes());
+    assert_eq!(recall(root, &t2_recall_id).stdout, big_log.as_bytes());
+    let records = ledger(root);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[1]["mode"], "fallback");
     for (idx, rec) in records.iter().enumerate() {
         assert!(
             rec.get("prefix_drift").is_none(),

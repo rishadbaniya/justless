@@ -623,6 +623,10 @@ fn hint(head: &Head, name: &str) -> Option<String> {
 struct Planned {
     /// The edited body, when clearing and/or live-zone compaction rewrote it.
     body: Option<Vec<u8>>,
+    /// The live-compacted / sticky-replayed body prior to splicing Anthropic's
+    /// clearing edit, so a refused clearing edit retries without dropping
+    /// sticky-replayed prefixes or breaking signed thinking blocks.
+    fallback_live_body: Option<Vec<u8>>,
     /// Whether Anthropic's `clear_tool_uses_20250919` edit was spliced into `body`.
     clearing_added: bool,
     /// Live-zone compaction stats when newest uncached `tool_result` blocks were compacted.
@@ -795,12 +799,14 @@ impl Shared {
             now,
             &mut planned,
         );
-        if planned.body.is_none()
-            && let Some(compacted_body) = live_body
-        {
-            planned.body = Some(compacted_body);
-            if planned.mode == "pass" {
-                planned.mode = "compact";
+        if let Some(compacted_body) = live_body {
+            if planned.body.is_none() {
+                planned.body = Some(compacted_body);
+                if planned.mode == "pass" {
+                    planned.mode = "compact";
+                }
+            } else if planned.clearing_added {
+                planned.fallback_live_body = Some(compacted_body);
             }
         }
         // Compute PrefixFingerprint from the ACTUAL outbound wire body (after
@@ -1291,22 +1297,40 @@ fn handle(
                 parts.status.as_u16()
             ));
             planned.mode = "fallback";
-            planned.body = None;
             planned.clearing_added = false;
-            planned.live_compacted = None;
-            planned.pending_sticky.clear();
-            planned.pending_prefix = Body::parse(&body).and_then(|inbound| {
-                shared.extract_prefix(head, endpoint, planned.model.as_deref(), &inbound)
-            });
             planned.movement = None;
             planned.boundary = None;
+            let retry_live = planned.fallback_live_body.take();
+            let retry_bytes: &[u8] = match retry_live.as_deref() {
+                Some(live) => {
+                    planned.pending_prefix = Body::parse(live).and_then(|live_parsed| {
+                        shared.extract_prefix(
+                            head,
+                            endpoint,
+                            planned.model.as_deref(),
+                            &live_parsed,
+                        )
+                    });
+                    live
+                }
+                None => {
+                    planned.live_compacted = None;
+                    planned.pending_sticky.clear();
+                    planned.pending_prefix = Body::parse(&body).and_then(|inbound| {
+                        shared.extract_prefix(head, endpoint, planned.model.as_deref(), &inbound)
+                    });
+                    &body
+                }
+            };
             let retry_headers = outbound_headers(&head.headers, false);
-            match shared.upstream.send(
+            let retry_sent = shared.upstream.send(
                 &head.method,
                 &head.target,
                 &retry_headers,
-                Outbound::Bytes(&body),
-            ) {
+                Outbound::Bytes(retry_bytes),
+            );
+            planned.body = retry_live;
+            match retry_sent {
                 Ok(retry) => {
                     let (retry_parts, retry_body) = retry.into_parts();
                     parts = retry_parts;
