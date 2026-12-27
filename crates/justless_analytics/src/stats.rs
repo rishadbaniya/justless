@@ -159,6 +159,8 @@ struct StatsRecord {
     #[serde(default)]
     family: String,
     #[serde(default)]
+    label: String,
+    #[serde(default)]
     unchanged: bool,
     #[serde(default)]
     footer_bytes: usize,
@@ -199,6 +201,65 @@ struct ViewAccum {
     totals: Totals,
     reopened_runs: u64,
     estimate: Estimate,
+}
+
+/// Defense-in-depth validator for `record.label` before using it to refine a
+/// coarse `family` in `stats`. Only accepts safe 1- to 3-word command labels
+/// matching `history::label`'s grammar without control chars, path separators,
+/// extra whitespace, secret-shaped tokens, or excessive length.
+fn is_valid_stats_label(label: &str) -> bool {
+    if label.is_empty()
+        || label.len() > 48
+        || label.chars().any(char::is_control)
+        || label.contains(['/', '\\'])
+    {
+        return false;
+    }
+    let mut parts = label.split(' ');
+    let Some(program) = parts.next() else {
+        return false;
+    };
+    let is_program = |w: &str| {
+        !w.is_empty()
+            && !w.starts_with(['-', '.'])
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
+    };
+    let is_subword = |w: &str| {
+        !w.is_empty()
+            && w.starts_with(|c: char| c.is_ascii_lowercase())
+            && w.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+    };
+    if !is_program(program) {
+        return false;
+    }
+    match (parts.next(), parts.next(), parts.next()) {
+        (None, None, None) => {}
+        (Some(sub), None, None) if is_subword(sub) => {}
+        (Some("-m"), Some("pytest" | "unittest"), None)
+            if matches!(program, "python" | "python3") => {}
+        (Some("get"), Some(resource), None) if program == "kubectl" && is_subword(resource) => {}
+        (Some("compose"), Some(sub), None)
+            if matches!(program, "docker" | "podman") && is_subword(sub) => {}
+        _ => return false,
+    }
+    crate::discover::sanitize_discover_label(label.to_owned()) == label
+}
+
+/// Refines a coarse `record.family` (such as `"cargo"`, `"git"`, `"go"`,
+/// `"npm"`, or `"other"`) using the allowlisted `record.label` when `label`
+/// names a more specific subcommand, matching `adaptive::key_str`.
+fn display_command(family: &str, label: &str) -> String {
+    if label != "other" && is_valid_stats_label(label) {
+        let specific = family == "other"
+            || label
+                .strip_prefix(family)
+                .is_some_and(|rest| rest.starts_with(' '));
+        if specific {
+            return label.to_owned();
+        }
+    }
+    family.to_owned()
 }
 
 /// Single-pass streaming scan of the `runs/` folder of each state folder in
@@ -277,7 +338,7 @@ fn collect_stats(states: &[&Path], since: u64) -> Result<StatsData> {
                             let family = if record.family.is_empty() {
                                 "legacy".into()
                             } else {
-                                record.family
+                                display_command(&record.family, &record.label)
                             };
                             (
                                 record.raw_bytes,
@@ -398,6 +459,7 @@ fn collect_stats(states: &[&Path], since: u64) -> Result<StatsData> {
         b.totals
             .net_saved_bytes
             .cmp(&a.totals.net_saved_bytes)
+            .then_with(|| b.runs.cmp(&a.runs))
             .then_with(|| a.family.cmp(&b.family))
     });
     let mut views: Vec<ViewStats> = ViewKind::ALL
@@ -673,10 +735,9 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
         let wide = data
             .commands
             .iter()
-            .map(|f| f.family.chars().count())
+            .map(|f| short(&f.family, 28).chars().count())
             .max()
-            .unwrap_or(0)
-            .min(28);
+            .unwrap_or(0);
         for f in &data.commands {
             let t = &f.totals;
             let mut notes = Vec::new();
@@ -1658,5 +1719,155 @@ mod tests {
         fs::create_dir_all(act.join(".justless")).unwrap();
         fs::write(act.join(".justless/activity.json"), "{}").unwrap();
         assert!(has_project_state(&act));
+    }
+
+    #[test]
+    fn display_command_refines_coarse_families_and_sanitizes_malformed_labels() {
+        // Coarse families refine to allowlisted subcommand labels.
+        for (family, label, expected) in [
+            ("cargo", "cargo fmt", "cargo fmt"),
+            ("cargo", "cargo clippy", "cargo clippy"),
+            ("git", "git status", "git status"),
+            ("git", "git log", "git log"),
+            ("git", "git cherry-pick", "git cherry-pick"),
+            ("go", "go build", "go build"),
+            ("npm", "npm ci", "npm ci"),
+            ("other", "make test", "make test"),
+            ("other", "sh", "sh"),
+            ("other", "gen.sh", "gen.sh"),
+            ("other", "docker compose ps", "docker compose ps"),
+            ("other", "podman compose logs", "podman compose logs"),
+            ("other", "kubectl get events", "kubectl get events"),
+            ("other", "python3 -m unittest", "python3 -m unittest"),
+        ] {
+            assert_eq!(
+                display_command(family, label),
+                expected,
+                "family={family:?} label={label:?}"
+            );
+        }
+
+        // Specific families, legacy/unknown, and empty labels stay untouched.
+        for (family, label) in [
+            ("playwright test", "playwright test"),
+            ("cargo nextest", "cargo nextest"),
+            ("terraform plan", "tofu plan"),
+            ("pytest", "python3 -m pytest"),
+            ("git diff", "gh pr"),
+            ("legacy", "cargo fmt"),
+            ("unknown", "git status"),
+            ("other", ""),
+            ("other", "other"),
+            ("cargo", ""),
+            ("cargo", "cargo"),
+            ("git", "git-lfs"),
+        ] {
+            assert_eq!(
+                display_command(family, label),
+                family,
+                "family={family:?} label={label:?}"
+            );
+        }
+
+        // Malformed, piped, path-bearing, secret-shaped, or oversized labels fall back to family.
+        let too_long = format!("cargo {}", "a".repeat(50));
+        let gh_token = ["ghp", "_a1B2c3D4e5F6g7H8i9J0"].concat();
+        let aws_key = ["AKIA", "1234567890ABCDEF"].concat();
+        for (family, bad_label) in [
+            ("cargo", "cargo\nfmt"),
+            ("cargo", "cargo\tfmt"),
+            ("cargo", "cargo  fmt"),
+            ("cargo", " cargo fmt"),
+            ("cargo", "cargo fmt "),
+            ("cargo", "cargo fmt --check"),
+            ("cargo", too_long.as_str()),
+            ("git", "git status; …"),
+            ("git diff", "git diff | head"),
+            ("other", "/usr/bin/cargo fmt"),
+            ("other", "dir\\exe"),
+            ("other", "../evil"),
+            ("other", "docker compose ps extra"),
+            ("other", "curl prod api"),
+            ("other", gh_token.as_str()),
+            ("other", aws_key.as_str()),
+        ] {
+            assert_eq!(
+                display_command(family, bad_label),
+                family,
+                "malformed label {bad_label:?} must fall back to {family:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_stats_groups_by_refined_command_label_and_preserves_legacy_records() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let runs_dir = ws.state.join("runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+        let now = now_ms();
+        let since = now.saturating_sub(7 * 86_400_000);
+
+        let write_run = |id: &str, family: &str, label: Option<&str>, raw: u64, preview: usize| {
+            let d = runs_dir.join(id);
+            fs::create_dir_all(&d).unwrap();
+            let mut rec = serde_json::json!({
+                "id": id,
+                "status": 0,
+                "raw_bytes": raw,
+                "preview_bytes": preview,
+                "footer_bytes": 0,
+                "completed_ms": now - 1_000,
+                "family": family,
+                "diagnostics": [],
+                "source_digests": {},
+            });
+            if let Some(label) = label {
+                rec["label"] = serde_json::json!(label);
+            }
+            fs::write(d.join("record.json"), rec.to_string()).unwrap();
+            fs::write(d.join("stdout"), "ok\n").unwrap();
+            fs::write(d.join("stderr"), "").unwrap();
+        };
+
+        write_run("run-fmt1", "cargo", Some("cargo fmt"), 0, 0);
+        write_run("run-fmt2", "cargo", Some("cargo fmt"), 0, 0);
+        write_run("run-status1", "git", Some("git status"), 500, 500);
+        write_run("run-status2", "git", Some("git status"), 500, 500);
+        write_run("run-cp1", "git", Some("git cherry-pick"), 200, 200);
+        write_run("run-make1", "other", Some("make test"), 4_000, 1_000);
+        write_run(
+            "run-pw1",
+            "playwright test",
+            Some("playwright test"),
+            8_000,
+            1_000,
+        );
+        // Missing label (older fixture) and malformed label stay under `"other"`.
+        write_run("run-nolabel", "other", None, 300, 300);
+        write_run("run-badlabel", "other", Some("/tmp/bad\nlabel"), 300, 300);
+        // Empty family stays `"legacy"` even if label is populated.
+        write_run("run-legacy", "", Some("cargo fmt"), 100, 100);
+
+        let data = collect_stats(&[&ws.state], since).unwrap();
+        assert_eq!(data.count, 10);
+        let summary: Vec<(&str, u64, i64)> = data
+            .commands
+            .iter()
+            .map(|c| (c.family.as_str(), c.runs, c.totals.net_saved_bytes))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("playwright test", 1, 7_000),
+                ("make test", 1, 3_000),
+                ("cargo fmt", 2, 0),
+                ("git status", 2, 0),
+                ("other", 2, 0),
+                ("git cherry-pick", 1, 0),
+                ("legacy", 1, 0),
+            ]
+        );
     }
 }

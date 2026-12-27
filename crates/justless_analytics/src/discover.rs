@@ -1210,8 +1210,9 @@ pub fn sanitize_discover_label(label: String) -> String {
 
 /// Command label for `discover`: delegates to `agents::command_label` +
 /// `history::label`, and preserves allowlisted 3-word labels (`python3 -m
-/// unittest`, `python -m unittest`, `kubectl get events|svc|pods|…`) without
-/// ever exposing arguments, paths, namespaces or patterns.
+/// unittest`, `python -m unittest`, `kubectl get events|svc|pods|…`,
+/// `docker compose ps|logs|…`, `podman compose …`) and Cargo global-flag
+/// subcommands without ever exposing arguments, paths, namespaces or patterns.
 pub fn discover_label(command: &str) -> String {
     let words = justless_hooks::agents::command_label(command);
     if words.split(' ').any(looks_like_secret_label_word) {
@@ -1288,7 +1289,10 @@ pub fn discover_label(command: &str) -> String {
             return "other".into();
         }
     }
-    if !matches!(base.as_str(), "python" | "python3" | "kubectl get") {
+    if !matches!(
+        base.as_str(),
+        "python" | "python3" | "kubectl get" | "docker compose" | "podman compose" | "cargo"
+    ) {
         return sanitize_discover_label(base);
     }
     for stage in split_shell_stages(command) {
@@ -1300,7 +1304,10 @@ pub fn discover_label(command: &str) -> String {
         };
         let refs: Vec<&str> = stage_words.iter().map(String::as_str).collect();
         let refined = justless_state::history::label(&refs);
-        if refined != base && refined.starts_with(&base) {
+        if refined
+            .strip_prefix(&base)
+            .is_some_and(|rest| rest.starts_with(' '))
+        {
             return sanitize_discover_label(refined);
         }
     }
@@ -5935,6 +5942,30 @@ mod label_secret_tests {
             "sk-check",
         ] {
             assert_eq!(sanitize_discover_label(safe.into()), safe, "{safe}");
+        }
+    }
+
+    #[test]
+    fn discover_label_refines_compose_cargo_toolchains_and_js_workspaces() {
+        for (command, expected) in [
+            ("docker compose ps -a", "docker compose ps"),
+            (
+                "docker compose -f compose.yml -p myproj logs --tail 50 secret-svc",
+                "docker compose logs",
+            ),
+            ("podman compose up -d secret-svc", "podman compose up"),
+            ("docker compose -f ../outside.yml ps", "docker compose"),
+            ("docker compose secret-service", "docker compose"),
+            ("cargo +nightly fmt --all -- --check", "cargo fmt"),
+            ("cargo --color always fmt", "cargo fmt"),
+            ("cargo --version && cargo-nextest run", "cargo"),
+            ("pnpm --filter @org/web test", "pnpm test"),
+            ("npm --prefix web test", "npm test"),
+            ("yarn --cwd app build", "yarn build"),
+            ("jj status", "jj status"),
+            ("glab mr list", "glab mr"),
+        ] {
+            assert_eq!(super::discover_label(command), expected, "{command}");
         }
     }
 
