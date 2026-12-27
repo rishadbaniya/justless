@@ -369,15 +369,16 @@ fn normalized_file_name(path: &Path) -> Option<String> {
 }
 
 /// Whether `path` names a credential, private-key, Terraform state/variable-values,
-/// kubeconfig, or service-account file that native read hooks must never outline,
-/// cache in read-gate state, record in read history, or archive as an outside read.
+/// kubeconfig, Kubernetes secret manifest, or service-account file that native
+/// read hooks must never outline, cache in read-gate state, record in read
+/// history, or archive as an outside read.
 ///
 /// Extends [`justless_core::text::secret_path`] with native-read-specific guards
 /// (`*.tfvars`, `*.auto.tfvars`, `*.tfvars.json`, `terraform.tfstate*`, `*.tfstate*`,
-/// `kubeconfig*`, `id_rsa*`/`id_ed25519*`/`id_ecdsa*`/`id_dsa*` variants excluding
-/// `.pub`, `credentials.json`, and `service-account*.json`) while leaving
-/// `justless_core` and `config_outline`'s explicit CLI key-only `.tfvars` outlines
-/// untouched.
+/// `kubeconfig*`, `*secret*.yaml`/`*secret*.yml`,
+/// `id_rsa*`/`id_ed25519*`/`id_ecdsa*`/`id_dsa*` variants excluding `.pub`,
+/// `credentials.json`, and `service-account*.json`) while leaving `justless_core`
+/// and `config_outline`'s explicit CLI key-only outlines untouched.
 pub fn is_secret_read_path(path: &Path) -> bool {
     if justless_core::text::secret_path(path) {
         return true;
@@ -385,6 +386,9 @@ pub fn is_secret_read_path(path: &Path) -> bool {
     let Some(name) = normalized_file_name(path) else {
         return false;
     };
+    if (name.ends_with(".yaml") || name.ends_with(".yml")) && name.contains("secret") {
+        return true;
+    }
     if name == ".tfvars" || name.ends_with(".tfvars") || name.ends_with(".tfvars.json") {
         return true;
     }
@@ -423,16 +427,170 @@ pub fn is_secret_read_path(path: &Path) -> bool {
                 || name.starts_with("client_secret")))
 }
 
-/// Fail-open secret-path & secret-redaction check and snapshot indexing:
-/// returns `None` if `file` matches [`is_secret_read_path`], if `for_run(ws)`
-/// fails, if any secret matches `text`, or if indexing fails, so credential
-/// files and secrets are never outlined or mishandled.
+fn is_yaml_path(path: &Path) -> bool {
+    normalized_file_name(path).is_some_and(|name| name.ends_with(".yaml") || name.ends_with(".yml"))
+}
+
+fn yaml_strip_comment_and_flow_tail(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut escaped = false;
+        for (idx, ch) in rest.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return &s[..idx + 2];
+            }
+        }
+        return s;
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                return &s[..i + 2];
+            }
+            i += 1;
+        }
+        return s;
+    }
+    let without_comment = if s.starts_with('#') {
+        ""
+    } else if let Some(pos) = s.find(" #").or_else(|| s.find("\t#")) {
+        s[..pos].trim_end()
+    } else {
+        s
+    };
+    without_comment
+        .trim_end_matches(|c: char| matches!(c, ',' | '}' | ']') || c.is_ascii_whitespace())
+}
+
+fn yaml_kind_value_is_secret(raw: &str) -> bool {
+    let mut s = yaml_strip_comment_and_flow_tail(raw);
+    if s.is_empty() {
+        return false;
+    }
+    // Fail closed on YAML aliases, anchors, tags, block/flow indicators, or backslash escapes
+    // (such as `"Sec\u0072et"`).
+    if s.starts_with(['*', '|', '>', '{', '[', '!', '&']) || s.contains('\\') {
+        return true;
+    }
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = s[1..s.len() - 1].trim();
+        if s.starts_with(['*', '|', '>', '{', '[', '!', '&']) || s.contains('\\') {
+            return true;
+        }
+    }
+    if s.is_empty() {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    lower.ends_with("secret") || lower.ends_with("secretlist")
+}
+
+/// Returns `true` when `path` is a YAML file whose contents declare a
+/// Kubernetes Secret-like resource (`kind: Secret`, `SecretList`,
+/// `SealedSecret`, `ExternalSecret`, including inside multi-doc `---`
+/// streams, `List` items, flow mappings, explicit `? kind`, or multiline
+/// `kind:\n  Secret`). Non-secret manifests that merely reference a secret
+/// name (e.g. `Deployment` with `secretName:` / `secretKeyRef:`) return
+/// `false`.
+pub(crate) fn is_k8s_secret_manifest(path: &Path, text: &str) -> bool {
+    if !is_yaml_path(path) {
+        return false;
+    }
+    let mut pending_kind = false;
+    for raw in text.lines() {
+        let mut t = raw.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        loop {
+            if let Some(rest) = t.strip_prefix("---")
+                && (rest.is_empty() || rest.starts_with([' ', '\t']))
+            {
+                t = rest.trim_start();
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix('-')
+                && (rest.is_empty() || rest.starts_with([' ', '\t']))
+            {
+                t = rest.trim_start();
+                continue;
+            }
+            break;
+        }
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if std::mem::take(&mut pending_kind) {
+            if let Some(explicit_val) = t
+                .strip_prefix(':')
+                .filter(|rest| rest.is_empty() || rest.starts_with([' ', '\t', ',', '}', ']']))
+            {
+                let explicit_val = explicit_val.trim();
+                if explicit_val.is_empty() || explicit_val.starts_with('#') {
+                    pending_kind = true;
+                } else if yaml_kind_value_is_secret(explicit_val) {
+                    return true;
+                }
+                continue;
+            }
+            let is_nested_mapping = t.ends_with(':') || t.contains(": ") || t.contains(":\t");
+            if !is_nested_mapping && yaml_kind_value_is_secret(t) {
+                return true;
+            }
+        }
+        if let Some(qrest) = t.strip_prefix('?').filter(|r| r.starts_with([' ', '\t'])) {
+            let key = yaml_strip_comment_and_flow_tail(qrest).trim_matches(['"', '\'']);
+            if key.eq_ignore_ascii_case("kind") || key.contains('\\') {
+                pending_kind = true;
+                continue;
+            }
+        }
+        for segment in t.split([',', '{', '[']) {
+            let seg = segment.trim();
+            let Some((raw_key, val)) = seg.split_once(':') else {
+                continue;
+            };
+            if !val.is_empty() && !val.starts_with([' ', '\t', ',', '}', ']']) {
+                continue;
+            }
+            let key = raw_key.trim().trim_matches(['"', '\'']);
+            if key.eq_ignore_ascii_case("kind") {
+                let val_trimmed = val.trim();
+                if val_trimmed.is_empty() || val_trimmed.starts_with('#') {
+                    pending_kind = true;
+                } else if yaml_kind_value_is_secret(val_trimmed) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fail-open secret-path, K8s-secret-manifest & secret-redaction check and
+/// snapshot indexing: returns `None` if `file` matches [`is_secret_read_path`],
+/// if `text` declares a Kubernetes Secret manifest, if `for_run(ws)` fails, if
+/// any secret matches `text`, or if indexing fails, so credential files and
+/// secrets are never outlined or mishandled.
 pub fn prepare_outline(
     ws: &Workspace,
     file: &str,
     text: &str,
 ) -> Option<justless_source::source::Snapshot> {
-    if is_secret_read_path(Path::new(file)) {
+    let path = Path::new(file);
+    if is_secret_read_path(path) || is_k8s_secret_manifest(path, text) {
         return None;
     }
     if has_secret_content(ws, text) {
@@ -485,6 +643,9 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
     }
     let file_size = bytes.len() as u64;
     let text = String::from_utf8(bytes).ok()?;
+    if is_k8s_secret_manifest(Path::new(req.file), &text) {
+        return None;
+    }
     let total_lines = text.lines().count();
     if total_lines == 0 {
         return None;
@@ -795,6 +956,9 @@ fn evaluate_outside_inner(
         return None;
     }
     let text = String::from_utf8(bytes).ok()?;
+    if is_k8s_secret_manifest(path, &text) || is_k8s_secret_manifest(resolved, &text) {
+        return None;
+    }
     let total_lines = text.lines().count();
     if total_lines as u64 <= settings.read_outline_lines {
         return None;
@@ -1866,6 +2030,443 @@ mod tests {
             }
             assert_eq!(
                 evaluate_outside(&CURSOR, &ws, &outside_file, &outside_file, Some("conv-o")),
+                Decision::Allow,
+                "outside 1-shot retry must allow `{rel}`"
+            );
+        }
+    }
+
+    #[test]
+    fn wave34_k8s_secret_safety_and_makefile_package_json_k8s_outlines() {
+        let (_temp, ws) = temp_workspace();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_base = outside_dir.path().canonicalize().unwrap();
+
+        // 1. Path guard covers `*secret*.yaml` / `*secret*.yml` / `secrets.yaml` while leaving
+        //    non-secret K8s manifests, Makefiles, `package.json`, and source files allowed.
+        for secret in [
+            "secrets.yaml",
+            "secrets.yml",
+            "k8s/secrets.yaml",
+            "k8s/SECRETS.YML",
+            "deploy/app-secret.yaml",
+            "deploy/db_secret.yml",
+            "charts/app/templates/secret.yaml",
+            "k8s/sealed-secret.yaml",
+            "k8s/external-secret.yml",
+            r"C:\k8s\prod-secrets.yaml",
+        ] {
+            assert!(
+                is_secret_read_path(Path::new(secret)),
+                "must guard secret yaml path `{secret}`"
+            );
+        }
+        for allowed in [
+            "k8s/deploy.yaml",
+            "k8s/deployment.yaml",
+            "k8s/service.yml",
+            "k8s/ingress.yaml",
+            "k8s/hpa.yaml",
+            "Makefile",
+            "GNUmakefile",
+            "build/rules.mk",
+            "package.json",
+            "src/secret.rs",
+            "docs/secrets.md",
+        ] {
+            assert!(
+                !is_secret_read_path(Path::new(allowed)),
+                "must NOT falsely guard `{allowed}`"
+            );
+        }
+
+        // 2. Content guard detects Kubernetes Secret-like manifests across single-doc,
+        //    multi-doc, List items, flow YAML, multiline `kind:`, explicit `? kind`,
+        //    escaped scalars, and aliases — without false positives on non-secret manifests
+        //    that reference `secretName:` / `secretKeyRef:` or OpenAPI `kind:` properties.
+        for (path, body) in [
+            (
+                "k8s/bundle.yaml",
+                "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app-creds\ndata:\n  db_user: YWRtaW4=\n",
+            ),
+            (
+                "k8s/bundle.yml",
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: app-creds\n",
+            ),
+            (
+                "k8s/list.yaml",
+                "apiVersion: v1\nkind: List\nitems:\n  - apiVersion: v1\n    kind: Secret\n    metadata:\n      name: item-creds\n",
+            ),
+            (
+                "k8s/sl.yaml",
+                "apiVersion: v1\nkind: SecretList\nitems: []\n",
+            ),
+            (
+                "k8s/sealed.yaml",
+                "apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\nmetadata:\n  name: sealed\n",
+            ),
+            (
+                "k8s/ext.yaml",
+                "apiVersion: external-secrets.io/v1beta1\nkind: ExternalSecret\nmetadata:\n  name: ext\n",
+            ),
+            (
+                "k8s/quoted.yaml",
+                "apiVersion: v1\nkind: \"Secret\" # prod\nmetadata:\n  name: quoted\n",
+            ),
+            (
+                "k8s/single.yaml",
+                "apiVersion: v1\nkind: 'Secret' # prod\nmetadata:\n  name: single\n",
+            ),
+            (
+                "k8s/flow.yaml",
+                "{apiVersion: v1, kind: Secret, metadata: {name: flow}}\n",
+            ),
+            (
+                "k8s/multiline.yaml",
+                "apiVersion: v1\nkind:\n  Secret\nmetadata:\n  name: multi\n",
+            ),
+            (
+                "k8s/explicit.yaml",
+                "apiVersion: v1\n? kind\n: Secret\nmetadata:\n  name: exp\n",
+            ),
+            (
+                "k8s/escaped.yaml",
+                "apiVersion: v1\nkind: \"Sec\\u0072et\"\nmetadata:\n  name: esc\n",
+            ),
+            (
+                "k8s/alias.yaml",
+                "apiVersion: v1\nkind: *secret_kind\nmetadata:\n  name: alias\n",
+            ),
+        ] {
+            assert!(
+                is_k8s_secret_manifest(Path::new(path), body),
+                "must detect K8s secret manifest in `{path}`"
+            );
+        }
+        for (path, body) in [
+            (
+                "k8s/deploy.yaml",
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      volumes:\n        - name: creds\n          secret:\n            secretName: app-secret\n",
+            ),
+            (
+                "k8s/ingress.yaml",
+                "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: web\nspec:\n  tls:\n    - secretName: tls-cert\n",
+            ),
+            (
+                "k8s/comment.yaml",
+                "# kind: Secret\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n",
+            ),
+            (
+                "openapi.yaml",
+                "openapi: 3.1.0\ncomponents:\n  schemas:\n    Item:\n      properties:\n        kind:\n          description: describes the kind of secret\n          type: string\n",
+            ),
+            ("src/lib.rs", "const DOC: &str = \"kind: Secret\";\n"),
+        ] {
+            assert!(
+                !is_k8s_secret_manifest(Path::new(path), body),
+                "must NOT falsely flag `{path}` as a K8s secret manifest"
+            );
+        }
+
+        // 3. End-to-end K8s Secret safety (plain base64 entries without vendor token prefixes
+        //    so `redact::for_run` does NOT fire — path & manifest guards must protect them):
+        //    both `*secret*.yaml` paths and innocent filenames containing `kind: Secret`
+        //    (single-doc and multi-doc) fail open across all 5 read-gate profiles and outside
+        //    reads, creating ZERO `.justless/` state.
+        let mut single_secret = String::from(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app-credentials\n  namespace: prod\ntype: Opaque\ndata:\n",
+        );
+        for i in 0..660 {
+            single_secret.push_str(&format!("  entry_{i:04}: dGVzdC12YWx1ZS0{i:04}\n"));
+        }
+        let mut multi_doc_with_secret = String::from(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: prod\nspec:\n  replicas: 3\n  template:\n    spec:\n      containers:\n        - name: web\n          image: ghcr.io/acme/web:1.0.0\n---\n",
+        );
+        multi_doc_with_secret.push_str(&single_secret);
+        assert!(single_secret.len() > 16_000 && single_secret.lines().count() > 650);
+
+        for (rel, body) in [
+            ("k8s/secrets.yaml", single_secret.as_str()),
+            ("k8s/app-secret.yml", single_secret.as_str()),
+            ("k8s/bundle.yaml", single_secret.as_str()),
+            ("k8s/all.yaml", multi_doc_with_secret.as_str()),
+        ] {
+            let full = ws.root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, body).unwrap();
+            assert!(
+                prepare_outline(&ws, rel, body).is_none(),
+                "prepare_outline must reject `{rel}`"
+            );
+            for profile in [&AGY, &CURSOR, &GEMINI, &WINDSURF, &KIRO] {
+                for (start, end, step) in [(None, None, Some(1)), (Some(1), Some(650), Some(2))] {
+                    let req = WorkspaceRead {
+                        base_ws: &ws,
+                        file_ws: &ws,
+                        file: rel,
+                        start_line: start,
+                        end_line: end,
+                        conv_id: Some("conv-w34-k8s-secret"),
+                        step_idx: step,
+                    };
+                    assert_eq!(
+                        evaluate_workspace(profile, &req),
+                        Decision::Allow,
+                        "{} must fail open on `{rel}` ({start:?}..{end:?})",
+                        profile.state_dir
+                    );
+                }
+            }
+            let outside_file = outside_base.join(Path::new(rel).file_name().unwrap());
+            fs::write(&outside_file, body).unwrap();
+            assert_eq!(
+                evaluate_outside(
+                    &AGY,
+                    &ws,
+                    &outside_file,
+                    &outside_file,
+                    Some("conv-out-secret")
+                ),
+                Decision::Allow,
+                "evaluate_outside must fail open on `{rel}`"
+            );
+        }
+        assert!(
+            !ws.state.exists(),
+            "K8s secret native reads must never create .justless/ or cache state"
+        );
+
+        // 4. Wave 34 non-secret configs (`Makefile`, `GNUmakefile`, `build/rules.mk`, large
+        //    `package.json`, and K8s `Deployment`/`Service`/`Ingress`/`HPA` `k8s/deploy.yaml`)
+        //    outline cleanly across all 5 read-gate profiles + outside reads with 1-shot retry.
+        let mut makefile = String::from(
+            "SHELL := /usr/bin/env bash\nCARGO ?= cargo\n\n.PHONY: all build test check\n\n",
+        );
+        for i in 0..45 {
+            makefile.push_str(&format!(
+                "# Build and verify component {i:02}\n\
+                 target-{i:02}: ## Run verification steps for component {i:02}\n\
+                 \t@echo \"checking component {i:02}\"\n\
+                 \t$(CARGO) check --package comp_{i:02} --locked\n\
+                 \t$(CARGO) clippy --package comp_{i:02} --all-targets -- -D warnings\n\
+                 \t$(CARGO) test --package comp_{i:02} --locked\n\
+                 \t@echo \"component {i:02} step 1 ok\"\n\
+                 \t@echo \"component {i:02} step 2 ok\"\n\
+                 \t@echo \"component {i:02} step 3 ok\"\n\
+                 \t@echo \"component {i:02} step 4 ok\"\n\
+                 \t@echo \"component {i:02} step 5 ok\"\n\
+                 \t@echo \"component {i:02} step 6 ok\"\n\
+                 \t@echo \"component {i:02} step 7 ok\"\n\
+                 \t@echo \"component {i:02} done\"\n\n"
+            ));
+        }
+
+        let mut pkg_json = String::from(
+            "{\n  \"name\": \"@acme/platform\",\n  \"version\": \"2.4.0\",\n  \"type\": \"module\",\n  \"scripts\": {\n",
+        );
+        for i in 0..220 {
+            let comma = if i + 1 == 220 { "" } else { "," };
+            pkg_json.push_str(&format!(
+                "    \"verify:pkg-{i:03}\": \"pnpm --filter @acme/pkg-{i:03} run build && pnpm --filter @acme/pkg-{i:03} run test\"{comma}\n"
+            ));
+        }
+        pkg_json.push_str("  },\n  \"exports\": {\n");
+        for i in 0..120 {
+            let comma = if i + 1 == 120 { "" } else { "," };
+            pkg_json.push_str(&format!(
+                "    \"./mod-{i:03}\": \"./dist/mod-{i:03}.js\"{comma}\n"
+            ));
+        }
+        pkg_json.push_str("  },\n  \"dependencies\": {\n");
+        for i in 0..220 {
+            let comma = if i + 1 == 220 { "" } else { "," };
+            pkg_json.push_str(&format!("    \"@acme/dep-{i:03}\": \"^1.{i}.0\"{comma}\n"));
+        }
+        pkg_json.push_str("  },\n  \"devDependencies\": {\n");
+        for i in 0..120 {
+            let comma = if i + 1 == 120 { "" } else { "," };
+            pkg_json.push_str(&format!(
+                "    \"@types/tool-{i:03}\": \"^2.{i}.0\"{comma}\n"
+            ));
+        }
+        pkg_json.push_str("  }\n}\n");
+
+        let mut k8s_deploy = String::new();
+        for i in 0..14 {
+            if i > 0 {
+                k8s_deploy.push_str("---\n");
+            }
+            k8s_deploy.push_str(&format!(
+                "apiVersion: apps/v1\n\
+                 kind: Deployment\n\
+                 metadata:\n\
+                 \x20 name: svc-{i:02}\n\
+                 \x20 namespace: prod\n\
+                 spec:\n\
+                 \x20 replicas: 3\n\
+                 \x20 selector:\n\
+                 \x20   matchLabels:\n\
+                 \x20     app: svc-{i:02}\n\
+                 \x20 template:\n\
+                 \x20   metadata:\n\
+                 \x20     labels:\n\
+                 \x20       app: svc-{i:02}\n\
+                 \x20   spec:\n\
+                 \x20     containers:\n\
+                 \x20       - name: api\n\
+                 \x20         image: ghcr.io/acme/svc-{i:02}:1.4.2\n\
+                 \x20         ports:\n\
+                 \x20           - containerPort: 8080\n\
+                 \x20         envFrom:\n\
+                 \x20           - secretRef:\n\
+                 \x20               name: svc-{i:02}-env\n\
+                 ---\n\
+                 apiVersion: v1\n\
+                 kind: Service\n\
+                 metadata:\n\
+                 \x20 name: svc-{i:02}\n\
+                 \x20 namespace: prod\n\
+                 spec:\n\
+                 \x20 type: ClusterIP\n\
+                 \x20 selector:\n\
+                 \x20   app: svc-{i:02}\n\
+                 \x20 ports:\n\
+                 \x20   - port: 80\n\
+                 \x20     targetPort: 8080\n\
+                 ---\n\
+                 apiVersion: networking.k8s.io/v1\n\
+                 kind: Ingress\n\
+                 metadata:\n\
+                 \x20 name: svc-{i:02}-ing\n\
+                 \x20 namespace: prod\n\
+                 spec:\n\
+                 \x20 tls:\n\
+                 \x20   - hosts:\n\
+                 \x20       - svc-{i:02}.example.test\n\
+                 \x20 rules:\n\
+                 \x20   - host: svc-{i:02}.example.test\n\
+                 \x20     http:\n\
+                 \x20       paths:\n\
+                 \x20         - path: /\n\
+                 \x20           pathType: Prefix\n\
+                 ---\n\
+                 apiVersion: autoscaling/v2\n\
+                 kind: HorizontalPodAutoscaler\n\
+                 metadata:\n\
+                 \x20 name: svc-{i:02}-hpa\n\
+                 \x20 namespace: prod\n\
+                 spec:\n\
+                 \x20 scaleTargetRef:\n\
+                 \x20   apiVersion: apps/v1\n\
+                 \x20   kind: Deployment\n\
+                 \x20   name: svc-{i:02}\n\
+                 \x20 minReplicas: 2\n\
+                 \x20 maxReplicas: 10\n"
+            ));
+        }
+
+        for (rel, content, expected_symbols) in [
+            ("Makefile", makefile.as_str(), &["target-00"][..]),
+            ("GNUmakefile", makefile.as_str(), &["target-00"][..]),
+            ("build/rules.mk", makefile.as_str(), &["target-00"][..]),
+            (
+                "package.json",
+                pkg_json.as_str(),
+                &[
+                    "@acme/platform",
+                    "section scripts [220 scripts]",
+                    "deps dependencies [220: @acme/dep-000",
+                ][..],
+            ),
+            (
+                "k8s/deploy.yaml",
+                k8s_deploy.as_str(),
+                &["deployment", "service", "ingress", "hpa", "prod/svc-00"][..],
+            ),
+        ] {
+            assert!(
+                content.lines().count() > 600 && content.len() > 8_192,
+                "{rel} fixture too small ({} lines, {} bytes)",
+                content.lines().count(),
+                content.len()
+            );
+            let full = ws.root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, content).unwrap();
+
+            for profile in [&AGY, &CURSOR, &GEMINI, &WINDSURF, &KIRO] {
+                let conv = format!("conv-w34-{}", profile.state_dir);
+                let req = WorkspaceRead {
+                    base_ws: &ws,
+                    file_ws: &ws,
+                    file: rel,
+                    start_line: None,
+                    end_line: None,
+                    conv_id: Some(&conv),
+                    step_idx: Some(1),
+                };
+                match evaluate_workspace(profile, &req) {
+                    Decision::Deny { reason } => {
+                        assert!(
+                            reason.contains(&format!("Justless outline of {rel}")),
+                            "{} {rel}: {reason}",
+                            profile.state_dir
+                        );
+                        for sym in expected_symbols {
+                            assert!(
+                                reason.contains(sym),
+                                "{} {rel} missing `{sym}`:\n{reason}",
+                                profile.state_dir
+                            );
+                        }
+                        assert!(reason.len() < content.len(), "{rel}: {reason}");
+                    }
+                    Decision::Allow => {
+                        panic!(
+                            "{} expected read_gate outline for `{rel}`",
+                            profile.state_dir
+                        );
+                    }
+                }
+                let retry = WorkspaceRead {
+                    step_idx: Some(2),
+                    ..req
+                };
+                assert_eq!(
+                    evaluate_workspace(profile, &retry),
+                    Decision::Allow,
+                    "{} 1-shot retry must allow `{rel}`",
+                    profile.state_dir
+                );
+            }
+
+            let outside_file = outside_base.join(Path::new(rel).file_name().unwrap());
+            fs::write(&outside_file, content).unwrap();
+            match evaluate_outside(
+                &CURSOR,
+                &ws,
+                &outside_file,
+                &outside_file,
+                Some("conv-out-w34"),
+            ) {
+                Decision::Deny { reason } => {
+                    for sym in expected_symbols {
+                        assert!(
+                            reason.contains(sym),
+                            "outside {rel} missing `{sym}`:\n{reason}"
+                        );
+                    }
+                }
+                Decision::Allow => panic!("expected outside outline for `{rel}`"),
+            }
+            assert_eq!(
+                evaluate_outside(
+                    &CURSOR,
+                    &ws,
+                    &outside_file,
+                    &outside_file,
+                    Some("conv-out-w34")
+                ),
                 Decision::Allow,
                 "outside 1-shot retry must allow `{rel}`"
             );

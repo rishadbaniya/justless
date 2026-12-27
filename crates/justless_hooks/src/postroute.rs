@@ -503,6 +503,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         //    capture did not match them directly (e.g. flags before subcommands,
         //    aliases, or pipes).
         if single_cmd
+            && !rejected_by_display_gate(&cmd_refs)
             && let Some(kind) = extra_inventory_kind(&cmd_refs)
             && let Some(view) = format_extra_inventory(kind, &redacted_text, budget)
             && view.len() <= budget
@@ -511,11 +512,12 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         {
             replacement = Some((view, ReplacementKind::Other, None));
         }
-        // 2. High-frequency CLI raw-dump compactors (`kubectl`/`oc describe|top`,
+        // 2. High-frequency CLI raw-dump compactors (`kubectl`/`oc describe|top|events`,
         //    `docker`/`podman stats --no-stream`, `docker compose ps`/`podman compose ps`/
         //    `docker-compose ps`/`podman-compose ps`, `gh`/`glab` views & lists,
-        //    security audits including `pip-audit`/`bundle-audit`/`bundler-audit`/`bundle audit`,
-        //    `outdated`/`pip list|freeze`, and `terraform`/`tofu state list`).
+        //    security audits including `cargo audit`/`pip-audit`/`bundle-audit`/
+        //    `bundler-audit`/`bundle audit`, `outdated`/`pip list|freeze`, and
+        //    `terraform`/`tofu state list`).
         if single_cmd
             && replacement.is_none()
             && let Some(view) = justless_views::cli_views::format(&cmd_refs, &redacted_text, budget)
@@ -574,8 +576,8 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         }
         // 2c2. Unified linter & security-scanner grouped reports (`trivy`,
         //      `gitleaks`, `checkov`, `detekt`, `oxlint`, `tflint`, `bandit`,
-        //      `semgrep`, `helm lint`, `cargo deny check`, `dart`/`flutter analyze`,
-        //      and all Wave-6 & Profile::Lint tools).
+        //      `semgrep`, `helm lint`, `cargo deny check`/`cargo-deny check`,
+        //      `dart`/`flutter analyze`, and all Wave-6 & Profile::Lint tools).
         if single_cmd
             && replacement.is_none()
             && let Some(target) = lint_kind
@@ -1063,7 +1065,12 @@ fn excluded(exclusions: &crate::rewrite::Exclusions, command: &str) -> bool {
     }
     let matches_stage = |words: &[String]| {
         let stripped = unwrap_for_exclusion(words);
-        !stripped.is_empty() && exclusions.matching(&stripped.join(" ")).is_some()
+        if stripped.is_empty() {
+            return false;
+        }
+        let joined = shlex::try_join(stripped.iter().map(String::as_str))
+            .unwrap_or_else(|_| stripped.join(" "));
+        exclusions.matching(&joined).is_some()
     };
     if let Some(segments) = parse(command) {
         return segments
@@ -1539,8 +1546,14 @@ fn lone(command: &str) -> Option<Plan> {
     {
         return None;
     }
+    let rejected = rejected_by_display_gate(&refs);
+    let drop_words = rejected && extra_inventory_kind(&refs).is_some();
     Some(Plan {
-        words: words.to_vec(),
+        words: if drop_words {
+            vec!["sh".to_owned()]
+        } else {
+            words.to_vec()
+        },
         command_words: Vec::new(),
         program: program.to_owned(),
         label: justless_state::history::label(&refs),
@@ -1548,7 +1561,7 @@ fn lone(command: &str) -> Option<Plan> {
         filters: Vec::new(),
         later: Vec::new(),
         profile: None,
-        mixed_loose: false,
+        mixed_loose: rejected,
     })
 }
 
@@ -1590,6 +1603,7 @@ fn loose(commands: &Commands, alone: bool) -> Option<Plan> {
     let reported = justless_shell::filters::Selection::for_run(&[OsString::from(&program)], &[])
         .map_or(true, |selection| selection.profile.is_some())
         || justless_reports::lint::known_tool_for_words(&prog_slice).is_some()
+        || justless_reports::lint::Tool::from_name(&program).is_some()
         || justless_reports::polyglot_tests::runner_for_words(&prog_slice).is_some()
         || justless_views::cli_views::kind_tag(&prog_slice).is_some()
         || justless_views::cloud_views::kind_tag(&prog_slice).is_some()
@@ -1980,27 +1994,33 @@ fn is_deptree_command(words: &[&str]) -> bool {
     justless_views::deptree::is_supported(words)
 }
 
-/// Whether `words` invokes a command matched by prefix alone in
-/// `filters::legacy_hook` with a machine-format, listing, or non-executing flag
-/// that the structured gate (`polyglot_tests::runner_for_words` or
-/// `deptree::is_supported`) explicitly rejects (such as `pytest --json-report`,
-/// `dotnet test --logger:trx`, `swift test --xunit-output`, `go test -list`, or
-/// `cargo tree --prefix=none`).
+/// Whether `words` invokes a command behind an unsafe/rejected wrapper form
+/// (e.g. `volta run --env ...`, `mise exec python@3.12 -- ...`, `asdf exec /path`)
+/// or with a machine-format, watch, mutating, listing, or non-executing flag
+/// that the structured display gates explicitly reject (such as
+/// `pytest --json-report`, `dotnet test --logger:trx`, `swift test --xunit-output`,
+/// `go test -list`, `cargo tree --prefix=none`, `kubectl events -o json`/`-w`/
+/// `--no-headers`, `kubectl get events -Aw`/`--json`/`--yaml`, `cargo audit fix`/
+/// `fetch`/`-fCargo.lock`, `cargo deny`/`cargo-deny check -fjson`/`--format json`,
+/// or `gh pr|issue|run list|ls` with `-q.x`/`-t{{.}}`/`-w`/`--json`).
 fn rejected_by_display_gate(words: &[&str]) -> bool {
-    let tool = justless_shell::filters::unwrap_tool(words);
+    let Some(unwrapped) = justless_shell::wrappers::hook_effective_slice(words) else {
+        return true;
+    };
+    let tool = justless_shell::filters::unwrap_tool(unwrapped);
     let is_polyglot_head = matches!(
         tool,
         ["pytest" | "py.test", ..]
             | ["python" | "python3" | "py", "-m", "pytest", ..]
             | ["go" | "dotnet" | "swift", "test", ..]
     );
-    if is_polyglot_head && polyglot_test_runner(words).is_none() {
+    if is_polyglot_head && polyglot_test_runner(unwrapped).is_none() {
         return true;
     }
     if matches!(
         tool,
         ["cargo", rest @ ..] if matches!(justless_shell::filters::cargo_args(rest), ["tree", ..])
-    ) && !is_deptree_command(words)
+    ) && !is_deptree_command(unwrapped)
     {
         return true;
     }
@@ -2012,8 +2032,53 @@ fn rejected_by_display_gate(words: &[&str]) -> bool {
             | ["docker" | "podman", "compose", "build", ..]
             | ["docker-compose" | "podman-compose", "build", ..]
     );
-    if is_container_build_head && !justless_views::buildkit::is_build_command(words) {
+    if is_container_build_head && !justless_views::buildkit::is_build_command(unwrapped) {
         return true;
+    }
+    if let Some((&program, args)) = tool.split_first() {
+        match basename(program) {
+            "kubectl" | "oc" => {
+                let kargs = skip_global_flags(
+                    args,
+                    justless_core::view_util::KUBECTL_VALUE_FLAGS,
+                    &["--insecure-skip-tls-verify"],
+                );
+                if matches!(
+                    kargs,
+                    ["events", ..] | ["get", "ev" | "event" | "events", ..]
+                ) && !justless_shell::known::is_kubectl_events_display_args(kargs)
+                {
+                    return true;
+                }
+            }
+            "cargo" => match justless_shell::filters::cargo_args(args) {
+                ["audit", ..] if !justless_shell::known::is_cargo_audit_display_args(args) => {
+                    return true;
+                }
+                ["deny", ..]
+                    if justless_shell::filters::profile(unwrapped)
+                        != Some(justless_shell::filters::Profile::Lint) =>
+                {
+                    return true;
+                }
+                _ => {}
+            },
+            "cargo-deny"
+                if justless_shell::filters::profile(unwrapped)
+                    != Some(justless_shell::filters::Profile::Lint) =>
+            {
+                return true;
+            }
+            "gh" => {
+                let gh_args = skip_global_flags(args, &["-R", "--repo", "--hostname"], &[]);
+                if matches!(gh_args, ["pr" | "issue" | "run", "list" | "ls", ..])
+                    && !justless_shell::known::is_gh_list_display_args(gh_args)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
     }
     false
 }
@@ -5794,5 +5859,349 @@ Name           Version  ID                  Fix Versions  Aliases         Descri
         let tiny_hist = "REVISION\tUPDATED\tSTATUS\tCHART\tAPP VERSION\tDESCRIPTION\n\
                          1\tMon Jan 15 10:00:00 2026\tdeployed\tweb-1.0.0\t1.0.0\tInstall complete\n";
         assert_eq!(post_bash(&ws, "helm history web", tiny_hist), None);
+    }
+
+    #[test]
+    fn post_run_wave34_kube_events_cargo_audit_deny_gh_list_and_dev_wrappers() {
+        let (_dir, ws) = test_workspace("");
+
+        // 1. `kubectl events` / `oc events` (`cli_views::ViewKind::KubeEvents`), both direct
+        //    and wrapped in `mise exec --` / `asdf exec`.
+        let mut kube_events = String::from(
+            "NAMESPACE   LAST SEEN              TYPE      REASON             OBJECT                         MESSAGE\n",
+        );
+        for i in 1..=24 {
+            let pod = format!("Pod/api-7f9b8c-p{i:02}x9");
+            kube_events.push_str(&format!(
+                "prod        12m                    Normal    Scheduled          {pod:<30} Successfully assigned prod/api-7f9b8c-p{i:02}x9 to node-{}\n",
+                i % 4
+            ));
+            kube_events.push_str(&format!(
+                "prod        12m                    Normal    Pulled             {pod:<30} Container image \"registry.example.test/api:v1.4.2\" already present on machine\n"
+            ));
+            kube_events.push_str(&format!(
+                "prod        12m                    Normal    Created            {pod:<30} Created container: api\n"
+            ));
+            kube_events.push_str(&format!(
+                "prod        12m                    Normal    Started            {pod:<30} Started container api\n"
+            ));
+        }
+        kube_events.push_str(
+            "prod        6m                     Warning   FailedScheduling   Pod/ml-train-0                 0/5 nodes are available: 5 Insufficient nvidia.com/gpu.\n\
+             prod        40s (x15 over 12m)     Warning   BackOff            Pod/worker-4a2e-bad01          Back-off restarting failed container worker in pod worker-4a2e-bad01\n",
+        );
+        assert!(kube_events.len() > 8_000);
+        for (cmd, expected_prefix) in [
+            ("kubectl events -A", "kubectl events:"),
+            ("kubectl -n prod events -A", "kubectl events:"),
+            ("oc events -A", "oc events:"),
+            ("mise exec -- kubectl events -A", "kubectl events:"),
+            ("mise exec -q -- oc -n prod events -A", "oc events:"),
+            ("asdf exec kubectl events -A", "kubectl events:"),
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept `{cmd}`");
+            let shown = post_bash(&ws, cmd, &kube_events)
+                .unwrap_or_else(|| panic!("`{cmd}` should compact via KubeEvents"));
+            assert!(shown.starts_with(expected_prefix), "{cmd}: {shown}");
+            assert!(
+                shown.contains("FailedScheduling") && shown.contains("BackOff"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.contains("[stdout:98]"), "{cmd}: {shown}");
+            assert!(shown.len() * 4 < kube_events.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &kube_events);
+        }
+
+        // `Plan::mixed_loose` safety: compound/piped loose commands must NEVER mis-apply
+        // `KubeEvents` and drop trailing output.
+        let events_with_done = format!("{kube_events}DONE\n");
+        for loose_cmd in [
+            "kubectl events -A && echo DONE",
+            "mise exec -- kubectl events -A && echo DONE",
+            "kubectl events -A | python3 custom.py",
+        ] {
+            if let Some(shown) = post_bash(&ws, loose_cmd, &events_with_done) {
+                assert!(
+                    !shown.contains("kubectl events: ") && !shown.contains("Normal ×96"),
+                    "loose `{loose_cmd}` must not apply KubeEvents:\n{shown}"
+                );
+            }
+        }
+
+        // 2. `cargo audit` (direct, `+nightly`, `mise exec --`, `asdf exec`).
+        let mut cargo_audit = String::from(
+            "    Fetching advisory database from `https://github.com/RustSec/advisory-db.git`\n\
+             \x20     Loaded 720 security advisories (from /home/dev/.cargo/advisory-db)\n\
+             \x20   Updating crates.io index\n\
+             \x20   Scanning Cargo.lock for vulnerabilities (340 crate dependencies)\n",
+        );
+        for i in 1..=26 {
+            cargo_audit.push_str(&format!(
+                "Crate:     crate-{i:02}\n\
+                 Version:   0.4.{i}\n\
+                 Title:     Memory safety issue in crate-{i:02} parser handling untrusted frames\n\
+                 Date:      2026-01-{:02}\n\
+                 ID:        RUSTSEC-2026-{i:04}\n\
+                 URL:       https://rustsec.org/advisories/RUSTSEC-2026-{i:04}\n\
+                 Severity:  7.5 (high)\n\
+                 Solution:  Upgrade to >=0.4.99\n\
+                 Dependency tree:\n\
+                 crate-{i:02} 0.4.{i}\n\
+                 └── app 0.1.0\n\n",
+                (i % 28) + 1
+            ));
+        }
+        cargo_audit.push_str("error: 26 vulnerabilities found!\n");
+        assert!(cargo_audit.len() > 6_000);
+        for cmd in [
+            "cargo audit",
+            "cargo +nightly audit --deny warnings",
+            "mise exec -- cargo audit",
+            "mise x -C packages/api -- cargo audit",
+            "asdf exec cargo audit",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept `{cmd}`");
+            let shown = post_bash_status(&ws, cmd, &cargo_audit, 1)
+                .unwrap_or_else(|| panic!("`{cmd}` should compact via SecurityAudit"));
+            assert!(shown.contains("cargo audit:"), "{cmd}: {shown}");
+            assert!(shown.contains("RUSTSEC-2026-0001"), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &cargo_audit);
+        }
+        if let Some(shown) = post_bash(&ws, "cargo audit | python3 custom.py", &cargo_audit) {
+            assert!(
+                !shown.contains("cargo audit:"),
+                "piped-to-script cargo audit must not apply SecurityAudit:\n{shown}"
+            );
+        }
+
+        // 3. `cargo deny check` & standalone `cargo-deny check` (direct + `mise` / `asdf`).
+        let mut cargo_deny = String::new();
+        for i in 1..=28 {
+            cargo_deny.push_str(&format!(
+                "error[unlicensed]: failed to satisfy license requirements\n\
+                 \x20  ┌─ Cargo.toml:{}:1\n\
+                 \x20  │\n\
+                 {:<2} │ dep_{i:02} = \"1.0.{i}\"\n\
+                 \x20  │ ─── license expression was not encountered for crate dep_{i:02}\n\
+                 \x20  │\n\
+                 \x20  = dep_{i:02} v1.0.{i}\n\
+                 \x20    └── app v0.1.0\n\n",
+                10 + i,
+                10 + i
+            ));
+        }
+        cargo_deny.push_str("advisories ok, bans ok, licenses FAILED, sources ok\n");
+        assert!(cargo_deny.len() > 6_000);
+        for cmd in [
+            "cargo deny check",
+            "cargo-deny check",
+            "cargo-deny check --format human",
+            "mise exec -q -- cargo-deny check",
+            "mise x -C packages/api -- cargo deny check",
+            "asdf exec cargo-deny check",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept `{cmd}`");
+            let shown = post_bash_status(&ws, cmd, &cargo_deny, 1)
+                .unwrap_or_else(|| panic!("`{cmd}` should compact via Lint"));
+            assert!(shown.contains("error unlicensed ×28"), "{cmd}: {shown}");
+            assert!(
+                shown.contains("advisories ok, bans ok, licenses FAILED, sources ok"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.len() * 3 < cargo_deny.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &cargo_deny);
+        }
+
+        // 4. `gh pr|issue|run list|ls` (direct, `-R`, `mise`, `asdf`, `volta`).
+        let mut gh_runs = String::new();
+        for i in 1..=95 {
+            gh_runs.push_str(&format!(
+                "completed\tsuccess\tCI build and lint checks for pull request #{i:03}\tCI\tmain\tpush\t900000{i:03}\t3m12s\t2026-01-15T10:00:00Z\n"
+            ));
+        }
+        gh_runs.push_str(
+            "completed\tfailure\tRelease integration tests failed on linux-x64\tRelease\tmain\tpush\t900009999\t6m42s\t2026-01-15T11:00:00Z\n",
+        );
+        assert!(gh_runs.len() > 8_000);
+        for cmd in [
+            "gh run list",
+            "gh run ls -R acme/repo",
+            "gh -R acme/repo run list -L 100",
+            "mise exec -- gh run list",
+            "asdf exec gh run ls",
+            "volta run --node 20 -- gh run list",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept `{cmd}`");
+            let shown = post_bash(&ws, cmd, &gh_runs)
+                .unwrap_or_else(|| panic!("`{cmd}` should compact via ForgeList"));
+            assert!(shown.contains("gh run list:"), "{cmd}: {shown}");
+            assert!(
+                shown.contains("Release integration tests failed on linux-x64")
+                    && shown.contains("[stdout:96]"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.contains("more items [stdout:"), "{cmd}: {shown}");
+            assert!(shown.len() * 2 < gh_runs.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &gh_runs);
+        }
+        for cmd in [
+            "gh pr list",
+            "gh pr ls -R acme/repo",
+            "gh issue list",
+            "gh -R acme/repo issue ls",
+            "volta run --node 20 jest",
+            "mise x --cd=apps/web -- vitest run",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept `{cmd}`");
+        }
+        let runs_with_done = format!("{gh_runs}DONE\n");
+        if let Some(shown) = post_bash(&ws, "gh run list && echo DONE", &runs_with_done) {
+            assert!(
+                !shown.contains("gh run list:"),
+                "loose compound gh run list must not apply ForgeList:\n{shown}"
+            );
+        }
+
+        // 5. Negative gating: Wave 34 machine/watch/mutating/attached flags and unsafe wrapper
+        //    forms stay strictly out of `plan()` and NEVER trigger specialized views.
+        for rejected in [
+            "kubectl events -o json",
+            "kubectl events -ojson",
+            "kubectl events -oyaml",
+            "kubectl events --output=wide",
+            "kubectl events -w",
+            "kubectl events --watch",
+            "kubectl events --watch-only",
+            "kubectl events -Aw",
+            "kubectl events --raw",
+            "kubectl events --json",
+            "kubectl events --yaml",
+            "kubectl events --no-headers",
+            "kubectl events -h",
+            "kubectl events --help",
+            "oc events -o json",
+            "oc events -w",
+            "oc events --no-headers",
+            "kubectl get events -ojson",
+            "kubectl get events -Aw",
+            "kubectl get events --raw",
+            "kubectl get events --json",
+            "kubectl get events --yaml",
+            "kubectl get events --no-headers",
+            "oc get ev -o json",
+            "cargo audit fix",
+            "cargo audit fetch",
+            "cargo audit bin /tmp/app",
+            "cargo audit --fix",
+            "cargo audit --json",
+            "cargo audit -f Cargo.lock",
+            "cargo audit -fCargo.lock",
+            "cargo audit --file=Cargo.lock",
+            "cargo audit --help",
+            "cargo-deny check -f json",
+            "cargo-deny check -fjson",
+            "cargo-deny check --format json",
+            "cargo-deny check --format=json",
+            "cargo-deny check --json",
+            "cargo-deny check -g graph.dot",
+            "cargo-deny fetch",
+            "cargo-deny init",
+            "cargo deny check -fjson",
+            "cargo deny check --format json",
+            "cargo deny fetch",
+            "gh pr list -q.x",
+            "gh pr list -t{{.}}",
+            "gh pr list -w",
+            "gh pr list --web",
+            "gh pr list --json number,title",
+            "gh issue list -q.x",
+            "gh run list -t{{.}}",
+            "gh run list -w",
+            "gh run list --json databaseId",
+            "gh run list --help",
+            // Unsafe wrappers refused cleanly.
+            "volta run --env NODE_OPTIONS=--require=x.js jest",
+            "volta run --env=PATH=/tmp gh run list",
+            "mise exec python@3.12 -- pytest",
+            "mise exec python@3.12 -- kubectl events -A",
+            "mise x -C ../outside -- cargo audit",
+            "mise exec -E prod -- cargo deny check",
+            "mise exec cargo audit",
+            "asdf exec /usr/bin/cargo audit",
+            "asdf exec ./local-script.sh",
+        ] {
+            assert!(
+                plan(rejected).is_none(),
+                "plan() must reject Wave 34 negative command: `{rejected}`"
+            );
+        }
+
+        // End-to-end verification that rejected commands NEVER emit Wave 34 views even when
+        // feeding real tool output (`kubectl get events -Aw`, `kubectl events --no-headers`,
+        // `cargo-deny check -fjson`, `gh run list -q.x`, `mise exec python@3.12 -- kubectl events`).
+        if let Some(shown) = post_bash(&ws, "kubectl events --no-headers", &kube_events) {
+            assert!(
+                !shown.contains("kubectl events: "),
+                "kubectl events --no-headers must not apply KubeEvents:\n{shown}"
+            );
+        }
+        if let Some(shown) = post_bash(&ws, "kubectl get events -Aw", &kube_events) {
+            assert!(
+                !shown.contains("kubectl get events:"),
+                "kubectl get events -Aw must not apply ExtraInventory::Events:\n{shown}"
+            );
+        }
+        if let Some(shown) = post_bash(&ws, "kubectl get events --json", &kube_events) {
+            assert!(
+                !shown.contains("kubectl get events:"),
+                "kubectl get events --json must not apply ExtraInventory::Events:\n{shown}"
+            );
+        }
+        if let Some(shown) = post_bash(&ws, "cargo-deny check -fjson", &cargo_deny) {
+            assert!(
+                !shown.contains("error unlicensed ×28"),
+                "cargo-deny check -fjson must not emit lint report:\n{shown}"
+            );
+        }
+        if let Some(shown) = post_bash(&ws, "gh run list -q.x", &gh_runs) {
+            assert!(
+                !shown.contains("gh run list:"),
+                "gh run list -q.x must not apply ForgeList:\n{shown}"
+            );
+        }
+        if let Some(shown) = post_bash(
+            &ws,
+            "mise exec python@3.12 -- kubectl events -A",
+            &kube_events,
+        ) {
+            assert!(
+                !shown.contains("kubectl events: "),
+                "unsafe mise wrapper must not apply KubeEvents:\n{shown}"
+            );
+        }
+
+        // 6. `exclude_commands` in `postroute` unwraps `mise exec/x --`, `asdf exec`,
+        //    `volta run`, and global flags (`kubectl -n`, `gh -R`), leaving results untouched.
+        let (_ex_dir, ex_ws) = test_workspace(
+            "exclude_commands = [\n  \"cargo audit\",\n  \"kubectl events\",\n  \"gh run list\",\n  \"cargo-deny check\",\n]\n",
+        );
+        for (cmd, out) in [
+            ("mise exec -- cargo audit", cargo_audit.as_str()),
+            ("mise x -C 'my app' -- cargo audit", cargo_audit.as_str()),
+            ("asdf exec cargo audit", cargo_audit.as_str()),
+            ("volta run --node 20 -- cargo audit", cargo_audit.as_str()),
+            (
+                "mise exec -- kubectl -n prod events -A",
+                kube_events.as_str(),
+            ),
+            ("asdf exec gh -R acme/repo run list", gh_runs.as_str()),
+            ("mise exec -- cargo-deny check", cargo_deny.as_str()),
+        ] {
+            assert_eq!(
+                post_bash(&ex_ws, cmd, out),
+                None,
+                "postroute must honor exclude_commands for `{cmd}`"
+            );
+        }
     }
 }

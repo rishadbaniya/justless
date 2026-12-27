@@ -203,7 +203,19 @@ fn normalize_global_flags(tool: &[&str]) -> Option<String> {
         "kubectl" | "oc" => {
             let rest = justless_core::view_util::skip_global_flags(
                 args,
-                &["-n", "--namespace", "--context", "--kubeconfig"],
+                justless_core::view_util::KUBECTL_VALUE_FLAGS,
+                &["--insecure-skip-tls-verify"],
+            );
+            if rest.len() == args.len() {
+                return None;
+            }
+            normalized.push(base);
+            normalized.extend_from_slice(rest);
+        }
+        "gh" => {
+            let rest = justless_core::view_util::skip_global_flags(
+                args,
+                &["-R", "--repo", "--hostname"],
                 &[],
             );
             if rest.len() == args.len() {
@@ -1293,5 +1305,262 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave34_commands_and_dev_wrappers_never_auto_approve_and_honor_exclusions() {
+        let (_dir, ws) = test_workspace("");
+
+        // 1. All Wave 34 commands & dev-env wrappers (`kubectl events`, `oc events`,
+        //    `cargo audit`, `cargo deny check`, `cargo-deny check`, `gh pr|issue|run list|ls`,
+        //    `mise exec/x --`, `asdf exec`, `volta run`) rewrite on Claude/Gemini/Copilot
+        //    and ask-safe Tier 2 (Agy `decision: "ask"`, Cursor `permission: "ask"`), and
+        //    MUST NEVER auto-approve on Codex or Tier 1 allow.
+        for cmd in [
+            "kubectl events",
+            "kubectl -n prod events -A",
+            "kubectl events --for pod/api-0",
+            "kubectl get events",
+            "kubectl get ev -n prod",
+            "oc events",
+            "oc -n prod events -A",
+            "oc get events",
+            "cargo audit",
+            "cargo +nightly audit",
+            "cargo audit --deny warnings",
+            "cargo-deny check",
+            "cargo-deny check --format human",
+            "gh pr list",
+            "gh pr list -L 50 --state all",
+            "gh pr ls -R acme/repo",
+            "gh -R acme/repo pr list",
+            "gh issue list",
+            "gh issue ls -l bug",
+            "gh run list",
+            "gh run ls --branch main",
+            "mise exec -- cargo test",
+            "mise exec -q -- cargo clippy",
+            "mise x -C packages/api -- cargo deny check",
+            "mise x --cd=apps/web -- vitest run",
+            "mise exec -- cargo audit",
+            "mise exec -- cargo-deny check",
+            "mise exec -- kubectl events -A",
+            "mise exec -- gh pr list",
+            "asdf exec cargo test",
+            "asdf exec cargo audit",
+            "asdf exec cargo-deny check",
+            "asdf exec kubectl events -A",
+            "asdf exec gh run list",
+            "volta run --node 20 jest",
+            "volta run --node 20 -- vitest run",
+            "volta run --node=20.18.0 -- npm audit",
+            "volta run --node 20 -- gh issue list",
+        ] {
+            let expected = format!("justless run --hook -- {cmd}");
+            assert!(
+                hook_rewrite(&ws, Agent::Codex, "default", cmd).is_none(),
+                "Codex must NEVER auto-approve `{cmd}`"
+            );
+
+            let (agy_cmd, agy_ans) = hook_rewrite(&ws, Agent::Agy, "default", cmd)
+                .unwrap_or_else(|| panic!("Agy Tier 2 should rewrite `{cmd}`"));
+            assert_eq!(agy_cmd, expected, "Agy rewrite mismatch for `{cmd}`");
+            assert_eq!(
+                agy_ans["decision"], "ask",
+                "Agy must ask (never allow) for `{cmd}`: {agy_ans}"
+            );
+
+            let (cur_cmd, cur_ans) = hook_rewrite(&ws, Agent::Cursor, "default", cmd)
+                .unwrap_or_else(|| panic!("Cursor Tier 2 should rewrite `{cmd}`"));
+            assert_eq!(cur_cmd, expected, "Cursor rewrite mismatch for `{cmd}`");
+            assert_eq!(
+                cur_ans["permission"], "ask",
+                "Cursor must ask (never allow) for `{cmd}`: {cur_ans}"
+            );
+
+            let (gem_cmd, _) = hook_rewrite(&ws, Agent::Gemini, "default", cmd)
+                .unwrap_or_else(|| panic!("Gemini should rewrite `{cmd}`"));
+            assert_eq!(gem_cmd, expected);
+
+            let (cop_cmd, cop_ans) = hook_rewrite(&ws, Agent::Copilot, "default", cmd)
+                .unwrap_or_else(|| panic!("Copilot should rewrite `{cmd}`"));
+            assert_eq!(cop_cmd, expected);
+            assert!(cop_ans.get("permissionDecision").is_none());
+
+            let (cla_cmd, _) = hook_rewrite(&ws, Agent::Claude, "bypassPermissions", cmd)
+                .unwrap_or_else(|| panic!("Claude should rewrite `{cmd}`"));
+            assert_eq!(cla_cmd, expected);
+        }
+
+        // 2. Unpiped JSON reads (`gh pr list --json number,title`, `kubectl get events -o json`)
+        //    stay unrouted on Claude (which has a post-run hook), while clients without a
+        //    post-run hook route them; wrapped JSON reads (`mise exec -- gh pr list --json ...`)
+        //    still never auto-approve.
+        for json_read in [
+            "gh pr list --json number,title",
+            "kubectl get events -o json",
+        ] {
+            assert!(hook_rewrite(&ws, Agent::Claude, "bypassPermissions", json_read).is_none());
+            assert!(hook_rewrite(&ws, Agent::Gemini, "default", json_read).is_some());
+            let wrapped = format!("mise exec -- {json_read}");
+            assert!(hook_rewrite(&ws, Agent::Codex, "default", &wrapped).is_none());
+            let (_, agy_ans) = hook_rewrite(&ws, Agent::Agy, "default", &wrapped)
+                .unwrap_or_else(|| panic!("Agy should ask-route wrapped JSON read `{wrapped}`"));
+            assert_eq!(agy_ans["decision"], "ask");
+            let (_, cur_ans) = hook_rewrite(&ws, Agent::Cursor, "default", &wrapped)
+                .unwrap_or_else(|| panic!("Cursor should ask-route wrapped JSON read `{wrapped}`"));
+            assert_eq!(cur_ans["permission"], "ask");
+        }
+
+        // 3. Machine-format, watch, mutating, attached-flag, and unsafe wrapper variants MUST
+        //    be rejected across ALL 6 shell hook clients.
+        for rejected in [
+            "kubectl events -o json",
+            "kubectl events -ojson",
+            "kubectl events -oyaml",
+            "kubectl events --output=wide",
+            "kubectl events -w",
+            "kubectl events --watch",
+            "kubectl events --watch-only",
+            "kubectl events -Aw",
+            "kubectl events --raw",
+            "kubectl events --json",
+            "kubectl events --yaml",
+            "kubectl events --no-headers",
+            "kubectl events -h",
+            "kubectl events --help",
+            "oc events -o json",
+            "oc events -w",
+            "oc events --no-headers",
+            "kubectl get events -o yaml",
+            "kubectl get events -Aw",
+            "kubectl get events --raw",
+            "kubectl get events --no-headers",
+            "cargo audit fix",
+            "cargo audit fetch",
+            "cargo audit bin /tmp/app",
+            "cargo audit --fix",
+            "cargo audit --json",
+            "cargo audit -f Cargo.lock",
+            "cargo audit -fCargo.lock",
+            "cargo audit --file=Cargo.lock",
+            "cargo audit -h",
+            "cargo audit --help",
+            "cargo audit -V",
+            "cargo-deny check -f json",
+            "cargo-deny check -fjson",
+            "cargo-deny check --format json",
+            "cargo-deny check --format=json",
+            "cargo-deny check --json",
+            "cargo-deny check -g graph.dot",
+            "cargo-deny check --help",
+            "cargo-deny fetch",
+            "cargo-deny init",
+            "cargo deny check -fjson",
+            "cargo deny check --format json",
+            "cargo deny fetch",
+            "gh pr list -q.x",
+            "gh pr list -q .[].number",
+            "gh pr list --jq .[].number",
+            "gh pr list -t{{.}}",
+            "gh pr list --template {{.}}",
+            "gh pr list -w",
+            "gh pr list --web",
+            "gh pr list -h",
+            "gh pr list --help",
+            "gh pr list --json number -q.x",
+            "gh run list --json databaseId -t{{.}}",
+            "gh issue list -q.x",
+            "gh run list -w",
+            // Unsafe wrapper forms and mutating commands behind wrappers.
+            "mise exec python@3.12 -- pytest",
+            "mise x node@20 -- npm test",
+            "mise exec -C ../outside -- cargo audit",
+            "mise exec -C /tmp -- cargo test",
+            "mise exec -E prod -- cargo test",
+            "mise exec cargo audit",
+            "asdf exec /usr/bin/cargo audit",
+            "asdf exec ./local-script.sh",
+            "asdf exec -- cargo audit",
+            "volta run --env NODE_OPTIONS=--require=x.js jest",
+            "volta run --env=PATH=/tmp jest",
+            "volta run --node ../20 jest",
+            "volta run --help",
+            "mise exec -- kubectl delete pod web",
+            "mise x -- terraform apply",
+            "asdf exec git push",
+            "asdf exec cargo audit fix",
+            "volta run --node 20 npm publish",
+        ] {
+            for (agent, mode) in [
+                (Agent::Codex, "default"),
+                (Agent::Agy, "default"),
+                (Agent::Cursor, "default"),
+                (Agent::Gemini, "default"),
+                (Agent::Copilot, "default"),
+                (Agent::Claude, "bypassPermissions"),
+            ] {
+                assert!(
+                    hook_rewrite(&ws, agent, mode, rejected).is_none(),
+                    "{agent:?} must reject `{rejected}`"
+                );
+            }
+        }
+
+        // 4. `exclude_commands` unwraps `mise exec/x --`, `asdf exec`, `volta run`, and
+        //    leading global flags (`kubectl -n`, `gh -R`, `cargo +nightly`) across all clients.
+        let (_ex_dir, ex_ws) = test_workspace(
+            "exclude_commands = [\n  \"cargo audit\",\n  \"cargo-deny check\",\n  \"kubectl events\",\n  \"gh pr list\",\n  \"jest\",\n]\n",
+        );
+        for excluded in [
+            "cargo audit",
+            "mise exec -- cargo audit",
+            "mise exec -q -- cargo audit",
+            "mise x -C packages/api -- cargo +nightly audit",
+            "asdf exec cargo audit",
+            "asdf exec cargo +nightly audit",
+            "volta run --node 20 -- cargo audit",
+            "timeout 30 mise exec -- cargo audit",
+            "mise exec -- cargo-deny check",
+            "asdf exec cargo-deny check",
+            "mise exec -- kubectl -n prod events -A",
+            "asdf exec kubectl --context prod events",
+            "gh -R acme/repo pr list",
+            "mise exec -- gh --repo=acme/repo pr list",
+            "asdf exec gh -R acme/repo pr list",
+            "volta run --node 20 jest",
+            "mise x --cd=apps/web -- jest",
+        ] {
+            for (agent, mode) in [
+                (Agent::Agy, "default"),
+                (Agent::Cursor, "default"),
+                (Agent::Gemini, "default"),
+                (Agent::Copilot, "default"),
+                (Agent::Claude, "bypassPermissions"),
+            ] {
+                assert!(
+                    hook_rewrite(&ex_ws, agent, mode, excluded).is_none(),
+                    "{agent:?} must honor exclude_commands for `{excluded}`"
+                );
+            }
+            let report = explain(&ex_ws, Agent::Claude, "bypassPermissions", excluded);
+            assert!(
+                report.contains("unchanged") && report.contains("exclude_commands"),
+                "explain should note exclusion for `{excluded}`:\n{report}"
+            );
+        }
+
+        // Non-excluded sibling commands still rewrite cleanly.
+        for allowed in [
+            "mise exec -- cargo deny check",
+            "asdf exec gh -R acme/repo issue list",
+            "mise exec -- oc -n prod events",
+        ] {
+            assert!(
+                hook_rewrite(&ex_ws, Agent::Gemini, "default", allowed).is_some(),
+                "non-excluded sibling should still rewrite: `{allowed}`"
+            );
+        }
     }
 }

@@ -1396,6 +1396,11 @@ fn windsurf_after_read(workspace: &Workspace, input: &Value) -> Option<()> {
     if bytes.contains(&0) {
         return None;
     }
+    if std::str::from_utf8(&bytes)
+        .is_ok_and(|text| crate::read_gate::is_k8s_secret_manifest(Path::new(&file), text))
+    {
+        return None;
+    }
     let total = bytes.iter().filter(|&&byte| byte == b'\n').count()
         + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
     if total == 0 {
@@ -1832,6 +1837,11 @@ pub(crate) fn claude_read(ws: &Workspace, input: &Value) -> Option<Value> {
     if native.len() <= budget {
         return None;
     }
+    if crate::read_gate::is_k8s_secret_manifest(path, native)
+        || crate::read_gate::is_k8s_secret_manifest(Path::new(&file), &source.text)
+    {
+        return None;
+    }
     let normalized = source.text.replace("\r\n", "\n");
     if native != source.text
         && native != normalized
@@ -1916,6 +1926,9 @@ fn outside_read(ws: &Workspace, path: &Path, mut response: Value) -> Option<Valu
         return None;
     }
     let native = result["content"].as_str()?.to_owned();
+    if crate::read_gate::is_k8s_secret_manifest(path, &native) {
+        return None;
+    }
     let settings = ws.settings().ok()?;
     let budget = settings.context_budget;
     if native.len() <= budget
@@ -2074,6 +2087,9 @@ fn claude_read_window(ws: &Workspace, args: &Value, response: &Value) -> Option<
         return None;
     }
     let mut source = justless_source::source::Snapshot::open(ws, &file).ok()?;
+    if crate::read_gate::is_k8s_secret_manifest(Path::new(&file), &source.text) {
+        return None;
+    }
     let normalized = source.text.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let first = usize::try_from(start.max(1)).ok()?;
@@ -2160,6 +2176,11 @@ pub(crate) fn saw_claude_read(ws: &Workspace, input: &Value, outlined: bool) -> 
         return None;
     }
     let bytes = justless_core::text::read_regular(&ws.source_path(&file).ok()?).ok()?;
+    if std::str::from_utf8(&bytes)
+        .is_ok_and(|text| crate::read_gate::is_k8s_secret_manifest(Path::new(&file), text))
+    {
+        return None;
+    }
     let digest = justless_core::text::source_digest(&bytes);
     let ranged = ["offset", "limit"]
         .iter()
@@ -2920,6 +2941,11 @@ fn agy_read(roots: impl Iterator<Item = PathBuf>, paths: &[Value], input: &Value
     let file_mtime = crate::read_gate::file_mtime_ns(&meta);
     let bytes = justless_core::text::read_regular(&source_path).ok()?;
     if bytes.contains(&0) {
+        return None;
+    }
+    if std::str::from_utf8(&bytes)
+        .is_ok_and(|text| crate::read_gate::is_k8s_secret_manifest(Path::new(&file), text))
+    {
         return None;
     }
     let file_size = bytes.len() as u64;
@@ -3896,6 +3922,9 @@ pub fn read_instead(workspace: &Workspace, cwd: &Path, file: &str) -> Option<Str
         return None;
     }
     let mut snapshot = justless_source::source::Snapshot::open(workspace, file).ok()?;
+    if crate::read_gate::is_k8s_secret_manifest(Path::new(file), &snapshot.text) {
+        return None;
+    }
     let settings = workspace.settings().ok()?;
     if settings.lossless_only || snapshot.text.len() <= settings.context_budget {
         return None;
@@ -4553,10 +4582,17 @@ fn plan(
                                 |inner| {
                                     let inner: Vec<&str> =
                                         inner.iter().map(String::as_str).collect();
-                                    justless_shell::filters::approvable(
-                                        justless_shell::filters::unwrap_tool(&inner),
-                                    ) || justless_shell::filters::git_local_routed(&inner)
+                                    let tool = justless_shell::filters::unwrap_tool(&inner);
+                                    justless_shell::filters::approvable(tool)
+                                        || justless_shell::filters::git_local_routed(&inner)
                                         || justless_shell::known::routes(&words)
+                                        || (matches!(
+                                            tool.first().map(|program| {
+                                                justless_core::view_util::program_name(program)
+                                            }),
+                                            Some("cargo-deny")
+                                        ) && justless_shell::filters::profile(tool)
+                                            == Some(justless_shell::filters::Profile::Lint))
                                 },
                             ))
                 }));
@@ -5476,7 +5512,47 @@ fn supported_command(command: &str, json: bool) -> bool {
     }
     // JSON reads accept only their documented read options, so they skip it too.
     if justless_shell::filters::json_output(&words) {
-        return json;
+        let tool = justless_shell::filters::unwrap_tool(&inner);
+        let attached_gh_non_json =
+            matches!(
+                tool.first()
+                    .map(|program| justless_core::view_util::program_name(program)),
+                Some("gh")
+            ) && tool[1..].iter().take_while(|&&arg| arg != "--").any(|arg| {
+                arg.strip_prefix('-')
+                    .filter(|s| s.len() > 1 && !s.starts_with('-'))
+                    .is_some_and(|cluster| {
+                        for ch in cluster.chars() {
+                            if matches!(ch, 'q' | 't' | 'w' | 'h') {
+                                return true;
+                            }
+                            if matches!(
+                                ch,
+                                'R' | 'L'
+                                    | 'B'
+                                    | 'H'
+                                    | 'A'
+                                    | 'a'
+                                    | 'l'
+                                    | 's'
+                                    | 'S'
+                                    | 'm'
+                                    | 'b'
+                                    | 'e'
+                                    | 'u'
+                                    | 'c'
+                                    | 'F'
+                                    | 'f'
+                                    | 'X'
+                                    | 'p'
+                            ) {
+                                break;
+                            }
+                        }
+                        false
+                    })
+            });
+        return !attached_gh_non_json && json;
     }
     let supported = justless_shell::filters::legacy_hook(&words)
         || justless_shell::filters::profile(&words).is_some()
@@ -8099,6 +8175,496 @@ mod tests {
                 "{rel} missing `{expected}`:\n{shown}"
             );
             assert!(shown.len() < body.len(), "{rel}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave34_native_read_hooks_k8s_secret_safety_and_makefile_package_json_deploy_outlines() {
+        use super::{
+            Agent, Path, Workspace, agy_hook, claude_read, client_answer, fs, json, read_instead,
+            run_exit_hook_on, saw_claude_read, windsurf_after_read,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_root = outside_dir.path().canonicalize().unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"w34\"\n").unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+
+        // 1. Kubernetes `kind: Secret` manifests (both `*secret*.yaml`/`*secret*.yml` paths
+        //    AND innocent filenames like `k8s/bundle.yaml` / multi-doc `k8s/all.yaml`) MUST
+        //    fail open across Claude Code `Read` (whole, ranged, outside), `saw_claude_read`,
+        //    Antigravity, Cursor, Gemini, Windsurf, Kiro, and `read_instead`, creating ZERO
+        //    `.justless/` state or `.justless/observations/` archives.
+        let mut secret_yaml = String::from(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: prod-db\n  namespace: prod\ntype: Opaque\ndata:\n",
+        );
+        for i in 0..660 {
+            secret_yaml.push_str(&format!("  item_{i:04}: cGxhaW4tZGF0YS0{i:04}\n"));
+        }
+        let mut multi_with_secret = String::from(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: prod\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n        - name: api\n          image: ghcr.io/acme/api:1.0.0\n---\n",
+        );
+        multi_with_secret.push_str(&secret_yaml);
+
+        for (rel, body) in [
+            ("k8s/secrets.yaml", secret_yaml.as_str()),
+            ("k8s/db-secret.yml", secret_yaml.as_str()),
+            ("k8s/bundle.yaml", secret_yaml.as_str()),
+            ("k8s/all.yaml", multi_with_secret.as_str()),
+        ] {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, body).unwrap();
+            let total = body.lines().count() as u64;
+
+            let claude_whole = json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "cwd": root,
+                "tool_input": {"file_path": full},
+                "tool_response": {
+                    "type": "text",
+                    "file": {
+                        "filePath": full,
+                        "content": body,
+                        "startLine": 1,
+                        "numLines": total,
+                        "totalLines": total,
+                    }
+                }
+            });
+            assert_eq!(
+                claude_read(&ws, &claude_whole),
+                None,
+                "claude_read whole `{rel}`"
+            );
+            assert_eq!(
+                saw_claude_read(&ws, &claude_whole, false),
+                None,
+                "saw_claude_read `{rel}`"
+            );
+
+            // Ranged Claude Read starting AFTER `kind: Secret` must still fail open!
+            let lines: Vec<&str> = body.split('\n').collect();
+            let ranged_slice = lines[20..650].join("\n");
+            let claude_ranged = json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "cwd": root,
+                "tool_input": {"file_path": full, "offset": 21, "limit": 630},
+                "tool_response": {
+                    "type": "text",
+                    "file": {
+                        "filePath": full,
+                        "content": ranged_slice,
+                        "startLine": 21,
+                        "numLines": 630,
+                        "totalLines": lines.len() as u64,
+                    }
+                }
+            });
+            assert_eq!(
+                claude_read(&ws, &claude_ranged),
+                None,
+                "claude_read ranged `{rel}`"
+            );
+
+            // Outside-workspace Claude Read must fail open and NEVER archive into observations.
+            let outside_path = outside_root.join(Path::new(rel).file_name().unwrap());
+            fs::write(&outside_path, body).unwrap();
+            let claude_outside = json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "cwd": root,
+                "tool_input": {"file_path": outside_path},
+                "tool_response": {
+                    "type": "text",
+                    "file": {
+                        "filePath": outside_path,
+                        "content": body,
+                        "startLine": 1,
+                        "numLines": total,
+                        "totalLines": total,
+                    }
+                }
+            });
+            assert_eq!(
+                claude_read(&ws, &claude_outside),
+                None,
+                "claude_read outside `{rel}`"
+            );
+            assert!(
+                !ws.state.join("observations").exists(),
+                "outside_read must never archive K8s secret `{rel}`"
+            );
+
+            assert_eq!(
+                read_instead(&ws, &root, rel),
+                None,
+                "read_instead must not rewrite `cat {rel}`"
+            );
+            assert_eq!(
+                agy_hook(
+                    &ws,
+                    "before-read",
+                    &json!({
+                        "conversationId": "c-w34-sec",
+                        "stepIdx": 1,
+                        "workspacePaths": [root],
+                        "toolCall": {"name": "read_file", "args": {"Path": full}}
+                    }),
+                ),
+                None,
+                "agy before-read `{rel}`"
+            );
+            assert_eq!(
+                client_answer(
+                    &ws,
+                    Agent::Cursor,
+                    "before-read",
+                    &json!({"cwd": root, "conversation_id": "c-w34-sec", "file_path": full}),
+                ),
+                Some(json!({"permission": "allow"})),
+                "cursor before-read `{rel}`"
+            );
+            assert_eq!(
+                client_answer(
+                    &ws,
+                    Agent::Gemini,
+                    "before-read",
+                    &json!({
+                        "hook_event_name": "BeforeTool",
+                        "tool_name": "read_file",
+                        "cwd": root,
+                        "session_id": "c-w34-sec",
+                        "tool_input": {"file_path": full}
+                    }),
+                ),
+                None,
+                "gemini before-read `{rel}`"
+            );
+            assert_eq!(
+                run_exit_hook_on(
+                    &ws,
+                    Agent::Windsurf,
+                    "before-read",
+                    &json!({"tool_info": {"file_path": full}}),
+                ),
+                0,
+                "windsurf before-read `{rel}`"
+            );
+            assert_eq!(
+                windsurf_after_read(&ws, &json!({"tool_info": {"file_path": full}})),
+                None,
+                "windsurf after-read `{rel}`"
+            );
+            assert_eq!(
+                run_exit_hook_on(
+                    &ws,
+                    Agent::Kiro,
+                    "before-read",
+                    &json!({"tool_name": "read", "tool_input": {"path": full}}),
+                ),
+                0,
+                "kiro before-read `{rel}`"
+            );
+        }
+        assert!(
+            !ws.state.exists(),
+            "K8s secret reads must never create .justless/"
+        );
+
+        // Even once `.justless/` exists, after-read trackers skip `kind: Secret` manifests.
+        fs::create_dir_all(&ws.state).unwrap();
+        let bundle_full = root.join("k8s/bundle.yaml");
+        let bundle_total = secret_yaml.lines().count() as u64;
+        assert_eq!(
+            saw_claude_read(
+                &ws,
+                &json!({
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": "Read",
+                    "cwd": root,
+                    "tool_input": {"file_path": bundle_full},
+                    "tool_response": {
+                        "type": "text",
+                        "file": {
+                            "filePath": bundle_full,
+                            "content": secret_yaml,
+                            "startLine": 1,
+                            "numLines": bundle_total,
+                            "totalLines": bundle_total,
+                        }
+                    }
+                }),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            windsurf_after_read(&ws, &json!({"tool_info": {"file_path": bundle_full}})),
+            None
+        );
+        let _ = agy_hook(
+            &ws,
+            "after-read",
+            &json!({
+                "conversationId": "c-w34-after-secret",
+                "stepIdx": 1,
+                "workspacePaths": [root],
+                "toolCall": {"name": "read_file", "args": {"Path": bundle_full}}
+            }),
+        );
+        assert!(
+            !ws.state.join(crate::read_gate::AGY.state_dir).exists(),
+            "agy after-read must never cache K8s secret manifest in agy-reads"
+        );
+
+        // 2. Non-secret Wave 34 configs (`Makefile`, `GNUmakefile`, `build/rules.mk`, large
+        //    `package.json`, and K8s `Deployment`/`Service`/`Ingress`/`HPA` `k8s/deploy.yaml`)
+        //    outline cleanly through Claude Code `Read` AND Antigravity, Cursor, Gemini,
+        //    Windsurf, and Kiro with 1-shot retry bypass.
+        let mut makefile = String::from("SHELL := /usr/bin/env bash\n.PHONY: all build test\n\n");
+        for i in 0..45 {
+            makefile.push_str(&format!(
+                "check-{i:02}: ## Verify crate {i:02}\n\
+                 \t@echo \"checking {i:02}\"\n\
+                 \tcargo check --package mod_{i:02} --locked\n\
+                 \tcargo clippy --package mod_{i:02} --all-targets\n\
+                 \tcargo test --package mod_{i:02} --locked\n\
+                 \t@echo \"step 1 ok\"\n\
+                 \t@echo \"step 2 ok\"\n\
+                 \t@echo \"step 3 ok\"\n\
+                 \t@echo \"step 4 ok\"\n\
+                 \t@echo \"step 5 ok\"\n\
+                 \t@echo \"step 6 ok\"\n\
+                 \t@echo \"step 7 ok\"\n\
+                 \t@echo \"step 8 ok\"\n\
+                 \t@echo \"done {i:02}\"\n\n"
+            ));
+        }
+
+        let mut pkg_json = String::from(
+            "{\n  \"name\": \"@acme/web\",\n  \"version\": \"1.2.0\",\n  \"scripts\": {\n",
+        );
+        for i in 0..240 {
+            let comma = if i + 1 == 240 { "" } else { "," };
+            pkg_json.push_str(&format!(
+                "    \"build:m{i:03}\": \"tsc -p packages/m{i:03}/tsconfig.json && vitest run packages/m{i:03}\"{comma}\n"
+            ));
+        }
+        pkg_json.push_str("  },\n  \"dependencies\": {\n");
+        for i in 0..240 {
+            let comma = if i + 1 == 240 { "" } else { "," };
+            pkg_json.push_str(&format!("    \"@acme/lib-{i:03}\": \"^1.{i}.0\"{comma}\n"));
+        }
+        pkg_json.push_str("  },\n  \"devDependencies\": {\n");
+        for i in 0..160 {
+            let comma = if i + 1 == 160 { "" } else { "," };
+            pkg_json.push_str(&format!("    \"@types/dev-{i:03}\": \"^2.{i}.0\"{comma}\n"));
+        }
+        pkg_json.push_str("  }\n}\n");
+
+        let mut k8s_deploy = String::new();
+        for i in 0..14 {
+            if i > 0 {
+                k8s_deploy.push_str("---\n");
+            }
+            k8s_deploy.push_str(&format!(
+                "apiVersion: apps/v1\n\
+                 kind: Deployment\n\
+                 metadata:\n\
+                 \x20 name: app-{i:02}\n\
+                 \x20 namespace: prod\n\
+                 spec:\n\
+                 \x20 replicas: 3\n\
+                 \x20 selector:\n\
+                 \x20   matchLabels:\n\
+                 \x20     app: app-{i:02}\n\
+                 \x20 template:\n\
+                 \x20   metadata:\n\
+                 \x20     labels:\n\
+                 \x20       app: app-{i:02}\n\
+                 \x20   spec:\n\
+                 \x20     containers:\n\
+                 \x20       - name: api\n\
+                 \x20         image: ghcr.io/acme/app-{i:02}:2.0.0\n\
+                 \x20         ports:\n\
+                 \x20           - containerPort: 8080\n\
+                 \x20         envFrom:\n\
+                 \x20           - secretRef:\n\
+                 \x20               name: app-{i:02}-secret\n\
+                 ---\n\
+                 apiVersion: v1\n\
+                 kind: Service\n\
+                 metadata:\n\
+                 \x20 name: app-{i:02}\n\
+                 \x20 namespace: prod\n\
+                 spec:\n\
+                 \x20 type: ClusterIP\n\
+                 \x20 selector:\n\
+                 \x20   app: app-{i:02}\n\
+                 \x20 ports:\n\
+                 \x20   - port: 80\n\
+                 \x20     targetPort: 8080\n\
+                 ---\n\
+                 apiVersion: networking.k8s.io/v1\n\
+                 kind: Ingress\n\
+                 metadata:\n\
+                 \x20 name: app-{i:02}-ing\n\
+                 \x20 namespace: prod\n\
+                 spec:\n\
+                 \x20 tls:\n\
+                 \x20   - hosts:\n\
+                 \x20       - app-{i:02}.example.test\n\
+                 \x20 rules:\n\
+                 \x20   - host: app-{i:02}.example.test\n\
+                 \x20     http:\n\
+                 \x20       paths:\n\
+                 \x20         - path: /\n\
+                 \x20           pathType: Prefix\n\
+                 ---\n\
+                 apiVersion: autoscaling/v2\n\
+                 kind: HorizontalPodAutoscaler\n\
+                 metadata:\n\
+                 \x20 name: app-{i:02}-hpa\n\
+                 \x20 namespace: prod\n\
+                 spec:\n\
+                 \x20 scaleTargetRef:\n\
+                 \x20   apiVersion: apps/v1\n\
+                 \x20   kind: Deployment\n\
+                 \x20   name: app-{i:02}\n\
+                 \x20 minReplicas: 2\n\
+                 \x20 maxReplicas: 8\n"
+            ));
+        }
+
+        for (rel, body, expected) in [
+            ("Makefile", makefile.as_str(), "check-00"),
+            ("GNUmakefile", makefile.as_str(), "check-00"),
+            ("build/rules.mk", makefile.as_str(), "check-00"),
+            (
+                "package.json",
+                pkg_json.as_str(),
+                "section scripts [240 scripts]",
+            ),
+            ("k8s/deploy.yaml", k8s_deploy.as_str(), "prod/app-00"),
+        ] {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, body).unwrap();
+            let total = body.lines().count() as u64;
+
+            // Claude Code PostToolUse `Read`
+            let claude_in = json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "cwd": root,
+                "tool_input": {"file_path": full},
+                "tool_response": {
+                    "type": "text",
+                    "file": {
+                        "filePath": full,
+                        "content": body,
+                        "startLine": 1,
+                        "numLines": total,
+                        "totalLines": total,
+                    }
+                }
+            });
+            let reply = claude_read(&ws, &claude_in)
+                .unwrap_or_else(|| panic!("claude_read should outline `{rel}`"));
+            let shown = reply["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                shown.contains(expected),
+                "{rel} missing `{expected}`:\n{shown}"
+            );
+            assert!(shown.len() < body.len(), "{rel}");
+
+            // Antigravity `before-read` + 1-shot retry bypass
+            let agy_in = json!({
+                "conversationId": "c-w34-ok",
+                "stepIdx": 1,
+                "workspacePaths": [root],
+                "toolCall": {"name": "read_file", "args": {"Path": full}}
+            });
+            let agy_first = agy_hook(&ws, "before-read", &agy_in)
+                .unwrap_or_else(|| panic!("agy should outline `{rel}`"));
+            assert_eq!(agy_first["decision"], "deny");
+            assert!(agy_first["reason"].as_str().unwrap().contains(expected));
+            assert_eq!(
+                agy_hook(&ws, "before-read", &agy_in),
+                None,
+                "agy 1-shot retry must allow `{rel}`"
+            );
+
+            // Cursor `before-read` + 1-shot retry bypass
+            let cur_in = json!({"cwd": root, "conversation_id": "c-w34-ok", "file_path": full});
+            let cur_first = client_answer(&ws, Agent::Cursor, "before-read", &cur_in).unwrap();
+            assert_eq!(cur_first["permission"], "deny");
+            assert!(
+                cur_first["agent_message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected)
+            );
+            assert_eq!(
+                client_answer(&ws, Agent::Cursor, "before-read", &cur_in),
+                Some(json!({"permission": "allow"})),
+                "cursor 1-shot retry must allow `{rel}`"
+            );
+
+            // Gemini `before-read` + 1-shot retry bypass
+            let gem_in = json!({
+                "hook_event_name": "BeforeTool",
+                "tool_name": "read_file",
+                "cwd": root,
+                "session_id": "c-w34-ok",
+                "tool_input": {"file_path": full}
+            });
+            let gem_first = client_answer(&ws, Agent::Gemini, "before-read", &gem_in)
+                .unwrap_or_else(|| panic!("gemini should outline `{rel}`"));
+            assert_eq!(gem_first["decision"], "deny");
+            assert!(gem_first["reason"].as_str().unwrap().contains(expected));
+            assert_eq!(
+                client_answer(&ws, Agent::Gemini, "before-read", &gem_in),
+                None,
+                "gemini 1-shot retry must allow `{rel}`"
+            );
+
+            // Windsurf `before-read` (exit 2) + 1-shot retry bypass (exit 0)
+            let ws_in = json!({"trajectory_id": "c-w34-ok", "tool_info": {"file_path": full}});
+            assert_eq!(
+                run_exit_hook_on(&ws, Agent::Windsurf, "before-read", &ws_in),
+                2,
+                "windsurf should outline `{rel}`"
+            );
+            assert_eq!(
+                run_exit_hook_on(&ws, Agent::Windsurf, "before-read", &ws_in),
+                0,
+                "windsurf 1-shot retry must allow `{rel}`"
+            );
+
+            // Kiro `before-read` (exit 2) + 1-shot retry bypass (exit 0)
+            let kiro_in = json!({
+                "session_id": "c-w34-ok",
+                "tool_name": "read",
+                "tool_input": {"path": full}
+            });
+            assert_eq!(
+                run_exit_hook_on(&ws, Agent::Kiro, "before-read", &kiro_in),
+                2,
+                "kiro should outline `{rel}`"
+            );
+            assert_eq!(
+                run_exit_hook_on(&ws, Agent::Kiro, "before-read", &kiro_in),
+                0,
+                "kiro 1-shot retry must allow `{rel}`"
+            );
         }
     }
 
