@@ -205,8 +205,9 @@ fn legacy_handshake_lists_and_calls_read_only_tools() {
     assert_eq!(
         names,
         BTreeSet::from([
-            "affected", "code", "context", "expand", "find", "history", "log", "lookup", "map",
-            "pack", "path", "query", "read", "recall", "resume", "review", "search", "stats",
+            "affected", "code", "context", "expand", "filters", "find", "history", "log", "lookup",
+            "map", "pack", "path", "query", "read", "recall", "resume", "review", "search",
+            "stats",
         ])
     );
     // The tool list rides along with every model request, so keep it compact.
@@ -335,7 +336,7 @@ fn stateless_requests_declare_their_version() {
 
     let list = &by_id(&responses, "list")["result"];
     assert_eq!(list["resultType"], "complete");
-    assert_eq!(list["tools"].as_array().unwrap().len(), 18);
+    assert_eq!(list["tools"].as_array().unwrap().len(), 19);
     assert!(list["ttlMs"].is_u64());
 
     let call = by_id(&responses, "call");
@@ -1206,9 +1207,10 @@ fn map_cycles_over_mcp_and_cycles_with_explain_is_invalid() {
     assert!(bytes < 6_200, "tools/list is {bytes} bytes");
     let map = &find_tool(tools, "map")["inputSchema"]["properties"];
     let names: Vec<&String> = map.as_object().unwrap().keys().collect();
-    assert_eq!(names, ["explain", "cycles", "unused", "budget"]);
+    assert_eq!(names, ["explain", "cycles", "unused", "budget", "json"]);
     assert_eq!(map["cycles"]["type"], "boolean");
     assert_eq!(map["unused"]["type"], "boolean");
+    assert_eq!(map["json"]["type"], "boolean");
 
     let cycles = succeeded(by_id(&responses, "cycles"));
     starts(&cycles, "Import cycles: 1 cycle across 1 SCC (2 files)\n");
@@ -1350,4 +1352,594 @@ fn context_and_affected_accept_bare_base_and_staged_in_git_repo_over_mcp() {
         "`staged` or `base`, not both",
     );
     has(&failed(by_id(&responses, "ctx-conflict")), "exactly one");
+}
+
+#[test]
+fn json_mode_parity_across_readonly_mcp_tools() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", text(&out.stderr));
+    };
+    fs::create_dir_all(root.join("app")).unwrap();
+    fs::write(
+        root.join("app/a.py"),
+        "from app.b import compute_tax\n\ndef checkout(amount):\n    return compute_tax(amount)\n\ndef _orphan():\n    return 0\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/b.py"),
+        "from app.a import checkout\n\ndef compute_tax(amount):\n    return amount * 2\n",
+    )
+    .unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    // Modify `compute_tax` and stage it so `review --staged --json` and `affected --staged --json`
+    // both observe real changed symbols.
+    fs::write(
+        root.join("app/b.py"),
+        "from app.a import checkout\n\ndef compute_tax(amount):\n    return amount * 3\n",
+    )
+    .unwrap();
+    git(&["add", "app/b.py"]);
+
+    let _ = captured(root, "echo 'mcp-json-stats-check'");
+
+    let responses = exchange(
+        root,
+        &[
+            legacy_initialize(),
+            call("map-json", "map", json!({"budget": 1200, "json": true})),
+            call(
+                "map-explain-json",
+                "map",
+                json!({"explain": "compute_tax", "budget": 1200, "json": true}),
+            ),
+            call(
+                "map-cycles-json",
+                "map",
+                json!({"cycles": true, "budget": 1200, "json": true}),
+            ),
+            call(
+                "map-unused-json",
+                "map",
+                json!({"unused": true, "budget": 1200, "json": true}),
+            ),
+            call(
+                "review-json",
+                "review",
+                json!({"staged": true, "depth": 2, "budget": 2048, "json": true}),
+            ),
+            call(
+                "lookup-json",
+                "lookup",
+                json!({"question": "compute_tax checkout", "graph": true, "budget": 1200, "json": true}),
+            ),
+            call(
+                "affected-json",
+                "affected",
+                json!({"staged": true, "depth": 2, "budget": 1200, "json": true}),
+            ),
+            call(
+                "find-json",
+                "find",
+                json!({"text": "compute_tax", "path": ["app"], "json": true}),
+            ),
+            call(
+                "read-json",
+                "read",
+                json!({"file": "app/a.py", "json": true}),
+            ),
+            call(
+                "read-multi-json",
+                "read",
+                json!({"files": ["app/a.py", "app/b.py"], "json": true}),
+            ),
+            call(
+                "expand-json",
+                "expand",
+                json!({"file": "app/b.py", "selector": "compute_tax", "json": true}),
+            ),
+            call(
+                "expand-batch-json",
+                "expand",
+                json!({"targets": ["app/a.py:checkout", "app/b.py:compute_tax"], "json": true}),
+            ),
+            call("stats-json", "stats", json!({"days": 7, "json": true})),
+            call(
+                "path-ok",
+                "path",
+                json!({"from": "checkout", "to": "compute_tax", "budget": 800}),
+            ),
+            // `path` has no `--json` CLI flag; MCP must reject unknown `json`.
+            call(
+                "path-bad-json",
+                "path",
+                json!({"from": "checkout", "to": "compute_tax", "json": true}),
+            ),
+        ],
+    );
+
+    let parse_json = |id: &str| -> Value {
+        let raw = succeeded(by_id(&responses, id));
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{id}: invalid JSON ({e}): {raw}"))
+    };
+
+    let map_val = parse_json("map-json");
+    assert_eq!(map_val["files"], 2, "{map_val}");
+    let explain_val = parse_json("map-explain-json");
+    assert!(explain_val.is_object(), "{explain_val}");
+    let cycles_val = parse_json("map-cycles-json");
+    assert!(
+        cycles_val["sccs"].is_number() || cycles_val["cycles"].is_array(),
+        "{cycles_val}"
+    );
+    let unused_val = parse_json("map-unused-json");
+    assert!(unused_val.is_object(), "{unused_val}");
+
+    let review_val = parse_json("review-json");
+    assert!(review_val.is_object(), "{review_val}");
+    let review_str = review_val.to_string();
+    assert!(review_str.contains("compute_tax"), "{review_val}");
+
+    let lookup_val = parse_json("lookup-json");
+    assert!(lookup_val["results"].is_array(), "{lookup_val}");
+    assert!(lookup_val.get("graph_paths").is_some(), "{lookup_val}");
+
+    let affected_val = parse_json("affected-json");
+    assert!(
+        affected_val.to_string().contains("checkout"),
+        "{affected_val}"
+    );
+
+    let find_val = parse_json("find-json");
+    assert!(find_val["total"].as_u64().unwrap() >= 2, "{find_val}");
+    assert!(find_val["matches"].is_array(), "{find_val}");
+
+    let read_val = parse_json("read-json");
+    assert!(read_val["revision"].is_string(), "{read_val}");
+    assert!(read_val["entries"].is_array(), "{read_val}");
+
+    let read_multi_val = parse_json("read-multi-json");
+    assert_eq!(
+        read_multi_val["files"].as_array().unwrap().len(),
+        2,
+        "{read_multi_val}"
+    );
+
+    let expand_val = parse_json("expand-json");
+    assert_eq!(expand_val["file"], "app/b.py", "{expand_val}");
+    assert!(
+        expand_val["content"]
+            .as_str()
+            .unwrap()
+            .contains("return amount * 3"),
+        "{expand_val}"
+    );
+
+    let expand_batch_val = parse_json("expand-batch-json");
+    assert_eq!(
+        expand_batch_val["files"].as_array().unwrap().len(),
+        2,
+        "{expand_batch_val}"
+    );
+
+    let stats_val = parse_json("stats-json");
+    assert!(stats_val["raw_bytes"].is_u64(), "{stats_val}");
+    assert!(stats_val["commands"].is_array(), "{stats_val}");
+
+    has(&succeeded(by_id(&responses, "path-ok")), "compute_tax");
+    has(
+        &failed(by_id(&responses, "path-bad-json")),
+        "unknown argument `json`",
+    );
+}
+
+#[test]
+fn filters_tool_lists_shows_checks_and_rejects_malformed_inputs() {
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    fs::write(
+        root.join(".justless.toml"),
+        "[[filters]]\ncommand = [\"mytool\"]\nomit = \"^DEBUG:\"\n",
+    )
+    .unwrap();
+
+    let responses = exchange(
+        root,
+        &[
+            legacy_initialize(),
+            call("list", "filters", json!({})),
+            call("list-json", "filters", json!({"json": true})),
+            call(
+                "show-cargo",
+                "filters",
+                json!({"command": ["cargo", "test", "--release"]}),
+            ),
+            call(
+                "show-cargo-json",
+                "filters",
+                json!({"command": ["cargo", "test"], "json": true}),
+            ),
+            call("show-custom", "filters", json!({"command": "mytool"})),
+            call(
+                "check-json",
+                "filters",
+                json!({"check": true, "json": true}),
+            ),
+            // Option-like command words stay positional after `--`.
+            call(
+                "flag-inject",
+                "filters",
+                json!({"command": ["--json", "--help"]}),
+            ),
+            // Invalid / mutually exclusive / non-exposed arguments.
+            call(
+                "both",
+                "filters",
+                json!({"command": ["cargo"], "check": true}),
+            ),
+            call("empty", "filters", json!({"command": []})),
+            call("eject", "filters", json!({"eject": true})),
+            call("input-file", "filters", json!({"input": "/etc/passwd"})),
+        ],
+    );
+
+    // Strictly read-only: `filters` must never create `.justless/`.
+    assert!(!root.join(".justless").exists());
+
+    has(&succeeded(by_id(&responses, "list")), "Custom filters:");
+    let list_json: Value =
+        serde_json::from_str(&succeeded(by_id(&responses, "list-json"))).unwrap();
+    assert_eq!(list_json["project_rule_count"], 1, "{list_json}");
+    assert!(
+        list_json["builtin_progress_count"].as_u64().unwrap() > 0,
+        "{list_json}"
+    );
+
+    let show_cargo = succeeded(by_id(&responses, "show-cargo"));
+    has(&show_cargo, "test summary (cargo)");
+    has(&show_cargo, "Routed by hooks: yes");
+
+    let show_cargo_json: Value =
+        serde_json::from_str(&succeeded(by_id(&responses, "show-cargo-json"))).unwrap();
+    assert_eq!(
+        show_cargo_json["routed_by_hooks"], true,
+        "{show_cargo_json}"
+    );
+    assert_eq!(
+        show_cargo_json["profile"], "test summary (cargo)",
+        "{show_cargo_json}"
+    );
+
+    let show_custom = succeeded(by_id(&responses, "show-custom"));
+    has(&show_custom, "custom project rule");
+
+    let check_json: Value =
+        serde_json::from_str(&succeeded(by_id(&responses, "check-json"))).unwrap();
+    assert_eq!(check_json["valid"], true, "{check_json}");
+
+    let injected = succeeded(by_id(&responses, "flag-inject"));
+    has(&injected, "Command:         --json --help");
+    has(&injected, "Match:           none");
+
+    let both = by_id(&responses, "both");
+    assert_eq!(both["error"]["code"], -32602, "{both}");
+    has(
+        both["error"]["message"].as_str().unwrap(),
+        "`command` cannot be combined with `check`",
+    );
+    has(&failed(by_id(&responses, "empty")), "must not be empty");
+    has(&failed(by_id(&responses, "eject")), "unknown argument");
+    has(&failed(by_id(&responses, "input-file")), "unknown argument");
+}
+
+#[test]
+fn mcp_strict_readonly_and_malformed_input_hardening() {
+    let fixture = mixed_fixture();
+    let root = fixture.path();
+
+    let mut lines = vec![legacy_initialize()];
+    for forbidden in [
+        "edit", "rename", "move", "run", "exec", "init", "mask", "doctor", "test",
+    ] {
+        lines.push(call(format!("forbid-{forbidden}"), forbidden, json!({})));
+    }
+    lines.extend([
+        call(
+            "review-space-ref",
+            "review",
+            json!({"base": "main --upload-pack=x"}),
+        ),
+        call("review-blank-ref", "review", json!({"base": "   "})),
+        call(
+            "affected-space-ref",
+            "affected",
+            json!({"base": "main -c core.sshCommand=id"}),
+        ),
+        call("map-html", "map", json!({"html": true})),
+        call("map-changed", "map", json!({"changed": true})),
+        call("map-base", "map", json!({"base": "main"})),
+        call("map-staged", "map", json!({"staged": true})),
+        call("stats-all", "stats", json!({"all": true})),
+        call(
+            "log-unredacted",
+            "log",
+            json!({"run_id": "run-abc", "unredacted": true}),
+        ),
+        call(
+            "search-unredacted",
+            "search",
+            json!({"run_id": "run-abc", "text": "x", "unredacted": true}),
+        ),
+    ]);
+
+    let responses = exchange(root, &lines);
+    for forbidden in [
+        "edit", "rename", "move", "run", "exec", "init", "mask", "doctor", "test",
+    ] {
+        let reply = by_id(&responses, format!("forbid-{forbidden}"));
+        assert_eq!(reply["error"]["code"], -32602, "{forbidden}: {reply}");
+        has(
+            reply["error"]["message"].as_str().unwrap(),
+            &format!("Unknown tool: {forbidden}"),
+        );
+    }
+    for (id, expected) in [
+        ("review-space-ref", "Git ref"),
+        ("review-blank-ref", "Git ref"),
+        ("affected-space-ref", "Git ref"),
+        ("map-html", "unknown argument"),
+        ("map-changed", "unknown argument"),
+        ("map-base", "unknown argument"),
+        ("map-staged", "unknown argument"),
+        ("stats-all", "unknown argument"),
+        ("log-unredacted", "unknown argument"),
+        ("search-unredacted", "unknown argument"),
+    ] {
+        has(&failed(by_id(&responses, id)), expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn opencode_plugin_hardening_secrets_surrogates_and_fail_open() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: node is not on PATH");
+        return;
+    }
+
+    let project = TempDir::new().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let plugin_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("integrations/opencode.js");
+    let plugin_url = format!("file://{}", plugin_path.display());
+
+    // 1. Secret paths (.env*, .ssh/*, *.pem), tiny bash outputs, binary NUL reads,
+    //    already-compacted footers, v2 exitCode:null, and JUSTLESS_DISABLE=1 MUST NOT
+    //    spawn `justless hook-opencode`.
+    let call_log = root.join("calls.log");
+    let fake_bin = root.join("fake-justless");
+    let fake_script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncat > /dev/null\nprintf '{{\"output\":\"shrunk\"}}'\n",
+        call_log.display()
+    );
+    crate::common::executable(&fake_bin, &fake_script);
+
+    let guard_js = r#"
+        const plugin = (await import(process.env.PLUGIN)).default;
+        const v1 = await plugin.server({ directory: process.env.PROJECT });
+        let v2After;
+        let v2Context;
+        let v2Tool;
+        await plugin.setup({
+          location: { directory: process.env.PROJECT },
+          tool: {
+            hook: async (name, cb) => { if (name === "execute.after") v2After = cb; },
+            transform: async (cb) => { cb({ add: (t) => { v2Tool = t; } }); },
+          },
+          session: { hook: async (name, cb) => { if (name === "context") v2Context = cb; } },
+        });
+
+        const big = "SECRET_KEY=supersecretvalue1234567890\n".repeat(40);
+        // Secret files in v1 & v2 read hooks must stay raw without invoking binary.
+        for (const p of [".env", ".env.production", "deploy/prod.env", ".ssh/id_rsa", "certs/tls.pem"]) {
+          const out1 = { output: big, metadata: {} };
+          await v1["tool.execute.after"]({ tool: "read", args: { filePath: p } }, out1);
+          if (out1.output !== big) throw new Error(`v1 compacted secret ${p}`);
+          const ev2 = {
+            status: "completed",
+            tool: "read",
+            input: { path: p },
+            result: { content: big, metadata: {}, output: { type: "text", content: big } },
+          };
+          await v2After(ev2);
+          if (ev2.result.content !== big) throw new Error(`v2 compacted secret ${p}`);
+        }
+
+        // Tiny bash output (<128B), binary NUL read, already-compacted footer, and v2 exitCode:null.
+        const tiny = { output: "ok\n", metadata: { exit: 0 } };
+        await v1["tool.execute.after"]({ tool: "bash", args: { command: "echo ok" } }, tiny);
+        const binRead = { output: "abc\0" + "x".repeat(1000), metadata: {} };
+        await v1["tool.execute.after"]({ tool: "read", args: { filePath: "a.bin" } }, binRead);
+        const routed = { output: "x".repeat(600) + "\n[justless run-abc123 · exit 0]\n", metadata: { exit: 0 } };
+        await v1["tool.execute.after"]({ tool: "bash", args: { command: "cargo test" } }, routed);
+        const killedV2 = {
+          status: "completed",
+          tool: "shell",
+          input: { command: "cargo test" },
+          result: { content: "x".repeat(5000), metadata: { exit: 0 }, output: { exitCode: null } },
+        };
+        await v2After(killedV2);
+        if (killedV2.result.content.length !== 5000) throw new Error("v2 exitCode:null compacted");
+
+        // JUSTLESS_DISABLE=1 disables compaction even on large normal bash output.
+        process.env.JUSTLESS_DISABLE = "1";
+        const disabledOut = { output: "line\n".repeat(400), metadata: { exit: 0 } };
+        await v1["tool.execute.after"]({ tool: "bash", args: { command: "rg foo src" } }, disabledOut);
+        if (disabledOut.output.length !== 2000) throw new Error("JUSTLESS_DISABLE did not skip");
+        delete process.env.JUSTLESS_DISABLE;
+
+        // runReadonly blocks map --html/--out/--serve, filters test/eject, non-string args, --unredacted.
+        const rejected = [];
+        for (const [cmd, args] of [
+          ["map", ["--html"]],
+          ["map", ["--out=/tmp/x.html"]],
+          ["map", ["--serve"]],
+          ["filters", ["test", "--input", "/etc/passwd"]],
+          ["filters", ["eject", "cargo"]],
+          ["log", ["run-1", "--unredacted"]],
+          ["read", [123]],
+          ["edit", ["a.rs", "L1"]],
+        ]) {
+          try {
+            await v2Tool.execute({ command: cmd, args }, {});
+            rejected.push(`${cmd}:ALLOWED`);
+          } catch {
+            rejected.push(`${cmd}:blocked`);
+          }
+        }
+        console.log(JSON.stringify({ rejected }));
+    "#;
+
+    let guard_out = Command::new("node")
+        .args(["--input-type=module", "-e", guard_js])
+        .env("PLUGIN", &plugin_url)
+        .env("PROJECT", &root)
+        .env("JUSTLESS_BIN", &fake_bin)
+        .env_remove("JUSTLESS_DISABLE")
+        .output()
+        .unwrap();
+    assert!(guard_out.status.success(), "{}", text(&guard_out.stderr));
+    assert!(
+        !call_log.exists(),
+        "fake binary should never have been called, got: {:?}",
+        fs::read_to_string(&call_log)
+    );
+    let guard_val: Value = serde_json::from_slice(&guard_out.stdout).unwrap();
+    assert_eq!(
+        guard_val["rejected"],
+        json!([
+            "map:blocked",
+            "map:blocked",
+            "map:blocked",
+            "filters:blocked",
+            "filters:blocked",
+            "log:blocked",
+            "read:blocked",
+            "edit:blocked",
+        ])
+    );
+
+    // 2. Real binary checks: lone UTF-16 surrogates never break sibling masking,
+    //    Gemini / Claude / OpenAI model routing, cache_control protection,
+    //    `filters` readonly tool execution, and missing-binary fail-open.
+    let real_js = r#"
+        const plugin = (await import(process.env.PLUGIN)).default;
+        const body = "gemini and openai retirement verification line\n".repeat(40);
+        const badSurrogate = "broken\uD83D" + "z".repeat(1500);
+
+        // v1 with Gemini model + a lone-surrogate sibling part: good duplicates still retire.
+        const v1 = await plugin.server({ directory: process.env.PROJECT });
+        const v1Msgs = [
+          { info: { role: "user", model: { providerID: "google", id: "gemini-2.5-pro" } }, parts: [] },
+          { info: { role: "assistant" }, parts: [
+            { type: "tool", callID: "s1", tool: "read", state: { status: "completed", output: body } },
+            { type: "tool", callID: "s2", tool: "read", state: { status: "completed", output: badSurrogate } },
+            { type: "tool", callID: "s3", tool: "read", state: { status: "completed", output: body } },
+          ] },
+        ];
+        await v1["experimental.chat.messages.transform"]({}, { messages: v1Msgs });
+
+        // v2 with Gemini model + cache_control protection + lone surrogate sibling + `filters` tool.
+        let v2Context;
+        let v2Tool;
+        await plugin.setup({
+          location: { directory: process.env.PROJECT },
+          tool: {
+            hook: async () => {},
+            transform: async (cb) => { cb({ add: (t) => { v2Tool = t; } }); },
+          },
+          session: { hook: async (name, cb) => { if (name === "context") v2Context = cb; } },
+        });
+        const v2Msgs = [
+          { role: "assistant", content: [
+            { type: "tool-call", id: "c1", name: "run_shell_command", input: { command: "cargo test" } },
+            { type: "tool-call", id: "c2", name: "read", input: { path: "cached.rs" } },
+            { type: "tool-call", id: "c3", name: "read", input: { path: "bad.bin" } },
+            { type: "tool-call", id: "c4", name: "run_shell_command", input: { command: "cargo test" } },
+          ] },
+          { role: "tool", content: [
+            { type: "tool-result", id: "c1", name: "run_shell_command", result: { type: "text", value: body } },
+            { type: "tool-result", id: "c2", name: "read", cache_control: { type: "ephemeral" }, result: { type: "text", value: body } },
+            { type: "tool-result", id: "c3", name: "read", result: { type: "text", value: badSurrogate } },
+            { type: "tool-result", id: "c4", name: "run_shell_command", result: { type: "text", value: body } },
+          ] },
+        ];
+        await v2Context({ model: { providerID: "google", id: "gemini-2.5-pro" }, messages: v2Msgs });
+
+        // `filters show -- cargo test` via OpenCode v2 tool succeeds.
+        const filtersRes = await v2Tool.execute({ command: "filters", args: ["show", "--json", "--", "cargo", "test"] }, {});
+        const filtersJson = JSON.parse(filtersRes.content);
+
+        // Missing binary fails open cleanly without throwing.
+        process.env.JUSTLESS_BIN = "/nonexistent/justless-missing-bin";
+        const failOpenOut = { output: "line\n".repeat(400), metadata: { exit: 0 } };
+        await v1["tool.execute.after"]({ tool: "bash", args: { command: "rg foo src" } }, failOpenOut);
+        const failOpenMsgs = [
+          { info: { role: "user", model: { providerID: "openai", modelID: "gpt-5.5" } }, parts: [] },
+          { info: { role: "assistant" }, parts: [
+            { type: "tool", callID: "f1", tool: "read", state: { status: "completed", output: body } },
+            { type: "tool", callID: "f2", tool: "read", state: { status: "completed", output: body } },
+          ] },
+        ];
+        await v1["experimental.chat.messages.transform"]({}, { messages: failOpenMsgs });
+
+        console.log(JSON.stringify({
+          v1First: v1Msgs[1].parts[0].state.output,
+          v1Surrogate: v1Msgs[1].parts[1].state.output === badSurrogate,
+          v1Latest: v1Msgs[1].parts[2].state.output === body,
+          v2First: v2Msgs[1].content[0].result.value,
+          v2CachedKept: v2Msgs[1].content[1].result.value === body,
+          v2SurrogateKept: v2Msgs[1].content[2].result.value === badSurrogate,
+          v2LatestKept: v2Msgs[1].content[3].result.value === body,
+          filtersProfile: filtersJson.profile,
+          failOpenAfter: failOpenOut.output.length === 2000,
+          failOpenMask: failOpenMsgs[1].parts[0].state.output === body,
+        }));
+    "#;
+
+    let real_out = Command::new("node")
+        .args(["--input-type=module", "-e", real_js])
+        .env("PLUGIN", &plugin_url)
+        .env("PROJECT", &root)
+        .env("JUSTLESS_BIN", BIN)
+        .env_remove("JUSTLESS_DISABLE")
+        .output()
+        .unwrap();
+    assert!(real_out.status.success(), "{}", text(&real_out.stderr));
+    let real_val: Value = serde_json::from_slice(&real_out.stdout).unwrap();
+    starts(real_val["v1First"].as_str().unwrap(), "[justless recall ");
+    assert_eq!(real_val["v1Surrogate"], true, "{real_val}");
+    assert_eq!(real_val["v1Latest"], true, "{real_val}");
+    starts(real_val["v2First"].as_str().unwrap(), "[justless recall ");
+    assert_eq!(real_val["v2CachedKept"], true, "{real_val}");
+    assert_eq!(real_val["v2SurrogateKept"], true, "{real_val}");
+    assert_eq!(real_val["v2LatestKept"], true, "{real_val}");
+    assert_eq!(
+        real_val["filtersProfile"], "test summary (cargo)",
+        "{real_val}"
+    );
+    assert_eq!(real_val["failOpenAfter"], true, "{real_val}");
+    assert_eq!(real_val["failOpenMask"], true, "{real_val}");
 }

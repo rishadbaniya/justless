@@ -52,17 +52,19 @@ const LIST_TTL_MS: u64 = 3_600_000;
 
 const INSTRUCTIONS: &str = "Justless indexes this repository's source, docs and configuration. \
 Use these tools before reading whole files or grepping. `map` orients you in an unfamiliar \
-repository. For a how or where question, start with `lookup`, which ranks the code, docs and \
-config that best match it (add logs=true to include captured logs). `pack` gathers budgeted \
-evidence for a task, with links, changes and recent failures. `context` shows source around a \
-location, symbol, Git diff or captured run; repeated `context`/`pack` reads in a session return \
-deltas unless fresh=true. `query` and `path` follow symbols and the links between them. \
-`affected` lists what depends on a symbol, file or the Git changes, and the tests to run. \
-`review` builds a blast-radius PR review pack with risk and coverage gaps. \
-`find` searches literal text. `read` (file or files) with outline=true lists symbols so `expand` \
-or `code` can fetch only the lines you need. `log`, `search`, `history`, `recall` and `resume` \
-reopen captured runs, archived tool outputs and recent activity. File paths are relative to the \
-repository root; `budget` is max output bytes.";
+repository (supports explain, cycles, unused). For a how or where question, start with `lookup`, \
+which ranks the code, docs and config that best match it (add logs=true for captured logs or \
+graph=true to trace paths). `pack` gathers budgeted evidence for a task, with links, changes and \
+recent failures. `context` shows source around a location, symbol, Git diff or captured run; \
+repeated `context`/`pack` reads in a session return deltas unless fresh=true. `query` and `path` \
+follow symbols and the links between them. `affected` lists what depends on a symbol, file or the \
+Git changes, and the tests to run. `review` builds a blast-radius PR review pack with risk and \
+coverage gaps. `find` searches literal text. `read` (file or files) with outline=true lists \
+symbols so `expand` or `code` can fetch only the lines you need. `filters` inspects active and \
+built-in output filters and hook routing. `log`, `search`, `history`, `recall` and `resume` \
+reopen captured runs, archived tool outputs and recent activity. Pass json=true on tools that \
+support it for structured output. File paths are relative to the repository root; `budget` is \
+max output bytes.";
 
 pub fn command() -> Command<'static> {
     Command::new("mcp")
@@ -726,6 +728,8 @@ enum Kind {
     Paths,
     /// One or more strings, each passed as its own option.
     Texts,
+    /// One or more command words passed as positionals (e.g. `filters show -- CMD...`).
+    Command,
 }
 
 #[derive(Clone, Copy)]
@@ -749,6 +753,7 @@ const EXCLUSIVE: &[(&str, &str, &str)] = &[
     ("map", "cycles", "explain"),
     ("map", "unused", "explain"),
     ("map", "unused", "cycles"),
+    ("filters", "command", "check"),
 ];
 
 /// The pair of [`EXCLUSIVE`] arguments a call sets, if it sets one. `false` and
@@ -804,12 +809,13 @@ const FILE: Param = positional("file", Kind::File, "");
 const RUN_ID: Param = positional("run_id", Kind::RunId, "");
 const STREAM: Param = option("stream", "stream", Kind::Choice(STREAMS), "");
 const BASE: Param = option("base", "base", Kind::GitRef, "");
+const JSON: Param = option("json", "json", Kind::Flag, "");
 
 const TOOLS: &[Tool] = &[
     Tool {
         name: "query",
         command: "query",
-        description: "Trace a symbol before grepping: def, refs, callers, tests.",
+        description: "Trace symbol before grepping: def, refs, callers.",
         params: &[
             positional("symbol", Kind::Text, ""),
             option(
@@ -833,7 +839,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "path",
         command: "path",
-        description: "Shortest call, import, HTTP or SQL path between symbols.",
+        description: "Shortest call, HTTP or SQL path between symbols.",
         params: &[
             positional("from", Kind::Text, ""),
             positional("to", Kind::Text, ""),
@@ -844,35 +850,37 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "find",
         command: "find",
-        description: "Exact literal text search (file:line matches).",
+        description: "Exact literal text search in repo files.",
         params: &[
             positional("text", Kind::Text, ""),
             option("ignore_case", "ignore-case", Kind::Flag, ""),
-            option("path", "path", Kind::Paths, "Dirs/files"),
-            option("glob", "glob", Kind::Texts, "rg -g globs"),
+            option("path", "path", Kind::Paths, ""),
+            option("glob", "glob", Kind::Texts, ""),
             option("limit", "limit", Kind::Count(1, MAX_LIMIT as u64), ""),
-            option("after", "after", Kind::Text, "Page cursor"),
+            option("after", "after", Kind::Text, ""),
             BUDGET,
+            JSON,
         ],
         check: None,
     },
     Tool {
         name: "lookup",
         command: "lookup",
-        description: "Start for how/where questions: rank symbols, docs, config.",
+        description: "Answer how/where: rank code, docs, logs.",
         params: &[
             positional("question", Kind::Text, ""),
             option("limit", "limit", Kind::Count(1, 50), ""),
-            option("logs", "logs", Kind::Flag, "Search logs"),
-            option("graph", "graph", Kind::Flag, "Trace paths"),
+            option("logs", "logs", Kind::Flag, ""),
+            option("graph", "graph", Kind::Flag, ""),
             BUDGET,
+            JSON,
         ],
         check: None,
     },
     Tool {
         name: "context",
         command: "context",
-        description: "Targeted source for at, symbol, diff or run_id (deduped).",
+        description: "Targeted source: at, symbol, diff, run_id.",
         params: &[
             option("at", "at", Kind::Location, "PATH:LINE[-END]"),
             option("symbol", "symbol", Kind::Text, ""),
@@ -888,7 +896,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "code",
         command: "code",
-        description: "Exact numbered lines from a known file range.",
+        description: "Exact numbered lines from a known range.",
         params: &[
             FILE,
             option("from", "from", Kind::Count(1, MAX_LINE), ""),
@@ -903,7 +911,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "read",
         command: "read",
-        description: "Small file(s) verbatim, or outline with expand rev.",
+        description: "Small file(s) verbatim, or outline + rev.",
         params: &[
             Param {
                 required: false,
@@ -914,19 +922,20 @@ const TOOLS: &[Tool] = &[
                 ..positional("files", Kind::Files, "")
             },
             option("outline", "outline", Kind::Flag, ""),
-            option("match", "match", Kind::Text, "Filter (a|b)"),
+            option("match", "match", Kind::Text, ""),
             option("depth", "depth", Kind::Count(1, 32), ""),
             option("limit", "limit", Kind::Count(1, MAX_LIMIT as u64), ""),
-            option("after", "after", Kind::Text, "REV#ROW"),
+            option("after", "after", Kind::Text, ""),
             option("fresh", "fresh", Kind::Flag, ""),
             BUDGET,
+            JSON,
         ],
         check: Some(read_input),
     },
     Tool {
         name: "expand",
         command: "expand",
-        description: "Exact source of symbol, section, REV#ROW or L10-20 range.",
+        description: "Exact source: symbol, REV#ROW or L10-20.",
         params: &[
             Param {
                 required: false,
@@ -934,21 +943,22 @@ const TOOLS: &[Tool] = &[
             },
             Param {
                 required: false,
-                ..positional("selector", Kind::Text, "Symbol, REV#ROW,#ROW or L10-20")
+                ..positional("selector", Kind::Text, "Symbol/REV#ROW/L10-20")
             },
             Param {
                 required: false,
-                ..positional("targets", Kind::ExpandTargets, "FILE:SEL list")
+                ..positional("targets", Kind::ExpandTargets, "FILE:SEL")
             },
             option("revision", "revision", Kind::Text, ""),
             option("fresh", "fresh", Kind::Flag, ""),
+            JSON,
         ],
         check: Some(expand_input),
     },
     Tool {
         name: "pack",
         command: "pack",
-        description: "Task pack: ranked symbols, callers & excerpts before raw reads.",
+        description: "Task pack: symbols & source before raw reads.",
         params: &[
             positional("question", Kind::Text, ""),
             option("fresh", "fresh", Kind::Flag, ""),
@@ -959,43 +969,66 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "map",
         command: "map",
-        description: "Start here to orient: PageRank hubs, communities.",
+        description: "Start to orient: PageRank hubs & modules.",
         params: &[
             option("explain", "explain", Kind::Text, ""),
             option("cycles", "cycles", Kind::Flag, ""),
             option("unused", "unused", Kind::Flag, ""),
             BUDGET,
+            JSON,
         ],
         check: None,
     },
     Tool {
         name: "affected",
         command: "affected",
-        description: "Blast radius: dependents & tests for target or Git diff.",
+        description: "Blast radius: dependents & tests to run.",
         params: &[
             Param {
                 required: false,
-                ..positional("target", Kind::Text, "Symbol or file")
+                ..positional("target", Kind::Text, "")
             },
             option("changes", "changes", Kind::Flag, ""),
             option("staged", "staged", Kind::Flag, ""),
             BASE,
             option("depth", "depth", Kind::Count(1, 32), ""),
             BUDGET,
+            JSON,
         ],
         check: Some(affected_input),
     },
     Tool {
         name: "review",
         command: "review",
-        description: "Blast-radius PR review: risk, callers & untested gaps.",
+        description: "Blast-radius PR review: risk & untested.",
         params: &[
             option("staged", "staged", Kind::Flag, ""),
             BASE,
             option("depth", "depth", Kind::Count(1, 5), ""),
             BUDGET,
+            JSON,
         ],
         check: Some(review_input),
+    },
+    Tool {
+        name: "filters",
+        command: "filters",
+        description: "Inspect active & built-in output filters.",
+        params: &[
+            Param {
+                required: false,
+                ..positional("command", Kind::Command, "")
+            },
+            Param {
+                name: "check",
+                flag: None,
+                kind: Kind::Flag,
+                required: false,
+                help: "",
+            },
+            JSON,
+        ],
+        check: Some(filters_input),
     },
     Tool {
         name: "log",
@@ -1012,7 +1045,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "search",
         command: "search",
-        description: "Search literal text in one captured run log.",
+        description: "Search literal text in one captured log.",
         params: &[
             RUN_ID,
             positional("text", Kind::Text, ""),
@@ -1024,11 +1057,11 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "history",
         command: "history",
-        description: "List recent runs, or search text across logs.",
+        description: "List recent runs, or search across logs.",
         params: &[
             Param {
                 required: false,
-                ..positional("text", Kind::Text, "Omit to list")
+                ..positional("text", Kind::Text, "")
             },
             option("oldest", "oldest", Kind::Flag, ""),
             option("limit", "limit", Kind::Count(1, MAX_LIMIT as u64), ""),
@@ -1039,11 +1072,11 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "recall",
         command: "recall",
-        description: "Recover archived tool result (paged/grep) or list IDs.",
+        description: "Recover archived tool result or list IDs.",
         params: &[
             Param {
                 required: false,
-                ..positional("id", Kind::RecallId, "Recall/tool_use ID")
+                ..positional("id", Kind::RecallId, "")
             },
             option("from", "from", Kind::Count(1, MAX_LINE), ""),
             option("to", "to", Kind::Count(1, MAX_LINE), ""),
@@ -1056,17 +1089,18 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "resume",
         command: "resume",
-        description: "Recent runs, inspected source and stale files.",
+        description: "Recent runs, inspected source, stale files.",
         params: &[BUDGET],
         check: None,
     },
     Tool {
         name: "stats",
         command: "stats",
-        description: "Context bytes/tokens saved by day and command.",
+        description: "Measured bytes/tokens saved per command.",
         params: &[
             option("days", "days", Kind::Count(1, 3650), ""),
             option("sessions", "sessions", Kind::Flag, ""),
+            JSON,
         ],
         check: None,
     },
@@ -1190,6 +1224,18 @@ fn review_input(arguments: &Map<String, Value>) -> Result<(), String> {
     Ok(())
 }
 
+fn filters_input(arguments: &Map<String, Value>) -> Result<(), String> {
+    let check = arguments.get("check") == Some(&Value::Bool(true));
+    if check
+        && arguments
+            .get("command")
+            .is_some_and(|value| !value.is_null())
+    {
+        return Err("pass `command` or `check: true`, not both".into());
+    }
+    Ok(())
+}
+
 impl Tool {
     fn definition(&self) -> Value {
         let mut properties = Map::new();
@@ -1209,7 +1255,7 @@ impl Tool {
                 Kind::Count(..) => json!({"type": "integer"}),
                 Kind::Flag => json!({"type": "boolean"}),
                 Kind::Choice(values) => json!({"type": "string", "enum": values}),
-                Kind::Paths | Kind::Texts | Kind::Files | Kind::ExpandTargets => {
+                Kind::Paths | Kind::Texts | Kind::Files | Kind::ExpandTargets | Kind::Command => {
                     json!({"type": "array", "items": {"type": "string"}})
                 }
             };
@@ -1266,7 +1312,9 @@ impl Tool {
                 }
                 continue;
             };
-            if let Kind::Paths | Kind::Texts | Kind::Files | Kind::ExpandTargets = param.kind {
+            if let Kind::Paths | Kind::Texts | Kind::Files | Kind::ExpandTargets | Kind::Command =
+                param.kind
+            {
                 let items = match value {
                     Value::String(_) => std::slice::from_ref(value),
                     Value::Array(items) => items.as_slice(),
@@ -1277,7 +1325,11 @@ impl Tool {
                         ));
                     }
                 };
-                if matches!(param.kind, Kind::Files | Kind::ExpandTargets) && items.is_empty() {
+                if matches!(
+                    param.kind,
+                    Kind::Files | Kind::ExpandTargets | Kind::Command
+                ) && items.is_empty()
+                {
                     return Err(format!("`{}` must not be empty", param.name));
                 }
                 if items.len() > MAX_LIST_ITEMS {
@@ -1297,7 +1349,11 @@ impl Tool {
             }
             if let Kind::Flag = param.kind {
                 match value {
-                    Value::Bool(true) => argv.push(format!("--{}", param.flag.unwrap())),
+                    Value::Bool(true) => {
+                        if let Some(flag) = param.flag {
+                            argv.push(format!("--{flag}"));
+                        }
+                    }
                     Value::Bool(false) => {}
                     _ => return Err(format!("`{}` must be true or false", param.name)),
                 }
@@ -1311,6 +1367,16 @@ impl Tool {
         }
         if let Some(check) = self.check {
             check(arguments)?;
+        }
+        if self.name == "filters" {
+            let sub = if !positionals.is_empty() {
+                "show"
+            } else if arguments.get("check") == Some(&Value::Bool(true)) {
+                "check"
+            } else {
+                "list"
+            };
+            argv.insert(1, sub.to_owned());
         }
         if !positionals.is_empty() {
             argv.push("--".into());
@@ -1389,9 +1455,9 @@ fn validate(param: &Param, value: &Value) -> Result<String, String> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'))
         .then(|| text.to_owned()),
-        Kind::GitRef => {
-            (!text.starts_with('-') && !text.chars().any(char::is_control)).then(|| text.to_owned())
-        }
+        Kind::GitRef => (!text.starts_with('-')
+            && !text.chars().any(|c| c.is_control() || c.is_whitespace()))
+        .then(|| text.to_owned()),
         Kind::Choice(values) => values.contains(&text).then(|| text.to_owned()),
         _ => Some(text.to_owned()),
     };
@@ -1978,7 +2044,7 @@ mod tests {
     #[test]
     fn tools_list_schema_is_valid_and_compact() {
         let defs: Vec<Value> = TOOLS.iter().map(Tool::definition).collect();
-        assert_eq!(defs.len(), 18);
+        assert_eq!(defs.len(), 19);
         let serialized = serde_json::to_string(&defs).unwrap();
         assert!(
             serialized.len() < 6_200,
@@ -2048,6 +2114,24 @@ mod tests {
         assert_eq!(rev_props["base"]["type"], "string");
         assert_eq!(rev_props["depth"]["type"], "integer");
         assert_eq!(rev_props["budget"]["type"], "integer");
+        assert_eq!(rev_props["json"]["type"], "boolean");
+
+        for name in [
+            "find", "lookup", "read", "expand", "map", "affected", "review", "filters", "stats",
+        ] {
+            assert_eq!(
+                by_name(name)["inputSchema"]["properties"]["json"]["type"],
+                "boolean",
+                "{name} should expose boolean `json`"
+            );
+        }
+        let filters = &by_name("filters")["inputSchema"];
+        assert!(filters.get("required").is_none());
+        let fprops = filters["properties"].as_object().unwrap();
+        assert_eq!(fprops["command"]["type"], "array");
+        assert_eq!(fprops["command"]["items"]["type"], "string");
+        assert_eq!(fprops["check"]["type"], "boolean");
+        assert_eq!(fprops["json"]["type"], "boolean");
     }
 
     #[test]
@@ -2417,10 +2501,11 @@ mod tests {
         let properties = definition["inputSchema"]["properties"].as_object().unwrap();
         assert_eq!(
             properties.keys().collect::<Vec<_>>(),
-            ["explain", "cycles", "unused", "budget"]
+            ["explain", "cycles", "unused", "budget", "json"]
         );
         assert_eq!(properties["cycles"]["type"], "boolean");
         assert_eq!(properties["unused"]["type"], "boolean");
+        assert_eq!(properties["json"]["type"], "boolean");
         let defs: Vec<Value> = TOOLS.iter().map(Tool::definition).collect();
         let bytes = serde_json::to_string(&defs).unwrap().len();
         assert!(bytes < 6_200, "tools/list grew to {bytes} bytes");
@@ -2526,18 +2611,20 @@ mod tests {
 
     #[test]
     fn option_injection_and_malformed_params_are_hardened_within_compact_schema() {
-        // 1. All 18 tools stay read-only and the schema stays < 6,200 bytes.
+        // 1. All 19 tools stay read-only and the schema stays < 6,200 bytes.
         let defs: Vec<Value> = TOOLS.iter().map(Tool::definition).collect();
-        assert_eq!(defs.len(), 18);
+        assert_eq!(defs.len(), 19);
         let schema_bytes = serde_json::to_string(&defs).unwrap().len();
         assert!(
             schema_bytes < 6_200,
             "tools/list schema must stay < 6,200 B, got {schema_bytes}"
         );
-        for forbidden in ["edit", "rename", "run", "exec", "init", "mask"] {
+        for forbidden in [
+            "edit", "rename", "move", "run", "exec", "init", "mask", "doctor", "test",
+        ] {
             assert!(
                 !TOOLS.iter().any(|t| t.name == forbidden),
-                "mutating tool {forbidden} must never be exposed"
+                "mutating/unscoped tool {forbidden} must never be exposed"
             );
         }
 
@@ -2605,6 +2692,11 @@ mod tests {
                 json!({"text": "--oldest"}),
                 &["history", "--", "--oldest"],
             ),
+            (
+                "filters",
+                json!({"command": ["--json", "--help"]}),
+                &["filters", "show", "--", "--json", "--help"],
+            ),
         ];
         for (name, args, expected) in cases {
             let argv = tool(name).argv(&map(args.clone())).unwrap();
@@ -2625,11 +2717,19 @@ mod tests {
             ("context", json!({"at": "src/a.rs:999999999999999"})),
             ("recall", json!({"id": "--json"})),
             ("review", json!({"base": "--exec=id"})),
+            ("review", json!({"base": "main --upload-pack=x"})),
+            ("review", json!({"base": "   "})),
             ("affected", json!({"changes": true, "base": "-c"})),
             (
                 "context",
                 json!({"changes": true, "base": "main\n--upload-pack=x"}),
             ),
+            ("filters", json!({"command": []})),
+            ("filters", json!({"command": [""]})),
+            ("filters", json!({"command": ["cargo"], "check": true})),
+            ("filters", json!({"check": "yes"})),
+            ("filters", json!({"eject": true})),
+            ("filters", json!({"input": "/etc/passwd"})),
         ] {
             assert!(
                 tool(name).argv(&map(bad.clone())).is_err(),
@@ -2811,6 +2911,116 @@ mod tests {
         assert!(tool("stats").argv(&map(json!({"days": 0}))).is_err());
         assert!(tool("stats").argv(&map(json!({"days": 9999}))).is_err());
         assert!(tool("stats").argv(&map(json!({"all": true}))).is_err());
+        assert_eq!(
+            tool("stats")
+                .argv(&map(json!({"days": 7, "json": true})))
+                .unwrap(),
+            ["stats", "--days=7", "--json"]
+        );
+
+        // 3. Structured `--json` parity across read-only tools and `filters`.
+        assert_eq!(
+            tool("map")
+                .argv(&map(json!({"unused": true, "budget": 900, "json": true})))
+                .unwrap(),
+            ["map", "--unused", "--budget=900", "--json"]
+        );
+        assert_eq!(
+            tool("map")
+                .argv(&map(json!({"cycles": true, "json": true})))
+                .unwrap(),
+            ["map", "--cycles", "--json"]
+        );
+        assert_eq!(
+            tool("map")
+                .argv(&map(json!({"explain": "foo", "json": true})))
+                .unwrap(),
+            ["map", "--explain=foo", "--json"]
+        );
+        assert_eq!(
+            tool("review")
+                .argv(&map(json!({"base": "main", "depth": 2, "json": true})))
+                .unwrap(),
+            ["review", "--base=main", "--depth=2", "--json"]
+        );
+        assert_eq!(
+            tool("lookup")
+                .argv(&map(
+                    json!({"question": "orders", "graph": true, "json": true})
+                ))
+                .unwrap(),
+            ["lookup", "--graph", "--json", "--", "orders"]
+        );
+        assert_eq!(
+            tool("affected")
+                .argv(&map(json!({"target": "foo", "json": true})))
+                .unwrap(),
+            ["affected", "--json", "--", "foo"]
+        );
+        assert_eq!(
+            tool("find")
+                .argv(&map(json!({"text": "foo", "json": true})))
+                .unwrap(),
+            ["find", "--json", "--", "foo"]
+        );
+        assert_eq!(
+            tool("read")
+                .argv(&map(json!({"file": "src/a.rs", "json": true})))
+                .unwrap(),
+            ["read", "--json", "--", "src/a.rs"]
+        );
+        assert_eq!(
+            tool("expand")
+                .argv(&map(
+                    json!({"file": "src/a.rs", "selector": "foo", "json": true})
+                ))
+                .unwrap(),
+            ["expand", "--json", "--", "src/a.rs", "foo"]
+        );
+        assert_eq!(
+            tool("filters").argv(&map(json!({}))).unwrap(),
+            ["filters", "list"]
+        );
+        assert_eq!(
+            tool("filters").argv(&map(json!({"json": true}))).unwrap(),
+            ["filters", "list", "--json"]
+        );
+        assert_eq!(
+            tool("filters").argv(&map(json!({"check": true}))).unwrap(),
+            ["filters", "check"]
+        );
+        assert_eq!(
+            tool("filters")
+                .argv(&map(json!({"check": true, "json": true})))
+                .unwrap(),
+            ["filters", "check", "--json"]
+        );
+        assert_eq!(
+            tool("filters")
+                .argv(&map(json!({"command": ["cargo", "test", "--release"]})))
+                .unwrap(),
+            ["filters", "show", "--", "cargo", "test", "--release"]
+        );
+        assert_eq!(
+            tool("filters")
+                .argv(&map(json!({"command": "pytest", "json": true})))
+                .unwrap(),
+            ["filters", "show", "--json", "--", "pytest"]
+        );
+        assert_eq!(
+            tool("filters")
+                .argv(&map(json!({"check": false, "command": ["git", "diff"]})))
+                .unwrap(),
+            ["filters", "show", "--", "git", "diff"]
+        );
+        assert_eq!(
+            exclusive(
+                "filters",
+                &map(json!({"command": ["cargo"], "check": true}))
+            )
+            .as_deref(),
+            Some("filters: `command` cannot be combined with `check`")
+        );
     }
 
     #[test]
