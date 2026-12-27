@@ -179,17 +179,38 @@ struct PatternSpec {
 enum CompiledPattern {
     Literal(String),
     AsciiLiteralCi(String),
-    Regex(Regex),
+    Regex {
+        re: Regex,
+        anchor: Option<String>,
+        ci: bool,
+    },
 }
 
 impl CompiledPattern {
-    fn find(&self, haystack: &str) -> Option<(usize, usize)> {
+    fn find(&self, haystack: &str, max_span: usize) -> Option<(usize, usize)> {
         match self {
             Self::Literal(lit) => haystack.find(lit.as_str()).map(|s| (s, s + lit.len())),
             Self::AsciiLiteralCi(lit) => {
                 find_ascii_ci(haystack, lit.as_str()).map(|s| (s, s + lit.len()))
             }
-            Self::Regex(re) => re.find(haystack).map(|m| (m.start(), m.end())),
+            Self::Regex { re, anchor, ci } => {
+                let m = re.find(haystack)?;
+                let (start, end) = (m.start(), m.end());
+                if end - start >= max_span
+                    && let Some(lit) = anchor.as_deref()
+                {
+                    let slice = &haystack[start..end];
+                    let pos = if *ci && lit.is_ascii() {
+                        find_ascii_ci(slice, lit)
+                    } else {
+                        slice.find(lit)
+                    };
+                    if let Some(off) = pos {
+                        return Some((start + off, start + off + lit.len()));
+                    }
+                }
+                Some((start, end))
+            }
         }
     }
 }
@@ -266,7 +287,12 @@ impl PatternMatcher {
 
     /// The earliest match span `(start, end)` in `haystack`, optionally preferring
     /// a match at or after `from_byte`.
-    fn find(&mut self, haystack: &str, from_byte: Option<usize>) -> Option<(usize, usize)> {
+    fn find(
+        &mut self,
+        haystack: &str,
+        from_byte: Option<usize>,
+        max_span: usize,
+    ) -> Option<(usize, usize)> {
         self.ensure_compiled();
         if self.compiled.is_empty() {
             return None;
@@ -276,7 +302,10 @@ impl PatternMatcher {
             let after = self
                 .compiled
                 .iter()
-                .filter_map(|pat| pat.find(&haystack[at..]).map(|(s, e)| (at + s, at + e)))
+                .filter_map(|pat| {
+                    pat.find(&haystack[at..], max_span)
+                        .map(|(s, e)| (at + s, at + e))
+                })
                 .min_by_key(|&(s, _)| s);
             if after.is_some() {
                 return after;
@@ -284,7 +313,7 @@ impl PatternMatcher {
         }
         self.compiled
             .iter()
-            .filter_map(|pat| pat.find(haystack))
+            .filter_map(|pat| pat.find(haystack, max_span))
             .min_by_key(|&(s, _)| s)
     }
 }
@@ -332,14 +361,21 @@ fn compile_pattern(
             ));
         }
     }
-    let build = |expr: &str| {
+    let anchor = longest_literal_token(pattern).map(|tok| {
+        if ci && tok.is_ascii() {
+            tok.to_ascii_lowercase()
+        } else {
+            tok.to_owned()
+        }
+    });
+    let build = |expr: &str, anchor: Option<String>| {
         RegexBuilder::new(expr)
             .case_insensitive(ci)
             .size_limit(64 * 1024)
             .dfa_size_limit(64 * 1024)
             .build()
             .ok()
-            .map(CompiledPattern::Regex)
+            .map(|re| CompiledPattern::Regex { re, anchor, ci })
     };
     let wrap = |expr: String| {
         if word {
@@ -349,14 +385,14 @@ fn compile_pattern(
         }
     };
     if fixed {
-        return build(&wrap(regex::escape(pattern)));
+        return build(&wrap(regex::escape(pattern)), anchor);
     }
-    if let Some(re) = build(&wrap(pattern.to_owned())) {
+    if let Some(re) = build(&wrap(pattern.to_owned()), anchor.clone()) {
         return Some(re);
     }
     // BRE/PCRE2 fallback: match the longest literal token inside the pattern.
     let literal = longest_literal_token(pattern)?;
-    build(&regex::escape(literal))
+    build(&regex::escape(literal), None)
 }
 
 fn longest_literal_token(pattern: &str) -> Option<&str> {
@@ -752,6 +788,10 @@ pub struct Search {
     pending: Vec<(usize, String)>,
     other: Option<(usize, String)>,
     unparsed: usize,
+    access_errors: usize,
+    access_first: usize,
+    access_last: usize,
+    access_sample: Option<String>,
     records: usize,
     matches: usize,
     context: usize,
@@ -838,6 +878,10 @@ impl Search {
             pending: Vec::new(),
             other: None,
             unparsed: 0,
+            access_errors: 0,
+            access_first: 0,
+            access_last: 0,
+            access_sample: None,
             records: 0,
             matches: 0,
             context: 0,
@@ -868,10 +912,10 @@ impl Search {
             return;
         }
         self.records += 1;
-        // BSD and older GNU grep report a matching binary file on stdout.
-        if let Some(path) = line
-            .strip_prefix("Binary file ")
-            .and_then(|rest| rest.strip_suffix(" matches"))
+        // BSD/older GNU grep (`Binary file X matches`), newer GNU grep
+        // (`grep: X: binary file matches`), and rg (`X: binary file matches (...)`).
+        if let Some(path) = binary(line)
+            && self.known(path)
         {
             if let Some(c) = self.group(path, n) {
                 self.hit(c, "(binary file matches)", n);
@@ -919,10 +963,23 @@ impl Search {
             self.hit(c, &line[end + 1..], n);
             return;
         }
+        if is_search_access_error(line) {
+            self.record_access_error(n, line);
+            return;
+        }
         if self.pending.len() >= 64 {
             self.drop_pending();
         }
         self.pending.push((n, line.to_owned()));
+    }
+
+    fn record_access_error(&mut self, n: usize, line: &str) {
+        self.access_errors += 1;
+        if self.access_first == 0 {
+            self.access_first = n;
+        }
+        self.access_last = n;
+        self.access_sample.get_or_insert_with(|| line.to_owned());
     }
 
     fn group(&mut self, path: &str, n: usize) -> Option<usize> {
@@ -1245,6 +1302,10 @@ impl Search {
             }
             return;
         }
+        if is_search_access_error(line) {
+            self.record_access_error(n, line);
+            return;
+        }
         let mode = self.mode();
         mode.failed |= mode.pending.len() >= PENDING;
         mode.pending.push((n, line.to_owned()));
@@ -1330,7 +1391,11 @@ impl Search {
             }
             if group.shown.len() < BLOCK_LINES {
                 let line = if matched && text.len() > LINE_BYTES {
-                    let (_, col, prefix_str, content) = split_line_prefix(text, self.line_mode);
+                    let (_, col, prefix_str, content) = if !mode.numbered && text.starts_with(':') {
+                        (None, None, ":", &text[1..])
+                    } else {
+                        split_line_prefix(text, self.line_mode)
+                    };
                     window_line(text, prefix_str, content, col, &mut self.matcher).0
                 } else {
                     clip(text)
@@ -1367,7 +1432,7 @@ impl Search {
             }
         }
         if self.overflow
-            || (self.matches == 0 && self.records > 0)
+            || (self.matches == 0 && (self.records > 0 || self.access_errors > 0))
             || self.unparsed > (self.records / 10).max(16)
         {
             return None;
@@ -1422,7 +1487,12 @@ impl Search {
         });
         collapsed.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
         let mut other = String::new();
-        for (prefix, files, matches, first, last) in &collapsed {
+        let shown_collapsed = if collapsed.len() > 8 {
+            6
+        } else {
+            collapsed.len()
+        };
+        for (prefix, files, matches, first, last) in &collapsed[..shown_collapsed] {
             let _ = write!(
                 other,
                 "{prefix}/ {} in {} collapsed",
@@ -1430,7 +1500,37 @@ impl Search {
                 plural(*files, "file", "files"),
             );
             if pointers {
-                let _ = write!(other, " [stdout:{first}-{last}]");
+                write_stdout_range(&mut other, *first, *last);
+            }
+            other.push('\n');
+        }
+        if shown_collapsed < collapsed.len() {
+            let rest = &collapsed[shown_collapsed..];
+            let rest_files: usize = rest.iter().map(|c| c.1).sum();
+            let rest_matches: usize = rest.iter().map(|c| c.2).sum();
+            let first = rest.iter().map(|c| c.3).min().unwrap_or(1);
+            let last = rest.iter().map(|c| c.4).max().unwrap_or(first);
+            let _ = write!(
+                other,
+                "+{} more collapsed dir(s) ({} in {})",
+                rest.len(),
+                plural(rest_matches, "match", "matches"),
+                plural(rest_files, "file", "files"),
+            );
+            if pointers {
+                write_stdout_range(&mut other, first, last);
+            }
+            other.push('\n');
+        }
+        if let Some(sample) = &self.access_sample {
+            let _ = write!(
+                other,
+                "{} permission/access error(s), first: {}",
+                self.access_errors,
+                clip(sample)
+            );
+            if pointers {
+                write_stdout_range(&mut other, self.access_first, self.access_last);
             }
             other.push('\n');
         }
@@ -2245,7 +2345,7 @@ fn window_snippet(
         return content.to_owned();
     }
     let col_byte = col.map(|c| c.saturating_sub(1).min(content.len()));
-    let (m_start, m_end) = if let Some(span) = matcher.find(content, col_byte) {
+    let (m_start, m_end) = if let Some(span) = matcher.find(content, col_byte, budget) {
         span
     } else if let Some(at) = col_byte {
         let at = content.floor_char_boundary(at);
@@ -2397,7 +2497,40 @@ fn binary(line: &str) -> Option<&str> {
         return Some(path);
     }
     let (path, _) = line.split_once(": binary file matches")?;
-    Some(path.strip_prefix("grep: ").unwrap_or(path))
+    Some(
+        path.strip_prefix("grep: ")
+            .or_else(|| path.strip_prefix("egrep: "))
+            .or_else(|| path.strip_prefix("fgrep: "))
+            .or_else(|| path.strip_prefix("rg: "))
+            .unwrap_or(path),
+    )
+}
+
+/// Whether `line` is a search tool's per-path permission/IO access error notice
+/// (e.g. `rg: ./secret: Permission denied (os error 13)` or `grep: /root: Permission denied`).
+fn is_search_access_error(line: &str) -> bool {
+    let prefixes = [
+        "rg: ",
+        "grep: ",
+        "egrep: ",
+        "fgrep: ",
+        "ag: ",
+        "ack: ",
+        "git grep: ",
+        "git: ",
+    ];
+    prefixes.iter().any(|p| line.starts_with(p))
+        && (line.contains("Permission denied")
+            || line.contains("Operation not permitted")
+            || line.contains("No such file or directory")
+            || line.contains("Is a directory")
+            || line.contains("Too many levels of symbolic links")
+            || line.contains("Input/output error")
+            || line.contains("os error 13")
+            || line.contains("os error 2")
+            || line.contains("os error 1")
+            || line.contains("os error 40")
+            || line.contains("EACCES"))
 }
 
 fn write_pointer(out: &mut String, pointers: bool, group: &Group) {
@@ -3785,5 +3918,145 @@ mod tests {
             None,
             "lossless_only must bypass hook-claude after-search for Glob"
         );
+    }
+
+    #[test]
+    fn binary_matches_permission_denied_greedy_minified_and_monorepo_collapsed_rollup() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("dist")).unwrap();
+        for name in [
+            "assets/logo.png",
+            "assets/font.woff2",
+            "assets/icon.ico",
+            "assets/sprite.webp",
+            "src/app.rs",
+            "dist/bundle.min.js",
+        ] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+
+        // 1. All 3 binary match formats (`Binary file ...`, `grep: ...`, rg `... (found "\0" ...)`)
+        //    group and deduplicate cleanly, plus >20 permission-denied lines NEVER fail closed.
+        let mut lines = vec![
+            "src/app.rs:10:let target = load_asset();".to_owned(),
+            "Binary file assets/logo.png matches".to_owned(),
+            "grep: assets/font.woff2: binary file matches".to_owned(),
+            "assets/icon.ico: binary file matches (found \"\\0\" byte around offset 17)".to_owned(),
+            "assets/sprite.webp: binary file matches (found \"\\0\" byte around offset 992)"
+                .to_owned(),
+        ];
+        for i in 1..=22 {
+            lines.push(format!(
+                "rg: ./restricted/dir_{i:02}: Permission denied (os error 13)"
+            ));
+        }
+        let (report, _) = run_search(
+            dir.path(),
+            &["rg", "-n", "target", "."],
+            "rg",
+            &lines,
+            4096,
+            true,
+        );
+        assert!(
+            report.contains("(binary file matches)")
+                && report.contains("same line in 3 more files: ")
+                && report.contains(
+                    "22 permission/access error(s), first: rg: ./restricted/dir_01: Permission denied (os error 13) [stdout:6-27]"
+                ),
+            "binary matches + permission-denied notices must stay compact and exact:\n{report}"
+        );
+        assert_valid_stdout_pointers(&report, lines.len());
+
+        // 2. All-error search with 0 real matches MUST fail closed (`None`).
+        let mut only_denied = Search::new(dir.path(), &["rg", "-n", "target", "."]);
+        only_denied.observe("rg: ./locked: Permission denied (os error 13)", 1);
+        assert!(only_denied.finish("rg", 4096, None, true).is_none());
+
+        // 3. Permission-denied line inside block/context mode (`-C1`) does not break block report.
+        let ctx_lines = vec![
+            "src/app.rs-9-fn boot() {".to_owned(),
+            "src/app.rs:10:let target = load_asset();".to_owned(),
+            "grep: ./secret: Permission denied".to_owned(),
+        ];
+        let (ctx_report, _) = run_search(
+            dir.path(),
+            &["grep", "-rn", "-C1", "target", "."],
+            "grep",
+            &ctx_lines,
+            4096,
+            true,
+        );
+        assert!(
+            ctx_report.contains("src/app.rs ×1 in 1 block [stdout:1-2]")
+                && ctx_report.contains(
+                    "1 permission/access error(s), first: grep: ./secret: Permission denied [stdout:3]"
+                ),
+            "{ctx_report}"
+        );
+
+        // 4. Greedy regex (`.*calculateInvoiceTotal`) on a 4 KB minified line snaps to the
+        //    literal token instead of byte 0, and unnumbered `-C1` preserves leading `:`.
+        let before = "var x=function(a){return a+1};".repeat(75);
+        let needle = "function calculateInvoiceTotal(n){return n*2}";
+        let after = "var y=function(b){return b-1};".repeat(75);
+        let minified = format!("{before}{needle}{after}");
+        let greedy_lines = vec![format!("dist/bundle.min.js:1:{minified}")];
+        let (greedy_report, _) = run_search(
+            dir.path(),
+            &["rg", "-n", ".*calculateInvoiceTotal", "dist"],
+            "rg",
+            &greedy_lines,
+            4096,
+            true,
+        );
+        assert!(
+            greedy_report.contains("calculateInvoiceTotal") && greedy_report.contains("[stdout:1]"),
+            "greedy regex must center window on literal token:\n{greedy_report}"
+        );
+        let unnum_ctx = vec![format!("dist/bundle.min.js:{minified}")];
+        let (unnum_ctx_report, _) = run_search(
+            dir.path(),
+            &["grep", "-r", "-C1", "calculateInvoiceTotal", "dist"],
+            "grep",
+            &unnum_ctx,
+            4096,
+            true,
+        );
+        assert!(
+            unnum_ctx_report.contains("\n  :…")
+                && unnum_ctx_report.contains("calculateInvoiceTotal"),
+            "unnumbered context mode must preserve leading `:`:\n{unnum_ctx_report}"
+        );
+
+        // 5. Monorepo with 14 separate `packages/svc_XX/node_modules` dirs rolls up
+        //    excess collapsed trees so real matches stay within tight budget.
+        let mut mono_lines = Vec::new();
+        for i in 1..=14 {
+            let nm = format!("packages/svc_{i:02}/node_modules/pkg/index.js");
+            let p = dir.path().join(&nm);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "").unwrap();
+            mono_lines.push(format!("{nm}:1:export const target = {i};"));
+        }
+        mono_lines.push("src/app.rs:10:let target = real_source_hit();".to_owned());
+        let (mono_report, _) = run_search(
+            dir.path(),
+            &["rg", "-n", "target", "."],
+            "rg",
+            &mono_lines,
+            1024,
+            true,
+        );
+        assert!(
+            mono_report.len() <= 1024
+                && mono_report.contains("src/app.rs ×1 [stdout:15]")
+                && mono_report.contains("real_source_hit()")
+                && mono_report.contains("+8 more collapsed dir(s) (8 matches in 8 files) [stdout:"),
+            "monorepo collapsed rollup must keep real hits visible and within budget:\n{mono_report}"
+        );
+        assert_valid_stdout_pointers(&mono_report, mono_lines.len());
     }
 }

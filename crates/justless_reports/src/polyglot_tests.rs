@@ -77,6 +77,13 @@ static EPHEMERAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
 static PYTEST_LOC_ERR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([^\s:]+\.py):(\d+):\s+(.+)$").expect("pytest location error pattern")
 });
+static PYTEST_BARE_LOC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([^\s:]+\.py):(\d+)\s*$").expect("pytest bare location pattern")
+});
+static PYTEST_FIXTURE_FILE_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^file\s+([^\s,]+\.py),\s+line\s+(\d+)\s*$")
+        .expect("pytest fixture file line pattern")
+});
 static PYTEST_FILE_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^\s*File "([^"]+)", line (\d+)(?:, in .*)?$"#).expect("python file line pattern")
 });
@@ -219,9 +226,13 @@ static BAZEL_RESULT_LINE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static BAZEL_STREAM_EVENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(FAIL|TIMEOUT|FLAKY|PASS):\s+((?:@{1,2}[A-Za-z0-9_.+-]+)?//[^\s]+(?:\s+\(shard \d+ of \d+\))?)(?:\s+\((?:Exit \d+|see ([^)]+))\))*(?:\s+\(see ([^)]+)\))?",
+        r"^(FAIL|TIMEOUT|FLAKY|PASS):\s+((?:@{1,2}[A-Za-z0-9_.+-]+)?//[^\s]+(?:\s+\(shard \d+ of \d+\))?)(.*)$",
     )
     .expect("bazel stream event pattern")
+});
+static BAZEL_TARGET_FAILED_TO_BUILD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Target\s+((?:@{1,2}[A-Za-z0-9_.+-]+)?//[^\s]+)\s+failed to build\b")
+        .expect("bazel target failed to build pattern")
 });
 static BAZEL_TEST_OUTPUT_START: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^={10,}\s+Test output for\s+(.+?):\s*$").expect("bazel test output start pattern")
@@ -232,7 +243,7 @@ static BAZEL_EXECUTED: LazyLock<Regex> = LazyLock::new(|| {
 static BAZEL_EXECUTED_PASS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(\d+)\s+tests?\s+pass\b").expect("bazel executed pass"));
 static BAZEL_EXECUTED_FAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(\d+)\s+(?:fails?\s+(?:locally|remotely|to\s+build)|(?:does|do)\s+not\s+build|incomplete)\b")
+    Regex::new(r"\b(\d+)\s+(?:tests?\s+)?(?:fails?\s+(?:locally|remotely|to\s+build)|(?:does|do)\s+not\s+build|timed?\s+out|incomplete)\b")
         .expect("bazel executed fail")
 });
 static BAZEL_EXECUTED_FLAKY: LazyLock<Regex> = LazyLock::new(|| {
@@ -283,7 +294,7 @@ static ZIG_TEST_STATUS: LazyLock<Regex> = LazyLock::new(|| {
         .expect("zig test status pattern")
 });
 static ZIG_TEST_INLINE_START: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(\d+)/(\d+)\s+(.+?)\.\.\.(.+)$").expect("zig test inline start pattern")
+    Regex::new(r"^(\d+)/(\d+)\s+(.+?)\.\.\.(.*)$").expect("zig test inline start pattern")
 });
 static ZIG_STANDALONE_FAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^FAIL(?:\s*\(([^)]+)\))?\s*$").expect("zig standalone fail"));
@@ -325,7 +336,7 @@ static MOCHA_STACK_LOC: LazyLock<Regex> = LazyLock::new(|| {
 });
 static MOCHA_TIMEOUT_LOC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\(((?:[A-Za-z]:[\\/]|/|\./)?[^\s()]+?\.(?:js|cjs|mjs|ts|tsx|jsx|mts|cts)(?::\d+)?)\)\s*$",
+        r"\(((?:[A-Za-z]:[\\/]|/|\./)?[^()]+?\.(?:js|cjs|mjs|ts|tsx|jsx|mts|cts)(?::\d+(?::\d+)?)?)\)\s*$",
     )
     .expect("mocha timeout loc pattern")
 });
@@ -1454,6 +1465,12 @@ struct PytestScan {
     section: PytestSection,
     last_stream: Option<Stream>,
     failures: Vec<RawFailure>,
+    /// Parallel to `failures`: true when the failure originated from `ERRORS` / `ERROR`.
+    is_error_block: Vec<bool>,
+    /// Fixture error phase (`"ERROR at setup"` / `"ERROR at teardown"`) indexed by failure idx.
+    error_phase: HashMap<usize, &'static str>,
+    /// Full node IDs observed in verbose progress (`FAILED` / `ERROR`), used if short summary is absent.
+    verbose_failed: Vec<(bool, String)>,
     open: Option<PytestOpen>,
     saw_marker: bool,
     saw_summary: bool,
@@ -1473,6 +1490,11 @@ struct PytestScan {
 }
 
 impl PytestScan {
+    fn push_failure(&mut self, f: RawFailure, is_error: bool) -> Option<usize> {
+        let idx = push_failure_bounded(&mut self.failures, &mut self.overflowed, f)?;
+        self.is_error_block.push(is_error);
+        Some(idx)
+    }
     fn observe(&mut self, line: &str, n: usize, stream: Stream) {
         let trimmed = line.trim();
         let idx = stream as usize;
@@ -1596,6 +1618,10 @@ impl PytestScan {
                 || trimmed.contains(" SKIPPED")
             {
                 self.passed[idx].add(n);
+            } else if let Some((nodeid, is_err)) = parse_pytest_verbose_failure(trimmed)
+                && self.verbose_failed.len() < FAILURE_LIMIT
+            {
+                self.verbose_failed.push((is_err, nodeid.to_owned()));
             }
             return;
         }
@@ -1613,7 +1639,7 @@ impl PytestScan {
             let mut f = RawFailure::new(loc.clone(), stream, n);
             f.location = Some(loc);
             f.error = short(cap[3].trim(), 220);
-            if let Some(index) = push_failure_bounded(&mut self.failures, &mut self.overflowed, f) {
+            if let Some(index) = self.push_failure(f, false) {
                 self.crash_lines[0].push(index);
             }
             return;
@@ -1622,11 +1648,22 @@ impl PytestScan {
     }
 
     fn observe_failure_section(&mut self, line: &str, trimmed: &str, n: usize, stream: Stream) {
+        let is_errors = self.section == PytestSection::Errors;
         // Sub-header: `___________________ test_foo ___________________`
         if let Some(title) = strip_pytest_banner(trimmed, '_') {
             self.open = None;
+            let phase = if title.starts_with("ERROR at setup of ") {
+                Some("ERROR at setup")
+            } else if title.starts_with("ERROR at teardown of ") {
+                Some("ERROR at teardown")
+            } else {
+                None
+            };
             let f = RawFailure::new(title.to_owned(), stream, n);
-            if let Some(index) = push_failure_bounded(&mut self.failures, &mut self.overflowed, f) {
+            if let Some(index) = self.push_failure(f, is_errors) {
+                if let Some(phase) = phase {
+                    self.error_phase.insert(index, phase);
+                }
                 self.open = Some(PytestOpen {
                     index,
                     stream,
@@ -1656,8 +1693,8 @@ impl PytestScan {
             let mut f = RawFailure::new(loc.clone(), stream, n);
             f.location = Some(loc);
             f.error = short(cap[3].trim(), 220);
-            if let Some(index) = push_failure_bounded(&mut self.failures, &mut self.overflowed, f) {
-                let kind = usize::from(self.section == PytestSection::Errors);
+            if let Some(index) = self.push_failure(f, is_errors) {
+                let kind = usize::from(is_errors);
                 self.crash_lines[kind].push(index);
             }
             return;
@@ -1690,6 +1727,21 @@ impl PytestScan {
                 }
                 return;
             }
+            // Missing-fixture header: `file /repo/tests/test_orders.py, line 15`
+            if trimmed.starts_with("file ")
+                && let Some(cap) = PYTEST_FIXTURE_FILE_LINE.captures(trimmed)
+            {
+                let path = &cap[1];
+                let loc = format!("{path}:{}", &cap[2]);
+                let in_repo = !is_python_stdlib_or_venv(path);
+                if in_repo || !open.has_in_repo_loc {
+                    f.location = Some(loc);
+                    if in_repo {
+                        open.has_in_repo_loc = true;
+                    }
+                }
+                return;
+            }
             // Pytest bottom location line: `tests/test_a.py:42: AssertionError` or `in fn`
             if trimmed.contains(".py:")
                 && let Some(cap) = PYTEST_LOC_ERR.captures(trimmed)
@@ -1710,6 +1762,21 @@ impl PytestScan {
                         || (f.error.starts_with("assert ") && detail.contains(':')))
                 {
                     f.error = short(detail, 220);
+                }
+                return;
+            }
+            // Bare location line at bottom of fixture-not-found block: `/repo/tests/test_orders.py:15`
+            if trimmed.contains(".py:")
+                && let Some(cap) = PYTEST_BARE_LOC.captures(trimmed)
+            {
+                let path = &cap[1];
+                let loc = format!("{path}:{}", &cap[2]);
+                let in_repo = !is_python_stdlib_or_venv(path);
+                if in_repo || !open.has_in_repo_loc {
+                    f.location = Some(loc);
+                    if in_repo {
+                        open.has_in_repo_loc = true;
+                    }
                 }
                 return;
             }
@@ -1747,6 +1814,7 @@ impl PytestScan {
         if let Some((index, existing)) = self.failures.iter_mut().enumerate().find(|(index, f)| {
             f.detailed
                 && !self.named.contains(index)
+                && self.is_error_block.get(*index).copied() == Some(is_error)
                 && pytest_nodeid_matches_header(nodeid, &f.test, is_error)
         }) {
             self.named.insert(index);
@@ -1779,12 +1847,44 @@ impl PytestScan {
         if !msg.is_empty() {
             f.error = short(msg, 220);
         }
-        push_failure_bounded(&mut self.failures, &mut self.overflowed, f);
+        self.push_failure(f, is_error);
     }
 
-    fn finish(self) -> Option<ParsedReport> {
+    fn finish(mut self) -> Option<ParsedReport> {
         if !self.saw_summary {
             return None;
+        }
+        // When `-rN` omits `short test summary info`, recover exact full node IDs
+        // for detailed failure/error blocks from verbose progress lines.
+        let mut used_verbose = vec![false; self.verbose_failed.len()];
+        for (index, f) in self.failures.iter_mut().enumerate() {
+            if f.detailed && !self.named.contains(&index) {
+                let is_err = self.is_error_block.get(index).copied().unwrap_or(false);
+                if let Some((v_idx, (_, nodeid))) =
+                    self.verbose_failed
+                        .iter()
+                        .enumerate()
+                        .find(|(v_idx, (v_err, nodeid))| {
+                            !used_verbose[*v_idx]
+                                && *v_err == is_err
+                                && pytest_nodeid_matches_header(nodeid, &f.test, is_err)
+                        })
+                {
+                    used_verbose[v_idx] = true;
+                    f.test = short(nodeid, 260);
+                }
+            }
+            // Pin fixture setup/teardown phase directly on the error cause so it stays
+            // explicit even after the test name is resolved to its exact node ID.
+            if let Some(&phase) = self.error_phase.get(&index)
+                && !f.error.contains(phase)
+            {
+                if f.error.is_empty() {
+                    f.error = phase.to_owned();
+                } else {
+                    f.error = short(&format!("{phase}: {}", f.error), 220);
+                }
+            }
         }
         let expected_bad = self.reported_failed + self.reported_errors;
         let passed = passed_summaries(&self.passed, "pytest: ", "progress/pass line(s)");
@@ -1802,6 +1902,35 @@ impl PytestScan {
             ),
         ))
     }
+}
+
+fn parse_pytest_verbose_failure(trimmed: &str) -> Option<(&str, bool)> {
+    let rest = if trimmed.starts_with("[gw") {
+        let (_, after) = trimmed.split_once("] ")?;
+        let after = after
+            .strip_prefix('[')
+            .and_then(|s| s.split_once("] "))
+            .map_or(after, |(_, r)| r);
+        let after = after.trim_start();
+        if let Some(node) = after.strip_prefix("FAILED ") {
+            return Some((node.split_whitespace().next()?, false));
+        }
+        if let Some(node) = after.strip_prefix("ERROR ") {
+            return Some((node.split_whitespace().next()?, true));
+        }
+        after
+    } else {
+        trimmed
+    };
+    if let Some((node, _)) = rest.split_once(" FAILED") {
+        let node = node.trim();
+        return (!node.is_empty() && node.contains("::")).then_some((node, false));
+    }
+    if let Some((node, _)) = rest.split_once(" ERROR") {
+        let node = node.trim();
+        return (!node.is_empty() && node.contains("::")).then_some((node, true));
+    }
+    None
 }
 
 fn strip_pytest_banner(trimmed: &str, ch: char) -> Option<&str> {
@@ -2115,9 +2244,20 @@ impl UnittestScan {
 // ---------------------------------------------------------------------------
 
 enum GoBlock {
-    TestFail { index: usize, stream: Stream },
-    DataRace { index: usize, stream: Stream },
-    Panic { index: usize, stream: Stream },
+    TestFail {
+        index: usize,
+        stream: Stream,
+    },
+    DataRace {
+        index: usize,
+        stream: Stream,
+        last_op_loc_added: bool,
+        locations: Vec<String>,
+    },
+    Panic {
+        index: usize,
+        stream: Stream,
+    },
 }
 
 #[derive(Default)]
@@ -2133,16 +2273,28 @@ struct GoTestScan {
     /// Packages that reported `FAIL\tpkg` (used for fail-closed verification).
     failed_pkgs: usize,
     saw_standalone_fail: bool,
+    saw_data_race: bool,
+    saw_panic: bool,
     saw_marker: bool,
     has_test_stderr: bool,
     ok_pkgs: LineRange,
     no_test_pkgs: LineRange,
+    fuzz_progress: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
 }
 
 impl GoTestScan {
+    fn close_open_block(&mut self) {
+        if let Some(GoBlock::DataRace {
+            index, locations, ..
+        }) = self.open.take()
+        {
+            finalize_go_race_location(&mut self.failures[index], &locations);
+        }
+    }
+
     fn observe(&mut self, line: &str, n: usize, stream: Stream) {
         let trimmed = line.trim();
         let idx = stream as usize;
@@ -2161,7 +2313,7 @@ impl GoTestScan {
             None => false,
         };
         if stream_changed {
-            self.open = None;
+            self.close_open_block();
         }
 
         // Closing delimiter of a DATA RACE block: `==================`
@@ -2169,15 +2321,21 @@ impl GoTestScan {
             && trimmed.len() >= 10
             && trimmed.bytes().all(|b| b == b'=')
         {
-            if let Some(GoBlock::DataRace { index, .. }) = self.open.take() {
+            if let Some(GoBlock::DataRace {
+                index, locations, ..
+            }) = self.open.take()
+            {
                 self.failures[index].end = n;
+                finalize_go_race_location(&mut self.failures[index], &locations);
             }
             return;
         }
 
         // Start of DATA RACE block (`WARNING: DATA RACE`).
         if trimmed == "WARNING: DATA RACE" {
+            self.close_open_block();
             self.saw_marker = true;
+            self.saw_data_race = true;
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
@@ -2188,7 +2346,27 @@ impl GoTestScan {
             let mut f = RawFailure::new(test_name, stream, n);
             f.error = "WARNING: DATA RACE".into();
             if let Some(index) = push_failure_bounded(&mut self.failures, &mut self.overflowed, f) {
-                self.open = Some(GoBlock::DataRace { index, stream });
+                self.open = Some(GoBlock::DataRace {
+                    index,
+                    stream,
+                    last_op_loc_added: false,
+                    locations: Vec::new(),
+                });
+            }
+            return;
+        }
+
+        // Go race detector closing summary: `Found 1 data race(s)`
+        if trimmed.starts_with("Found ") && trimmed.ends_with(" data race(s)") {
+            self.close_open_block();
+            self.saw_marker = true;
+            self.saw_data_race = true;
+            if stream == Stream::Stderr {
+                self.has_test_stderr = true;
+            }
+            let summary = short(trimmed, 220);
+            if !self.totals.contains(&summary) {
+                self.totals.push(summary);
             }
             return;
         }
@@ -2198,8 +2376,15 @@ impl GoTestScan {
             return;
         }
 
-        // Inside DATA RACE block.
-        if let Some(GoBlock::DataRace { index, .. }) = &self.open {
+        // Inside DATA RACE block: capture both racing operations AND each goroutine's
+        // first non-runtime `file.go:line` so race locations are never dropped.
+        if let Some(GoBlock::DataRace {
+            index,
+            last_op_loc_added,
+            locations,
+            ..
+        }) = &mut self.open
+        {
             let f = &mut self.failures[*index];
             f.end = n;
             if trimmed.starts_with("Write ")
@@ -2209,11 +2394,22 @@ impl GoTestScan {
             {
                 if f.excerpt.len() < MAX_EXCERPT {
                     f.excerpt.push(short(trimmed, 200));
+                    *last_op_loc_added = false;
                 }
             } else if let Some(cap) = GO_FILE_LINE.captures(trimmed) {
                 let loc = cap[1].to_owned();
-                if !loc.contains("/runtime/") && f.location.is_none() {
-                    f.location = Some(loc);
+                if !is_go_runtime_loc(&loc) {
+                    if f.location.is_none() {
+                        f.location = Some(loc.clone());
+                    }
+                    if locations.len() < 2 && !locations.contains(&loc) {
+                        locations.push(loc.clone());
+                    }
+                    if !*last_op_loc_added && let Some(op_line) = f.excerpt.last_mut() {
+                        let trimmed_op = op_line.trim_end_matches(':');
+                        *op_line = short(&format!("{trimmed_op} ({loc})"), 200);
+                        *last_op_loc_added = true;
+                    }
                 }
             }
             return;
@@ -2222,6 +2418,7 @@ impl GoTestScan {
         // `panic: ...` or `fatal error: ...`
         if trimmed.starts_with("panic:") || trimmed.starts_with("fatal error:") {
             self.saw_marker = true;
+            self.saw_panic = true;
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
@@ -2253,6 +2450,14 @@ impl GoTestScan {
             return;
         }
 
+        // Go fuzz progress lines: `fuzz: elapsed: 2s, execs: ...` / `fuzz: minimizing ...`
+        if trimmed.starts_with("fuzz: elapsed:") || trimmed.starts_with("fuzz: minimizing") {
+            self.close_open_block();
+            self.saw_marker = true;
+            self.fuzz_progress[idx].add(n);
+            return;
+        }
+
         // Compiler package header: `# example.com/pkg [example.com/pkg.test]`
         if let Some(rest) = trimmed.strip_prefix("# ")
             && !rest.is_empty()
@@ -2274,7 +2479,7 @@ impl GoTestScan {
 
         // Package summary: `ok  \tpkg\t0.1s`
         if line.starts_with("ok  \t") || line.starts_with("ok\t") {
-            self.open = None;
+            self.close_open_block();
             self.current_test = None;
             self.current_build_pkg = None;
             self.saw_marker = true;
@@ -2288,7 +2493,7 @@ impl GoTestScan {
 
         // Package with no test files: `?\tpkg\t[no test files]`
         if line.starts_with("?\t") && line.contains("[no test files]") {
-            self.open = None;
+            self.close_open_block();
             self.current_test = None;
             self.current_build_pkg = None;
             self.saw_marker = true;
@@ -2298,7 +2503,7 @@ impl GoTestScan {
 
         // Failing package summary: `FAIL\tpkg\t0.123s` or `FAIL\tpkg [build failed]`
         if let Some(rest) = line.strip_prefix("FAIL\t") {
-            self.open = None;
+            self.close_open_block();
             self.current_test = None;
             self.current_build_pkg = None;
             self.saw_marker = true;
@@ -2337,7 +2542,7 @@ impl GoTestScan {
 
         // Standalone package status (`PASS` / `FAIL` / `exit status N`).
         if trimmed == "PASS" || trimmed == "FAIL" || trimmed.starts_with("exit status ") {
-            self.open = None;
+            self.close_open_block();
             self.current_test = None;
             self.saw_marker = true;
             if trimmed == "FAIL" {
@@ -2354,7 +2559,7 @@ impl GoTestScan {
             .map(str::trim_start)
             && !rest.is_empty()
         {
-            self.open = None;
+            self.close_open_block();
             self.saw_marker = true;
             let name = rest.split_whitespace().next().unwrap_or(rest).to_owned();
             self.current_test = Some(name);
@@ -2365,7 +2570,7 @@ impl GoTestScan {
             || trimmed.starts_with("--- SKIP:")
             || trimmed.starts_with("coverage:")
         {
-            self.open = None;
+            self.close_open_block();
             self.saw_marker = true;
             if let Some(name) = trimmed
                 .strip_prefix("--- PASS:")
@@ -2377,11 +2582,23 @@ impl GoTestScan {
             return;
         }
 
-        // `--- FAIL: TestName (0.01s)` (may be indented for subtests!).
+        // `--- FAIL: TestName (0.01s)` (may be indented for subtests and nested Fuzz runs!).
         if let Some(rest) = trimmed.strip_prefix("--- FAIL:") {
             self.saw_marker = true;
             let name = rest.split_whitespace().next().unwrap_or("").trim();
             if !name.is_empty() {
+                // `go test -fuzz` emits `--- FAIL: FuzzX (2.14s)` immediately followed by
+                // an indented `    --- FAIL: FuzzX (0.00s)` for the failing seed run.
+                // Reuse the open block instead of duplicating the failure entry.
+                if let Some(GoBlock::TestFail { index, stream: s }) = self.open
+                    && s == stream
+                    && self.failures[index].test == name
+                    && self.failures[index].error.is_empty()
+                {
+                    self.failures[index].end = n;
+                    return;
+                }
+                self.close_open_block();
                 self.current_test = Some(name.to_owned());
                 let buffered = self.active_logs.remove(name).unwrap_or_default();
                 let start = buffered.first().map_or(n, |(ln, _)| *ln);
@@ -2457,6 +2674,7 @@ impl GoTestScan {
     }
 
     fn finish(mut self) -> Option<ParsedReport> {
+        self.close_open_block();
         if !self.saw_marker {
             return None;
         }
@@ -2480,12 +2698,21 @@ impl GoTestScan {
                 }
             }
         }
-        // Drop empty parent test failures when a child subtest (`Parent/child`) failed
-        // so subtest runs don't duplicate the container header with no error message.
+        // Drop empty parent test failures when a child subtest (`Parent/child`) or
+        // detailed same-named fuzz failure exists so container headers don't duplicate.
         let names: HashSet<String> = self.failures.iter().map(|f| f.test.clone()).collect();
+        let detailed_names: HashSet<String> = self
+            .failures
+            .iter()
+            .filter(|f| !f.error.is_empty() || !f.excerpt.is_empty())
+            .map(|f| f.test.clone())
+            .collect();
         self.failures.retain(|f| {
             if !f.error.is_empty() || !f.excerpt.is_empty() {
                 return true;
+            }
+            if detailed_names.contains(&f.test) {
+                return false;
             }
             let prefix = format!("{}/", f.test);
             !names.iter().any(|other| other.starts_with(&prefix))
@@ -2510,16 +2737,26 @@ impl GoTestScan {
                 last,
             });
         }
+        passed.extend(passed_summaries(
+            &self.fuzz_progress,
+            "go test: ",
+            "fuzz progress line(s)",
+        ));
         if self.totals.is_empty()
             && self.failed_pkgs == 0
             && !self.saw_standalone_fail
+            && !self.saw_data_race
+            && !self.saw_panic
             && self.ok_pkgs.count == 0
             && self.no_test_pkgs.count == 0
             && self.failures.is_empty()
         {
             self.totals.push("PASS".into());
         }
-        let reported_failed = self.failed_pkgs > 0 || self.saw_standalone_fail;
+        let reported_failed = self.failed_pkgs > 0
+            || self.saw_standalone_fail
+            || self.saw_data_race
+            || self.saw_panic;
         Some(ParsedReport::build(
             self.failures,
             passed,
@@ -2536,7 +2773,33 @@ impl GoTestScan {
     }
 }
 
+fn is_go_runtime_loc(loc: &str) -> bool {
+    loc.contains("/runtime/") || loc.contains("/testing/") || loc.contains("/sync/atomic/")
+}
+
+fn finalize_go_race_location(f: &mut RawFailure, locations: &[String]) {
+    if locations.len() >= 2 {
+        f.location = Some(format!("{} vs {}", locations[0], locations[1]));
+    } else if let Some(first) = locations.first() {
+        f.location = Some(first.clone());
+    }
+}
+
 fn push_go_failure_line(f: &mut RawFailure, trimmed: &str) {
+    if trimmed == "To re-run:" {
+        return;
+    }
+    // Always pin Go fuzz failing seed corpus paths right on the failure error so
+    // they are never evicted by earlier `t.Log` chatter or tight render budgets.
+    if trimmed.starts_with("Failing input written to ") {
+        let note = short(trimmed, 220);
+        if f.error.is_empty() {
+            f.error = note;
+        } else if !f.error.contains(&note) {
+            f.error = short(&format!("{} · {note}", f.error), 260);
+        }
+        return;
+    }
     if let Some(cap) = GO_FILE_LINE.captures(trimmed) {
         let loc = cap[1].to_owned();
         if f.location.is_none() {
@@ -4499,6 +4762,9 @@ struct BazelScan {
     has_inline_cause: HashSet<usize>,
     open_output: Option<BazelOpenOutput>,
     buffered_outputs: HashMap<String, BazelCapturedOutput>,
+    /// Recent build compiler errors before `Target //pkg:test failed to build`.
+    pending_build_errors: Vec<(Stream, usize, String)>,
+    build_fail_notes: HashMap<String, BazelCapturedOutput>,
     open_summary_target: Option<(usize, Stream)>,
     passed_range: [LineRange; 2],
     progress_range: [LineRange; 2],
@@ -4514,6 +4780,7 @@ struct BazelScan {
     build_completed_failed: usize,
     saw_executed: bool,
     saw_build_completed: bool,
+    saw_build_failed: bool,
     saw_result_line: bool,
     has_test_stderr: bool,
     totals: Vec<String>,
@@ -4705,6 +4972,7 @@ impl BazelScan {
 
         // Streaming event during execution:
         // `FAIL: //services/orders:checkout_test (see /private/var/tmp/.../test.log)`
+        // `FLAKY: //services/flaky:net_test (Attempt 1 of 3) (see /.../attempt_1.log)`
         if (trimmed.starts_with("FAIL:")
             || trimmed.starts_with("TIMEOUT:")
             || trimmed.starts_with("FLAKY:")
@@ -4720,7 +4988,7 @@ impl BazelScan {
                 self.progress_range[idx].add(n);
                 return;
             }
-            let log_path = cap.get(3).or_else(|| cap.get(4)).map(|m| m.as_str().trim());
+            let log_path = extract_bazel_see_log(&cap[3]);
             if let Some(&f_idx) = self.failure_by_target.get(target) {
                 if let Some(path) = log_path {
                     let log_note = format!("log: {}", short(path, 240));
@@ -4753,6 +5021,62 @@ impl BazelScan {
             return;
         }
 
+        // `Target //services/billing:tax_test failed to build`: link preceding
+        // compiler errors to this target so `FAILED TO BUILD` pins the compile cause.
+        if trimmed.starts_with("Target ")
+            && let Some(cap) = BAZEL_TARGET_FAILED_TO_BUILD.captures(trimmed)
+        {
+            if stream == Stream::Stderr {
+                self.has_test_stderr = true;
+            }
+            let target = cap[1].trim().to_owned();
+            let pending = std::mem::take(&mut self.pending_build_errors);
+            let same_stream: Vec<(Stream, usize, String)> = pending
+                .into_iter()
+                .filter(|(s, _, _)| *s == stream)
+                .collect();
+            if let Some(first) = same_stream.first() {
+                let mut captured = BazelCapturedOutput {
+                    stream,
+                    start: first.1,
+                    end: n,
+                    error: String::new(),
+                    location: None,
+                    excerpt: Vec::new(),
+                };
+                for (_, _, err_line) in &same_stream {
+                    if captured.location.is_none()
+                        && let Some(loc_cap) = BAZEL_INLINE_LOC.captures(err_line)
+                    {
+                        captured.location = Some(loc_cap[1].to_owned());
+                    }
+                    if captured.error.is_empty() && !err_line.starts_with("ERROR: ") {
+                        captured.error = short(err_line, 220);
+                    } else if captured.excerpt.len() < MAX_EXCERPT {
+                        captured.excerpt.push(short(err_line, 200));
+                    }
+                }
+                if captured.error.is_empty()
+                    && let Some((_, _, first_line)) = same_stream.first()
+                {
+                    captured.error = short(first_line, 220);
+                }
+                self.build_fail_notes.insert(target, captured);
+            }
+            self.progress_range[idx].add(n);
+            return;
+        }
+
+        // `FAILED: Build did NOT complete successfully`
+        if trimmed.starts_with("FAILED: Build did NOT complete successfully") {
+            self.saw_build_failed = true;
+            if stream == Stream::Stderr {
+                self.has_test_stderr = true;
+            }
+            self.progress_range[idx].add(n);
+            return;
+        }
+
         // `INFO: Build completed, 2 tests FAILED, 120 total actions`
         if trimmed.starts_with("INFO: Build completed") {
             self.saw_build_completed = true;
@@ -4775,6 +5099,21 @@ impl BazelScan {
             }
             self.progress_range[idx].add(n);
             return;
+        }
+
+        // Capture build/compile error lines so `Target //pkg:test failed to build`
+        // can attach them directly to its `FAILED TO BUILD` entry.
+        if trimmed.starts_with("ERROR: ")
+            || (BAZEL_INLINE_LOC.is_match(trimmed)
+                && (trimmed.contains(": error:") || trimmed.contains("error[")))
+        {
+            if stream == Stream::Stderr {
+                self.has_test_stderr = true;
+            }
+            if self.pending_build_errors.len() < 16 {
+                self.pending_build_errors
+                    .push((stream, n, trimmed.to_owned()));
+            }
         }
 
         self.other[idx].observe(line, n);
@@ -4814,7 +5153,15 @@ impl BazelScan {
                 .filter(|e| e.starts_with("log: "))
                 .cloned()
                 .collect();
-            f.error = captured.error;
+            let status_prefix = ["FAILED TO BUILD", "TIMEOUT", "FLAKY"]
+                .into_iter()
+                .find(|&p| status_text.starts_with(p));
+            f.error = match status_prefix {
+                Some(prefix) if !captured.error.contains(prefix) => {
+                    short(&format!("{prefix}: {}", captured.error), 220)
+                }
+                _ => captured.error,
+            };
             let mut merged = Vec::new();
             let inline_cap = if existing_logs.is_empty() { 3 } else { 2 };
             if !status_text.is_empty()
@@ -4842,14 +5189,33 @@ impl BazelScan {
         if let Some(open) = self.open_output.take() {
             self.store_test_output(open.target, open.captured);
         }
-        if !(self.saw_executed || (self.saw_build_completed && self.saw_result_line)) {
+        if !(self.saw_executed
+            || ((self.saw_build_completed || self.saw_build_failed) && self.saw_result_line))
+        {
             return None;
         }
+        // Attach build compiler errors collected before `Target //pkg:test failed to build`
+        // onto their matching `FAILED TO BUILD` entries.
+        let build_notes = std::mem::take(&mut self.build_fail_notes);
+        for (target, note) in build_notes {
+            if let Some(&f_idx) = self.failure_by_target.get(&target)
+                && !self.has_inline_cause.contains(&f_idx)
+            {
+                let status_text = self.failures[f_idx].error.clone();
+                self.apply_captured_output(f_idx, note, &status_text);
+            }
+        }
         // Distinct Bazel targets that only have status + log path (no inline error)
-        // must keep their own grouping key so unrelated failures never merge.
+        // must keep their own grouping key so unrelated failures never merge, and
+        // pin their primary `log: ...` path into `location` so it survives tight budgets.
         for (idx, f) in self.failures.iter_mut().enumerate() {
             if !self.has_inline_cause.contains(&idx) {
                 f.key = format!("test:{}", f.test);
+            }
+            if f.location.is_none()
+                && let Some(pos) = f.excerpt.iter().position(|e| e.starts_with("log: "))
+            {
+                f.location = Some(f.excerpt.remove(pos));
             }
         }
 
@@ -4921,6 +5287,13 @@ impl BazelScan {
     }
 }
 
+fn extract_bazel_see_log(rest: &str) -> Option<&str> {
+    let (_, after) = rest.split_once("(see ")?;
+    let (path, _) = after.split_once(')')?;
+    let path = path.trim();
+    (!path.is_empty()).then_some(path)
+}
+
 fn looks_like_bazel_log_path(trimmed: &str) -> bool {
     !trimmed.contains(' ')
         && (trimmed.ends_with(".log")
@@ -4936,6 +5309,7 @@ fn is_bazel_chatter(trimmed: &str, raw: &str) -> bool {
         || trimmed.starts_with("Target //")
         || trimmed.starts_with("Target @")
         || trimmed.starts_with("Use --sandbox_debug")
+        || trimmed.starts_with("Use --verbose_failures")
         || trimmed.starts_with("There were tests whose specified size is too big")
         || BAZEL_PROGRESS.is_match(trimmed)
         || (raw.starts_with("  ")
@@ -4966,6 +5340,10 @@ fn observe_bazel_inline_line(captured: &mut BazelCapturedOutput, trimmed: &str) 
         || trimmed.contains("FAILED")
         || trimmed.contains("Error:")
         || trimmed.contains("Exception:")
+        || trimmed.contains("timed out")
+        || trimmed.contains("TIMEOUT")
+        || trimmed.starts_with("Terminated")
+        || trimmed.starts_with("Segmentation fault")
         || trimmed.starts_with("Assertion")
         || trimmed.starts_with("Expected")
         || trimmed.starts_with("panic:")
@@ -5290,6 +5668,9 @@ struct ZigScan {
     pending_inline: Option<ZigPendingInline>,
     skip_next_command_line: bool,
     saw_total: bool,
+    saw_panic: bool,
+    saw_terminated: bool,
+    terminated_note: Option<String>,
     reported_failed: usize,
     reported_leaked: usize,
     has_test_stderr: bool,
@@ -5376,17 +5757,24 @@ impl ZigScan {
             return;
         }
 
-        // Trailing Zig runner exit boilerplate:
+        // Trailing Zig runner exit/termination boilerplate:
         // `error: the following test command failed with exit code 1:`
+        // `error: the following test command terminated with signal 6:`
         if trimmed.starts_with("error: the following test command failed")
+            || trimmed.starts_with("error: the following test command terminated")
             || trimmed.starts_with("error: the following build command failed")
             || (trimmed.starts_with("error: while executing test ")
-                && trimmed.contains("the following test command failed"))
+                && (trimmed.contains("the following test command failed")
+                    || trimmed.contains("terminated with signal")))
         {
             self.open = None;
-            self.pending_inline = None;
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
+            }
+            if trimmed.contains("terminated with signal") {
+                self.saw_terminated = true;
+                self.terminated_note
+                    .get_or_insert_with(|| short(trimmed.trim_end_matches(':'), 220));
             }
             self.skip_next_command_line = true;
             return;
@@ -5404,6 +5792,9 @@ impl ZigScan {
             }
             let mut f = RawFailure::new(cap[1].trim().to_owned(), stream, n);
             let msg = cap[2].trim();
+            if is_zig_panic_line(msg) {
+                self.saw_panic = true;
+            }
             if !msg.is_empty() {
                 f.error = short(msg, 220);
             } else {
@@ -5448,19 +5839,38 @@ impl ZigScan {
                 }
                 return;
             }
-            // `3/48 test.calculate_vat...expected 120, found 100` (followed by `FAIL (...)`).
+            // `3/48 test.overflow...thread 12345 panic: integer overflow` (immediate panic!)
+            // or `3/48 test.calculate_vat...expected 120, found 100` (followed by `FAIL (...)`).
             if let Some(cap) = ZIG_TEST_INLINE_START.captures(trimmed) {
                 self.open = None;
                 if stream == Stream::Stderr {
                     self.has_test_stderr = true;
                 }
+                let name = cap[3].trim().to_owned();
                 let msg = cap[4].trim();
+                if is_zig_panic_line(msg) {
+                    self.pending_inline = None;
+                    self.saw_panic = true;
+                    let mut f = RawFailure::new(name, stream, n);
+                    f.error = short(msg, 220);
+                    if let Some(index) =
+                        push_failure_bounded(&mut self.failures, &mut self.overflowed, f)
+                    {
+                        self.open = Some(ZigOpen {
+                            index,
+                            stream,
+                            has_in_repo_loc: false,
+                            capture_next_source: false,
+                        });
+                    }
+                    return;
+                }
                 self.pending_inline = Some(ZigPendingInline {
-                    name: cap[3].trim().to_owned(),
+                    name,
                     stream,
                     start: n,
                     end: n,
-                    msg: if msg.starts_with("======") {
+                    msg: if msg.is_empty() || msg.starts_with("======") {
                         String::new()
                     } else {
                         short(msg, 220)
@@ -5469,6 +5879,52 @@ impl ZigScan {
                 });
                 return;
             }
+        }
+
+        // Standalone Zig panic line (`thread 8812 panic: ...` or `panic: ...`).
+        if is_zig_panic_line(trimmed) {
+            if stream == Stream::Stderr {
+                self.has_test_stderr = true;
+            }
+            self.saw_panic = true;
+            if let Some(pending) = self.pending_inline.take() {
+                let mut f = RawFailure::new(pending.name, stream, pending.start);
+                f.end = n;
+                f.error = short(trimmed, 220);
+                f.excerpt = pending.excerpt;
+                if let Some(index) =
+                    push_failure_bounded(&mut self.failures, &mut self.overflowed, f)
+                {
+                    self.open = Some(ZigOpen {
+                        index,
+                        stream,
+                        has_in_repo_loc: false,
+                        capture_next_source: false,
+                    });
+                }
+                return;
+            }
+            if let Some(open) = self.open.as_mut() {
+                let f = &mut self.failures[open.index];
+                f.end = n;
+                if f.error.is_empty() || f.error == "FAIL" {
+                    f.error = short(trimmed, 220);
+                } else if f.excerpt.len() < MAX_EXCERPT {
+                    f.excerpt.push(short(trimmed, 200));
+                }
+                return;
+            }
+            let mut f = RawFailure::new("panic".to_owned(), stream, n);
+            f.error = short(trimmed, 220);
+            if let Some(index) = push_failure_bounded(&mut self.failures, &mut self.overflowed, f) {
+                self.open = Some(ZigOpen {
+                    index,
+                    stream,
+                    has_in_repo_loc: false,
+                    capture_next_source: false,
+                });
+            }
+            return;
         }
 
         // Standalone `FAIL (TestExpectedEqual)` closing a pending inline test expectation.
@@ -5523,7 +5979,7 @@ impl ZigScan {
             return;
         }
 
-        // Inside an active Zig failure stack trace / snippet.
+        // Inside an active Zig failure stack trace / snippet / `error.` message.
         if let Some(open) = self.open.as_mut() {
             if let Some(cap) = ZIG_STACK_FRAME.captures(trimmed) {
                 let f = &mut self.failures[open.index];
@@ -5557,14 +6013,27 @@ impl ZigScan {
                 }
                 return;
             }
-            if trimmed.starts_with("expected ")
+            if trimmed.starts_with("error.")
+                || trimmed.starts_with("expected ")
                 || trimmed.starts_with("found ")
+                || trimmed.starts_with("actual:")
+                || trimmed.starts_with("expected:")
+                || trimmed.starts_with("first difference")
+                || trimmed.starts_with("======")
                 || trimmed.starts_with("???:?:?:")
             {
                 let f = &mut self.failures[open.index];
                 f.end = n;
-                if !trimmed.starts_with("???:?:?:") && f.excerpt.len() < MAX_EXCERPT {
-                    f.excerpt.push(short(trimmed, 200));
+                if trimmed.starts_with("error.") && (f.error.is_empty() || f.error == "FAIL") {
+                    f.error = short(trimmed, 220);
+                } else if !trimmed.starts_with("???:?:?:")
+                    && !trimmed.starts_with("======")
+                    && f.excerpt.len() < MAX_EXCERPT
+                {
+                    let note = short(trimmed, 200);
+                    if !f.error.contains(&note) && !f.excerpt.contains(&note) {
+                        f.excerpt.push(note);
+                    }
                 }
                 return;
             }
@@ -5574,11 +6043,37 @@ impl ZigScan {
         self.other[idx].observe(line, n);
     }
 
-    fn finish(self) -> Option<ParsedReport> {
-        if !self.saw_total {
+    fn finish(mut self) -> Option<ParsedReport> {
+        if let Some(pending) = self.pending_inline.take()
+            && (self.saw_panic || self.saw_terminated || self.reported_failed > 0)
+        {
+            let mut f = RawFailure::new(pending.name, pending.stream, pending.start);
+            f.end = pending.end;
+            f.error = if pending.msg.is_empty() {
+                "FAIL".to_owned()
+            } else {
+                pending.msg
+            };
+            f.excerpt = pending.excerpt;
+            push_failure_bounded(&mut self.failures, &mut self.overflowed, f);
+        }
+        if !(self.saw_total
+            || ((self.saw_panic || self.saw_terminated) && !self.failures.is_empty()))
+        {
             return None;
         }
+        if self.totals.is_empty()
+            && let Some(note) = self.terminated_note
+        {
+            self.totals.push(note);
+        }
         let expected_bad = self.reported_failed + self.reported_leaked;
+        let reported_failed = expected_bad > 0 || self.saw_panic || self.saw_terminated;
+        let min_expected = if reported_failed {
+            expected_bad.max(1)
+        } else {
+            0
+        };
         let passed = passed_summaries(&self.passed, "zig test: ", "passed/progress line(s)");
         Some(ParsedReport::build(
             self.failures,
@@ -5587,13 +6082,17 @@ impl ZigScan {
             &self.other,
             self.has_test_stderr,
             (
-                expected_bad > 0,
-                expected_bad,
-                expected_bad == 0,
+                reported_failed,
+                min_expected,
+                !reported_failed,
                 self.overflowed,
             ),
         ))
     }
+}
+
+fn is_zig_panic_line(trimmed: &str) -> bool {
+    trimmed.starts_with("panic:") || (trimmed.starts_with("thread ") && trimmed.contains(" panic:"))
 }
 
 fn is_zig_stdlib_path(path: &str) -> bool {
@@ -5601,6 +6100,9 @@ fn is_zig_stdlib_path(path: &str) -> bool {
         || path.contains("\\lib\\std\\")
         || path.contains("/zig/std/")
         || path.ends_with("/std/testing.zig")
+        || path.ends_with("/std/debug.zig")
+        || path.ends_with("/std/start.zig")
+        || path.ends_with("/std/builtin.zig")
 }
 
 // ---------------------------------------------------------------------------
@@ -5692,6 +6194,24 @@ impl MochaScan {
             self.section = MochaSection::Progress;
         }
 
+        // Minimal / bail Mocha output can print `  N failing` right after progress
+        // lines without a preceding `0 passing (...)` line.
+        if self.section == MochaSection::Progress
+            && (self.passed[0].count > 0 || self.passed[1].count > 0)
+            && let Some(cap) = MOCHA_FAILING.captures(line)
+        {
+            self.open = None;
+            self.saw_total = true;
+            if stream == Stream::Stderr {
+                self.has_test_stderr = true;
+            }
+            self.reported_failing += cap[1].parse::<usize>().unwrap_or(0);
+            self.summary_parts.push(short(trimmed, 40));
+            self.section = MochaSection::Failures;
+            self.expected_fail_num = 1;
+            return;
+        }
+
         match self.section {
             MochaSection::Progress | MochaSection::Summary => {
                 // `spec` / `list` passing (`✓`/`✔`/`√`/`․`), pending (`- `), dot progress,
@@ -5739,6 +6259,19 @@ impl MochaScan {
                 if let Some(open) = self.open.as_mut() {
                     let f = &mut self.failures[open.index];
                     f.end = n;
+
+                    // Hook title lines (`"before each" hook ...`, `"before all" hook ...`,
+                    // `"after each" hook ...`, `"after all" hook ...`) are ALWAYS part of
+                    // the test title even if a parent `describe("API v1:")` ended with `:`.
+                    if f.error.is_empty() && !open.in_stack && is_mocha_hook_title(trimmed) {
+                        let complete = trimmed.ends_with(':');
+                        let part = trimmed.strip_suffix(':').unwrap_or(trimmed).trim();
+                        if !part.is_empty() {
+                            f.test = short(&format!("{} > {part}", f.test), 260);
+                        }
+                        open.in_title = !complete;
+                        return;
+                    }
 
                     // Multi-line nested `describe` / test title until trailing `:`.
                     if open.in_title {
@@ -5793,7 +6326,10 @@ impl MochaScan {
                             || trimmed.starts_with('+')
                             || is_assertion_excerpt(trimmed)
                             || trimmed.starts_with("Expected")
-                            || trimmed.starts_with("Actual"))
+                            || trimmed.starts_with("Actual")
+                            || trimmed.starts_with("expected:")
+                            || trimmed.starts_with("actual:")
+                            || trimmed.starts_with("operator:"))
                     {
                         f.excerpt.push(short(trimmed, 200));
                     }
@@ -5868,16 +6404,34 @@ fn is_mocha_progress_line(raw: &str, trimmed: &str, stream: Stream) -> bool {
     false
 }
 
+fn is_mocha_hook_title(trimmed: &str) -> bool {
+    trimmed.starts_with("\"before each\" hook")
+        || trimmed.starts_with("\"before all\" hook")
+        || trimmed.starts_with("\"after each\" hook")
+        || trimmed.starts_with("\"after all\" hook")
+}
+
 fn looks_like_mocha_error_start(trimmed: &str) -> bool {
-    trimmed.starts_with("at ")
+    if trimmed.starts_with("at ")
         || trimmed.starts_with("+ expected")
         || trimmed.starts_with("AssertionError")
         || trimmed.starts_with("Error:")
+        || trimmed.starts_with("Error [")
         || trimmed.starts_with("TypeError:")
         || trimmed.starts_with("ReferenceError:")
         || trimmed.starts_with("RangeError:")
         || trimmed.starts_with("SyntaxError:")
         || trimmed.starts_with("Uncaught ")
+    {
+        return true;
+    }
+    let head = trimmed.split([':', ' ']).next().unwrap_or("");
+    !head.is_empty()
+        && head.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && (head.ends_with("Error") || head.ends_with("Exception"))
+        && trimmed
+            .get(head.len()..)
+            .is_some_and(|rest| rest.starts_with(':') || rest.starts_with(" ["))
 }
 
 fn is_mocha_external_frame(path: &str) -> bool {
@@ -8506,5 +9060,372 @@ Executed 10 out of 10 tests: 7 tests pass and 3 fail locally.\n";
         ] {
             assert_eq!(runner_for_words(skip), None, "{skip:?}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 29-5: Failure-First Precision Edge Cases (Go, Pytest, Bazel, Mocha, Zig)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn go_test_data_race_stderr_both_goroutines_and_fuzz_seed_corpus_pinned() {
+        // 1. Real `go test -race`: stdout has passing pkgs + FAIL, stderr has DATA RACE
+        //    with two racing goroutines and `Found 1 data race(s)`.
+        let mut out = String::new();
+        for i in 1..=15 {
+            out.push_str(&format!("ok  \tgithub.com/acme/svc/pkg{i:02}\t0.015s\n"));
+        }
+        let err = "\
+==================\n\
+WARNING: DATA RACE\n\
+Write at 0x00c00018a040 by goroutine 11:\n\
+  runtime.mapassign_faststr()\n\
+      /usr/local/go/src/runtime/map_faststr.go:203 +0x0\n\
+  github.com/acme/svc/cache.(*Store).Put()\n\
+      /repo/cache/store.go:48 +0x92\n\n\
+Previous read at 0x00c00018a040 by goroutine 9:\n\
+  github.com/acme/svc/cache.(*Store).Get()\n\
+      /repo/cache/store.go:31 +0x54\n\
+==================\n\
+Found 1 data race(s)\n";
+        // Even with exit code 66 and NO `FAIL\tpkg` line, DATA RACE is never dropped!
+        let race_rep = format(Runner::GoTest, &out, err, Some(66), DEFAULT_BUDGET).unwrap();
+        assert_eq!(race_rep.items.len(), 1, "{:#?}", race_rep.items);
+        assert_valid_pointers(&race_rep, &out, err);
+        assert!(
+            race_rep.text.contains("WARNING: DATA RACE")
+                && race_rep
+                    .text
+                    .contains("/repo/cache/store.go:48 vs /repo/cache/store.go:31")
+                && race_rep
+                    .text
+                    .contains("Write at 0x00c00018a040 by goroutine 11 (/repo/cache/store.go:48)")
+                && race_rep.text.contains(
+                    "Previous read at 0x00c00018a040 by goroutine 9 (/repo/cache/store.go:31)"
+                )
+                && race_rep.text.contains("[stderr:2-12]"),
+            "DATA RACE must pin both goroutine file:line locations:\n{}",
+            race_rep.text
+        );
+
+        // 2. Real `go test -fuzz=FuzzParse` with progress lines, nested duplicate
+        //    `--- FAIL: FuzzParse`, verbose logs, and `Failing input written to testdata/fuzz/...`.
+        let mut fuzz_out = String::new();
+        for sec in 0..12 {
+            fuzz_out.push_str(&format!(
+                "fuzz: elapsed: {sec}s, execs: {} ({}/sec), new interesting: 3 (total: 9)\n",
+                sec * 12000,
+                12000
+            ));
+        }
+        fuzz_out.push_str(concat!(
+            "--- FAIL: FuzzParse (12.14s)\n",
+            "    --- FAIL: FuzzParse (0.00s)\n",
+            "        parse_test.go:31: trace line 1\n",
+            "        parse_test.go:32: trace line 2\n",
+            "        parse_test.go:33: trace line 3\n",
+            "        parse_test.go:34: trace line 4\n",
+            "        parse_test.go:35: unexpected panic on input \"\\xff\\x00\"\n",
+            "    Failing input written to testdata/fuzz/FuzzParse/a1b2c3d4e5f60718\n",
+            "    To re-run:\n",
+            "    go test -run=FuzzParse/a1b2c3d4e5f60718\n",
+            "FAIL\n",
+            "exit status 1\n",
+            "FAIL\tgithub.com/acme/app/parser\t12.190s\n",
+        ));
+        let fuzz_rep = format(Runner::GoTest, &fuzz_out, "", Some(1), DEFAULT_BUDGET).unwrap();
+        assert_eq!(
+            fuzz_rep.items.len(),
+            1,
+            "nested FuzzParse must deduplicate to 1 failure: {:#?}",
+            fuzz_rep.items
+        );
+        assert_valid_pointers(&fuzz_rep, &fuzz_out, "");
+        assert!(
+            fuzz_rep
+                .text
+                .contains("Failing input written to testdata/fuzz/FuzzParse/a1b2c3d4e5f60718"),
+            "seed corpus path must never be evicted:\n{}",
+            fuzz_rep.text
+        );
+        assert!(
+            fuzz_rep
+                .text
+                .contains("go test: 12 fuzz progress line(s) [stdout:1-12]"),
+            "{}",
+            fuzz_rep.text
+        );
+    }
+
+    #[test]
+    fn pytest_fixture_setup_teardown_errors_missing_fixture_and_rn_nodeids() {
+        // 1. Setup error + missing fixture error + teardown error + normal FAILED test
+        //    (including default pytest FAILED-before-ERROR order in short summary).
+        let out = "\
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-8.2.0, pluggy-1.5.0
+collected 40 items
+
+tests/test_checkout.py ....................................E.FE          [100%]
+
+==================================== ERRORS ====================================
+______________ ERROR at setup of TestCheckout.test_refund[usd] _________________
+
+    @pytest.fixture
+    def db_conn():
+>       raise ConnectionRefusedError(\"postgres unreachable on :5432\")
+E       ConnectionRefusedError: postgres unreachable on :5432
+
+tests/conftest.py:14: ConnectionRefusedError
+____________________ ERROR at setup of test_missing_fixture ____________________
+file /repo/tests/test_checkout.py, line 62
+  def test_missing_fixture(db_session):
+E       fixture 'db_session' not found
+>       available fixtures: cache, tmp_path
+>       use 'pytest --fixtures [testpath]' for help on them.
+
+/repo/tests/test_checkout.py:62
+____________________ ERROR at teardown of TestCheckout.test_discount ___________
+
+    @pytest.fixture
+    def tmp_bucket():
+        yield \"bucket-1\"
+>       raise RuntimeError(\"failed to delete bucket-1\")
+E       RuntimeError: failed to delete bucket-1
+
+tests/conftest.py:29: RuntimeError
+=================================== FAILURES ===================================
+_______________________ TestCheckout.test_discount _____________________________
+
+    def test_discount(self):
+>       assert apply_discount(100, 0.1) == 85
+E       assert 90.0 == 85
+E        +  where 90.0 = apply_discount(100, 0.1)
+
+tests/test_checkout.py:41: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_checkout.py::TestCheckout::test_discount - assert 90.0 == 85
+ERROR tests/test_checkout.py::TestCheckout::test_refund[usd] - ConnectionRefusedError: postgres unreachable on :5432
+ERROR tests/test_checkout.py::test_missing_fixture
+ERROR tests/test_checkout.py::TestCheckout::test_discount - RuntimeError: failed to delete bucket-1
+=================== 1 failed, 37 passed, 3 errors in 0.42s =====================
+";
+        let rep = format(Runner::Pytest, out, "", Some(1), DEFAULT_BUDGET).unwrap();
+        assert_eq!(rep.items.len(), 4, "{:#?}", rep.items);
+        assert_valid_pointers(&rep, out, "");
+        for expected in [
+            "tests/test_checkout.py::TestCheckout::test_refund[usd] · ERROR at setup: ConnectionRefusedError: postgres unreachable on :5432 · tests/conftest.py:14",
+            "tests/test_checkout.py::test_missing_fixture · ERROR at setup: fixture 'db_session' not found · /repo/tests/test_checkout.py:62",
+            "tests/test_checkout.py::TestCheckout::test_discount · ERROR at teardown: RuntimeError: failed to delete bucket-1 · tests/conftest.py:29",
+            "tests/test_checkout.py::TestCheckout::test_discount · assert 90.0 == 85 · tests/test_checkout.py:41",
+        ] {
+            assert!(
+                rep.text.contains(expected),
+                "missing `{expected}` in:\n{}",
+                rep.text
+            );
+        }
+
+        // 2. `-v -rN` (no short summary): verbose lines still resolve full node IDs!
+        let mut rn_out = String::from(
+            "============================= test session starts ==============================\n\
+             collected 12 items\n\n",
+        );
+        for i in 1..=11 {
+            rn_out.push_str(&format!(
+                "tests/test_api.py::test_ok_{i:02} PASSED [{:>3}%]\n",
+                i * 100 / 12
+            ));
+        }
+        rn_out.push_str(concat!(
+            "tests/test_api.py::TestAuth::test_login ERROR [100%]\n\n",
+            "==================================== ERRORS ====================================\n",
+            "__________________ ERROR at setup of TestAuth.test_login _______________________\n",
+            "E   TimeoutError: redis setup timed out\n",
+            "tests/conftest.py:8: TimeoutError\n",
+            "======================== 11 passed, 1 error in 0.20s ===========================\n",
+        ));
+        let rn_rep = format(Runner::Pytest, &rn_out, "", Some(1), DEFAULT_BUDGET).unwrap();
+        assert_eq!(rn_rep.items.len(), 1, "{:#?}", rn_rep.items);
+        assert_eq!(
+            rn_rep.items[0].test,
+            "tests/test_api.py::TestAuth::test_login"
+        );
+        assert!(
+            rn_rep
+                .text
+                .contains("ERROR at setup: TimeoutError: redis setup timed out"),
+            "{}",
+            rn_rep.text
+        );
+    }
+
+    #[test]
+    fn bazel_test_timeout_flaky_and_failed_to_build_pin_logs_and_compile_cause() {
+        let err = "\
+INFO: Analyzed 33 targets (8 packages loaded, 410 targets configured).\n\
+INFO: Found 33 test targets...\n\
+ERROR: /repo/services/billing/BUILD:12:10: Compiling services/billing/tax.cc failed: (Exit 1)\n\
+services/billing/tax.cc:42:5: error: use of undeclared identifier 'vat_rate'\n\
+Target //services/billing:tax_test failed to build\n\
+Use --verbose_failures to see the command lines of failed build steps.\n\
+TIMEOUT: //services/shipping:rate_test (Exit 124) (see /private/var/tmp/_bazel/testlogs/services/shipping/rate_test/test.log)\n\
+FLAKY: //services/flaky:net_test (Attempt 1 of 3) (see /private/var/tmp/_bazel/testlogs/services/flaky/net_test/attempt_1.log)\n\
+INFO: Elapsed time: 31.20s, Critical Path: 30.01s\n\
+FAILED: Build did NOT complete successfully\n";
+        let mut out = String::new();
+        for i in 1..=30 {
+            out.push_str(&format!(
+                "//services/auth:token_test_{i:02}                                  (cached) PASSED in 0.1s\n"
+            ));
+        }
+        out.push_str(concat!(
+            "//services/billing:tax_test                                       FAILED TO BUILD\n",
+            "//services/shipping:rate_test                                           TIMEOUT in 30.0s\n",
+            "  /private/var/tmp/_bazel/testlogs/services/shipping/rate_test/test.log\n",
+            "//services/flaky:net_test                                                FLAKY, failed in 1 out of 3 in 2.1s\n",
+            "  /private/var/tmp/_bazel/testlogs/services/flaky/net_test/test.log\n",
+            "Executed 32 out of 33 tests: 30 tests pass, 1 was flaky, 1 fails locally and 1 fails to build.\n",
+        ));
+
+        let rep = format(Runner::Bazel, &out, err, Some(3), DEFAULT_BUDGET).unwrap();
+        assert_eq!(rep.items.len(), 3, "{:#?}", rep.items);
+        assert_valid_pointers(&rep, &out, err);
+        assert!(
+            rep.text.contains(
+                "//services/billing:tax_test · FAILED TO BUILD: services/billing/tax.cc:42:5: error: use of undeclared identifier 'vat_rate' [stderr:3-5]"
+            ),
+            "FAILED TO BUILD must pin compiler error + [stderr:A-B]:\n{}",
+            rep.text
+        );
+        assert!(
+            rep.text.contains(
+                "//services/shipping:rate_test · TIMEOUT in 30.0s · log: /private/var/tmp/_bazel/testlogs/services/shipping/rate_test/test.log [stdout:32-33]"
+            ),
+            "TIMEOUT must pin test log path + [stdout:A-B]:\n{}",
+            rep.text
+        );
+        assert!(
+            rep.text.contains(
+                "//services/flaky:net_test · FLAKY failed in 1 out of 3 in 2.1s · log: /private/var/tmp/_bazel/testlogs/services/flaky/net_test/test.log [stdout:34-35]"
+            ),
+            "FLAKY must pin test log path + [stdout:A-B]:\n{}",
+            rep.text
+        );
+    }
+
+    #[test]
+    fn mocha_hooks_colon_suites_custom_errors_and_timeout_locations() {
+        let mut out = String::from("\n  API v1:\n");
+        for i in 1..=30 {
+            out.push_str(&format!("    ✓ handles request #{i:02} (2ms)\n"));
+        }
+        out.push_str(concat!(
+            "    1) \"before all\" hook for \"creates order\"\n",
+            "    2) \"before each\" hook for \"charges card\"\n",
+            "    3) computes receipt\n\n",
+            "  30 passing (2.1s)\n",
+            "  3 failing\n\n",
+            "  1) API v1:\n",
+            "       \"before all\" hook for \"creates order\":\n",
+            "     DatabaseError: connect ECONNREFUSED 127.0.0.1:5432\n",
+            "      at connectPool (test/db_setup.js:18:11)\n\n",
+            "  2) API v1:\n",
+            "       \"before each\" hook for \"charges card\":\n",
+            "     Error: Timeout of 2000ms exceeded. For async tests and hooks, ensure \"done()\" is called; if returning a Promise, ensure it resolves. (/repo/my tests/card.test.ts:44:5)\n",
+            "      at listOnTimeout (node:internal/timers:573:17)\n\n",
+            "  3) API v1:\n",
+            "       computes receipt:\n",
+            "     AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n",
+            "     actual: 99\n",
+            "     expected: 100\n",
+            "      at Context.<anonymous> (test/receipt.test.js:27:12)\n",
+        ));
+
+        let rep = format(Runner::Mocha, &out, "", Some(3), DEFAULT_BUDGET).unwrap();
+        assert_eq!(rep.items.len(), 3, "{:#?}", rep.items);
+        assert_valid_pointers(&rep, &out, "");
+        assert!(
+            rep.text.contains(
+                "API v1 > \"before all\" hook for \"creates order\" · DatabaseError: connect ECONNREFUSED 127.0.0.1:5432 · test/db_setup.js:18:11"
+            ),
+            "before all hook under colon-ending suite must stay pinned:\n{}",
+            rep.text
+        );
+        assert!(
+            rep.text.contains(
+                "API v1 > \"before each\" hook for \"charges card\" · Error: Timeout of 2000ms exceeded"
+            ) && rep.text.contains("/repo/my tests/card.test.ts:44:5"),
+            "before each hook timeout + spaced path:line:col must stay pinned:\n{}",
+            rep.text
+        );
+        assert!(
+            rep.text.contains("actual: 99")
+                && rep.text.contains("expected: 100")
+                && rep.text.contains("test/receipt.test.js:27:12"),
+            "{}",
+            rep.text
+        );
+    }
+
+    #[test]
+    fn zig_test_panic_signal_termination_and_error_union_locations_stay_pinned() {
+        // 1. `zig test` crashing mid-suite with `thread N panic:` and `terminated with signal 6`
+        //    (NO final `N passed; ... failed.` summary line!).
+        let mut panic_err = String::new();
+        for i in 1..=25 {
+            panic_err.push_str(&format!("{i}/30 test.ok_case_{i:02}...OK\n"));
+        }
+        panic_err.push_str(concat!(
+            "26/30 test.overflow_add...thread 12345 panic: integer overflow\n",
+            "/usr/local/zig/lib/std/debug.zig:342:14: 0x10400010 in panicExtra (test)\n",
+            "    @trap();\n",
+            "/workspace/src/math.zig:42:17: 0x104a1b20 in addChecked (test)\n",
+            "    return a + b;\n",
+            "                ^\n",
+            "/workspace/src/math.zig:95:24: 0x104a1c88 in test.overflow_add (test)\n",
+            "    _ = addChecked(std.math.maxInt(u64), 1);\n",
+            "                  ^\n",
+            "error: the following test command terminated with signal 6:\n",
+            "/Users/dev/.cache/zig/o/abcdef0123456789/test\n",
+        ));
+
+        let panic_rep = format(Runner::Zig, "", &panic_err, Some(1), DEFAULT_BUDGET).unwrap();
+        assert_eq!(panic_rep.items.len(), 1, "{:#?}", panic_rep.items);
+        assert_valid_pointers(&panic_rep, "", &panic_err);
+        assert!(
+            panic_rep.text.contains(
+                "test.overflow_add · thread 12345 panic: integer overflow · /workspace/src/math.zig:42:17 [stderr:26-34]"
+            ) && panic_rep.text.contains("return a + b;")
+                && panic_rep
+                    .text
+                    .contains("error: the following test command terminated with signal 6"),
+            "Zig panic must pin message, in-repo source loc (skipping std/debug.zig), and exact stderr span:\n{}",
+            panic_rep.text
+        );
+
+        // 2. `zig test` with `error.` failure line inside an open `FAIL` block.
+        let mut err_union = String::new();
+        for i in 1..=20 {
+            err_union.push_str(&format!("{i}/21 test.pass_{i:02}...OK\n"));
+        }
+        err_union.push_str(concat!(
+            "21/21 test.parse_bad...FAIL (InvalidSyntax)\n",
+            "error.InvalidSyntax\n",
+            "/workspace/src/parser.zig:54:9: 0x104a3300 in parseHeader (test)\n",
+            "    return error.InvalidSyntax;\n",
+            "           ^\n",
+            "20 passed; 0 skipped; 1 failed.\n",
+        ));
+        let err_rep = format(Runner::Zig, "", &err_union, Some(1), DEFAULT_BUDGET).unwrap();
+        assert_eq!(err_rep.items.len(), 1, "{:#?}", err_rep.items);
+        assert_valid_pointers(&err_rep, "", &err_union);
+        assert!(
+            err_rep
+                .text
+                .contains("test.parse_bad · FAIL (InvalidSyntax) · /workspace/src/parser.zig:54:9 [stderr:21-25]")
+                && err_rep.text.contains("error.InvalidSyntax"),
+            "error.InvalidSyntax must keep stack frame capture alive:\n{}",
+            err_rep.text
+        );
     }
 }

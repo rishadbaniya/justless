@@ -152,6 +152,7 @@ struct Dir {
     entries: usize,
     files: usize,
     subdirs: usize,
+    symlinks: usize,
     first: usize,
     last: usize,
     names: Vec<String>,
@@ -170,6 +171,7 @@ impl Dir {
             entries: 0,
             files: 0,
             subdirs: 0,
+            symlinks: 0,
             first: n,
             last: n,
             names: Vec::new(),
@@ -183,11 +185,11 @@ impl Dir {
         }
     }
 
-    fn record_entry(&mut self, name: &str, is_dir: bool) {
+    fn record_entry(&mut self, name: &str, is_dir: bool, symlink_target: Option<&str>) {
         self.entries += 1;
         let bare = name.trim_end_matches('/');
-        let needs_slash = is_dir && !name.ends_with('/');
-        let make_owned = || {
+        let needs_slash = is_dir && symlink_target.is_none() && !name.ends_with('/');
+        let make_plain = || {
             if needs_slash {
                 let mut s = String::with_capacity(name.len() + 1);
                 s.push_str(name);
@@ -202,14 +204,23 @@ impl Dir {
             .as_deref()
             .is_none_or(|min| bare < min.trim_end_matches('/'))
         {
-            self.min_name = Some(make_owned());
+            self.min_name = Some(make_plain());
         }
         if self
             .max_name
             .as_deref()
             .is_none_or(|max| bare > max.trim_end_matches('/'))
         {
-            self.max_name = Some(make_owned());
+            self.max_name = Some(make_plain());
+        }
+        if let Some(target) = symlink_target {
+            self.symlinks += 1;
+            self.last_bare = None;
+            if self.names.len() < NAMES {
+                let target_short = crate::summary::short(target, 120);
+                self.names.push(format!("{name} -> {target_short}"));
+            }
+            return;
         }
         if is_dir {
             self.subdirs += 1;
@@ -234,7 +245,7 @@ impl Dir {
             }
         }
         if self.names.len() < NAMES {
-            self.names.push(make_owned());
+            self.names.push(make_plain());
         }
     }
 
@@ -287,6 +298,10 @@ pub struct Listing {
     records: usize,
     unparsed: usize,
     other: Option<(usize, String)>,
+    access_errors: usize,
+    access_first: usize,
+    access_last: usize,
+    access_sample: Option<String>,
     section: Option<String>,
     started: bool,
     blank: bool,
@@ -359,6 +374,10 @@ impl Listing {
             records: 0,
             unparsed: 0,
             other: None,
+            access_errors: 0,
+            access_first: 0,
+            access_last: 0,
+            access_sample: None,
             section: None,
             started: false,
             blank: false,
@@ -382,13 +401,29 @@ impl Listing {
         self.raw_bytes = self.raw_bytes.saturating_add(line.len() + 1);
         match self.format {
             Format::Paths if !line.is_empty() => {
-                self.records += 1;
-                self.add(line, n, false);
+                if is_listing_access_error(line) {
+                    self.record_access_error(n, line);
+                } else if is_listing_cli_error(line) {
+                    self.records += 1;
+                    self.unparsed_line(n, line);
+                } else {
+                    self.records += 1;
+                    self.add(line, n, false, None);
+                }
             }
             Format::Paths => {}
             Format::Ls => self.ls(line, n),
             Format::Tree => self.tree(line, n),
         }
+    }
+
+    fn record_access_error(&mut self, n: usize, line: &str) {
+        self.access_errors += 1;
+        if self.access_first == 0 {
+            self.access_first = n;
+        }
+        self.access_last = n;
+        self.access_sample.get_or_insert_with(|| line.to_owned());
     }
 
     fn ls(&mut self, line: &str, n: usize) {
@@ -397,6 +432,17 @@ impl Listing {
             return;
         }
         let long = is_permissions_prefix(line);
+        if !long {
+            if is_listing_access_error(line) {
+                self.record_access_error(n, line);
+                return;
+            }
+            if is_listing_cli_error(line) {
+                self.records += 1;
+                self.unparsed_line(n, line);
+                return;
+            }
+        }
         let header = (self.blank || !self.started) && line.ends_with(':') && !long;
         self.started = true;
         self.blank = false;
@@ -420,10 +466,13 @@ impl Listing {
             let raw_name = c.get(7).unwrap().as_str();
             let is_dir = perms.starts_with('d');
             let is_link = perms.starts_with('l');
-            let name = if is_link {
-                raw_name.split(" -> ").next().unwrap_or(raw_name)
+            let (name, symlink_target) = if is_link {
+                match raw_name.split_once(" -> ") {
+                    Some((link, target)) => (link, Some(target)),
+                    None => (raw_name, None),
+                }
             } else {
-                raw_name
+                (raw_name, None)
             };
             if name == "." || name == ".." {
                 return;
@@ -464,7 +513,7 @@ impl Listing {
                     });
                 }
             }
-            self.add(&path, n, is_dir);
+            self.add(&path, n, is_dir, symlink_target);
         } else {
             let name = line;
             if name == "." || name == ".." {
@@ -474,7 +523,7 @@ impl Listing {
             self.records += 1;
             let parent = self.section.as_deref().unwrap_or(&self.base);
             let path = join(parent, name);
-            self.add(&path, n, false);
+            self.add(&path, n, false, None);
         }
     }
 
@@ -482,8 +531,22 @@ impl Listing {
         if line.trim().is_empty() {
             return;
         }
+        if is_listing_access_error(line) {
+            self.record_access_error(n, line);
+            return;
+        }
+        if is_listing_cli_error(line) {
+            self.records += 1;
+            self.unparsed_line(n, line);
+            return;
+        }
         if self.root.is_none() {
-            self.root = Some(normalize(line).to_owned());
+            if let Some(root_name) = strip_tree_error_opening_dir(line) {
+                self.record_access_error(n, line);
+                self.root = Some(normalize(root_name).to_owned());
+            } else {
+                self.root = Some(normalize(line).to_owned());
+            }
             return;
         }
         if is_tree_count(line) {
@@ -491,18 +554,27 @@ impl Listing {
             return;
         }
         self.records += 1;
-        let Some((depth, name)) = tree_entry(line).filter(|(d, _)| *d <= self.stack.len()) else {
+        let Some((depth, raw_name)) = tree_entry(line).filter(|(d, _)| *d <= self.stack.len())
+        else {
             self.unparsed_line(n, line);
             return;
         };
         self.stack.truncate(depth);
+        let (name_part, symlink_target, error_dir) =
+            if let Some(dir_name) = strip_tree_error_opening_dir(raw_name) {
+                self.record_access_error(n, line);
+                (dir_name, None, true)
+            } else if let Some((link, target)) = raw_name.split_once(" -> ") {
+                (link, Some(target), false)
+            } else {
+                (raw_name, None, false)
+            };
         let parent = if depth == 0 {
             self.root.as_deref().unwrap_or("")
         } else {
             self.stack[depth - 1].as_str()
         };
-        let name = name.split(" -> ").next().unwrap_or(name);
-        let clean = normalize(name);
+        let clean = normalize(name_part);
         // `tree -f` prints each entry's full path.
         let path = if !parent.is_empty()
             && clean
@@ -513,8 +585,8 @@ impl Listing {
         } else {
             join(parent, clean)
         };
-        let is_dir = name.ends_with('/');
-        self.add(&path, n, is_dir);
+        let is_dir = error_dir || (symlink_target.is_none() && name_part.ends_with('/'));
+        self.add(&path, n, is_dir, symlink_target);
         self.stack.push(path);
     }
 
@@ -523,7 +595,7 @@ impl Listing {
         self.other.get_or_insert_with(|| (n, line.to_owned()));
     }
 
-    fn add(&mut self, path: &str, n: usize, dir: bool) {
+    fn add(&mut self, path: &str, n: usize, dir: bool, symlink_target: Option<&str>) {
         let trailing_slash = path.len() > 1 && path.ends_with('/');
         let path = normalize(path);
         self.total += 1;
@@ -537,10 +609,11 @@ impl Listing {
             }
             return;
         }
-        let dir = dir || trailing_slash || self.dirs.contains_key(path);
+        let dir =
+            symlink_target.is_none() && (dir || trailing_slash || self.dirs.contains_key(path));
         let (parent, name) = split_parent(path);
         if let Some(group) = self.dir(parent, n) {
-            group.record_entry(name, dir);
+            group.record_entry(name, dir, symlink_target);
         }
     }
 
@@ -579,7 +652,10 @@ impl Listing {
         previous: Option<(&str, &Summary)>,
         pointers: bool,
     ) -> Option<(String, Summary)> {
-        if self.overflow || self.unparsed > (self.records / 10).max(16) {
+        if self.overflow
+            || self.unparsed > (self.records / 10).max(16)
+            || (self.total == 0 && (self.unparsed > 0 || self.access_errors > 0))
+        {
             return None;
         }
         // Name the directory every group shares once, such as the absolute path
@@ -667,18 +743,27 @@ impl Listing {
         header.push('\n');
         let current = self.dirs.iter().map(|(k, d)| (display(k), d.entries));
         header.push_str(&compare(previous, "listing", current, "no longer listed"));
-        let other = self.other.as_ref().map_or_else(String::new, |(n, line)| {
-            format!(
-                "{} unrecognized line(s), first: {}{}\n",
+        let mut other = String::new();
+        if let Some(sample) = &self.access_sample {
+            let _ = write!(
+                other,
+                "{} permission/access error(s), first: {}",
+                self.access_errors,
+                clip(sample)
+            );
+            write_pointer(&mut other, pointers, self.access_first, self.access_last);
+            other.push('\n');
+        }
+        if let Some((n, line)) = &self.other {
+            let _ = write!(
+                other,
+                "{} unrecognized line(s), first: {}",
                 self.unparsed,
-                clip(line),
-                if pointers {
-                    format!(" [stdout:{n}]")
-                } else {
-                    String::new()
-                }
-            )
-        });
+                clip(line)
+            );
+            write_pointer(&mut other, pointers, *n, *n);
+            other.push('\n');
+        }
         if hoist_eligible
             && let Some(hoisted) =
                 self.render_hoisted_ls(&header, &other, budget, pointers, &common)
@@ -723,13 +808,19 @@ impl Listing {
             shown += 1;
         }
         let rest = &views[shown..];
-        let entries: usize = rest.iter().map(|v| v.own + v.nested).sum();
-        let _ = writeln!(
-            body,
-            "+{} with {}",
-            plural(rest.len(), "more directory", "more directories"),
-            plural(entries, "entry", "entries")
-        );
+        if !rest.is_empty() {
+            let entries: usize = rest.iter().map(|v| v.own + v.nested).sum();
+            let first = rest.iter().map(|v| v.first).min().unwrap_or(1);
+            let last = rest.iter().map(|v| v.last).max().unwrap_or(first);
+            let _ = write!(
+                body,
+                "+{} with {}",
+                plural(rest.len(), "more directory", "more directories"),
+                plural(entries, "entry", "entries")
+            );
+            write_pointer(&mut body, pointers, first, last);
+            body.push('\n');
+        }
         let mut out = String::with_capacity(header.len() + body.len() + other.len());
         out.push_str(&header);
         out.push_str(&body);
@@ -751,12 +842,13 @@ impl Listing {
     }
 
     fn dir_kind_breakdown(&self) -> String {
-        let (mut files, mut dirs) = (0, 0);
+        let (mut files, mut dirs, mut symlinks) = (0, 0, 0);
         for dir in self.dirs.values().filter(|d| !d.noise) {
             files += dir.files;
             dirs += dir.subdirs;
+            symlinks += dir.symlinks;
         }
-        format_kind_counts(files, dirs, 0, 0)
+        format_kind_counts(files, dirs, symlinks, 0)
     }
 
     /// Hoist modal `(perms, links, owner, group)` on non-recursive `ls -l` output,
@@ -915,7 +1007,11 @@ impl Listing {
         let mut pass_through: HashMap<&str, String> = HashMap::new();
         for (key, dir) in &self.dirs {
             if !dir.noise && dir.entries == 1 && dir.names.len() == 1 {
-                let child_name = dir.names[0].trim_end_matches('/');
+                let child_name = dir.names[0]
+                    .split(" -> ")
+                    .next()
+                    .unwrap_or(&dir.names[0])
+                    .trim_end_matches('/');
                 let child_key = join(key, child_name);
                 if child_key.len() > key.len() && self.dirs.contains_key(&child_key) {
                     pass_through.insert(key.as_str(), child_key);
@@ -1085,19 +1181,11 @@ impl Listing {
             _ => 2,
         };
         out.push('(');
-        if dir.files > 0 && dir.subdirs == 0 {
-            let _ = write!(out, "{}: ", plural(dir.files, "file", "files"));
+        let kinds = format_kind_counts(dir.files, dir.subdirs, dir.symlinks, 0);
+        out.push_str(&kinds);
+        if dir.files > 0 {
+            out.push_str(": ");
             write_exts(out, &dir.exts, dir.other_exts, max_exts);
-        } else if dir.files > 0 && dir.subdirs > 0 {
-            let _ = write!(
-                out,
-                "{}, {}: ",
-                plural(dir.files, "file", "files"),
-                plural(dir.subdirs, "dir", "dirs")
-            );
-            write_exts(out, &dir.exts, dir.other_exts, max_exts);
-        } else {
-            out.push_str(&plural(dir.subdirs, "dir", "dirs"));
         }
         if view.nested > 0 {
             out.push_str("; ");
@@ -1135,7 +1223,7 @@ impl Listing {
     /// Mark a name as a directory when other listed paths sit inside it.
     fn write_mark(&self, out: &mut String, parent: &str, name: &str) {
         out.push_str(name);
-        if !name.ends_with('/') && self.has_subdir(parent, name) {
+        if !name.ends_with('/') && !name.contains(" -> ") && self.has_subdir(parent, name) {
             out.push('/');
         }
     }
@@ -1632,11 +1720,50 @@ fn join(parent: &str, name: &str) -> String {
     }
 }
 
+fn is_listing_access_error(line: &str) -> bool {
+    let prefixes = [
+        "find: ",
+        "fd: ",
+        "[fd error]: ",
+        "ls: ",
+        "tree: ",
+        "rg: ",
+        "grep: ",
+    ];
+    prefixes.iter().any(|p| line.starts_with(p))
+        && (line.contains("Permission denied")
+            || line.contains("Operation not permitted")
+            || line.contains("No such file or directory")
+            || line.contains("Not a directory")
+            || line.contains("cannot open directory")
+            || line.contains("cannot access")
+            || line.contains("error opening dir")
+            || line.contains("Too many levels of symbolic links")
+            || line.contains("Input/output error")
+            || line.contains("os error 13")
+            || line.contains("os error 2")
+            || line.contains("os error 1")
+            || line.contains("os error 40")
+            || line.contains("EACCES"))
+}
+
+fn is_listing_cli_error(line: &str) -> bool {
+    let prefixes = ["find: ", "fd: ", "[fd error]: ", "ls: ", "tree: "];
+    prefixes.iter().any(|p| line.starts_with(p))
+}
+
+fn strip_tree_error_opening_dir(text: &str) -> Option<&str> {
+    text.strip_suffix(" [error opening dir]")
+        .map(str::trim_end)
+        .filter(|s| !s.is_empty())
+}
+
 fn components(key: &str) -> usize {
-    if key.is_empty() {
+    let trimmed = key.trim_start_matches('/');
+    if trimmed.is_empty() {
         0
     } else {
-        key.split('/').count()
+        trimmed.split('/').count()
     }
 }
 
@@ -1644,9 +1771,18 @@ fn ancestor(key: &str, depth: usize) -> &str {
     if depth == 0 {
         return "";
     }
-    key.match_indices('/')
-        .nth(depth - 1)
-        .map_or(key, |(i, _)| &key[..i])
+    if key == "/" {
+        return "/";
+    }
+    if let Some(rest) = key.strip_prefix('/') {
+        rest.match_indices('/')
+            .nth(depth - 1)
+            .map_or(key, |(i, _)| &key[..i + 1])
+    } else {
+        key.match_indices('/')
+            .nth(depth - 1)
+            .map_or(key, |(i, _)| &key[..i])
+    }
 }
 
 fn display(key: &str) -> &str {
@@ -2171,5 +2307,143 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn deeply_nested_absolute_paths_symlinks_and_permission_denied_stay_exact_and_fail_closed() {
+        // 1. Deeply nested absolute paths across distinct top-level roots (`/etc/...`, `/var/...`)
+        //    keep accurate root prefixes and attach `[stdout:A-B]` even on tight-budget overflow.
+        let mut abs_raw = String::new();
+        for root in ["/etc", "/var", "/opt", "/srv", "/usr", "/home"] {
+            for sub in 0..5 {
+                for f in 0..3 {
+                    abs_raw.push_str(&format!("{root}/deep_{sub:02}/tier/v1/conf_{f}.cfg\n"));
+                }
+            }
+        }
+        let abs_report = run_listing(&["find", "/"], "find", &abs_raw, 420);
+        assert!(
+            abs_report.contains("/etc/") && !abs_report.contains("\n./ "),
+            "absolute paths must fold to `/etc/`, never `./`:\n{abs_report}"
+        );
+        let overflow_line = abs_report
+            .lines()
+            .find(|l| l.starts_with('+') && l.contains("more director"))
+            .expect("expected tight-budget overflow line");
+        assert!(
+            overflow_line.contains("[stdout:") && overflow_line.ends_with(']'),
+            "overflow line must link back to exact stdout range: {overflow_line}"
+        );
+
+        // 2. Symlink targets stay visible in non-hoisted `ls -lR` and `tree`, counted as symlinks.
+        let lsr_raw = "\
+./config:
+total 8
+lrwxrwxrwx 1 dev dev   18 Nov 25 14:43 current -> ../releases/v2.4.1
+-rw-r--r-- 1 dev dev  256 Nov 25 14:43 app.toml
+
+./bin:
+total 4
+lrwxrwxrwx 1 dev dev   14 Nov 25 14:43 run -> /usr/local/bin/app
+";
+        let lsr_report = run_listing(&["ls", "-lR"], "ls", lsr_raw, 4096);
+        assert!(
+            lsr_report.contains("1 file, 2 symlinks")
+                && lsr_report.contains("current -> ../releases/v2.4.1")
+                && lsr_report.contains("run -> /usr/local/bin/app"),
+            "ls -lR must preserve symlink targets and counts:\n{lsr_report}"
+        );
+
+        let tree_raw = "\
+.
+├── config
+│   ├── app.toml
+│   └── current -> ../releases/v2.4.1
+├── restricted [error opening dir]
+└── src
+    └── main.rs
+
+3 directories, 3 files
+";
+        let tree_report = run_listing(&["tree"], "tree", tree_raw, 4096);
+        assert!(
+            tree_report.contains("current -> ../releases/v2.4.1")
+                && tree_report.contains(
+                    "1 permission/access error(s), first: ├── restricted [error opening dir] [stdout:5]"
+                ),
+            "tree must preserve symlink targets and [error opening dir] with exact line pointer:\n{tree_report}"
+        );
+
+        // 3. Permission-denied notices in `find`, `fd`, and `ls -la` never become fake filenames
+        //    and preserve `ls -l` hoisting + exact `[stdout:A-B]` pointers.
+        let find_denied = "\
+./src/lib.rs
+./src/main.rs
+find: './secret_a': Permission denied
+find: './secret_b': Operation not permitted
+./tests/cli.rs
+";
+        let find_rep = run_listing(&["find", "."], "find", find_denied, 4096);
+        assert!(
+            find_rep.contains("find: 3 entries in 2 directories")
+                && find_rep.contains(
+                    "2 permission/access error(s), first: find: './secret_a': Permission denied [stdout:3-4]"
+                )
+                && !find_rep.contains("secret_b':"),
+            "find permission-denied lines must not create fake files:\n{find_rep}"
+        );
+
+        let fd_denied = "\
+src/lib.rs
+[fd error]: ./locked: Permission denied (os error 13)
+src/main.rs
+";
+        let fd_rep = run_listing(&["fd"], "fd", fd_denied, 4096);
+        assert!(
+            fd_rep.contains("fd: 2 entries in 1 directory")
+                && fd_rep.contains(
+                    "1 permission/access error(s), first: [fd error]: ./locked: Permission denied (os error 13) [stdout:2]"
+                ),
+            "{fd_rep}"
+        );
+
+        let mut ls_denied = String::from("total 128\n");
+        for i in 0..20 {
+            ls_denied.push_str(&format!(
+                "-rw-r--r-- 1 developer engineering 1024 Nov 25 14:43 mod_{i:02}.rs\n"
+            ));
+        }
+        ls_denied.push_str("ls: cannot open directory './root_only': Permission denied\n");
+        let ls_rep = run_listing(&["ls", "-la"], "ls", &ls_denied, 4096);
+        assert!(
+            ls_rep.contains("default: -rw-r--r-- 1 developer:engineering [stdout:2-21]\n")
+                && ls_rep.contains(
+                    "1 permission/access error(s), first: ls: cannot open directory './root_only': Permission denied [stdout:22]"
+                ),
+            "ls -la permission error must not disable hoisting or forge a file entry:\n{ls_rep}"
+        );
+
+        // 4. Fail-closed safety: listings containing ONLY permission/CLI errors return `None`.
+        for (words, raw) in [
+            (&["find", "/root"][..], "find: '/root': Permission denied\n"),
+            (
+                &["ls", "-la", "/root"][..],
+                "ls: cannot open directory '/root': Permission denied\n",
+            ),
+            (&["ls", "-Z"][..], "ls: invalid option -- 'Z'\n"),
+            (
+                &["tree", "/root"][..],
+                "/root [error opening dir]\n\n0 directories, 0 files\n",
+            ),
+        ] {
+            let mut listing = Listing::new(words);
+            for (i, line) in raw.lines().enumerate() {
+                listing.observe(line, i + 1);
+            }
+            assert!(
+                listing.finish(words[0], 4096, None, true).is_none(),
+                "error-only listing must fail closed for {words:?}"
+            );
+        }
     }
 }

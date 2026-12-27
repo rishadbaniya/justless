@@ -90,6 +90,10 @@ const SHOWN_WARNING_LOCS: usize = 4;
 const NOTED_ERROR_BYTES: usize = 64 << 10;
 /// Maximum panic/assertion lines collected after `panicked at ...:`.
 const MAX_PANIC_LINES: usize = 5;
+/// Maximum changed diff lines retained for `pretty_assertions` / `insta` / multi-line `assert_eq!`.
+const MAX_DIFF_LINES: usize = 8;
+/// Maximum lines buffered per side (`left:` / `right:`) of a multi-line `assert_eq!` panic.
+const MAX_ASSERT_SIDE_LINES: usize = 64;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Totals {
@@ -432,6 +436,301 @@ impl CompilerDiag {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum DiffMode {
+    #[default]
+    None,
+    PrettyAssertions,
+    Insta,
+    AssertLeft,
+    AssertRight,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffAction {
+    NotDiff,
+    Consumed { extend_last: bool },
+}
+
+#[derive(Default)]
+struct PanicDiff {
+    mode: DiffMode,
+    /// Structured diff lines from `pretty_assertions` or `insta`.
+    lines: Vec<String>,
+    saw_change: bool,
+    /// Lines captured under `left:` (first line starts with `left:`).
+    left_lines: Vec<String>,
+    /// Lines captured under `right:` (first line starts with `right:`).
+    right_lines: Vec<String>,
+    /// First line of a diff printed before `thread '...' panicked at` (e.g. `insta` tables).
+    pre_panic_first: Option<usize>,
+    saw_blank: bool,
+}
+
+impl PanicDiff {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe_blank(&mut self) {
+        self.saw_blank = true;
+    }
+
+    /// Capture diff tables printed right before `panicked at` (such as `insta`'s
+    /// `Snapshot Summary:` / `│-` / `│+` block printed to stderr before panicking).
+    fn observe_pre_panic(
+        &mut self,
+        raw_line: &str,
+        trimmed: &str,
+        n: usize,
+        panic_loc: &mut Option<String>,
+        has_workspace_loc: &mut bool,
+    ) -> DiffAction {
+        let active = matches!(self.mode, DiffMode::Insta | DiffMode::PrettyAssertions)
+            || trimmed.starts_with("Snapshot Summary:")
+            || trimmed.starts_with("Snapshot file:")
+            || trimmed.starts_with("Diff < left / right >");
+        if !active {
+            return DiffAction::NotDiff;
+        }
+        let action = self.observe(raw_line, trimmed, panic_loc, has_workspace_loc);
+        if matches!(action, DiffAction::Consumed { .. }) {
+            self.pre_panic_first.get_or_insert(n);
+        }
+        action
+    }
+
+    fn is_rich_diff(&self) -> bool {
+        !self.lines.is_empty() || self.left_lines.len() > 1 || self.right_lines.len() > 1
+    }
+
+    fn single_line_sides(&self) -> impl Iterator<Item = &str> {
+        let single = !self.is_rich_diff();
+        single
+            .then(|| {
+                self.left_lines
+                    .first()
+                    .map(String::as_str)
+                    .into_iter()
+                    .chain(self.right_lines.first().map(String::as_str))
+            })
+            .into_iter()
+            .flatten()
+    }
+
+    fn render_diff_lines(&self) -> Vec<String> {
+        if !self.lines.is_empty() {
+            return self.lines.clone();
+        }
+        if self.left_lines.len() <= 1 && self.right_lines.len() <= 1 {
+            return Vec::new();
+        }
+        let total = self.left_lines.len() + self.right_lines.len();
+        if total <= MAX_DIFF_LINES {
+            let mut out = Vec::with_capacity(total);
+            out.extend(self.left_lines.iter().cloned());
+            out.extend(self.right_lines.iter().cloned());
+            return out;
+        }
+        // Large pretty-printed `left:` / `right:` struct: pin the opening lines and the
+        // first lines where the two sides actually diverge so identical fields don't hide the diff.
+        let mut diverge = 1usize;
+        while diverge < self.left_lines.len()
+            && diverge < self.right_lines.len()
+            && self.left_lines[diverge] == self.right_lines[diverge]
+        {
+            diverge += 1;
+        }
+        let mut out = Vec::with_capacity(MAX_DIFF_LINES);
+        if let Some(first) = self.left_lines.first() {
+            out.push(first.clone());
+        }
+        if diverge > 1 && diverge < self.left_lines.len() {
+            out.push("  …".to_owned());
+        }
+        let left_start = diverge.min(self.left_lines.len());
+        for line in self.left_lines[left_start..].iter().take(3) {
+            out.push(line.clone());
+        }
+        if let Some(first) = self.right_lines.first() {
+            out.push(first.clone());
+        }
+        if diverge > 1 && diverge < self.right_lines.len() {
+            out.push("  …".to_owned());
+        }
+        let right_start = diverge.min(self.right_lines.len());
+        for line in self.right_lines[right_start..].iter().take(3) {
+            out.push(line.clone());
+        }
+        out
+    }
+
+    fn observe(
+        &mut self,
+        raw_line: &str,
+        trimmed: &str,
+        panic_loc: &mut Option<String>,
+        has_workspace_loc: &mut bool,
+    ) -> DiffAction {
+        if let Some(loc) = extract_rust_location(trimmed) {
+            record_rust_loc(panic_loc, has_workspace_loc, loc);
+        }
+        match self.mode {
+            DiffMode::PrettyAssertions => {
+                if raw_line.starts_with('<') || raw_line.starts_with('>') {
+                    self.saw_blank = false;
+                    self.saw_change = true;
+                    if self.lines.len() < MAX_DIFF_LINES {
+                        self.lines.push(short(raw_line.trim_end(), 200));
+                    }
+                    return DiffAction::Consumed { extend_last: true };
+                }
+                if self.saw_blank && !raw_line.starts_with([' ', '\t']) {
+                    self.mode = DiffMode::None;
+                    self.saw_blank = false;
+                    return DiffAction::NotDiff;
+                }
+                self.saw_blank = false;
+                return DiffAction::Consumed {
+                    extend_last: !self.saw_change,
+                };
+            }
+            DiffMode::Insta => {
+                self.saw_blank = false;
+                if is_insta_border(trimmed) || is_insta_noise(trimmed) {
+                    return DiffAction::Consumed { extend_last: false };
+                }
+                if trimmed.starts_with("Snapshot file:") {
+                    if self.lines.len() < MAX_DIFF_LINES
+                        && !self.lines.iter().any(|l| l.starts_with("Snapshot file:"))
+                    {
+                        self.lines.push(short(trimmed, 200));
+                    }
+                    return DiffAction::Consumed { extend_last: true };
+                }
+                if let Some(src) = trimmed.strip_prefix("Source:") {
+                    if let Some(loc) = extract_rust_location(src) {
+                        record_rust_loc(panic_loc, has_workspace_loc, loc);
+                    }
+                    return DiffAction::Consumed { extend_last: false };
+                }
+                if let Some(diff_line) = format_insta_diff_line(trimmed) {
+                    self.saw_change = true;
+                    if self.lines.len() < MAX_DIFF_LINES {
+                        self.lines.push(short(&diff_line, 200));
+                    }
+                    return DiffAction::Consumed { extend_last: true };
+                }
+                if trimmed.contains('│')
+                    || trimmed.starts_with("Snapshot:")
+                    || trimmed.starts_with("Expression:")
+                {
+                    return DiffAction::Consumed { extend_last: false };
+                }
+                self.mode = DiffMode::None;
+                return DiffAction::NotDiff;
+            }
+            DiffMode::AssertLeft => {
+                if trimmed.starts_with("right:") {
+                    self.mode = DiffMode::AssertRight;
+                    self.saw_blank = false;
+                    self.right_lines.push(short(trimmed, 200));
+                    return DiffAction::Consumed { extend_last: true };
+                }
+                if !self.saw_blank || raw_line.starts_with([' ', '\t', '}', ']', ')']) {
+                    self.saw_blank = false;
+                    if self.left_lines.len() < MAX_ASSERT_SIDE_LINES {
+                        self.left_lines.push(short(raw_line.trim_end(), 200));
+                    }
+                    return DiffAction::Consumed { extend_last: true };
+                }
+                self.mode = DiffMode::None;
+            }
+            DiffMode::AssertRight => {
+                if !self.saw_blank || raw_line.starts_with([' ', '\t', '}', ']', ')']) {
+                    self.saw_blank = false;
+                    if self.right_lines.len() < MAX_ASSERT_SIDE_LINES {
+                        self.right_lines.push(short(raw_line.trim_end(), 200));
+                    }
+                    return DiffAction::Consumed { extend_last: true };
+                }
+                self.mode = DiffMode::None;
+            }
+            DiffMode::None => {}
+        }
+
+        // Start a recognized diff block after `panicked at ...:`.
+        if trimmed.starts_with("Diff < left / right >") {
+            self.mode = DiffMode::PrettyAssertions;
+            self.saw_blank = false;
+            self.lines.push(short(trimmed, 200));
+            return DiffAction::Consumed { extend_last: true };
+        }
+        if trimmed.starts_with("snapshot assertion for ") {
+            self.mode = DiffMode::Insta;
+            self.saw_blank = false;
+            return DiffAction::NotDiff;
+        }
+        if trimmed.starts_with("Snapshot Summary:") || trimmed.starts_with("Snapshot file:") {
+            self.mode = DiffMode::Insta;
+            self.saw_blank = false;
+            if trimmed.starts_with("Snapshot file:") && self.lines.len() < MAX_DIFF_LINES {
+                self.lines.push(short(trimmed, 200));
+                return DiffAction::Consumed { extend_last: true };
+            }
+            return DiffAction::Consumed { extend_last: false };
+        }
+        if trimmed.starts_with("left:") {
+            self.mode = DiffMode::AssertLeft;
+            self.saw_blank = false;
+            self.left_lines.push(short(trimmed, 200));
+            return DiffAction::Consumed { extend_last: true };
+        }
+        if trimmed.starts_with("right:") {
+            self.mode = DiffMode::AssertRight;
+            self.saw_blank = false;
+            self.right_lines.push(short(trimmed, 200));
+            return DiffAction::Consumed { extend_last: true };
+        }
+        DiffAction::NotDiff
+    }
+}
+
+fn is_insta_border(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '━' | '─' | '┬' | '┴' | '═' | '┼' | ' '))
+}
+
+fn is_insta_noise(trimmed: &str) -> bool {
+    matches!(
+        trimmed,
+        "Snapshot Summary:" | "Stored results:" | "-old snapshot" | "+new results"
+    ) || trimmed.starts_with("To update snapshots run ")
+        || trimmed.starts_with("Stopped on the first failure.")
+}
+
+fn format_insta_diff_line(trimmed: &str) -> Option<String> {
+    if let Some((gutter, body)) = trimmed.split_once('│')
+        && (body.starts_with('-') || body.starts_with('+'))
+    {
+        let line_no = gutter.split_whitespace().last().unwrap_or("");
+        return if line_no.is_empty() {
+            Some(format!("│{body}"))
+        } else {
+            Some(format!("{line_no} │{body}"))
+        };
+    }
+    if ((trimmed.starts_with('-') && !trimmed.starts_with("---"))
+        || (trimmed.starts_with('+') && !trimmed.starts_with("+++")))
+        && trimmed.len() > 1
+    {
+        return Some(trimmed.to_owned());
+    }
+    None
+}
+
 struct CargoFailure {
     block: usize,
     name: String,
@@ -439,15 +738,23 @@ struct CargoFailure {
     first: usize,
     last: usize,
     detail_lines: Vec<String>,
+    diff: PanicDiff,
     panic_loc: Option<String>,
     has_workspace_loc: bool,
     in_backtrace: bool,
     saw_panic: bool,
+    rich_detail: bool,
 }
 
 impl CargoFailure {
+    fn has_rich_detail(&self) -> bool {
+        self.rich_detail || self.diff.is_rich_diff()
+    }
+
     fn detail(&self) -> String {
-        let mut joined = self.detail_lines.join(" ");
+        let mut parts: Vec<&str> = self.detail_lines.iter().map(String::as_str).collect();
+        parts.extend(self.diff.single_line_sides());
+        let mut joined = parts.join(" ");
         if let Some(loc) = &self.panic_loc
             && !joined.contains(loc.as_str())
         {
@@ -462,8 +769,19 @@ impl CargoFailure {
         short_preserving_loc(&joined, 440, self.panic_loc.as_deref())
     }
 
+    fn append_diff(&self, block: &mut String) {
+        for line in self.diff.render_diff_lines() {
+            block.push_str("\n  ");
+            block.push_str(&line);
+        }
+    }
+
     fn normalized_key(&self) -> String {
-        let detail = self.detail();
+        let mut detail = self.detail();
+        for line in self.diff.render_diff_lines() {
+            detail.push('\n');
+            detail.push_str(&line);
+        }
         if detail.is_empty() {
             String::new()
         } else {
@@ -479,6 +797,7 @@ struct NextestFailure {
     first: usize,
     last: usize,
     excerpt: Vec<String>,
+    diff: PanicDiff,
     panic_loc: Option<String>,
     has_workspace_loc: bool,
     in_backtrace: bool,
@@ -498,6 +817,24 @@ impl NextestFailure {
             block.push_str("\n  ");
             block.push_str(line);
         }
+        for line in self.diff.single_line_sides() {
+            if let Some(loc) = &self.panic_loc
+                && line.contains(loc.as_str())
+            {
+                has_loc = true;
+            }
+            block.push_str("\n  ");
+            block.push_str(line);
+        }
+        for line in self.diff.render_diff_lines() {
+            if let Some(loc) = &self.panic_loc
+                && line.contains(loc.as_str())
+            {
+                has_loc = true;
+            }
+            block.push_str("\n  ");
+            block.push_str(&line);
+        }
         if let Some(loc) = &self.panic_loc
             && !has_loc
         {
@@ -514,10 +851,16 @@ impl NextestFailure {
     }
 
     fn normalized_key(&self) -> String {
-        if self.excerpt.is_empty() && self.panic_loc.is_none() {
+        let diff_lines = self.diff.render_diff_lines();
+        if self.excerpt.is_empty()
+            && self.panic_loc.is_none()
+            && diff_lines.is_empty()
+            && self.diff.left_lines.is_empty()
+            && self.diff.right_lines.is_empty()
+        {
             return String::new();
         }
-        let mut joined = self
+        let mut parts: Vec<String> = self
             .excerpt
             .iter()
             .enumerate()
@@ -530,8 +873,10 @@ impl NextestFailure {
                     line.clone()
                 }
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect();
+        parts.extend(self.diff.single_line_sides().map(str::to_owned));
+        parts.extend(diff_lines);
+        let mut joined = parts.join("\n");
         if let Some(loc) = &self.panic_loc
             && !joined.contains(loc.as_str())
         {
@@ -552,6 +897,7 @@ struct Nextest {
     progress: [LineRange; 2],
     failures: Vec<NextestFailure>,
     in_output: bool,
+    output_is_stdout: bool,
     current: Option<(usize, Stream)>,
     /// Tests with a `PASS` line, whose output `--success-output` may show.
     passed: HashSet<String>,
@@ -635,10 +981,12 @@ impl Scan {
                         first: n,
                         last: n,
                         detail_lines: Vec::new(),
+                        diff: PanicDiff::default(),
                         panic_loc: None,
                         has_workspace_loc: false,
                         in_backtrace: false,
                         saw_panic: false,
+                        rich_detail: false,
                     });
                     self.cargo_failures.len() - 1
                 });
@@ -650,34 +998,28 @@ impl Scan {
             return;
         };
         let failure = &mut self.cargo_failures[pos];
-        let mut captured_msg = false;
-        if self.panic_lines > 0 {
-            if trimmed.starts_with("stack backtrace:") {
-                self.panic_lines = 0;
-                failure.in_backtrace = true;
-            } else if trimmed.starts_with("note: run with ")
-                || (failure.saw_panic && trimmed.starts_with("note:"))
-            {
-                self.panic_lines = 0;
-            } else {
-                let loc = extract_rust_location(trimmed);
-                if let Some(l) = loc {
-                    record_rust_loc(&mut failure.panic_loc, &mut failure.has_workspace_loc, l);
-                }
-                failure
-                    .detail_lines
-                    .push(short_preserving_loc(trimmed, 200, loc));
-                failure.last = n;
-                self.panic_lines -= 1;
-                captured_msg = true;
-            }
-        }
+        let is_doctest = failure.name.contains(" (line ");
         if let Some((_, location)) = trimmed.split_once(" panicked at ") {
-            failure.first = n;
+            let keep_pre_diff =
+                failure.diff.is_rich_diff() && failure.diff.pre_panic_first.is_some();
+            failure.first = if keep_pre_diff {
+                failure.diff.pre_panic_first.unwrap_or(n)
+            } else {
+                n
+            };
             failure.last = n;
             failure.saw_panic = true;
             failure.in_backtrace = false;
             failure.detail_lines.clear();
+            if keep_pre_diff {
+                failure.diff.mode = DiffMode::None;
+                failure.diff.pre_panic_first = None;
+            } else {
+                failure.diff.reset();
+            }
+            if is_doctest {
+                failure.rich_detail = true;
+            }
             let loc = extract_rust_location(location);
             if let Some(l) = loc {
                 record_rust_loc(&mut failure.panic_loc, &mut failure.has_workspace_loc, l);
@@ -692,10 +1034,15 @@ impl Scan {
             } else {
                 0
             };
-        } else if trimmed.starts_with("stack backtrace:") {
+            return;
+        }
+        if trimmed.starts_with("stack backtrace:") {
             self.panic_lines = 0;
+            failure.diff.mode = DiffMode::None;
             failure.in_backtrace = true;
-        } else if failure.in_backtrace {
+            return;
+        }
+        if failure.in_backtrace {
             // Scan `RUST_BACKTRACE=1` frames only to recover the first workspace `src/...:line:col`
             // location when the panic itself occurred in std/core/alloc.
             if !failure.has_workspace_loc
@@ -705,24 +1052,75 @@ impl Scan {
             {
                 record_rust_loc(&mut failure.panic_loc, &mut failure.has_workspace_loc, loc);
             }
-        } else if !captured_msg
-            && failure.saw_panic
-            && (trimmed.starts_with("assertion ")
-                || trimmed.starts_with("left:")
-                || trimmed.starts_with("right:"))
-            && n.saturating_sub(failure.last) <= 2
-        {
-            failure.detail_lines.push(short(trimmed, 200));
-            failure.last = n;
-        } else if !failure.saw_panic && failure.detail_lines.len() < 3 {
+            return;
+        }
+        if failure.saw_panic {
+            if trimmed.starts_with("note: run with ") || trimmed.starts_with("note:") {
+                self.panic_lines = 0;
+                failure.diff.mode = DiffMode::None;
+                return;
+            }
+            if let DiffAction::Consumed { extend_last } = failure.diff.observe(
+                line,
+                trimmed,
+                &mut failure.panic_loc,
+                &mut failure.has_workspace_loc,
+            ) {
+                self.panic_lines = 0;
+                if extend_last {
+                    failure.last = n;
+                }
+                return;
+            }
+            if self.panic_lines > 0 {
+                let loc = extract_rust_location(trimmed);
+                if let Some(l) = loc {
+                    record_rust_loc(&mut failure.panic_loc, &mut failure.has_workspace_loc, l);
+                }
+                failure
+                    .detail_lines
+                    .push(short_preserving_loc(trimmed, 200, loc));
+                failure.last = n;
+                self.panic_lines -= 1;
+            } else if trimmed.starts_with("assertion ") && n.saturating_sub(failure.last) <= 2 {
+                failure.detail_lines.push(short(trimmed, 200));
+                failure.last = n;
+            }
+            return;
+        }
+        if let DiffAction::Consumed { extend_last } = failure.diff.observe_pre_panic(
+            line,
+            trimmed,
+            n,
+            &mut failure.panic_loc,
+            &mut failure.has_workspace_loc,
+        ) {
+            if extend_last {
+                failure.last = n;
+            }
+            return;
+        }
+        if failure.detail_lines.len() < 3 {
+            let is_compile_err = RUST_DIAG_HEADER.is_match(trimmed)
+                && trimmed.starts_with("error")
+                && !trimmed
+                    .strip_prefix("error:")
+                    .is_some_and(|rest| closes_run(rest.trim()));
+            let is_doctest_outcome = trimmed
+                .starts_with("Test executable succeeded, but it was expected to panic")
+                || trimmed.starts_with("Test compiled successfully, but it was expected to fail");
             if trimmed.starts_with("Error: ")
                 || trimmed.starts_with("note: test did not panic")
-                || (RUST_DIAG_HEADER.is_match(trimmed) && trimmed.starts_with("error"))
+                || is_compile_err
+                || is_doctest_outcome
             {
                 if failure.detail_lines.is_empty() {
                     failure.first = n;
                 }
                 failure.last = n;
+                if is_doctest || is_compile_err || is_doctest_outcome {
+                    failure.rich_detail = true;
+                }
                 let loc = extract_rust_location(trimmed);
                 if let Some(l) = loc {
                     record_rust_loc(&mut failure.panic_loc, &mut failure.has_workspace_loc, l);
@@ -759,6 +1157,9 @@ impl Scan {
             self.diag[index].observe_blank();
             if self.section && stream == Stream::Stdout {
                 self.panic_lines = 0;
+                if let Some(pos) = self.current_failure {
+                    self.cargo_failures[pos].diff.observe_blank();
+                }
             }
             return;
         }
@@ -868,10 +1269,12 @@ impl Scan {
                         first: n,
                         last: n,
                         detail_lines: Vec::new(),
+                        diff: PanicDiff::default(),
                         panic_loc: None,
                         has_workspace_loc: false,
                         in_backtrace: false,
                         saw_panic: false,
+                        rich_detail: false,
                     });
                 }
             }
@@ -906,6 +1309,12 @@ impl Scan {
         let index = stream as usize;
         if trimmed.is_empty() {
             self.diag[index].observe_blank();
+            if self.nextest.in_output
+                && let Some((pos, cur_stream)) = self.nextest.current
+                && cur_stream == stream
+            {
+                self.nextest.failures[pos].diff.observe_blank();
+            }
             return;
         }
         if crate::lint::CARGO_STATUS.is_match(line) {
@@ -924,12 +1333,12 @@ impl Scan {
             self.nextest.summary = Some(short(trimmed, 220));
             return;
         }
-        if let Some(name) = trimmed
+        if let Some((is_stdout, name)) = trimmed
             .strip_prefix("--- STDOUT:")
-            .or_else(|| trimmed.strip_prefix("--- STDERR:"))
-            .and_then(|s| s.strip_suffix(" ---"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .map(|s| (true, s))
+            .or_else(|| trimmed.strip_prefix("--- STDERR:").map(|s| (false, s)))
+            .and_then(|(is_out, s)| s.strip_suffix(" ---").map(|n| (is_out, n.trim())))
+            .filter(|(_, s)| !s.is_empty())
         {
             self.diag[index].close();
             let failed = self.nextest.failures.iter().position(|f| f.name == name);
@@ -937,6 +1346,7 @@ impl Scan {
             self.nextest.passing_output = failed.is_none() && self.nextest.passed.contains(name);
             if self.nextest.passing_output {
                 self.nextest.in_output = true;
+                self.nextest.output_is_stdout = is_stdout;
                 self.nextest.current = None;
                 self.nextest.progress[index].add(n);
                 return;
@@ -949,6 +1359,7 @@ impl Scan {
                     first: n,
                     last: n,
                     excerpt: Vec::new(),
+                    diff: PanicDiff::default(),
                     panic_loc: None,
                     has_workspace_loc: false,
                     in_backtrace: false,
@@ -963,6 +1374,7 @@ impl Scan {
                 self.nextest.failures[pos].in_backtrace = false;
             }
             self.nextest.in_output = true;
+            self.nextest.output_is_stdout = is_stdout;
             self.nextest.current = Some((pos, stream));
             return;
         }
@@ -980,7 +1392,22 @@ impl Scan {
                 }
                 return;
             }
-            if !self.nextest.failures.iter().any(|f| f.name == name) {
+            if let Some(existing) = self.nextest.failures.iter_mut().find(|f| f.name == name) {
+                if self.nextest.summary.is_none() {
+                    // A later failed attempt (e.g. `TRY 1 FAIL` -> `SIGABRT` / `TIMEOUT`)
+                    // owns the final non-PASS status.
+                    existing.kind = outcome.status.to_owned();
+                    if !existing.saw_panic && existing.excerpt.is_empty() {
+                        existing.stream = stream;
+                        existing.first = n;
+                        existing.last = n;
+                    } else if existing.stream == stream {
+                        existing.last = existing.last.max(n);
+                    }
+                } else if existing.kind == "FAIL" && outcome.status != "FAIL" {
+                    existing.kind = outcome.status.to_owned();
+                }
+            } else {
                 self.nextest.failures.push(NextestFailure {
                     kind: outcome.status.to_owned(),
                     name: short(name, 200),
@@ -988,6 +1415,7 @@ impl Scan {
                     first: n,
                     last: n,
                     excerpt: Vec::new(),
+                    diff: PanicDiff::default(),
                     panic_loc: None,
                     has_workspace_loc: false,
                     in_backtrace: false,
@@ -1021,12 +1449,26 @@ impl Scan {
         {
             let failure = &mut self.nextest.failures[pos];
             if let Some((_, location)) = trimmed.split_once(" panicked at ") {
+                let keep_pre_diff = failure.diff.is_rich_diff()
+                    && failure.diff.pre_panic_first.is_some()
+                    && failure.stream == stream;
                 failure.saw_panic = true;
                 failure.stopped = false;
                 failure.in_backtrace = false;
-                failure.first = n;
+                failure.stream = stream;
+                failure.first = if keep_pre_diff {
+                    failure.diff.pre_panic_first.unwrap_or(n)
+                } else {
+                    n
+                };
                 failure.last = n;
                 failure.excerpt.clear();
+                if keep_pre_diff {
+                    failure.diff.mode = DiffMode::None;
+                    failure.diff.pre_panic_first = None;
+                } else {
+                    failure.diff.reset();
+                }
                 let loc = extract_rust_location(location);
                 if let Some(l) = loc {
                     record_rust_loc(&mut failure.panic_loc, &mut failure.has_workspace_loc, l);
@@ -1047,11 +1489,46 @@ impl Scan {
             } else if !failure.stopped {
                 if trimmed.starts_with("stack backtrace:") {
                     failure.stopped = true;
+                    failure.diff.mode = DiffMode::None;
                     failure.in_backtrace = true;
                 } else if trimmed.starts_with("note: run with ")
                     || (failure.saw_panic && trimmed.starts_with("note:"))
                 {
                     failure.stopped = true;
+                    failure.diff.mode = DiffMode::None;
+                } else if failure.saw_panic
+                    && let DiffAction::Consumed { extend_last } = failure.diff.observe(
+                        line,
+                        trimmed,
+                        &mut failure.panic_loc,
+                        &mut failure.has_workspace_loc,
+                    )
+                {
+                    if extend_last && failure.stream == stream {
+                        failure.last = failure.last.max(n);
+                    }
+                } else if !failure.saw_panic
+                    && let DiffAction::Consumed { extend_last } = failure.diff.observe_pre_panic(
+                        line,
+                        trimmed,
+                        n,
+                        &mut failure.panic_loc,
+                        &mut failure.has_workspace_loc,
+                    )
+                {
+                    if failure.stream != stream && failure.excerpt.is_empty() {
+                        failure.stream = stream;
+                        failure.first = failure.diff.pre_panic_first.unwrap_or(n);
+                        failure.last = n;
+                    } else if extend_last && failure.stream == stream {
+                        failure.last = failure.last.max(n);
+                    }
+                } else if !failure.saw_panic
+                    && self.nextest.output_is_stdout
+                    && is_nextest_stdout_boilerplate(trimmed)
+                {
+                    // Skip libtest wrapper lines inside `--- STDOUT:` so real diagnostics
+                    // in `--- STDERR:` (for TIMEOUT/SIGSEGV/ABORT/LEAK-FAIL) are never crowded out.
                 } else if failure.excerpt.len() < 6
                     && (failure.saw_panic || failure.excerpt.len() < 3)
                 {
@@ -1059,7 +1536,13 @@ impl Scan {
                     if let Some(l) = loc {
                         record_rust_loc(&mut failure.panic_loc, &mut failure.has_workspace_loc, l);
                     }
-                    failure.last = n;
+                    if failure.stream != stream && failure.excerpt.is_empty() {
+                        failure.stream = stream;
+                        failure.first = n;
+                        failure.last = n;
+                    } else if failure.stream == stream {
+                        failure.last = failure.last.max(n);
+                    }
                     failure
                         .excerpt
                         .push(short_preserving_loc(trimmed, 200, loc));
@@ -1126,7 +1609,9 @@ impl Scan {
             diag.close();
         }
         let summary = self.nextest.summary.clone()?;
-        let all_passed = self.nextest.failures.is_empty() && !summary.contains("failed");
+        let all_passed = self.nextest.failures.is_empty()
+            && !summary.contains("failed")
+            && !summary.contains("timed out");
         let mut notes = Vec::new();
         let stderr = self.stderr_covered();
         for stream in Stream::BOTH {
@@ -1299,17 +1784,34 @@ fn normalize_root_cause(text: &str) -> String {
     HEX_ADDR.replace_all(&paths, "0x<addr>").into_owned()
 }
 
+fn is_nextest_stdout_boilerplate(trimmed: &str) -> bool {
+    RUNNING.is_match(trimmed)
+        || trimmed.starts_with("test result:")
+        || trimmed == "failures:"
+        || (trimmed.starts_with("test ")
+            && (trimmed.ends_with(" ... FAILED")
+                || trimmed.ends_with(" ... ok")
+                || trimmed.ends_with(" ... ignored")))
+        || (trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----"))
+}
+
 /// Group `cargo test` failures by normalized root cause. Returns `Some(blocks)`
 /// when normalization collapses failures into strictly fewer groups than exact
-/// unnormalized details (so `summary.rs` delegates first-run rendering to us).
+/// unnormalized details, or when any failure carries rich multi-line diff or
+/// doc-test detail that the generic test parser would truncate.
 fn group_cargo_failures(failures: &[CargoFailure]) -> Option<Vec<String>> {
-    if failures.len() < 2 {
+    let has_rich = failures.iter().any(CargoFailure::has_rich_detail);
+    if failures.is_empty() || (!has_rich && failures.len() < 2) {
         return None;
     }
     let mut raw_keys = HashSet::new();
     let mut groups: Vec<(String, Vec<&CargoFailure>)> = Vec::new();
     for failure in failures {
-        let raw = failure.detail();
+        let mut raw = failure.detail();
+        for line in failure.diff.render_diff_lines() {
+            raw.push('\n');
+            raw.push_str(&line);
+        }
         raw_keys.insert(if raw.is_empty() {
             format!("\0{}", failure.name)
         } else {
@@ -1324,7 +1826,7 @@ fn group_cargo_failures(failures: &[CargoFailure]) -> Option<Vec<String>> {
         }
         groups.push((key, vec![failure]));
     }
-    if groups.len() >= raw_keys.len() {
+    if !has_rich && groups.len() >= raw_keys.len() {
         return None;
     }
     let mut rendered = Vec::with_capacity(groups.len());
@@ -1332,18 +1834,23 @@ fn group_cargo_failures(failures: &[CargoFailure]) -> Option<Vec<String>> {
         let rep = items[0];
         let rep_detail = rep.detail();
         let rep_range = StreamRangeTag(rep.stream.name(), rep.first, rep.last);
-        if rep_detail.is_empty() {
+        if rep_detail.is_empty() && !rep.diff.is_rich_diff() {
             for item in items {
                 let range = StreamRangeTag(item.stream.name(), item.first, item.last);
                 rendered.push(format!("{}  {range}", item.name));
             }
             continue;
         }
-        let mut block = format!(
-            "{} test(s): {} {rep_detail} {rep_range}",
-            items.len(),
-            rep.name
-        );
+        let mut block = if rep_detail.is_empty() {
+            format!("{} test(s): {} {rep_range}", items.len(), rep.name)
+        } else {
+            format!(
+                "{} test(s): {} {rep_detail} {rep_range}",
+                items.len(),
+                rep.name
+            )
+        };
+        rep.append_diff(&mut block);
         for item in &items[1..] {
             let range = StreamRangeTag(item.stream.name(), item.first, item.last);
             block.push_str(&format!("\n  {} {range}", item.name));
@@ -1415,16 +1922,14 @@ pub struct NextestStatus<'a> {
 
 pub fn nextest_status(trimmed: &str) -> Option<NextestStatus<'_>> {
     let (head, tail) = trimmed.split_once(" [")?;
-    let (duration, target) = tail.split_once("] ")?;
-    // A duration, `> 60.000s` for a slow test or blank for a skipped one, so a log
-    // line such as `SIGHUP [server] reloading` is not a test.
-    let duration = duration.trim();
-    let duration = duration.strip_prefix('>').map_or(duration, str::trim_start);
-    if !duration.is_empty()
-        && !duration.strip_suffix('s').is_some_and(|seconds| {
-            !seconds.is_empty() && seconds.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        })
-    {
+    let (bracket, target) = tail.split_once("] ")?;
+    // A duration, `> 60.000s` for a slow test, `retry N/M`, or blank for a skipped
+    // test, so a log line such as `SIGHUP [server] reloading` is not a test.
+    let bracket = bracket.trim();
+    let is_retry_bracket = bracket
+        .strip_prefix("retry ")
+        .is_some_and(|tries| attempts(tries.trim()));
+    if !is_retry_bracket && !is_nextest_duration(bracket) {
         return None;
     }
     let (retried, status) = match head.strip_prefix("TRY ") {
@@ -1435,13 +1940,13 @@ pub fn nextest_status(trimmed: &str) -> Option<NextestStatus<'_>> {
             }
             (true, status)
         }
-        None => (false, head),
+        None => (is_retry_bracket, head),
     };
     let failed = match status {
-        // `XFAIL` is a test that could not start; `TMT`, `FL+LK` and `LKFAIL` are
-        // the short forms a retried attempt prints.
-        "FAIL" | "TIMEOUT" | "LEAK-FAIL" | "FAIL + LEAK" | "ABORT" | "XFAIL" | "TMT" | "FL+LK"
-        | "LKFAIL" => true,
+        // `XFAIL` / `EXECFAIL` / `STARTFAIL` are tests that could not start or execute;
+        // `TMT`, `FL+LK` and `LKFAIL` are the short forms a retried attempt prints.
+        "FAIL" | "TIMEOUT" | "LEAK-FAIL" | "FAIL + LEAK" | "ABORT" | "XFAIL" | "EXECFAIL"
+        | "STARTFAIL" | "TMT" | "FL+LK" | "LKFAIL" => true,
         "PASS" | "LEAK" | "TMPASS" | "SKIP" => false,
         _ if status
             .strip_prefix("ABORT SIG ")
@@ -1465,18 +1970,47 @@ pub fn nextest_status(trimmed: &str) -> Option<NextestStatus<'_>> {
         }
         _ => return None,
     };
-    let target = target.trim_start();
-    let target = target
-        .strip_prefix('(')
-        .and_then(|s| s.split_once(") "))
-        .filter(|(tries, _)| attempts(tries))
-        .map_or(target, |(_, rest)| rest.trim_start());
+    let mut target = target.trim_start();
+    // Strip optional `(attempt/total)`, `(retry attempt/total)`, `[retry attempt/total]`,
+    // or a trailing `[duration]` bracket before the crate/test name.
+    loop {
+        if let Some((inside, rest)) = target.strip_prefix('(').and_then(|s| s.split_once(") ")) {
+            let tries = inside
+                .trim()
+                .strip_prefix("retry ")
+                .map_or(inside.trim(), str::trim);
+            if attempts(tries) {
+                target = rest.trim_start();
+                continue;
+            }
+        }
+        if let Some((inside, rest)) = target.strip_prefix('[').and_then(|s| s.split_once("] ")) {
+            let inside = inside.trim();
+            if inside
+                .strip_prefix("retry ")
+                .is_some_and(|tries| attempts(tries.trim()))
+                || (!inside.is_empty() && is_nextest_duration(inside))
+            {
+                target = rest.trim_start();
+                continue;
+            }
+        }
+        break;
+    }
     (!target.is_empty()).then_some(NextestStatus {
         status,
         failed,
         skipped: status == "SKIP",
         target,
     })
+}
+
+fn is_nextest_duration(bracket: &str) -> bool {
+    let duration = bracket.strip_prefix('>').map_or(bracket, str::trim_start);
+    duration.is_empty()
+        || duration.strip_suffix('s').is_some_and(|seconds| {
+            !seconds.is_empty() && seconds.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
 }
 
 /// The Unix signals that end a process, named as nextest names them after `SIG`.
@@ -2724,5 +3258,368 @@ error: test run failed
             !rendered.contains("ERROR fixture deadlock simulated"),
             "passing test stdout noise should collapse:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn pretty_assertions_insta_and_multiline_assert_eq_diffs_are_preserved_in_cargo_and_nextest() {
+        // 1. `pretty_assertions` with blank line and unchanged context fields before `<` / `>`.
+        let pretty_out = "\
+\nrunning 1 test
+test config::tests::loads_defaults ... FAILED
+
+failures:
+
+---- config::tests::loads_defaults stdout ----
+thread 'config::tests::loads_defaults' panicked at src/config.rs:42:5:
+assertion failed: `(left == right)`
+
+Diff < left / right > :
+ Config {
+     host: \"localhost\",
+     tls: true,
+     retries: 3,
+     pool_size: 16,
+     region: \"us-east-1\",
+<    port: 8080,
+>    port: 9090,
+     timeout_ms: 5000,
+ }
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    config::tests::loads_defaults
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+";
+        let pretty_err = "     Running unittests src/lib.rs (target/debug/deps/app-11223344)\n";
+        let mut parser = crate::summary::Parser::new("cargo test", None);
+        for (i, line) in pretty_out.split_inclusive('\n').enumerate() {
+            parser.observe(line, i + 1);
+        }
+        for (i, line) in pretty_err.split_inclusive('\n').enumerate() {
+            parser.observe_stderr(line, i + 1);
+        }
+        let pretty_rendered = parser.finish().render(None, 101).unwrap();
+        assert!(
+            pretty_rendered.contains("Diff < left / right > :")
+                && pretty_rendered.contains("<    port: 8080,")
+                && pretty_rendered.contains(">    port: 9090,")
+                && pretty_rendered.contains("[stdout:8-19]"),
+            "pretty_assertions diff must be pinned with exact line range:\n{pretty_rendered}"
+        );
+
+        // 2. `insta` snapshot mismatch printed BEFORE `panicked at` (real insta order!).
+        let insta_out = "\
+\nrunning 1 test
+test invoice::tests::renders_summary ... FAILED
+
+failures:
+
+---- invoice::tests::renders_summary stdout ----
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Snapshot Summary:
+Snapshot file: src/snapshots/app__invoice_summary.snap
+Snapshot: invoice_summary
+Source: src/invoice.rs:88
+──────────────────────────────────────────────────
+Expression: render(&invoice)
+──────────────────────────────────────────────────
+-old snapshot
++new results
+────────────┬─────────────────────────────────────
+    0     0 │ Invoice #1001
+    1       │-Total: $105.00
+          1 │+Total: $106.00
+    2     2 │ Status: paid
+────────────┴─────────────────────────────────────
+To update snapshots run `cargo insta review`
+Stopped on the first failure. Run `cargo insta test` to run all snapshots.
+
+thread 'invoice::tests::renders_summary' panicked at src/invoice.rs:88:9:
+snapshot assertion for 'invoice_summary' failed in line 88
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    invoice::tests::renders_summary
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+";
+        let insta_rendered = totals(&[(insta_out, Stream::Stdout), (pretty_err, Stream::Stderr)])
+            .unwrap()
+            .render();
+        assert!(
+            insta_rendered.contains("snapshot assertion for 'invoice_summary' failed in line 88")
+                && insta_rendered
+                    .contains("Snapshot file: src/snapshots/app__invoice_summary.snap")
+                && insta_rendered.contains("1 │-Total: $105.00")
+                && insta_rendered.contains("1 │+Total: $106.00")
+                && !insta_rendered.contains("━━━━"),
+            "insta snapshot diff must pin file and changed lines without box borders:\n{insta_rendered}"
+        );
+
+        // 3. Multi-line `assert_eq!` with large pretty-printed struct where field 7 differs.
+        let eq_out = "\
+\nrunning 1 test
+test checkout::tests::order_totals ... FAILED
+
+failures:
+
+---- checkout::tests::order_totals stdout ----
+thread 'checkout::tests::order_totals' panicked at tests/checkout.rs:25:5:
+assertion `left == right` failed
+  left: Order {
+    id: 42,
+    currency: \"USD\",
+    customer: \"acme\",
+    region: \"us-east\",
+    tax_exempt: false,
+    total_cents: 10600,
+}
+ right: Order {
+    id: 42,
+    currency: \"USD\",
+    customer: \"acme\",
+    region: \"us-east\",
+    tax_exempt: false,
+    total_cents: 10500,
+}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    checkout::tests::order_totals
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+";
+        let eq_rendered = totals(&[(eq_out, Stream::Stdout), (pretty_err, Stream::Stderr)])
+            .unwrap()
+            .render();
+        assert!(
+            eq_rendered.contains("left: Order {")
+                && eq_rendered.contains("total_cents: 10600,")
+                && eq_rendered.contains("right: Order {")
+                && eq_rendered.contains("total_cents: 10500,"),
+            "multi-line assert_eq! must capture diverging left/right fields:\n{eq_rendered}"
+        );
+
+        // 4. All three multi-line diff styles also work in `cargo nextest`.
+        let nx = "\
+    Starting 3 tests across 1 binary
+        FAIL [   0.010s] app::unit config::tests::loads_defaults
+--- STDERR:              app::unit config::tests::loads_defaults ---
+thread 'config::tests::loads_defaults' panicked at src/config.rs:42:5:
+assertion failed: `(left == right)`
+
+Diff < left / right > :
+ Config {
+     host: \"localhost\",
+<    port: 8080,
+>    port: 9090,
+ }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+        FAIL [   0.014s] app::unit invoice::tests::renders_summary
+--- STDOUT:              app::unit invoice::tests::renders_summary ---
+Snapshot Summary:
+Snapshot file: src/snapshots/app__invoice_summary.snap
+Source: src/invoice.rs:88
+────────────┬─────────────────────────────────────
+    0     0 │ Invoice #1001
+    1       │-Total: $105.00
+          1 │+Total: $106.00
+────────────┴─────────────────────────────────────
+--- STDERR:              app::unit invoice::tests::renders_summary ---
+thread 'invoice::tests::renders_summary' panicked at src/invoice.rs:88:9:
+snapshot assertion for 'invoice_summary' failed in line 88
+        FAIL [   0.011s] app::unit checkout::tests::order_totals
+--- STDERR:              app::unit checkout::tests::order_totals ---
+thread 'checkout::tests::order_totals' panicked at tests/checkout.rs:25:5:
+assertion `left == right` failed
+  left: Order {
+    id: 42,
+    total_cents: 10600,
+}
+ right: Order {
+    id: 42,
+    total_cents: 10500,
+}
+------------
+     Summary [   0.045s] 3 tests run: 0 passed, 3 failed, 0 skipped
+";
+        let nx_rendered = nextest_totals(&[(nx, Stream::Stderr)]).unwrap().render();
+        for expected in [
+            "Diff < left / right > :",
+            "<    port: 8080,",
+            ">    port: 9090,",
+            "Snapshot file: src/snapshots/app__invoice_summary.snap",
+            "1 │-Total: $105.00",
+            "1 │+Total: $106.00",
+            "total_cents: 10600,",
+            "total_cents: 10500,",
+        ] {
+            assert!(
+                nx_rendered.contains(expected),
+                "nextest missing `{expected}`:\n{nx_rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn doctest_compile_runtime_should_panic_and_compile_fail_pin_location_and_cause() {
+        let out = "\
+\nrunning 4 tests
+test src/lib.rs - foo (line 42) - compile ... FAILED
+test src/lib.rs - bar (line 60) ... FAILED
+test src/lib.rs - divide (line 75) ... FAILED
+test src/lib.rs - bad_api (line 90) ... FAILED
+
+failures:
+
+---- src/lib.rs - foo (line 42) stdout ----
+error[E0425]: cannot find value `missing_ident` in this scope
+ --> src/lib.rs:44:5
+  |
+4 |     missing_ident();
+  |     ^^^^^^^^^^^^^ not found in this scope
+
+error: aborting due to 1 previous error
+
+Couldn't compile the test.
+
+---- src/lib.rs - bar (line 60) stdout ----
+Test executable failed (exit status: 101).
+
+stderr:
+thread 'main' panicked at src/lib.rs:63:5:
+assertion `left == right` failed
+  left: 10
+ right: 20
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- src/lib.rs - divide (line 75) stdout ----
+Test executable succeeded, but it was expected to panic!
+
+---- src/lib.rs - bad_api (line 90) stdout ----
+Test compiled successfully, but it was expected to fail!
+
+
+failures:
+    src/lib.rs - foo (line 42)
+    src/lib.rs - bar (line 60)
+    src/lib.rs - divide (line 75)
+    src/lib.rs - bad_api (line 90)
+
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+";
+        let err = "   Doc-tests demo\nerror: doctest failed, to rerun pass `--doc`\n";
+        let rendered = totals(&[(out, Stream::Stdout), (err, Stream::Stderr)])
+            .unwrap()
+            .render();
+        assert!(
+            rendered.starts_with("4 reported failing test(s)\n"),
+            "{rendered}"
+        );
+        for expected in [
+            "src/lib.rs - foo (line 42) - compile error[E0425]: cannot find value `missing_ident` in this scope (at src/lib.rs:44:5) [stdout:11-12]",
+            "src/lib.rs - bar (line 60) src/lib.rs:63:5: assertion `left == right` failed left: 10 right: 20 [stdout:25-28]",
+            "src/lib.rs - divide (line 75) Test executable succeeded, but it was expected to panic! [stdout:32]",
+            "src/lib.rs - bad_api (line 90) Test compiled successfully, but it was expected to fail! [stdout:35]",
+            "0 passed, 4 failed  doc-tests demo [stdout:",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing `{expected}` in:\n{rendered}"
+            );
+        }
+        assert!(
+            !rendered.contains("aborting due to 1 previous error"),
+            "closing aborting noise should not pollute doctest cause:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn nextest_timeout_sigsegv_abort_leak_and_retry_brackets_pin_exact_links() {
+        // `PASS [retry 1/2]` and `PASS [ 0.002s] [retry 1/2]` parse cleanly as flaky passes.
+        assert_eq!(
+            nextest_status("PASS [retry 1/2] demo tests::flaky_a"),
+            Some(NextestStatus {
+                status: "PASS",
+                failed: false,
+                skipped: false,
+                target: "demo tests::flaky_a"
+            })
+        );
+        assert_eq!(
+            nextest_status("PASS [   0.002s] [retry 1/2] demo tests::flaky_b"),
+            Some(NextestStatus {
+                status: "PASS",
+                failed: false,
+                skipped: false,
+                target: "demo tests::flaky_b"
+            })
+        );
+        assert_eq!(
+            nextest_failure("EXECFAIL [   0.001s] demo tests::no_exec"),
+            Some(("EXECFAIL", "demo tests::no_exec"))
+        );
+
+        let err = "\
+    Starting 6 tests across 1 binary
+        PASS [   0.002s] demo tests::ok
+  TRY 1 FAIL [   0.004s] demo tests::flaky_retry
+        PASS [retry 1/2] demo tests::flaky_retry
+  TRY 1 FAIL [   0.006s] demo tests::escalates_to_segv
+     SIGSEGV [   0.009s] (2/2) demo tests::escalates_to_segv
+--- STDOUT:              demo tests::escalates_to_segv ---
+running 1 test
+test tests::escalates_to_segv ... FAILED
+--- STDERR:              demo tests::escalates_to_segv ---
+AddressSanitizer: SEGV on unknown address 0x000000000000 (src/ffi.rs:77:9)
+     TIMEOUT [  60.001s] demo tests::hung_rpc
+--- STDERR:              demo tests::hung_rpc ---
+waiting for rpc reply on 127.0.0.1:9001
+       ABORT [   0.011s] demo tests::aborted
+   LEAK-FAIL [   0.104s] demo tests::leaked_child
+------------
+     Summary [  60.150s] 6 tests run: 2 passed (1 flaky), 4 failed, 1 timed out, 0 skipped
+     SIGSEGV [   0.009s] (2/2) demo tests::escalates_to_segv
+     TIMEOUT [  60.001s] demo tests::hung_rpc
+       ABORT [   0.011s] demo tests::aborted
+   LEAK-FAIL [   0.104s] demo tests::leaked_child
+";
+        let rendered = nextest_totals(&[(err, Stream::Stderr)]).unwrap().render();
+        assert!(
+            rendered.starts_with("4 reported failing test(s)\n"),
+            "{rendered}"
+        );
+        // `TRY 1 FAIL` upgraded to `SIGSEGV`, libtest stdout boilerplate skipped so ASAN stderr shows.
+        assert!(
+            rendered.contains("SIGSEGV demo tests::escalates_to_segv [stderr:6-11]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("AddressSanitizer: SEGV on unknown address"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("running 1 test"),
+            "libtest stdout boilerplate must not crowd out STDERR diagnostics:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("TIMEOUT demo tests::hung_rpc [stderr:12-14]\n  waiting for rpc reply on 127.0.0.1:9001"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("ABORT demo tests::aborted [stderr:15]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("LEAK-FAIL demo tests::leaked_child [stderr:16]"),
+            "{rendered}"
+        );
+        // Flaky test resolved by `PASS [retry 1/2]` is NOT listed as a failure.
+        assert!(!rendered.contains("tests::flaky_retry"), "{rendered}");
     }
 }
