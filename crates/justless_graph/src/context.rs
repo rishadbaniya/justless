@@ -617,6 +617,8 @@ pub(crate) fn is_trait_dispatch_edge(index: &Index, edge: &Edge) -> bool {
 pub(crate) fn edge_relationship(index: &Index, edge: &Edge) -> &'static str {
     if is_trait_dispatch_edge(index, edge) {
         "dispatch"
+    } else if index.is_c_cpp_header_impl_edge(edge) {
+        "implementation"
     } else {
         relationship(edge.kind)
     }
@@ -898,6 +900,33 @@ fn query_report_with_files(
                     );
                     push_incoming(&mut groups, &mut by_key, key, &caller_edge.location);
                 }
+            }
+        }
+        // Surface callers via a bridged C/C++ header declaration when querying
+        // its out-of-line implementation, or direct implementation callers when
+        // querying the header declaration.
+        if let Some(peer_id) = index
+            .c_cpp_decl_of(id)
+            .or_else(|| index.c_cpp_impl_of(id))
+            .filter(|&peer| keep(&index.definitions[peer].location.file))
+        {
+            let via = index.definitions[peer_id].qualified.as_str();
+            for caller_edge in index.incoming(peer_id) {
+                if (view == "callers" && !is_call(caller_edge.kind))
+                    || index.is_c_cpp_header_impl_edge(caller_edge)
+                    || caller_edge.from == Some(id)
+                    || !keep(&caller_edge.location.file)
+                {
+                    continue;
+                }
+                let key = (
+                    caller_edge.from,
+                    edge_relationship(index, caller_edge),
+                    caller_edge.inferred,
+                    caller_edge.location.file.as_str(),
+                    Some(via),
+                );
+                push_incoming(&mut groups, &mut by_key, key, &caller_edge.location);
             }
         }
         Some(groups)
@@ -1195,7 +1224,7 @@ fn is_test_module_member(def: &Definition, module_prefix: &str) -> bool {
 
 fn relationship_rank(rel: &str) -> u8 {
     match rel {
-        "call" | "dispatch" => 0,
+        "call" | "dispatch" | "implementation" => 0,
         "HTTP route" => 1,
         "SQL relation" => 2,
         "reference" => 3,
@@ -3586,6 +3615,48 @@ fn deleted_symbols(workspace: &Workspace, file: &str, rev: &str, deletions: &mut
     let Ok(text) = String::from_utf8(output.stdout) else {
         return;
     };
+    if let Some(idl_lang) = justless_syntax::idl_graph::IdlLanguage::detect(file, &text) {
+        let facts = justless_syntax::idl_graph::parse(idl_lang, &text);
+        let symbols: Vec<(String, String, usize, usize)> = facts
+            .definitions
+            .iter()
+            .map(|tag| (tag.path.clone(), tag.kind.clone(), tag.start, tag.end))
+            .collect();
+        let mut spans = Vec::new();
+        for deletion in deletions.iter_mut() {
+            let (first, last) = deletion.old;
+            let inside = |start: usize, end: usize| first <= start && end <= last;
+            let mut outermost = Vec::new();
+            for (name, kind, start, end) in &symbols {
+                let nested = symbols.iter().any(|(_, _, s, e)| {
+                    (s, e) != (start, end) && inside(*s, *e) && s <= start && end <= e
+                });
+                if inside(*start, *end) && !nested {
+                    deletion.symbols.push((name.clone(), kind.clone()));
+                    outermost.push((*start, *end));
+                }
+            }
+            spans.push(outermost);
+        }
+        for tag in facts.definitions {
+            let (start, end) = (tag.start, tag.end);
+            let holder = deletions
+                .iter_mut()
+                .zip(&spans)
+                .find_map(|(deletion, spans)| {
+                    let (first, last) = deletion.old;
+                    if start < first || last < end {
+                        return None;
+                    }
+                    let owner = spans.iter().position(|&(s, e)| s <= start && end <= e)?;
+                    Some((deletion, owner))
+                });
+            if let Some((deletion, owner)) = holder {
+                deletion.removed.push((owner, Removed::Foreign(tag)));
+            }
+        }
+        return;
+    }
     let mut snapshot = justless_syntax::snapshot::Snapshot::from_text(file, text);
     if snapshot.index(file).is_err() {
         return;
@@ -6334,5 +6405,138 @@ mod tests {
             !oa_to_proto.contains("fullstack::Workspace"),
             "must avoid mega-hub Workspace:\n{oa_to_proto}"
         );
+    }
+
+    #[test]
+    fn cpp_and_c_query_and_path_bridge_header_declarations_to_out_of_line_impls() {
+        if !justless_syntax::polyglot::Grammar::Cpp.is_available()
+            || !justless_syntax::polyglot::Grammar::C.is_available()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        write(
+            "cpp/order.hpp",
+            concat!(
+                "#pragma once\n",
+                "class OrderService {\n",
+                "public:\n",
+                "  void create();\n",
+                "  void validate();\n",
+                "};\n",
+            ),
+        );
+        write(
+            "cpp/order.cpp",
+            concat!(
+                "#include \"order.hpp\"\n\n",
+                "void OrderService::validate() {}\n",
+                "void OrderService::create() {\n",
+                "  this->validate();\n",
+                "}\n",
+            ),
+        );
+        write(
+            "cpp/main.cpp",
+            concat!(
+                "#include <memory>\n",
+                "#include \"order.hpp\"\n\n",
+                "int main() {\n",
+                "  std::unique_ptr<OrderService> svc = std::make_unique<OrderService>();\n",
+                "  svc->create();\n",
+                "  return 0;\n",
+                "}\n",
+            ),
+        );
+        write("c/api.h", "int compute_tax(int cents);\n");
+        write(
+            "c/api.c",
+            concat!(
+                "#include \"api.h\"\n",
+                "static int round_half(int cents) { return (cents + 5) / 10; }\n",
+                "int compute_tax(int cents) { return round_half(cents); }\n",
+            ),
+        );
+        write(
+            "c/main.c",
+            concat!(
+                "#include \"api.h\"\n",
+                "int run_billing(int cents) { return compute_tax(cents); }\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = Workspace::discover(Some(&root)).unwrap();
+        let cold = Index::open(&workspace).unwrap();
+        let warm = Index::open(&workspace).unwrap();
+
+        for (label, index) in [("cold", &cold), ("warm", &warm)] {
+            // `path main OrderService::validate` bridges cleanly across `.hpp` <-> `.cpp`.
+            let cpp_path = path_report(index, "main", "OrderService::validate", 4096)
+                .unwrap()
+                .into_string();
+            assert!(
+                cpp_path.contains("cpp/main.cpp::main")
+                    && cpp_path.contains("cpp/order.hpp::OrderService::create")
+                    && cpp_path.contains("→ implementation at cpp/order.cpp:")
+                    && cpp_path.contains("cpp/order.cpp::OrderService::create")
+                    && cpp_path.contains("cpp/order.hpp::OrderService::validate")
+                    && cpp_path.contains("cpp/order.cpp::OrderService::validate"),
+                "{label}: unexpected C++ path:\n{cpp_path}"
+            );
+            assert!(
+                !cpp_path.contains("possible "),
+                "{label}: C++ header-impl path should be certain:\n{cpp_path}"
+            );
+
+            // `query OrderService::create` connects header callers and out-of-line callees.
+            let q_create = query_report(index, "OrderService::create", "all", 4096)
+                .unwrap()
+                .into_string();
+            assert!(
+                q_create.contains("cpp/order.cpp::OrderService::create")
+                    && q_create.contains("implementation from cpp/order.hpp::OrderService::create")
+                    && q_create.contains("call from cpp/main.cpp::main")
+                    && q_create.contains("cpp/order.hpp::OrderService::validate"),
+                "{label}: unexpected query OrderService::create:\n{q_create}"
+            );
+
+            // Explicit header query shows both caller and `implementation → .cpp`.
+            let q_hdr = query_report(index, "cpp/order.hpp::OrderService::create", "all", 4096)
+                .unwrap()
+                .into_string();
+            assert!(
+                q_hdr.contains("cpp/main.cpp::main")
+                    && q_hdr.contains("implementation → cpp/order.cpp::OrderService::create"),
+                "{label}: unexpected header query:\n{q_hdr}"
+            );
+
+            // C `.h` <-> `.c` path & query parity.
+            let c_path = path_report(index, "run_billing", "round_half", 4096)
+                .unwrap()
+                .into_string();
+            assert!(
+                c_path.contains("c/main.c::run_billing")
+                    && c_path.contains("c/api.h::compute_tax")
+                    && c_path.contains("→ implementation at c/api.c:")
+                    && c_path.contains("c/api.c::compute_tax")
+                    && c_path.contains("c/api.c::round_half"),
+                "{label}: unexpected C path:\n{c_path}"
+            );
+            let q_tax = query_report(index, "compute_tax", "all", 4096)
+                .unwrap()
+                .into_string();
+            assert!(
+                q_tax.contains("c/api.c::compute_tax")
+                    && q_tax.contains("call from c/main.c::run_billing")
+                    && q_tax.contains("c/api.c::round_half"),
+                "{label}: unexpected C query compute_tax:\n{q_tax}"
+            );
+        }
     }
 }

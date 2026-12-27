@@ -1179,6 +1179,15 @@ fn tests_for_symbol<'a>(index: &'a Index, id: usize, walk_depth: usize) -> Symbo
                     }
                 }
             }
+            for edge in index.outgoing(curr) {
+                if index.is_c_cpp_header_impl_edge(edge) {
+                    consider(
+                        Dependent::Symbol(edge.to),
+                        edge,
+                        curr_possible || edge.inferred,
+                    );
+                }
+            }
             if let Some(target_type) = resolve_external_trait_impl_target(index, curr) {
                 if curr != id {
                     let prefix_hops = hop.saturating_sub(1);
@@ -1261,12 +1270,20 @@ fn tests_for_symbol<'a>(index: &'a Index, id: usize, walk_depth: usize) -> Symbo
                 Dependent::Symbol(tid) => {
                     seen_symbols.insert(tid);
                     visited_symbols.push(tid);
+                    let file = &definitions[tid].location.file;
                     if definitions[tid].test {
                         record_test(&mut found, tid, hop, possible);
-                    } else if matches!(definitions[tid].kind.as_str(), "file" | "module")
-                        && is_review_test_file(&definitions[tid].location.file)
+                    } else if is_review_test_file(file)
+                        && (matches!(definitions[tid].kind.as_str(), "file" | "module")
+                            || !index
+                                .at(&Location {
+                                    file: file.clone(),
+                                    start: 1,
+                                    end: usize::MAX,
+                                })
+                                .into_iter()
+                                .any(|other| definitions[other].test))
                     {
-                        let file = &definitions[tid].location.file;
                         file_hits
                             .entry(file.clone())
                             .or_insert_with(|| TestFileHit {
@@ -1275,8 +1292,8 @@ fn tests_for_symbol<'a>(index: &'a Index, id: usize, walk_depth: usize) -> Symbo
                                 at: edge.location.clone(),
                                 note: None,
                             });
+                        frontier.push((tid, possible, false));
                     } else {
-                        let file = &definitions[tid].location.file;
                         if !is_review_test_file(file) {
                             reached_files.insert(file.clone());
                         }
@@ -2467,6 +2484,12 @@ fn resolve_deleted_symbols(
                         .map(|edge| (Some(edge.to), edge)),
                 );
             }
+            dep_edges.extend(
+                rebuilt_index
+                    .outgoing(restored_id)
+                    .filter(|edge| rebuilt_index.is_c_cpp_header_impl_edge(edge))
+                    .map(|edge| (Some(edge.to), edge)),
+            );
             for (rebuilt_dep, edge) in dep_edges {
                 if rebuilt_dep.is_some_and(|from| all_restored.contains(&from)) {
                     continue;
@@ -7629,6 +7652,504 @@ mod tests {
         assert!(
             untested.iter().any(|n| n.ends_with("NeverTested::fmt")),
             "external trait impl on untested NeverTested must stay a coverage gap:\n{gap_text}\n{untested:?}"
+        );
+    }
+
+    #[test]
+    fn review_bridges_cpp_and_c_header_impl_blast_radius_and_test_coverage() {
+        if !Grammar::Cpp.is_available() || !Grammar::C.is_available() {
+            return;
+        }
+        let (_dir, root) = init_git_repo(&[
+            (
+                "cpp/order.hpp",
+                concat!(
+                    "#pragma once\n",
+                    "class OrderService {\n",
+                    "public:\n",
+                    "  void create();\n",
+                    "  void validate();\n",
+                    "  void untested_op();\n",
+                    "};\n",
+                ),
+            ),
+            (
+                "cpp/order.cpp",
+                concat!(
+                    "#include \"order.hpp\"\n\n",
+                    "void OrderService::validate() {}\n",
+                    "void OrderService::create() {\n",
+                    "  this->validate();\n",
+                    "}\n",
+                    "void OrderService::untested_op() {}\n",
+                ),
+            ),
+            (
+                "cpp/main.cpp",
+                concat!(
+                    "#include <memory>\n",
+                    "#include \"order.hpp\"\n\n",
+                    "void dispatch_cpp_order() {\n",
+                    "  std::unique_ptr<OrderService> svc = std::make_unique<OrderService>();\n",
+                    "  svc->create();\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "tests/order_test.cpp",
+                concat!(
+                    "#include \"../cpp/order.hpp\"\n",
+                    "void dispatch_cpp_order();\n",
+                    "void test_order_service() {\n",
+                    "  OrderService svc;\n",
+                    "  svc.create();\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "c/api.h",
+                "int compute_tax(int cents);\nint total_with_tax(int cents);\n",
+            ),
+            (
+                "c/api.c",
+                concat!(
+                    "#include \"api.h\"\n",
+                    "int compute_tax(int cents) { return cents / 10; }\n",
+                    "int total_with_tax(int cents) { return cents + compute_tax(cents); }\n",
+                ),
+            ),
+            (
+                "tests/api_test.c",
+                concat!(
+                    "#include \"../c/api.h\"\n",
+                    "int test_total_with_tax(void) { return total_with_tax(100); }\n",
+                ),
+            ),
+        ]);
+
+        // 1. Edit `cpp/order.cpp::OrderService::create`: bridges through `cpp/order.hpp`
+        //    to `dispatch_cpp_order` and `tests/order_test.cpp`, with ZERO false coverage gaps.
+        fs::write(
+            root.join("cpp/order.cpp"),
+            concat!(
+                "#include \"order.hpp\"\n\n",
+                "void OrderService::validate() {}\n",
+                "void OrderService::create() {\n",
+                "  this->validate();\n",
+                "  this->validate();\n",
+                "}\n",
+                "void OrderService::untested_op() {}\n",
+            ),
+        )
+        .unwrap();
+        let (cpp_json, cpp_text) = review_json_and_text(&root, 2);
+        assert!(
+            cpp_json["untested_symbols"].as_array().unwrap().is_empty(),
+            "tested C++ out-of-line impl must emit ZERO coverage gaps:\n{cpp_text}\n{cpp_json:#}"
+        );
+        let blast = cpp_json["blast_radius"].as_array().unwrap();
+        assert!(
+            blast
+                .iter()
+                .any(|b| b["dependent"]["name"] == "OrderService::create"
+                    && b["dependent"]["file"] == "cpp/order.hpp"),
+            "blast radius missed bridged header decl:\n{cpp_text}\n{blast:#?}"
+        );
+        assert!(
+            blast
+                .iter()
+                .any(|b| b["dependent"]["name"] == "dispatch_cpp_order"),
+            "blast radius missed cpp/main.cpp caller via header:\n{cpp_text}\n{blast:#?}"
+        );
+        let tests_arr = cpp_json["tests"].as_array().unwrap();
+        assert!(
+            tests_arr
+                .iter()
+                .any(|t| t["file"] == "tests/order_test.cpp"),
+            "review tests missed tests/order_test.cpp:\n{cpp_text}\n{tests_arr:#?}"
+        );
+
+        // 2. Edit `c/api.h::compute_tax` when ONLY the `.c` impl is called & tested via `total_with_tax`:
+        //    bridging `.h -> .c` must surface `c/api.c::compute_tax` and `tests/api_test.c` with 0 coverage gaps.
+        git(&root, &["checkout", "--", "cpp/order.cpp"]);
+        fs::write(
+            root.join("c/api.h"),
+            "int compute_tax(int cents); /* updated */\nint total_with_tax(int cents);\n",
+        )
+        .unwrap();
+        let (c_json, c_text) = review_json_and_text(&root, 2);
+        assert!(
+            c_json["untested_symbols"].as_array().unwrap().is_empty(),
+            "header prototype whose .c impl is tested must emit ZERO coverage gaps:\n{c_text}\n{c_json:#}"
+        );
+        let c_blast = c_json["blast_radius"].as_array().unwrap();
+        assert!(
+            c_blast
+                .iter()
+                .any(|b| b["dependent"]["name"] == "compute_tax"
+                    && b["dependent"]["file"] == "c/api.c"),
+            "blast radius missed bridged c/api.c impl:\n{c_text}\n{c_blast:#?}"
+        );
+        assert!(
+            c_json["tests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["file"] == "tests/api_test.c"),
+            "review tests missed tests/api_test.c via c/api.c impl:\n{c_text}\n{c_json:#}"
+        );
+
+        // 3. Soundness: editing genuinely untested `OrderService::untested_op` still flags a coverage gap.
+        git(&root, &["checkout", "--", "c/api.h"]);
+        fs::write(
+            root.join("cpp/order.cpp"),
+            concat!(
+                "#include \"order.hpp\"\n\n",
+                "void OrderService::validate() {}\n",
+                "void OrderService::create() {\n",
+                "  this->validate();\n",
+                "}\n",
+                "void OrderService::untested_op() { int x = 1; (void)x; }\n",
+            ),
+        )
+        .unwrap();
+        let (gap_json, gap_text) = review_json_and_text(&root, 2);
+        let untested: Vec<&str> = gap_json["untested_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            untested.contains(&"OrderService::untested_op"),
+            "genuinely untested C++ method must still be reported as a coverage gap:\n{gap_text}\n{untested:?}"
+        );
+    }
+
+    #[test]
+    fn review_traces_asyncapi_2_and_3_bridges_zero_coverage_gaps_and_deleted_channels() {
+        if !Grammar::Python.is_available() || !Grammar::TypeScript.is_available() {
+            return;
+        }
+        let (_dir, root) = init_git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"evrev\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "spec/orders_asyncapi.yaml",
+                concat!(
+                    "asyncapi: 2.6.0\n",
+                    "channels:\n",
+                    "  orders.created:\n",
+                    "    publish:\n",
+                    "      operationId: publishOrderCreated\n",
+                    "      message:\n",
+                    "        $ref: '#/components/messages/OrderCreated'\n",
+                    "    subscribe:\n",
+                    "      operationId: onOrderCreated\n",
+                    "      message:\n",
+                    "        $ref: '#/components/messages/OrderCreated'\n",
+                    "  orders.legacy:\n",
+                    "    subscribe:\n",
+                    "      operationId: onLegacyOrder\n",
+                    "      message:\n",
+                    "        $ref: '#/components/messages/LegacyOrder'\n",
+                    "components:\n",
+                    "  messages:\n",
+                    "    OrderCreated:\n",
+                    "      payload:\n",
+                    "        $ref: '#/components/schemas/OrderPayload'\n",
+                    "    LegacyOrder:\n",
+                    "      payload:\n",
+                    "        $ref: '#/components/schemas/UnusedAsyncSchema'\n",
+                    "  schemas:\n",
+                    "    OrderPayload:\n",
+                    "      type: object\n",
+                    "      properties:\n",
+                    "        id:\n",
+                    "          type: string\n",
+                    "    UnusedAsyncSchema:\n",
+                    "      type: object\n",
+                    "      properties:\n",
+                    "        note:\n",
+                    "          type: string\n",
+                ),
+            ),
+            (
+                "events/users_asyncapi.json",
+                concat!(
+                    "{\n",
+                    "  \"asyncapi\": \"3.0.0\",\n",
+                    "  \"channels\": {\n",
+                    "    \"userSignedup\": {\n",
+                    "      \"address\": \"user/signedup\",\n",
+                    "      \"messages\": {\n",
+                    "        \"signedUp\": { \"$ref\": \"#/components/messages/UserSignedUp\" }\n",
+                    "      }\n",
+                    "    }\n",
+                    "  },\n",
+                    "  \"operations\": {\n",
+                    "    \"sendUserSignedup\": {\n",
+                    "      \"action\": \"send\",\n",
+                    "      \"channel\": { \"$ref\": \"#/channels/userSignedup\" },\n",
+                    "      \"messages\": [\n",
+                    "        { \"$ref\": \"#/channels/userSignedup/messages/signedUp\" }\n",
+                    "      ]\n",
+                    "    }\n",
+                    "  },\n",
+                    "  \"components\": {\n",
+                    "    \"messages\": {\n",
+                    "      \"UserSignedUp\": {\n",
+                    "        \"payload\": { \"$ref\": \"#/components/schemas/UserSignedUpPayload\" }\n",
+                    "      }\n",
+                    "    },\n",
+                    "    \"schemas\": {\n",
+                    "      \"UserSignedUpPayload\": {\n",
+                    "        \"type\": \"object\",\n",
+                    "        \"properties\": { \"userId\": { \"type\": \"string\" } }\n",
+                    "      }\n",
+                    "    }\n",
+                    "  }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub const ORDERS_CREATED: &str = \"orders.created\";\n",
+                    "pub struct OrderPayload { pub id: String }\n",
+                    "pub fn publish_order_created(payload: OrderPayload) -> (&'static str, String) {\n",
+                    "    (ORDERS_CREATED, payload.id)\n",
+                    "}\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    use super::*;\n",
+                    "    #[test]\n",
+                    "    fn test_publish_order_created() {\n",
+                    "        let (ch, _) = publish_order_created(OrderPayload { id: \"1\".into() });\n",
+                    "        assert_eq!(ch, ORDERS_CREATED);\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "worker/consumer.py",
+                concat!(
+                    "def on_order_created(event):\n",
+                    "    return event\n\n",
+                    "def on_legacy_order(event):\n",
+                    "    return event\n",
+                ),
+            ),
+            (
+                "worker/test_consumer.py",
+                concat!(
+                    "from worker.consumer import on_order_created, on_legacy_order\n\n",
+                    "def test_on_order_created():\n",
+                    "    assert on_order_created({})\n\n",
+                    "def test_on_legacy_order():\n",
+                    "    assert on_legacy_order({})\n",
+                ),
+            ),
+            (
+                "web/events.ts",
+                concat!(
+                    "export function sendUserSignedup(userId: string) {\n",
+                    "  return { userId };\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "web/events.test.ts",
+                concat!(
+                    "import { sendUserSignedup } from './events';\n",
+                    "it('sends signup event', () => {\n",
+                    "  return sendUserSignedup('42');\n",
+                    "});\n",
+                ),
+            ),
+        ]);
+
+        // 1. Edit AsyncAPI 2.x (`spec/orders_asyncapi.yaml`, under `spec/`!) and
+        //    AsyncAPI 3.x (`events/users_asyncapi.json`):
+        //    - Both classified as Source (`files.source == 2`)
+        //    - ZERO false Coverage gaps on declarative AsyncAPI definitions
+        //    - Surfaces `[bridge:AsyncAPI↔Rust]`, `[bridge:AsyncAPI↔Python]`, `[bridge:AsyncAPI↔TypeScript]`
+        //    - Blast radius & tests reach Rust, Python, and TypeScript producers/consumers!
+        fs::write(
+            root.join("spec/orders_asyncapi.yaml"),
+            concat!(
+                "asyncapi: 2.6.0\n",
+                "channels:\n",
+                "  orders.created:\n",
+                "    publish:\n",
+                "      operationId: publishOrderCreated\n",
+                "      summary: Emit order created event\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/OrderCreated'\n",
+                "    subscribe:\n",
+                "      operationId: onOrderCreated\n",
+                "      summary: Consume order created event\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/OrderCreated'\n",
+                "  orders.legacy:\n",
+                "    subscribe:\n",
+                "      operationId: onLegacyOrder\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/LegacyOrder'\n",
+                "components:\n",
+                "  messages:\n",
+                "    OrderCreated:\n",
+                "      payload:\n",
+                "        $ref: '#/components/schemas/OrderPayload'\n",
+                "    LegacyOrder:\n",
+                "      payload:\n",
+                "        $ref: '#/components/schemas/UnusedAsyncSchema'\n",
+                "  schemas:\n",
+                "    OrderPayload:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        id:\n",
+                "          type: string\n",
+                "        currency:\n",
+                "          type: string\n",
+                "    UnusedAsyncSchema:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        note:\n",
+                "          type: string\n",
+                "        extra:\n",
+                "          type: string\n",
+            ),
+        )
+        .unwrap();
+        let users_src = fs::read_to_string(root.join("events/users_asyncapi.json")).unwrap();
+        fs::write(
+            root.join("events/users_asyncapi.json"),
+            users_src.replace(
+                "\"action\": \"send\",",
+                "\"action\": \"send\",\n      \"summary\": \"Send signup\",",
+            ),
+        )
+        .unwrap();
+
+        let (rev_json, rev_text) = review_json_and_text(&root, 2);
+        assert_eq!(rev_json["files"]["source"], json!(2), "{rev_text}");
+        assert!(
+            rev_json["untested_symbols"].as_array().unwrap().is_empty(),
+            "declarative AsyncAPI specs must emit ZERO coverage gaps:\n{rev_text}\n{rev_json:#}"
+        );
+        assert!(
+            !rev_text.contains("Coverage gap"),
+            "review text must not contain Coverage gap:\n{rev_text}"
+        );
+        for badge in [
+            "[bridge:AsyncAPI↔Rust]",
+            "[bridge:AsyncAPI↔Python]",
+            "[bridge:AsyncAPI↔TypeScript]",
+        ] {
+            assert!(
+                rev_text.contains(badge),
+                "expected {badge} in review output:\n{rev_text}"
+            );
+        }
+        let blast = rev_json["blast_radius"].as_array().unwrap();
+        for expected in [
+            "publish_order_created",
+            "on_order_created",
+            "sendUserSignedup",
+        ] {
+            assert!(
+                blast.iter().any(|b| b["dependent"]["name"] == expected),
+                "AsyncAPI blast radius missed {expected}:\n{rev_text}\n{blast:#?}"
+            );
+        }
+        let tests_arr = rev_json["tests"].as_array().unwrap();
+        for expected_test in [
+            "test_publish_order_created",
+            "test_on_order_created",
+            "\"sends signup event\"",
+        ] {
+            assert!(
+                tests_arr.iter().any(|t| t["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with(expected_test))),
+                "AsyncAPI review tests missed {expected_test}:\n{rev_text}\n{tests_arr:#?}"
+            );
+        }
+
+        // 2. Delete `orders.legacy` channel, `LegacyOrder` message, and `UnusedAsyncSchema` schema
+        //    from `spec/orders_asyncapi.yaml` -> detects all 3 deletions and surfaces external Python caller!
+        git(&root, &["checkout", "--", "events/users_asyncapi.json"]);
+        fs::write(
+            root.join("spec/orders_asyncapi.yaml"),
+            concat!(
+                "asyncapi: 2.6.0\n",
+                "channels:\n",
+                "  orders.created:\n",
+                "    publish:\n",
+                "      operationId: publishOrderCreated\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/OrderCreated'\n",
+                "    subscribe:\n",
+                "      operationId: onOrderCreated\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/OrderCreated'\n",
+                "components:\n",
+                "  messages:\n",
+                "    OrderCreated:\n",
+                "      payload:\n",
+                "        $ref: '#/components/schemas/OrderPayload'\n",
+                "  schemas:\n",
+                "    OrderPayload:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        id:\n",
+                "          type: string\n",
+            ),
+        )
+        .unwrap();
+
+        let (del_json, del_text) = review_json_and_text(&root, 2);
+        let deleted: Vec<(&str, &str)> = del_json["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c.get("status").and_then(Value::as_str) == Some("deleted"))
+            .filter_map(|c| Some((c.get("name")?.as_str()?, c.get("kind")?.as_str()?)))
+            .collect();
+        for expected in [
+            ("orders.legacy", "channel"),
+            ("LegacyOrder", "message"),
+            ("UnusedAsyncSchema", "schema"),
+        ] {
+            assert!(
+                deleted.contains(&expected),
+                "deleted AsyncAPI symbol {expected:?} must be detected:\n{del_text}\n{del_json:#}"
+            );
+        }
+        let legacy_del = del_json["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "orders.legacy" && c["status"] == "deleted")
+            .unwrap();
+        assert!(
+            legacy_del["external_refs"].as_u64().unwrap_or(0) >= 1,
+            "deleted orders.legacy channel must report Python external caller:\n{del_text}\n{legacy_del:#}"
+        );
+        assert_ne!(
+            del_json["risk"], "low",
+            "deleting a referenced AsyncAPI channel must elevate risk:\n{del_text}\n{del_json:#}"
+        );
+        assert!(
+            del_json["blast_radius"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["dependent"]["name"] == "on_legacy_order"),
+            "blast radius must surface Python consumer of deleted AsyncAPI channel:\n{del_text}\n{del_json:#}"
         );
     }
 }

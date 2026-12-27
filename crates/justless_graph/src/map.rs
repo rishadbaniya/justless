@@ -7286,6 +7286,15 @@ fn build_unused_with_graph(
             let has_external_caller = index.incoming(id).any(|edge| match edge.from {
                 None => true,
                 Some(from) => !is_same_or_member(&index.definitions[from].qualified, owner),
+            }) || index.c_cpp_impl_of(id).is_some_and(|impl_id| {
+                index.incoming(impl_id).any(|edge| match edge.from {
+                    None => true,
+                    Some(from) => {
+                        from != id
+                            && from != impl_id
+                            && !is_same_or_member(&index.definitions[from].qualified, owner)
+                    }
+                })
             });
             if has_external_caller {
                 used_owners.insert(owner);
@@ -7305,6 +7314,13 @@ fn build_unused_with_graph(
             continue;
         }
         if referenced_qualified.contains(&(def.qualified.as_str(), def.kind.as_str())) {
+            continue;
+        }
+        if index.c_cpp_impl_of(id).is_some_and(|impl_id| {
+            index
+                .incoming(impl_id)
+                .any(|edge| edge.from != Some(id) && edge.from != Some(impl_id))
+        }) {
             continue;
         }
         let fid = files.def_file[id];
@@ -13098,5 +13114,99 @@ def list_orders():
                 .any(|l| l["lang"] == "AsyncAPI" && l["layer"] == "api" && l["files"] == 2),
             "expected AsyncAPI api layer in HTML summary: {layers:?}"
         );
+    }
+
+    #[test]
+    fn cpp_and_c_header_impl_bridge_has_no_false_unused_or_import_cycles() {
+        if !Grammar::Cpp.is_available() || !Grammar::C.is_available() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        write(
+            "cpp/order.hpp",
+            concat!(
+                "#pragma once\n",
+                "class OrderService {\n",
+                "public:\n",
+                "  void create();\n",
+                "  void validate();\n",
+                "};\n",
+            ),
+        );
+        write(
+            "cpp/order.cpp",
+            concat!(
+                "#include \"order.hpp\"\n\n",
+                "void OrderService::validate() {}\n",
+                "void OrderService::create() {\n",
+                "  this->validate();\n",
+                "}\n",
+            ),
+        );
+        write(
+            "cpp/main.cpp",
+            concat!(
+                "#include <memory>\n",
+                "#include \"order.hpp\"\n\n",
+                "int main() {\n",
+                "  std::unique_ptr<OrderService> svc = std::make_unique<OrderService>();\n",
+                "  svc->create();\n",
+                "  return 0;\n",
+                "}\n",
+            ),
+        );
+        write(
+            "c/api.h",
+            "int compute_tax(int cents);\nint total_with_tax(int cents);\n",
+        );
+        write(
+            "c/api.c",
+            concat!(
+                "#include \"api.h\"\n",
+                "int compute_tax(int cents) { return cents / 10; }\n",
+                "int total_with_tax(int cents) { return cents + compute_tax(cents); }\n",
+            ),
+        );
+        write(
+            "c/main.c",
+            concat!(
+                "#include \"api.h\"\n",
+                "int main(void) { return total_with_tax(100); }\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        // 1. Bridging `.hpp -> .cpp` and `.h -> .c` must never create false import cycles.
+        let (_, _, cycle_summary) = build_cycles(&ws, &index);
+        assert_eq!(cycle_summary["scc_count"].as_u64(), Some(0));
+
+        // 2. Neither header declarations nor out-of-line implementations are falsely flagged unused.
+        let unused_report = build_unused(&ws, &index);
+        let unused_names: BTreeSet<&str> = unused_report
+            .private
+            .iter()
+            .chain(&unused_report.exported)
+            .map(|i| i.name.as_str())
+            .collect();
+        for used in [
+            "OrderService",
+            "OrderService::create",
+            "OrderService::validate",
+            "compute_tax",
+            "total_with_tax",
+        ] {
+            assert!(
+                !unused_names.contains(used),
+                "bridged C/C++ symbol {used} must not be flagged as unused: {unused_names:?}"
+            );
+        }
     }
 }

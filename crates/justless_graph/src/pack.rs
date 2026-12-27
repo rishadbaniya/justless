@@ -1221,7 +1221,7 @@ struct ModuleExpansion {
 fn schema_kind_bonus(kind: &str) -> usize {
     match kind {
         "service" | "message" | "model" | "type" | "interface" | "input" | "union" | "table"
-        | "view" | "endpoint" | "schema" => 12,
+        | "view" | "endpoint" | "schema" | "channel" | "operation" => 12,
         "rpc" | "mutation" | "query" | "subscription" | "enum" | "scalar" | "fragment"
         | "trigger" | "function" | "procedure" => 8,
         _ => 0,

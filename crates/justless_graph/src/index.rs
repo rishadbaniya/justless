@@ -19,7 +19,7 @@ use justless_syntax::rust_syntax::{
 };
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 30;
+const FACTS_VERSION: u32 = 31;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -56,6 +56,10 @@ struct Parsed {
     helm: Option<polyglot::HelmFacts>,
     #[serde(default)]
     idl: Option<idl_graph::IdlFacts>,
+    /// Enclosing C++ namespace path (or `"::<anon>"` / `"::<static>"` internal-linkage
+    /// sentinel) for C/C++ definitions, keyed by index in `foreign.definitions`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cpp_namespaces: BTreeMap<usize, String>,
     fingerprint: Fingerprint,
     stamp: Option<FileStamp>,
 }
@@ -479,6 +483,56 @@ impl Index {
         self.external_trait_impls.contains_key(&id)
     }
 
+    /// Whether `edge` is a C/C++ header declaration -> out-of-line
+    /// implementation bridge emitted by [`Index::add_foreign`].
+    pub(crate) fn is_c_cpp_header_impl_edge(&self, edge: &Edge) -> bool {
+        if edge.kind != Kind::Method || edge.inferred {
+            return false;
+        }
+        let Some(from_id) = edge.from else {
+            return false;
+        };
+        if from_id == edge.to {
+            return false;
+        }
+        let (Some(decl_def), Some(impl_def)) =
+            (self.definitions.get(from_id), self.definitions.get(edge.to))
+        else {
+            return false;
+        };
+        is_c_cpp_header(&decl_def.location.file)
+            && is_c_cpp_impl(&impl_def.location.file)
+            && edge.location.file == impl_def.location.file
+            && edge.location.start == impl_def.declaration
+            && edge.location.end == impl_def.declaration
+            && matches!(decl_def.kind.as_str(), "function" | "method")
+            && matches!(impl_def.kind.as_str(), "function" | "method")
+    }
+
+    /// If `decl_id` is a C/C++ header declaration bridged to an unambiguous
+    /// out-of-line implementation, returns the implementation's definition id.
+    pub(crate) fn c_cpp_impl_of(&self, decl_id: usize) -> Option<usize> {
+        let def = self.definitions.get(decl_id)?;
+        if !is_c_cpp_header(&def.location.file) {
+            return None;
+        }
+        self.outgoing(decl_id)
+            .find(|edge| self.is_c_cpp_header_impl_edge(edge))
+            .map(|edge| edge.to)
+    }
+
+    /// If `impl_id` is a C/C++ out-of-line implementation bridged from an
+    /// unambiguous header declaration, returns the declaration's definition id.
+    pub(crate) fn c_cpp_decl_of(&self, impl_id: usize) -> Option<usize> {
+        let def = self.definitions.get(impl_id)?;
+        if !is_c_cpp_impl(&def.location.file) {
+            return None;
+        }
+        self.incoming(impl_id)
+            .find(|edge| self.is_c_cpp_header_impl_edge(edge))
+            .and_then(|edge| edge.from)
+    }
+
     pub fn open(workspace: &Workspace) -> Result<Self> {
         workspace.prepare_state()?;
         let json_path = workspace.state.join("index.json");
@@ -643,21 +697,36 @@ impl Index {
                 }
                 continue;
             }
-            let (syntax, foreign, helm, idl, error) = if is_rust(&file) {
+            let (syntax, foreign, helm, idl, cpp_namespaces, error) = if is_rust(&file) {
                 match rust_syntax::parse(text) {
-                    Ok(syntax) => (syntax, None, None, None, None),
+                    Ok(syntax) => (syntax, None, None, None, BTreeMap::new(), None),
                     Err(error) => (
                         Syntax::default(),
                         None,
                         None,
                         None,
+                        BTreeMap::new(),
                         Some(format!("line {}: {error}", error.span().start().line)),
                     ),
                 }
             } else if let Some(grammar) = grammar {
                 match parsers.parse(grammar, text) {
-                    Ok(facts) => (Syntax::default(), Some(facts), None, None, None),
-                    Err(error) => (Syntax::default(), None, None, None, Some(error.to_string())),
+                    Ok(facts) => {
+                        let cpp_ns = if matches!(grammar, Grammar::C | Grammar::Cpp) {
+                            extract_cpp_namespaces(text, &facts.definitions, is_c_cpp_impl(&file))
+                        } else {
+                            BTreeMap::new()
+                        };
+                        (Syntax::default(), Some(facts), None, None, cpp_ns, None)
+                    }
+                    Err(error) => (
+                        Syntax::default(),
+                        None,
+                        None,
+                        None,
+                        BTreeMap::new(),
+                        Some(error.to_string()),
+                    ),
                 }
             } else if let Some(idl_lang) = idl_lang {
                 (
@@ -665,6 +734,7 @@ impl Index {
                     None,
                     None,
                     Some(idl_graph::parse(idl_lang, text)),
+                    BTreeMap::new(),
                     None,
                 )
             } else if let Some((chart_root, role)) = helm_role {
@@ -673,10 +743,11 @@ impl Index {
                     None,
                     Some(polyglot::parse_helm(chart_root, role, text)),
                     None,
+                    BTreeMap::new(),
                     None,
                 )
             } else {
-                (Syntax::default(), None, None, None, None)
+                (Syntax::default(), None, None, None, BTreeMap::new(), None)
             };
             cache.files.insert(
                 file,
@@ -687,6 +758,7 @@ impl Index {
                     foreign,
                     helm,
                     idl,
+                    cpp_namespaces,
                     fingerprint: Fingerprint::new(text),
                     stamp,
                 },
@@ -1808,6 +1880,7 @@ impl Index {
         }
 
         let mut seen = HashSet::new();
+        let mut c_cpp_includes = HashMap::<&str, Vec<&str>>::new();
         for (&file, &(module, origin, facts)) in &units {
             let family = facts.grammar.family();
             let mut aliases = BTreeMap::<&str, Vec<usize>>::new();
@@ -1887,8 +1960,17 @@ impl Index {
                     }
                     continue;
                 };
-                let &(target_module, _, _) = &units[target];
+                let &(target_module, _, target_facts) = &units[target];
                 attach(module, target_module, Kind::Import, import.line, false);
+                if matches!(facts.grammar, Grammar::C | Grammar::Cpp)
+                    && matches!(target_facts.grammar, Grammar::C | Grammar::Cpp)
+                    && is_c_cpp_header(target)
+                {
+                    let inc = c_cpp_includes.entry(file).or_default();
+                    if !inc.contains(&target) {
+                        inc.push(target);
+                    }
+                }
                 if !import.reexport
                     && let Some(ns) = import.namespace.as_deref()
                 {
@@ -2252,6 +2334,147 @@ impl Index {
                 {
                     attach(from, to, reference.kind, reference.line, inferred);
                 }
+            }
+        }
+
+        // Bridge unambiguous C/C++ header declarations (`*.h`, `*.hpp`, `*.hh`, `*.hxx`)
+        // to their out-of-line implementations (`*.c`, `*.cpp`, `*.cc`, `*.cxx`, `*.mm`)
+        // when the implementation includes the header (directly or transitively).
+        if !c_cpp_includes.is_empty() {
+            let mut hdr_callables =
+                HashMap::<&str, HashMap<String, Vec<(usize, &str, bool)>>>::new();
+            for (&file, &(_, origin, facts)) in &units {
+                if !matches!(facts.grammar, Grammar::C | Grammar::Cpp) || !is_c_cpp_header(file) {
+                    continue;
+                }
+                let parsed = overlay.parsed(cache, file);
+                let map = hdr_callables.entry(file).or_default();
+                for (pos, tag) in facts.definitions.iter().enumerate() {
+                    if !matches!(tag.kind.as_str(), "function" | "method") {
+                        continue;
+                    }
+                    let ns = parsed.cpp_namespaces.get(&pos).map(String::as_str);
+                    if matches!(ns, Some("::<anon>" | "::<static>")) {
+                        continue;
+                    }
+                    let (canonical, has_ns) = match ns {
+                        Some(prefix) if !prefix.is_empty() => {
+                            (format!("{prefix}::{}", tag.path), true)
+                        }
+                        _ => (tag.path.clone(), false),
+                    };
+                    map.entry(canonical).or_default().push((
+                        origin + pos,
+                        tag.kind.as_str(),
+                        has_ns,
+                    ));
+                }
+            }
+
+            let mut candidates_by_decl = BTreeMap::<usize, Vec<usize>>::new();
+            for (&impl_file, &(_, origin, facts)) in &units {
+                if !matches!(facts.grammar, Grammar::C | Grammar::Cpp) || !is_c_cpp_impl(impl_file)
+                {
+                    continue;
+                }
+                let Some(direct) = c_cpp_includes.get(impl_file) else {
+                    continue;
+                };
+                // Transitive workspace headers included by `impl_file`.
+                let mut included = BTreeSet::<&str>::new();
+                let mut queue = VecDeque::<&str>::new();
+                for &hdr in direct {
+                    if included.insert(hdr) {
+                        queue.push_back(hdr);
+                    }
+                }
+                while let Some(hdr) = queue.pop_front() {
+                    if let Some(nexts) = c_cpp_includes.get(hdr) {
+                        for &next_hdr in nexts {
+                            if is_c_cpp_header(next_hdr) && included.insert(next_hdr) {
+                                queue.push_back(next_hdr);
+                            }
+                        }
+                    }
+                }
+                if included.is_empty() {
+                    continue;
+                }
+
+                let parsed = overlay.parsed(cache, impl_file);
+                let mut impl_callables = HashMap::<String, Vec<(usize, &str, bool)>>::new();
+                for (pos, tag) in facts.definitions.iter().enumerate() {
+                    if !matches!(tag.kind.as_str(), "function" | "method") {
+                        continue;
+                    }
+                    let ns = parsed.cpp_namespaces.get(&pos).map(String::as_str);
+                    if matches!(ns, Some("::<anon>" | "::<static>")) {
+                        continue;
+                    }
+                    let canonical = match ns {
+                        Some(prefix) if !prefix.is_empty() => format!("{prefix}::{}", tag.path),
+                        _ => tag.path.clone(),
+                    };
+                    impl_callables.entry(canonical).or_default().push((
+                        origin + pos,
+                        tag.kind.as_str(),
+                        tag.path.contains("::"),
+                    ));
+                }
+
+                for (canonical, impl_entries) in impl_callables {
+                    if impl_entries.len() != 1 {
+                        continue;
+                    }
+                    let (impl_id, impl_kind, impl_has_scope) = impl_entries[0];
+                    let mut matching_decls = Vec::<usize>::new();
+                    let mut ambiguous_hdr = false;
+                    for &hdr in &included {
+                        let Some(entries) = hdr_callables.get(hdr).and_then(|m| m.get(&canonical))
+                        else {
+                            continue;
+                        };
+                        if entries.len() != 1 {
+                            ambiguous_hdr = true;
+                            break;
+                        }
+                        let (decl_id, decl_kind, decl_has_ns) = entries[0];
+                        let kind_matches = decl_kind == impl_kind
+                            || (decl_kind == "function"
+                                && decl_has_ns
+                                && impl_kind == "method"
+                                && impl_has_scope);
+                        if kind_matches {
+                            matching_decls.push(decl_id);
+                        }
+                    }
+                    if !ambiguous_hdr && matching_decls.len() == 1 {
+                        candidates_by_decl
+                            .entry(matching_decls[0])
+                            .or_default()
+                            .push(impl_id);
+                    }
+                }
+            }
+
+            let mut bridge_seen = HashSet::<(usize, usize, u8, usize)>::new();
+            for (decl_id, impl_ids) in candidates_by_decl {
+                if impl_ids.len() != 1 {
+                    continue;
+                }
+                let impl_id = impl_ids[0];
+                let impl_file = self.definitions[impl_id].location.file.clone();
+                let impl_line = self.definitions[impl_id].declaration;
+                Self::push_unique_edge(
+                    &mut self.edges,
+                    &mut bridge_seen,
+                    &impl_file,
+                    decl_id,
+                    impl_id,
+                    Kind::Method,
+                    impl_line,
+                    false,
+                );
             }
         }
 
@@ -3081,6 +3304,8 @@ impl Index {
         let matches: Vec<usize> = all.iter().copied().filter(|&id| kept(id)).collect();
         match matches.as_slice() {
             [symbol] => Ok(*symbol),
+            [first, second] if self.c_cpp_impl_of(*first) == Some(*second) => Ok(*second),
+            [first, second] if self.c_cpp_impl_of(*second) == Some(*first) => Ok(*first),
             [] => Err(anyhow!(
                 "symbol not found: {name}{}{}{}",
                 match all.len() {
@@ -3603,6 +3828,11 @@ impl Index {
             {
                 bridged_types.insert(target_type);
                 push(&mut best, &mut heap, target_type, hops + 1, true);
+            }
+            if let Some(impl_id) = self.c_cpp_impl_of(node)
+                && keep(&self.definitions[impl_id].location.file)
+            {
+                push(&mut best, &mut heap, impl_id, hops + 1, inferred);
             }
             let node_def = &self.definitions[node];
             let allow_type_ref = type_seeds.contains(&node) || bridged_types.contains(&node);
@@ -4356,6 +4586,7 @@ fn resolve_foreign_export<'a>(
         let can_reexport = match family {
             Grammar::JavaScript => imp.reexport,
             Grammar::Python => py_init && imp.namespace.is_none(),
+            Grammar::C => imp.wildcard && is_c_cpp_header(target),
             _ => false,
         };
         if !can_reexport {
@@ -4585,9 +4816,28 @@ fn import_target<'a>(
                 exact(with_rb.to_str()?)
             })
         }
-        // `#include "x.h"`, Julia's `include("x.jl")`, and Zig's `@import("./x.zig")`
-        // name a path relative to the importing file.
-        Grammar::C | Grammar::Julia | Grammar::Zig => exact(&normalize(&parent.join(source))?),
+        // `#include "x.h"` names a path relative to the importing file, workspace
+        // root, or a unique workspace header matching the relative path suffix.
+        Grammar::C => normalize(&parent.join(source))
+            .as_deref()
+            .and_then(exact)
+            .or_else(|| normalize(Path::new(source)).as_deref().and_then(exact))
+            .or_else(|| {
+                if !is_c_cpp_header(source) {
+                    return None;
+                }
+                let norm = normalize(Path::new(source))?;
+                let mut matches = by_family
+                    .get(&Grammar::C)?
+                    .iter()
+                    .copied()
+                    .filter(|cand| is_c_cpp_header(cand) && Path::new(cand).ends_with(&norm));
+                let first = matches.next()?;
+                matches.next().is_none().then_some(first)
+            }),
+        // Julia's `include("x.jl")` and Zig's `@import("./x.zig")` name a path
+        // relative to the importing file.
+        Grammar::Julia | Grammar::Zig => exact(&normalize(&parent.join(source))?),
         Grammar::Hcl if source.starts_with('.') => {
             let dir = normalize_rel_dir(file, source)?;
             let slash_prefix = if dir.is_empty() {
@@ -4620,6 +4870,390 @@ fn import_target<'a>(
         }
         _ => None,
     }
+}
+
+/// Whether `file` has a C/C++ header extension (`*.h`, `*.hpp`, `*.hh`, `*.hxx`).
+pub(crate) fn is_c_cpp_header(file: &str) -> bool {
+    Path::new(file)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("h")
+                || ext.eq_ignore_ascii_case("hpp")
+                || ext.eq_ignore_ascii_case("hh")
+                || ext.eq_ignore_ascii_case("hxx")
+        })
+}
+
+/// Whether `file` has a C/C++ implementation extension (`*.c`, `*.cpp`, `*.cc`, `*.cxx`, `*.mm`).
+pub(crate) fn is_c_cpp_impl(file: &str) -> bool {
+    Path::new(file)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("c")
+                || ext.eq_ignore_ascii_case("cpp")
+                || ext.eq_ignore_ascii_case("cc")
+                || ext.eq_ignore_ascii_case("cxx")
+                || ext.eq_ignore_ascii_case("mm")
+        })
+}
+
+/// Whether a C/C++ free-function header prefix (before `(`) contains the
+/// `static` internal-linkage storage class outside comments.
+fn has_static_storage_class(sig: &str) -> bool {
+    let before_params = sig.split('(').next().unwrap_or(sig);
+    let bytes = before_params.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                let done = bytes[i] == q;
+                i += 1;
+                if done {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if &bytes[start..i] == b"static" {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Scans a C/C++ source file for enclosing `namespace` scopes and internal-linkage
+/// `static` free functions in implementation files, returning a sparse map from
+/// `defs` index to namespace prefix (`"ns"`, `"a::b"`) or internal-linkage
+/// sentinel (`"::<anon>"`, `"::<static>"`).
+fn extract_cpp_namespaces(
+    text: &str,
+    defs: &[polyglot::Definition],
+    is_impl: bool,
+) -> BTreeMap<usize, String> {
+    if defs.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut out = BTreeMap::<usize, String>::new();
+    if is_impl {
+        for (idx, def) in defs.iter().enumerate() {
+            if def.kind == "function" && def.path == def.name {
+                let start = def.signature_start.min(text.len());
+                let end = def.header_end.min(text.len());
+                if start < end
+                    && text.is_char_boundary(start)
+                    && text.is_char_boundary(end)
+                    && has_static_storage_class(&text[start..end])
+                {
+                    out.insert(idx, "::<static>".to_owned());
+                }
+            }
+        }
+    }
+    if !text.contains("namespace") {
+        return out;
+    }
+
+    enum CppScope {
+        Namespace(String),
+        AnonNamespace,
+        Other,
+    }
+
+    let mut sorted_defs: Vec<(usize, usize)> = defs
+        .iter()
+        .enumerate()
+        .map(|(idx, def)| (idx, def.signature_start))
+        .collect();
+    sorted_defs.sort_unstable_by_key(|&(idx, start)| (start, idx));
+
+    let flush_defs =
+        |pos: usize, cursor: &mut usize, stack: &[CppScope], out: &mut BTreeMap<usize, String>| {
+            while *cursor < sorted_defs.len() && sorted_defs[*cursor].1 <= pos {
+                let def_idx = sorted_defs[*cursor].0;
+                *cursor += 1;
+                if out.contains_key(&def_idx) {
+                    continue;
+                }
+                if stack.iter().any(|s| matches!(s, CppScope::AnonNamespace)) {
+                    out.insert(def_idx, "::<anon>".to_owned());
+                } else {
+                    let mut ns = String::new();
+                    for scope in stack {
+                        if let CppScope::Namespace(part) = scope {
+                            if !ns.is_empty() {
+                                ns.push_str("::");
+                            }
+                            ns.push_str(part);
+                        }
+                    }
+                    if !ns.is_empty() {
+                        out.insert(def_idx, ns);
+                    }
+                }
+            }
+        };
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut cursor = 0usize;
+    let mut at_line_start = true;
+    let mut prev_using = false;
+    let mut pending_ns: Option<Vec<String>> = None;
+    let mut stack = Vec::<CppScope>::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c) {
+            i += 1;
+            continue;
+        }
+
+        flush_defs(i, &mut cursor, &stack, &mut out);
+
+        // Preprocessor directive line (with `\` line continuations).
+        if at_line_start && b == b'#' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                        i += 3;
+                        continue;
+                    }
+                }
+                if bytes[i] == b'\n' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            at_line_start = true;
+            continue;
+        }
+
+        // Line comment.
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment.
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            at_line_start = false;
+            continue;
+        }
+
+        // String or char literal.
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                let done = bytes[i] == q;
+                i += 1;
+                if done {
+                    break;
+                }
+            }
+            pending_ns = None;
+            prev_using = false;
+            at_line_start = false;
+            continue;
+        }
+
+        // Numeric literal (including C++14 `1'000` digit separators).
+        if b.is_ascii_digit() {
+            i += 1;
+            while i < len {
+                let c = bytes[i];
+                if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' {
+                    i += 1;
+                } else if c == b'\'' && bytes.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric())
+                {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            pending_ns = None;
+            prev_using = false;
+            at_line_start = false;
+            continue;
+        }
+
+        // Identifier (or raw string literal prefix `R"delim(...)delim"`).
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            if matches!(ident, "R" | "u8R" | "uR" | "UR" | "LR") && bytes.get(i) == Some(&b'"') {
+                let delim_start = i + 1;
+                let mut d = delim_start;
+                while d < len
+                    && d - delim_start <= 16
+                    && !matches!(bytes[d], b'(' | b')' | b'\\' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    d += 1;
+                }
+                if bytes.get(d) == Some(&b'(') {
+                    let delim = &bytes[delim_start..d];
+                    i = d + 1;
+                    while i < len {
+                        if bytes[i] == b')'
+                            && bytes.get(i + 1..i + 1 + delim.len()) == Some(delim)
+                            && bytes.get(i + 1 + delim.len()) == Some(&b'"')
+                        {
+                            i += 2 + delim.len();
+                            break;
+                        }
+                        i += 1;
+                    }
+                    pending_ns = None;
+                    prev_using = false;
+                    at_line_start = false;
+                    continue;
+                }
+            }
+            if let Some(ref mut segs) = pending_ns {
+                if ident != "inline" {
+                    segs.push(ident.to_owned());
+                }
+            } else if ident == "namespace" && !prev_using {
+                pending_ns = Some(Vec::new());
+            }
+            prev_using = ident == "using";
+            at_line_start = false;
+            continue;
+        }
+
+        // Scope separator inside `namespace a::b {`.
+        if b == b':' && bytes.get(i + 1) == Some(&b':') {
+            i += 2;
+            prev_using = false;
+            at_line_start = false;
+            continue;
+        }
+
+        // C++17 attribute inside `namespace [[deprecated]] a {`.
+        if b == b'[' && pending_ns.is_some() {
+            let mut depth = 1usize;
+            i += 1;
+            while i < len && depth > 0 {
+                match bytes[i] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    b'"' | b'\'' => {
+                        let q = bytes[i];
+                        i += 1;
+                        while i < len {
+                            if bytes[i] == b'\\' {
+                                i = (i + 2).min(len);
+                                continue;
+                            }
+                            let done = bytes[i] == q;
+                            i += 1;
+                            if done {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            prev_using = false;
+            at_line_start = false;
+            continue;
+        }
+
+        if b == b'{' {
+            let scope = match pending_ns.take() {
+                Some(segs) if segs.is_empty() => CppScope::AnonNamespace,
+                Some(segs) => CppScope::Namespace(segs.join("::")),
+                None => CppScope::Other,
+            };
+            stack.push(scope);
+            i += 1;
+            prev_using = false;
+            at_line_start = false;
+            continue;
+        }
+
+        if b == b'}' {
+            pending_ns = None;
+            stack.pop();
+            i += 1;
+            prev_using = false;
+            at_line_start = false;
+            continue;
+        }
+
+        pending_ns = None;
+        prev_using = false;
+        at_line_start = false;
+        i += 1;
+    }
+
+    flush_defs(len, &mut cursor, &stack, &mut out);
+    out
 }
 
 /// The largest ignore file Justless lets a parser read. Real ones are a few
@@ -8288,6 +8922,7 @@ mod binary {
     const ENTRY_FINGERPRINT: u8 = 1 << 4;
     const ENTRY_HELM: u8 = 1 << 5;
     const ENTRY_IDL: u8 = 1 << 6;
+    const ENTRY_CPP_NS: u8 = 1 << 7;
 
     const SYM_TEST: u8 = 1 << 0;
     const SYM_END_DELTA: u8 = 1 << 3;
@@ -8948,6 +9583,9 @@ mod binary {
         if parsed.idl.is_some() {
             flags |= ENTRY_IDL;
         }
+        if !parsed.cpp_namespaces.is_empty() {
+            flags |= ENTRY_CPP_NS;
+        }
         out.push(flags);
         write_raw_str(out, &parsed.digest);
         if let Some(error) = &parsed.error {
@@ -8978,6 +9616,14 @@ mod binary {
         }
         if let Some(facts) = &parsed.idl {
             encode_idl(out, interner, facts);
+        }
+        if !parsed.cpp_namespaces.is_empty() {
+            write_varint(out, parsed.cpp_namespaces.len() as u64);
+            for (&idx, ns) in &parsed.cpp_namespaces {
+                write_varint(out, idx as u64);
+                let ns_id = interner.intern(ns);
+                write_varint(out, u64::from(ns_id));
+            }
         }
     }
 
@@ -9026,6 +9672,21 @@ mod binary {
         } else {
             None
         };
+        let cpp_namespaces = if flags & ENTRY_CPP_NS != 0 {
+            let count = reader.read_usize()?;
+            let max_defs = foreign.as_ref().map_or(0, |f| f.definitions.len());
+            ensure!(count <= max_defs, "cpp namespace count exceeds definitions");
+            let mut map = BTreeMap::new();
+            for _ in 0..count {
+                let idx = reader.read_usize()?;
+                ensure!(idx < max_defs, "cpp namespace index out of bounds");
+                let ns = reader.read_interned(strings)?;
+                map.insert(idx, ns);
+            }
+            map
+        } else {
+            BTreeMap::new()
+        };
         Ok(Parsed {
             digest,
             syntax,
@@ -9033,6 +9694,7 @@ mod binary {
             foreign,
             helm,
             idl,
+            cpp_namespaces,
             fingerprint: Fingerprint(words),
             stamp,
         })
@@ -10590,6 +11252,7 @@ mod tests {
                 foreign: None,
                 helm: None,
                 idl: None,
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::new("pub fn alpha() { test_alpha(); }"),
                 stamp: Some(FileStamp {
                     device: 42,
@@ -10666,6 +11329,7 @@ mod tests {
                 }),
                 helm: None,
                 idl: None,
+                cpp_namespaces: BTreeMap::from([(0, "billing".to_owned())]),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -10748,6 +11412,7 @@ mod tests {
                     routes: Vec::new(),
                     channel_addresses: vec![(0, "orders.created".into())],
                 }),
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::new("asyncapi: 3.0.0\nchannels:\n  ordersCreated:\n"),
                 stamp: None,
             },
@@ -11934,6 +12599,7 @@ mod tests {
                     "replicaCount: 2\n",
                 )),
                 idl: None,
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -11959,6 +12625,7 @@ mod tests {
                     }],
                 }),
                 idl: None,
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -12028,6 +12695,7 @@ mod tests {
                 }),
                 helm: None,
                 idl: None,
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -12086,6 +12754,7 @@ mod tests {
                 }),
                 helm: None,
                 idl: None,
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -12896,6 +13565,7 @@ mod rust_receiver_tests {
                 foreign: None,
                 helm: None,
                 idl: None,
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -12942,6 +13612,7 @@ mod rust_receiver_tests {
                 foreign: None,
                 helm: None,
                 idl: None,
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -13984,6 +14655,7 @@ mod polyglot_graph_and_routes_tests {
                 foreign: None,
                 helm: None,
                 idl: None,
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -14806,6 +15478,7 @@ mod related_tests_and_module_tests {
                     routes: Vec::new(),
                     channel_addresses: Vec::new(),
                 }),
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -15537,6 +16210,7 @@ mod related_tests_and_module_tests {
                     }],
                     channel_addresses: Vec::new(),
                 }),
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -16009,6 +16683,7 @@ mod tests {
                 foreign: None,
                 helm: None,
                 idl: None,
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -16050,6 +16725,7 @@ mod tests {
                 foreign: None,
                 helm: None,
                 idl: None,
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -16521,6 +17197,7 @@ mod tests {
                     routes: Vec::new(),
                     channel_addresses: vec![(42, "orders.created".into())],
                 }),
+                cpp_namespaces: BTreeMap::new(),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -16750,5 +17427,325 @@ mod tests {
                 "{label}: orders.create_zig_order() must resolve cleanly across files"
             );
         }
+    }
+
+    #[test]
+    fn cpp_and_c_header_to_impl_bridging_with_namespaces_transitivity_and_cache_parity() {
+        if !Grammar::Cpp.is_available() || !Grammar::C.is_available() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+
+        // Direct C++ header <-> impl pair + caller.
+        write(
+            "cpp/order.hpp",
+            concat!(
+                "#pragma once\n",
+                "class OrderService {\n",
+                "public:\n",
+                "  void create();\n",
+                "  void validate();\n",
+                "};\n",
+            ),
+        );
+        write(
+            "cpp/order.cpp",
+            concat!(
+                "#include \"order.hpp\"\n\n",
+                "void OrderService::validate() {}\n",
+                "void OrderService::create() {\n",
+                "  this->validate();\n",
+                "}\n",
+            ),
+        );
+        write(
+            "cpp/main.cpp",
+            concat!(
+                "#include <memory>\n",
+                "#include \"order.hpp\"\n\n",
+                "int main() {\n",
+                "  std::unique_ptr<OrderService> svc = std::make_unique<OrderService>();\n",
+                "  svc->create();\n",
+                "  return 0;\n",
+                "}\n",
+            ),
+        );
+
+        // Transitive header include + namespaced class method & namespaced free function.
+        write(
+            "cpp/namespaced.hpp",
+            concat!(
+                "#pragma once\n",
+                "namespace billing {\n",
+                "class TaxEngine {\n",
+                "public:\n",
+                "  int calc();\n",
+                "};\n",
+                "void round_cents();\n",
+                "}\n",
+            ),
+        );
+        write(
+            "cpp/facade.hpp",
+            "#pragma once\n#include \"namespaced.hpp\"\n",
+        );
+        write(
+            "cpp/namespaced.cpp",
+            concat!(
+                "#include \"facade.hpp\"\n\n",
+                "int billing::TaxEngine::calc() {\n",
+                "  billing::round_cents();\n",
+                "  return 1;\n",
+                "}\n",
+                "void billing::round_cents() {}\n",
+            ),
+        );
+
+        // Plain C `.h` prototype <-> `.c` definition + `static` internal helper safety.
+        write(
+            "c/api.h",
+            concat!(
+                "int compute_tax(int cents);\n",
+                "int internal_helper(int x);\n",
+            ),
+        );
+        write(
+            "c/api.c",
+            concat!(
+                "#include \"api.h\"\n\n",
+                "static int internal_helper(int x) { return x / 10; }\n",
+                "int compute_tax(int cents) { return internal_helper(cents); }\n",
+            ),
+        );
+        write(
+            "c/main.c",
+            concat!(
+                "#include \"api.h\"\n",
+                "int run_c_billing(int cents) { return compute_tax(cents); }\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let cold = Index::open(&ws).unwrap();
+        let warm = Index::open(&ws).unwrap();
+
+        for (label, index) in [("cold", &cold), ("warm", &warm)] {
+            let main_fn = index.select("cpp/main.cpp::main").unwrap();
+            let create_decl = index.select("cpp/order.hpp::OrderService::create").unwrap();
+            let create_impl = index.select("cpp/order.cpp::OrderService::create").unwrap();
+            let validate_decl = index
+                .select("cpp/order.hpp::OrderService::validate")
+                .unwrap();
+            let validate_impl = index
+                .select("cpp/order.cpp::OrderService::validate")
+                .unwrap();
+
+            assert_eq!(
+                index.c_cpp_impl_of(create_decl),
+                Some(create_impl),
+                "{label}: create decl -> impl bridge"
+            );
+            assert_eq!(
+                index.c_cpp_decl_of(create_impl),
+                Some(create_decl),
+                "{label}: create impl <- decl bridge"
+            );
+            assert_eq!(
+                index.c_cpp_impl_of(validate_decl),
+                Some(validate_impl),
+                "{label}: validate decl -> impl bridge"
+            );
+            // Unqualified `OrderService::create` disambiguates to the bridged implementation.
+            assert_eq!(
+                index.select("OrderService::create").unwrap(),
+                create_impl,
+                "{label}: OrderService::create selects bridged impl"
+            );
+            assert_eq!(
+                index.select("OrderService::validate").unwrap(),
+                validate_impl,
+                "{label}: OrderService::validate selects bridged impl"
+            );
+
+            // End-to-end certain path: main -> order.hpp::create -> order.cpp::create -> order.hpp::validate -> order.cpp::validate
+            let chain = index
+                .path(main_fn, validate_impl)
+                .unwrap_or_else(|| panic!("{label}: expected path from main to validate"));
+            assert!(
+                chain.iter().all(|(edge, rev)| !edge.inferred && !*rev),
+                "{label}: path should use only forward certain edges: {chain:?}"
+            );
+            let nodes: Vec<&str> = chain
+                .iter()
+                .map(|(edge, _)| index.definitions[edge.to].qualified.as_str())
+                .collect();
+            assert_eq!(
+                nodes,
+                vec![
+                    "cpp/order.hpp::OrderService::create",
+                    "cpp/order.cpp::OrderService::create",
+                    "cpp/order.hpp::OrderService::validate",
+                    "cpp/order.cpp::OrderService::validate",
+                ],
+                "{label}: unexpected path hops"
+            );
+
+            // Transitive header include + namespaced method & free function.
+            let calc_decl = index.select("cpp/namespaced.hpp::TaxEngine::calc").unwrap();
+            let calc_impl = index
+                .select("cpp/namespaced.cpp::billing::TaxEngine::calc")
+                .unwrap();
+            assert_eq!(
+                index.c_cpp_impl_of(calc_decl),
+                Some(calc_impl),
+                "{label}: transitive namespaced method bridge"
+            );
+            let round_decl = index.select("cpp/namespaced.hpp::round_cents").unwrap();
+            let round_impl = index
+                .select("cpp/namespaced.cpp::billing::round_cents")
+                .unwrap();
+            assert_eq!(
+                index.c_cpp_impl_of(round_decl),
+                Some(round_impl),
+                "{label}: transitive namespaced free-function bridge"
+            );
+
+            // C `.h` prototype <-> `.c` definition bridging + `static` internal linkage guard.
+            let tax_decl = index.select("c/api.h::compute_tax").unwrap();
+            let tax_impl = index.select("c/api.c::compute_tax").unwrap();
+            let run_c = index.select("run_c_billing").unwrap();
+            assert_eq!(
+                index.c_cpp_impl_of(tax_decl),
+                Some(tax_impl),
+                "{label}: C compute_tax decl -> impl bridge"
+            );
+            assert_eq!(
+                index.select("compute_tax").unwrap(),
+                tax_impl,
+                "{label}: unqualified compute_tax selects bridged impl"
+            );
+            let helper_decl = index.select("c/api.h::internal_helper").unwrap();
+            let helper_impl = index.select("c/api.c::internal_helper").unwrap();
+            assert_eq!(
+                index.c_cpp_impl_of(helper_decl),
+                None,
+                "{label}: static internal_helper must never bridge to header decl"
+            );
+            let c_chain = index
+                .path(run_c, helper_impl)
+                .unwrap_or_else(|| panic!("{label}: expected C path run_c_billing -> helper"));
+            let c_nodes: Vec<&str> = c_chain
+                .iter()
+                .map(|(edge, _)| index.definitions[edge.to].qualified.as_str())
+                .collect();
+            assert_eq!(
+                c_nodes,
+                vec![
+                    "c/api.h::compute_tax",
+                    "c/api.c::compute_tax",
+                    "c/api.c::internal_helper",
+                ],
+                "{label}: unexpected C path hops"
+            );
+        }
+    }
+
+    #[test]
+    fn cpp_header_impl_bridging_rejects_ambiguous_and_unrelated_namespaces() {
+        if !Grammar::Cpp.is_available() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+
+        // 1. Two unrelated namespaces `a::Foo::run` vs `b::Foo::run`:
+        //    even when both headers are included together, `a` NEVER cross-links to `b`!
+        write(
+            "ns/a.hpp",
+            "namespace a {\nclass Foo {\npublic:\n  void run();\n};\n}\n",
+        );
+        write(
+            "ns/b.hpp",
+            "namespace b {\nclass Foo {\npublic:\n  void run();\n};\n}\n",
+        );
+        write(
+            "ns/a.cpp",
+            "#include \"a.hpp\"\n#include \"b.hpp\"\nvoid a::Foo::run() {}\n",
+        );
+        write(
+            "ns/b.cpp",
+            "#include \"a.hpp\"\n#include \"b.hpp\"\nvoid b::Foo::run() {}\n",
+        );
+        // Mismatched namespace `c::Foo::run` including `a.hpp` only.
+        write("ns/c.cpp", "#include \"a.hpp\"\nvoid c::Foo::run() {}\n");
+
+        // 2. Anonymous namespace in `.cpp` must never bridge to header `anon_fn`.
+        write("anon/free.hpp", "void anon_fn();\n");
+        write(
+            "anon/free.cpp",
+            "#include \"free.hpp\"\nnamespace { void anon_fn() {} }\n",
+        );
+
+        // 3. Unincluded header must never bridge.
+        write(
+            "noinc/unincluded.hpp",
+            "class Unincluded {\npublic:\n  void go();\n};\n",
+        );
+        write("noinc/unincluded.cpp", "void Unincluded::go() {}\n");
+
+        // 4. Ambiguous dual headers declaring the same global class/method.
+        write("dup/h1.hpp", "class Dup {\npublic:\n  void work();\n};\n");
+        write("dup/h2.hpp", "class Dup {\npublic:\n  void work();\n};\n");
+        write(
+            "dup/dup.cpp",
+            "#include \"h1.hpp\"\n#include \"h2.hpp\"\nvoid Dup::work() {}\n",
+        );
+
+        // 5. Ambiguous dual implementations of the same header declaration.
+        write("multi/m.hpp", "void multi_fn();\n");
+        write("multi/m1.cpp", "#include \"m.hpp\"\nvoid multi_fn() {}\n");
+        write("multi/m2.cpp", "#include \"m.hpp\"\nvoid multi_fn() {}\n");
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        let a_decl = index.select("ns/a.hpp::Foo::run").unwrap();
+        let b_decl = index.select("ns/b.hpp::Foo::run").unwrap();
+        let a_impl = index.select("ns/a.cpp::a::Foo::run").unwrap();
+        let b_impl = index.select("ns/b.cpp::b::Foo::run").unwrap();
+        let c_impl = index.select("ns/c.cpp::c::Foo::run").unwrap();
+
+        assert_eq!(index.c_cpp_impl_of(a_decl), Some(a_impl));
+        assert_eq!(index.c_cpp_impl_of(b_decl), Some(b_impl));
+        assert_ne!(index.c_cpp_impl_of(a_decl), Some(b_impl));
+        assert_ne!(index.c_cpp_impl_of(b_decl), Some(a_impl));
+        assert_eq!(index.c_cpp_decl_of(c_impl), None);
+        // Unqualified `Foo::run` stays ambiguous across unrelated namespaces.
+        assert!(index.select("Foo::run").is_err());
+
+        let anon_decl = index.select("anon/free.hpp::anon_fn").unwrap();
+        assert_eq!(index.c_cpp_impl_of(anon_decl), None);
+
+        let noinc_decl = index
+            .select("noinc/unincluded.hpp::Unincluded::go")
+            .unwrap();
+        assert_eq!(index.c_cpp_impl_of(noinc_decl), None);
+
+        let dup_impl = index.select("dup/dup.cpp::Dup::work").unwrap();
+        assert_eq!(index.c_cpp_decl_of(dup_impl), None);
+
+        let multi_decl = index.select("multi/m.hpp::multi_fn").unwrap();
+        assert_eq!(index.c_cpp_impl_of(multi_decl), None);
     }
 }

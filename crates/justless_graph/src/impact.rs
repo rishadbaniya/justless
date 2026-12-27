@@ -703,7 +703,15 @@ struct Removal<'a> {
 fn is_member(kind: &str) -> bool {
     matches!(
         kind,
-        "method" | "rpc" | "query" | "mutation" | "subscription" | "endpoint"
+        "method"
+            | "rpc"
+            | "query"
+            | "mutation"
+            | "subscription"
+            | "endpoint"
+            | "channel"
+            | "operation"
+            | "message"
     ) || kind.starts_with("associated")
 }
 
@@ -1557,6 +1565,16 @@ fn walk_from_excluding<'a>(
                     }
                 }
             }
+            for edge in index.outgoing(id) {
+                if index.is_c_cpp_header_impl_edge(edge) {
+                    consider(
+                        Dependent::Symbol(edge.to),
+                        edge,
+                        id,
+                        possible || edge.inferred,
+                    );
+                }
+            }
             if bridge_external_trait_impls
                 && let Some(target_type) = resolve_external_trait_impl_target(index, id)
                 && !seen_symbols.contains(&target_type)
@@ -1652,6 +1670,11 @@ fn walk_from_excluding<'a>(
                     if is_trait_dispatch_edge(index, edge) {
                         note(Dependent::Symbol(edge.to));
                     }
+                }
+            }
+            for edge in index.outgoing(id) {
+                if index.is_c_cpp_header_impl_edge(edge) {
+                    note(Dependent::Symbol(edge.to));
                 }
             }
             if bridge_external_trait_impls
@@ -6257,5 +6280,395 @@ mod tests {
             dead_tests.is_empty(),
             "inherent dead_helper must have 0 tests: {dead_tests:?}"
         );
+    }
+
+    #[test]
+    fn affected_bridges_cpp_and_c_header_to_impl_callers_and_tests() {
+        if !Grammar::Cpp.is_available() || !Grammar::C.is_available() {
+            return;
+        }
+        let (_dir, workspace, index) = write_canonical_repo(&[
+            (
+                "cpp/order.hpp",
+                concat!(
+                    "#pragma once\n",
+                    "class OrderService {\n",
+                    "public:\n",
+                    "  void create();\n",
+                    "  void validate();\n",
+                    "};\n",
+                ),
+            ),
+            (
+                "cpp/order.cpp",
+                concat!(
+                    "#include \"order.hpp\"\n\n",
+                    "void OrderService::validate() {}\n",
+                    "void OrderService::create() {\n",
+                    "  this->validate();\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "cpp/main.cpp",
+                concat!(
+                    "#include <memory>\n",
+                    "#include \"order.hpp\"\n\n",
+                    "void dispatch_cpp_order() {\n",
+                    "  std::unique_ptr<OrderService> svc = std::make_unique<OrderService>();\n",
+                    "  svc->create();\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "tests/order_test.cpp",
+                concat!(
+                    "#include \"../cpp/order.hpp\"\n",
+                    "void test_create_order() {\n",
+                    "  OrderService svc;\n",
+                    "  svc.create();\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "c/api.h",
+                "int compute_tax(int cents);\nint total_with_tax(int cents);\n",
+            ),
+            (
+                "c/api.c",
+                concat!(
+                    "#include \"api.h\"\n",
+                    "int compute_tax(int cents) { return cents / 10; }\n",
+                    "int total_with_tax(int cents) { return cents + compute_tax(cents); }\n",
+                ),
+            ),
+            (
+                "tests/api_test.c",
+                concat!(
+                    "#include \"../c/api.h\"\n",
+                    "int test_tax(void) { return total_with_tax(100); }\n",
+                ),
+            ),
+        ]);
+
+        // 1. Starting from `cpp/order.cpp::OrderService::validate` traverses:
+        //    validate (.cpp) -> validate (.hpp) -> create (.cpp) -> create (.hpp) -> dispatch_cpp_order & tests/order_test.cpp.
+        let val_seeds = resolve(&index, "OrderService::validate")
+            .unwrap()
+            .into_seeds();
+        let val_walk = walk(&index, &val_seeds, 4);
+        let val_reached: Vec<&str> = val_walk
+            .levels
+            .iter()
+            .flatten()
+            .filter_map(|r| match r.dependent {
+                Dependent::Symbol(id) => Some(index.definitions[id].qualified.as_str()),
+                Dependent::Scope(_) => None,
+            })
+            .collect();
+        for expected in [
+            "cpp/order.hpp::OrderService::validate",
+            "cpp/order.cpp::OrderService::create",
+            "cpp/order.hpp::OrderService::create",
+            "cpp/main.cpp::dispatch_cpp_order",
+            "tests/order_test.cpp::test_create_order",
+        ] {
+            assert!(
+                val_reached.contains(&expected),
+                "affected OrderService::validate missed {expected} in {val_reached:?}"
+            );
+        }
+        let (_, val_files, _) = tests(&workspace, &index, &val_seeds, &BTreeSet::new(), &val_walk);
+        assert!(
+            val_files.contains_key("tests/order_test.cpp"),
+            "affected OrderService::validate missed tests/order_test.cpp: {val_files:?}"
+        );
+
+        // 2. Starting from header `c/api.h::compute_tax` traverses to `c/api.c::compute_tax` ->
+        //    `c/api.c::total_with_tax` -> `c/api.h::total_with_tax` -> `tests/api_test.c`!
+        let tax_seeds = resolve(&index, "c/api.h::compute_tax")
+            .unwrap()
+            .into_seeds();
+        let tax_walk = walk(&index, &tax_seeds, 4);
+        let tax_reached: Vec<&str> = tax_walk
+            .levels
+            .iter()
+            .flatten()
+            .filter_map(|r| match r.dependent {
+                Dependent::Symbol(id) => Some(index.definitions[id].qualified.as_str()),
+                Dependent::Scope(_) => None,
+            })
+            .collect();
+        for expected in [
+            "c/api.c::compute_tax",
+            "c/api.c::total_with_tax",
+            "c/api.h::total_with_tax",
+            "tests/api_test.c::test_tax",
+        ] {
+            assert!(
+                tax_reached.contains(&expected),
+                "affected c/api.h::compute_tax missed {expected} in {tax_reached:?}"
+            );
+        }
+        let (_, tax_files, _) = tests(&workspace, &index, &tax_seeds, &BTreeSet::new(), &tax_walk);
+        assert!(
+            tax_files.contains_key("tests/api_test.c"),
+            "affected c/api.h::compute_tax missed tests/api_test.c: {tax_files:?}"
+        );
+    }
+
+    #[test]
+    fn affected_propagates_from_asyncapi_schemas_through_messages_channels_to_code_and_tests() {
+        for kind in ["channel", "operation", "message"] {
+            assert!(is_member(kind), "is_member({kind:?}) must be true");
+        }
+        let (_dir, workspace, index) = write_canonical_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"evaff\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "events/orders.yaml",
+                concat!(
+                    "asyncapi: 2.6.0\n",
+                    "channels:\n",
+                    "  orders.created:\n",
+                    "    publish:\n",
+                    "      operationId: publishOrderCreated\n",
+                    "      message:\n",
+                    "        $ref: '#/components/messages/OrderCreated'\n",
+                    "    subscribe:\n",
+                    "      operationId: onOrderCreated\n",
+                    "      message:\n",
+                    "        $ref: '#/components/messages/OrderCreated'\n",
+                    "components:\n",
+                    "  messages:\n",
+                    "    OrderCreated:\n",
+                    "      payload:\n",
+                    "        $ref: '#/components/schemas/OrderPayload'\n",
+                    "  schemas:\n",
+                    "    OrderPayload:\n",
+                    "      type: object\n",
+                    "      properties:\n",
+                    "        id:\n",
+                    "          type: string\n",
+                ),
+            ),
+            (
+                "events/users.json",
+                concat!(
+                    "{\n",
+                    "  \"asyncapi\": \"3.0.0\",\n",
+                    "  \"channels\": {\n",
+                    "    \"userSignedup\": {\n",
+                    "      \"address\": \"user/signedup\",\n",
+                    "      \"messages\": {\n",
+                    "        \"signedUp\": { \"$ref\": \"#/components/messages/UserSignedUp\" }\n",
+                    "      }\n",
+                    "    }\n",
+                    "  },\n",
+                    "  \"operations\": {\n",
+                    "    \"sendUserSignedup\": {\n",
+                    "      \"action\": \"send\",\n",
+                    "      \"channel\": { \"$ref\": \"#/channels/userSignedup\" },\n",
+                    "      \"messages\": [\n",
+                    "        { \"$ref\": \"#/channels/userSignedup/messages/signedUp\" }\n",
+                    "      ]\n",
+                    "    }\n",
+                    "  },\n",
+                    "  \"components\": {\n",
+                    "    \"messages\": {\n",
+                    "      \"UserSignedUp\": {\n",
+                    "        \"payload\": { \"$ref\": \"./orders.yaml#/components/schemas/OrderPayload\" }\n",
+                    "      }\n",
+                    "    }\n",
+                    "  }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub const ORDERS_CREATED: &str = \"orders.created\";\n",
+                    "pub fn publish_order_created(id: &str) -> (&'static str, &str) {\n",
+                    "    (ORDERS_CREATED, id)\n",
+                    "}\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    use super::*;\n",
+                    "    #[test]\n",
+                    "    fn test_publish_order_created() {\n",
+                    "        assert_eq!(publish_order_created(\"1\").0, ORDERS_CREATED);\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "worker/consumer.py",
+                "def on_order_created(event):\n    return event\n",
+            ),
+            (
+                "worker/test_consumer.py",
+                concat!(
+                    "from worker.consumer import on_order_created\n\n",
+                    "def test_on_order_created():\n",
+                    "    assert on_order_created({})\n",
+                ),
+            ),
+            (
+                "web/package.json",
+                "{\"devDependencies\":{\"vitest\":\"^1.0.0\"}}\n",
+            ),
+            (
+                "web/events.ts",
+                concat!(
+                    "export function sendUserSignedup(userId: string) {\n",
+                    "  return { userId };\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "web/events.test.ts",
+                concat!(
+                    "import { sendUserSignedup } from './events';\n",
+                    "it('sends signup event', () => {\n",
+                    "  return sendUserSignedup('42');\n",
+                    "});\n",
+                ),
+            ),
+        ]);
+
+        // Seed from `OrderPayload`:
+        // OrderPayload -> OrderCreated / UserSignedUp -> publishOrderCreated / onOrderCreated / sendUserSignedup
+        // -> Rust / Python / TypeScript code -> tests & runner commands!
+        let seeds = resolve(&index, "OrderPayload").unwrap().into_seeds();
+        let w = walk(&index, &seeds, 4);
+        let reached: Vec<&str> = w
+            .levels
+            .iter()
+            .flatten()
+            .filter_map(|r| match r.dependent {
+                Dependent::Symbol(id) => Some(name(&index.definitions[id])),
+                Dependent::Scope(_) => None,
+            })
+            .collect();
+        for expected in [
+            "OrderCreated",
+            "UserSignedUp",
+            "publishOrderCreated",
+            "onOrderCreated",
+            "sendUserSignedup",
+            "publish_order_created",
+        ] {
+            assert!(
+                reached.contains(&expected),
+                "affected OrderPayload missed {expected} in {reached:?}"
+            );
+        }
+
+        let (found_tests, found_files, _) = tests(&workspace, &index, &seeds, &BTreeSet::new(), &w);
+        let test_names: Vec<&str> = found_tests
+            .iter()
+            .map(|&(id, _, _)| name(&index.definitions[id]))
+            .collect();
+        let (cmds, _) = commands(&workspace, &index, &found_tests, &found_files);
+
+        assert!(
+            test_names
+                .iter()
+                .any(|n| n.ends_with("test_publish_order_created")),
+            "affected OrderPayload missed Rust test in {test_names:?}"
+        );
+        if Grammar::Python.is_available() {
+            assert!(
+                reached.contains(&"on_order_created"),
+                "missed Python consumer in {reached:?}"
+            );
+            assert!(
+                test_names.contains(&"test_on_order_created"),
+                "missed Python test in {test_names:?}"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c == "pytest worker/test_consumer.py::test_on_order_created"),
+                "missed pytest command: {cmds:?}"
+            );
+        }
+        if Grammar::TypeScript.is_available() {
+            assert!(
+                test_names.contains(&"\"sends signup event\""),
+                "missed TS test in {test_names:?}"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.contains("vitest") && c.contains("web/events.test.ts")),
+                "missed vitest command: {cmds:?}"
+            );
+        }
+
+        // Also verify `affected --changes` detects a deleted AsyncAPI channel via `context::deleted_symbols`
+        // and traces its surviving Python consumer and test.
+        if Grammar::Python.is_available() {
+            let root = workspace.root.as_path();
+            for args in [
+                &["init", "-b", "main"][..],
+                &["config", "user.name", "Tester"][..],
+                &["config", "user.email", "tester@example.com"][..],
+                &["add", "."][..],
+                &["commit", "-m", "initial"][..],
+            ] {
+                let out = workspace.git(args).unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+
+            fs::write(
+                root.join("events/orders.yaml"),
+                concat!(
+                    "asyncapi: 2.6.0\n",
+                    "components:\n",
+                    "  messages:\n",
+                    "    OrderCreated:\n",
+                    "      payload:\n",
+                    "        $ref: '#/components/schemas/OrderPayload'\n",
+                    "  schemas:\n",
+                    "    OrderPayload:\n",
+                    "      type: object\n",
+                    "      properties:\n",
+                    "        id:\n",
+                    "          type: string\n",
+                ),
+            )
+            .unwrap();
+            let updated_index = Index::open(&workspace).unwrap();
+            let (del_seeds, del_section) =
+                changed(&workspace, &updated_index, &Since::Head).unwrap();
+            let del_text = del_section.lines.join("\n");
+            assert!(
+                del_text.contains("orders.created [channel]") && del_text.contains("deleted"),
+                "affected --changes must detect deleted AsyncAPI channel:\n{del_text}"
+            );
+            let del_seed_vec: Vec<usize> = del_seeds.all.into_iter().collect();
+            let del_walk = walk(&updated_index, &del_seed_vec, 2);
+            let (del_tests, _, _) = tests(
+                &workspace,
+                &updated_index,
+                &del_seed_vec,
+                &del_seeds.possible,
+                &del_walk,
+            );
+            let del_test_names: Vec<&str> = del_tests
+                .iter()
+                .map(|&(id, _, _)| name(&updated_index.definitions[id]))
+                .collect();
+            assert!(
+                del_test_names.contains(&"test_on_order_created"),
+                "affected --changes after AsyncAPI channel deletion missed Python test: {del_test_names:?}\n{del_text}"
+            );
+        }
     }
 }
