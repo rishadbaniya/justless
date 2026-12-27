@@ -2605,10 +2605,8 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
             );
         }
     }
-    // Preserve CRLF line endings when applying partial edits to a pure-CRLF file
-    // so LF replacements from shells/tools never introduce mixed line endings.
-    let preserve_crlf = is_pure_crlf(&source.text)
-        && !(resolved.len() == 1 && resolved[0].0 == (0..source.text.len()));
+    // Replacements are written verbatim, line endings included: an edit only
+    // touches its own span and writes exactly the bytes it was given.
     // A last line without a newline ends the file, so text inserted after it
     // starts a line of its own, in the file's line ending, rather than joining
     // it, unless the text already starts with a line ending.
@@ -2619,9 +2617,6 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
     let mut edited = String::new();
     let mut offset = 0;
     for (range, replacement, mode, _) in &mut resolved {
-        if preserve_crlf {
-            normalize_lf_to_crlf(replacement);
-        }
         edited.push_str(&source.text[offset..range.start]);
         if matches!(mode, Mode::After)
             && range.start == source.text.len()
@@ -2943,49 +2938,6 @@ fn keeps_attributes(old: &Path, new: &Path) -> bool {
 ))]
 fn keeps_attributes(_: &Path, _: &Path) -> bool {
     true
-}
-
-/// Whether `text` uses CRLF (`\r\n`) exclusively for every line ending.
-fn is_pure_crlf(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut saw_crlf = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            if i == 0 || bytes[i - 1] != b'\r' {
-                return false;
-            }
-            saw_crlf = true;
-        } else if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
-            return false;
-        }
-    }
-    saw_crlf
-}
-
-/// Converts bare `\n` line endings in `text` to `\r\n` without doubling
-/// existing `\r\n` sequences.
-fn normalize_lf_to_crlf(text: &mut String) {
-    if !text.contains('\n') {
-        return;
-    }
-    let bytes = text.as_bytes();
-    let has_bare_lf = bytes
-        .iter()
-        .enumerate()
-        .any(|(i, &b)| b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'));
-    if !has_bare_lf {
-        return;
-    }
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut prev_cr = false;
-    for ch in text.chars() {
-        if ch == '\n' && !prev_cr {
-            out.push('\r');
-        }
-        out.push(ch);
-        prev_cr = ch == '\r';
-    }
-    *text = out;
 }
 
 /// Overwrites the file's bytes, keeping its inode and metadata, at the cost
@@ -4918,7 +4870,8 @@ mod tests {
             mod_src
         );
 
-        // 3. Partial LF edit on a pure-CRLF file preserves CRLF throughout (no mixed endings).
+        // 3. A partial edit on a CRLF file writes the replacement verbatim and
+        //    leaves the rest of the file's CRLF bytes alone.
         let crlf_src =
             "pub fn first() -> u8 {\r\n    1\r\n}\r\npub fn second() -> u8 {\r\n    2\r\n}\r\n";
         fs::write(dir.path().join("win.rs"), crlf_src).unwrap();
@@ -4926,7 +4879,7 @@ mod tests {
         run_edit_file(
             "win.rs",
             &["first", "--revision", &win_rev],
-            "pub fn first() -> u8 {\n    10\n}",
+            "pub fn first() -> u8 {\r\n    10\r\n}",
         )
         .unwrap();
         let win_after = fs::read_to_string(dir.path().join("win.rs")).unwrap();
@@ -4934,7 +4887,18 @@ mod tests {
             win_after,
             "pub fn first() -> u8 {\r\n    10\r\n}\r\npub fn second() -> u8 {\r\n    2\r\n}\r\n"
         );
-        assert!(is_pure_crlf(&win_after));
+        // An LF replacement keeps its own LF bytes; only its span changes.
+        let win_rev = Snapshot::open(&ws, "win.rs").unwrap().revision;
+        run_edit_file(
+            "win.rs",
+            &["second", "--revision", &win_rev],
+            "pub fn second() -> u8 {\n    20\n}",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("win.rs")).unwrap(),
+            "pub fn first() -> u8 {\r\n    10\r\n}\r\npub fn second() -> u8 {\n    20\n}\r\n"
+        );
 
         // 4. CRLF file WITHOUT trailing newline: replace last fn keeps no-trailing-LF, and `--after` uses `\r\n`.
         let crlf_no_eof = "pub fn one() -> u8 { 1 }\r\npub fn two() -> u8 { 2 }";
@@ -4943,7 +4907,7 @@ mod tests {
         run_edit_file(
             "no_eof_crlf.rs",
             &["two", "--revision", &rev1],
-            "pub fn two() -> u8 {\n    22\n}",
+            "pub fn two() -> u8 {\r\n    22\r\n}",
         )
         .unwrap();
         let after_rep = fs::read_to_string(dir.path().join("no_eof_crlf.rs")).unwrap();
@@ -4952,7 +4916,6 @@ mod tests {
             "pub fn one() -> u8 { 1 }\r\npub fn two() -> u8 {\r\n    22\r\n}"
         );
         assert!(!after_rep.ends_with('\n'));
-        assert!(is_pure_crlf(&after_rep));
 
         let rev2 = Snapshot::open(&ws, "no_eof_crlf.rs").unwrap().revision;
         run_edit_file(
@@ -4966,7 +4929,6 @@ mod tests {
             after_ins,
             "pub fn one() -> u8 { 1 }\r\npub fn two() -> u8 {\r\n    22\r\n}\r\npub fn three() -> u8 { 3 }"
         );
-        assert!(is_pure_crlf(&after_ins));
 
         // 5. LF file WITHOUT trailing newline stays pure LF and preserves no-trailing-LF.
         let lf_no_eof = "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }";
@@ -5117,9 +5079,9 @@ mod tests {
         );
 
         let batch_payload = serde_json::json!([
-            {"selector": "L2", "mode": "after", "replacement": "pub fn c() -> u8 {\n    3\n}"},
-            {"selector": "L2", "mode": "replace", "replacement": "pub fn b() -> u8 {\n    20\n}"},
-            {"selector": "L1", "mode": "after", "replacement": "pub fn mid() -> u8 { 10 }\n"}
+            {"selector": "L2", "mode": "after", "replacement": "pub fn c() -> u8 {\r\n    3\r\n}"},
+            {"selector": "L2", "mode": "replace", "replacement": "pub fn b() -> u8 {\r\n    20\r\n}"},
+            {"selector": "L1", "mode": "after", "replacement": "pub fn mid() -> u8 { 10 }\r\n"}
         ])
         .to_string();
         run_edit_file(
@@ -5138,7 +5100,6 @@ mod tests {
                 "pub fn c() -> u8 {\r\n    3\r\n}",
             )
         );
-        assert!(is_pure_crlf(&after));
         assert!(!after.ends_with('\n'));
 
         // 2. Stale embedded revision on batch edit #2 rejects the whole batch with index + guidance.

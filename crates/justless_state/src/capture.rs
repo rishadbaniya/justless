@@ -1806,16 +1806,15 @@ impl Capture<'_> {
                 .map(|(_, run)| run)
                 .filter(|prior| !prior.unfinished && !run.summary.other_commits(&prior.summary))
         };
-        // A truncated archive holds only a prefix, and a drained run can still
-        // receive late background output, so neither can prove identical streams.
+        // A truncated archive holds only a prefix, so its digests cannot show that
+        // two runs printed the same output. Digests cover what each stream held
+        // when the command exited, which is what the record describes, so a
+        // drained run can still match: late background output is not part of
+        // either record, and `share` never links a stream a drainer can extend.
         run.unchanged = run.produced_bytes.is_empty()
-            && !run.drained
             && run.digests.len() == Stream::BOTH.len()
             && previous.as_ref().is_some_and(|p| {
-                p.produced_bytes.is_empty()
-                    && !p.drained
-                    && p.digests == run.digests
-                    && p.status == run.status
+                p.produced_bytes.is_empty() && p.digests == run.digests && p.status == run.status
             });
         // A clean build or lint run, in one line, when every line it printed is
         // Cargo's status.

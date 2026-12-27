@@ -671,7 +671,8 @@ fn language_outlines_link_calls_and_tests() {
             file: "billing.zig",
             rows: &[
                 "#2 L3-9 struct Invoice  pub const Invoice = struct",
-                "#3 L6-8 function Invoice::add  pub fn add(self: *Invoice, amount: u64) void",
+                // Functions declared inside a container are its methods.
+                "#3 L6-8 method Invoice::add  pub fn add(self: *Invoice, amount: u64) void",
                 "#4 L11-13 function applyTax  (amount: u64) u64",
                 "#5 L15-19 test \"adds tax\"",
                 "#6 L21-23 test \"applyTax\"  test applyTax",
@@ -707,10 +708,10 @@ fn language_outlines_link_calls_and_tests() {
                 "Shop.Billing::apply_tax",
                 "defp apply_tax(amount) when is_integer(amount), do: amount * 2",
             ),
-            // A module's own functions resolve by name across the project.
+            // A bare call to the module's own function resolves to that module.
             caller: (
                 "apply_tax",
-                "possible call from billing.ex::Shop.Billing::total at billing.ex:15",
+                "\n  call from billing.ex::Shop.Billing::total at billing.ex:15",
             ),
             test: (
                 "total",
@@ -13124,7 +13125,16 @@ fn claude_bash_output_keeps_lines_the_agent_asked_to_see() {
             &[" blocks, ", "\nsrc/big.rs ×150 in 1 block [stdout:"],
         );
     }
-    let stray = format!("{context}grep: src/x: Permission denied\n");
+    let denied = format!("{context}grep: src/x: Permission denied\n");
+    let denied_shown = bash_shown(&root, "grep -rn -B1 needle src", &denied);
+    text_has(
+        &denied_shown,
+        &[
+            " blocks, ",
+            "1 permission/access error(s), first: grep: src/x: Permission denied [stdout:",
+        ],
+    );
+    let stray = format!("{context}unexpected note outside any block\n");
     bash_untouched(&root, &["grep -rn -B1 needle src"], &stray);
 
     // A listing filtered by grep names the paths the agent asked for, which a
@@ -13159,7 +13169,7 @@ fn claude_bash_output_keeps_lines_the_agent_asked_to_see() {
         text_has(&bash_shown(&root, command, &files), &[" entries"]);
     }
     // Nothing that passed through was archived.
-    assert_eq!(run_count(&root), 11);
+    assert_eq!(run_count(&root), 12);
     // A line after a search in a read list, rechecked piece by piece, keeps a
     // section of its own.
     let root_line = format!("{}\n", root.display());
@@ -13377,10 +13387,11 @@ fn claude_bash_replacements_redact_secrets_and_respect_the_archive_cap() {
     let root = repo.path().canonicalize().unwrap();
     let key = access_key();
     let content = grep_needle(&root, "src");
-    // A secret on a match line the grouped report quotes, on an error line from the
-    // interleaved stderr that the report leaves out, and in Claude Code's stderr.
+    // A secret on a match line the grouped report quotes, on a permission-denied
+    // notice the report rolls up, on an interleaved error line the report leaves
+    // out, and in Claude Code's stderr.
     let original = format!(
-        "src/keys.rs:1:let needle = \"{key}\";\n{content}grep: src/{key}.bin: Permission denied\n"
+        "src/keys.rs:1:let needle = \"{key}\";\n{content}grep: src/{key}.bin: Permission denied\nfatal: cannot inspect {key}\n"
     );
     let mut response = bash_result(&original);
     response["stderr"] = json!(format!("Shell cwd was reset; key {key}"));
@@ -13393,8 +13404,9 @@ fn claude_bash_replacements_redact_secrets_and_respect_the_archive_cap() {
         &text,
         &[
             "src/keys.rs:1:let needle = \"[redacted:aws-access-key:",
+            "1 permission/access error(s), first: grep: src/[redacted:aws-access-key:",
             "\nError lines not shown above:\nstdout:",
-            ": grep: src/[redacted:aws-access-key:",
+            ": fatal: cannot inspect [redacted:aws-access-key:",
         ],
     );
     assert!(text.ends_with(" secrets redacted]\n"), "{text}");
@@ -13414,7 +13426,7 @@ fn claude_bash_replacements_redact_secrets_and_respect_the_archive_cap() {
     assert!(hides(&success(&root, &["search", &id, "Permission"]), &key));
     let record = run_record(&root, &id);
     assert_eq!(record["hook"], true);
-    assert_eq!(record["redaction"]["count"], 2);
+    assert_eq!(record["redaction"]["count"], 3);
     let note = record["note"].as_str().unwrap();
     assert!(
         note.starts_with("Captured from a Claude Code Bash result"),
