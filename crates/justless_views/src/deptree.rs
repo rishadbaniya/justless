@@ -2,7 +2,9 @@
 //!
 //! Compacts verbose dependency listings from `cargo tree` (forward, `-i`
 //! inverted, and `-d` duplicates), `npm ls`, `pnpm list`/`ls`, `yarn list`,
-//! `pipdeptree`, `uv tree`, `uv pip tree`, `go mod graph`, `mvn dependency:tree`,
+//! `pipdeptree`, `uv tree`, `uv pip tree`, `poetry show --tree`,
+//! `composer show --tree`, `mix deps.tree`, `swift package show-dependencies`,
+//! `dotnet list [<PROJ>] package`, `go mod graph`, `mvn dependency:tree`,
 //! `gradle dependencies`, and `dart pub deps` / `flutter pub deps`.
 //!
 //! Contracts preserved:
@@ -127,6 +129,26 @@ pub fn format(tool: &str, args: &[String], stdout: &str, budget: usize) -> Optio
             let tree = parse_pub_deps(stdout, is_flutter)?;
             render_forward_tree(&tree, raw_len, budget)?
         }
+        ToolKind::PoetryShowTree => {
+            let tree = parse_poetry_tree(stdout)?;
+            render_forward_tree(&tree, raw_len, budget)?
+        }
+        ToolKind::ComposerShowTree => {
+            let tree = parse_composer_tree(stdout)?;
+            render_forward_tree(&tree, raw_len, budget)?
+        }
+        ToolKind::MixDepsTree => {
+            let tree = parse_mix_tree(stdout)?;
+            render_forward_tree(&tree, raw_len, budget)?
+        }
+        ToolKind::SwiftShowDependencies => {
+            let tree = parse_swift_deps(stdout)?;
+            render_forward_tree(&tree, raw_len, budget)?
+        }
+        ToolKind::DotnetListPackage => {
+            let pkgs = parse_dotnet_packages(stdout)?;
+            render_dotnet_packages(&pkgs, raw_len, budget)?
+        }
     };
 
     fit_smaller(report, raw_len, budget)
@@ -154,6 +176,11 @@ enum ToolKind {
     PubDeps {
         is_flutter: bool,
     },
+    PoetryShowTree,
+    ComposerShowTree,
+    MixDepsTree,
+    SwiftShowDependencies,
+    DotnetListPackage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +192,10 @@ enum DisplayStyle {
     Maven,
     Gradle,
     Pub,
+    Poetry,
+    Composer,
+    Mix,
+    Swift,
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +300,18 @@ fn detect_tool(tool: &str, args: &[String]) -> Option<ToolKind> {
         "gradle" | "gradlew" => detect_gradle_deps(rest),
         "dart" => detect_pub_deps(rest, false),
         "flutter" => detect_pub_deps(rest, true),
+        "poetry" => justless_shell::known::is_poetry_show_tree_args(rest, false)
+            .then_some(ToolKind::PoetryShowTree),
+        "composer" | "composer.phar" => {
+            justless_shell::known::is_composer_show_tree_args(rest, false, true)
+                .then_some(ToolKind::ComposerShowTree)
+        }
+        "mix" => justless_shell::known::is_mix_deps_tree_args(rest, true)
+            .then_some(ToolKind::MixDepsTree),
+        "swift" => justless_shell::known::is_swift_show_dependencies_args(rest, false, true)
+            .then_some(ToolKind::SwiftShowDependencies),
+        "dotnet" => justless_shell::known::is_dotnet_list_package_args(rest, false, true)
+            .then_some(ToolKind::DotnetListPackage),
         _ => None,
     }
 }
@@ -2806,6 +2849,1312 @@ fn parse_go_module_token(tok: &str) -> Option<(&str, Option<&str>)> {
 }
 
 // ---------------------------------------------------------------------------
+// Parser 8: poetry show --tree
+// ---------------------------------------------------------------------------
+
+fn mark_repeated_leaf_and_unmark_parent(
+    b: &mut TreeBuilder,
+    seen_expanded: &mut HashMap<String, HashSet<String>>,
+    col: usize,
+    node: &mut TreeNode,
+) {
+    if !node.version.is_empty() {
+        let key_exists = seen_expanded
+            .get(node.name.as_str())
+            .is_some_and(|vers| vers.contains(node.version.as_str()));
+        if col > 0 && !node.deduped && key_exists {
+            node.deduped = true;
+        } else if !key_exists {
+            seen_expanded
+                .entry(node.name.clone())
+                .or_default()
+                .insert(node.version.clone());
+        }
+    }
+    if let Some(&(_, parent_idx)) = b.stack.iter().rev().find(|&&(c, _)| c < col as isize)
+        && b.nodes[parent_idx].deduped
+    {
+        b.nodes[parent_idx].deduped = false;
+    }
+}
+
+fn parse_poetry_tree(stdout: &str) -> Option<ParsedTree> {
+    let mut b = TreeBuilder::default();
+    let mut seen_expanded: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for (idx, raw) in stdout.lines().enumerate() {
+        if idx >= MAX_LINES {
+            return None;
+        }
+        let line_no = idx + 1;
+        let clean = strip_ansi_cow(raw);
+        let line = clean.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            b.clear_stack();
+            continue;
+        }
+
+        if is_poetry_standalone_problem(trimmed) {
+            b.problem(trimmed, line_no);
+            continue;
+        }
+
+        if let Some((col, rest)) = split_tree_prefix(line, false) {
+            if b.stack.is_empty() {
+                b.unparsed += 1;
+                continue;
+            }
+            if let Some(mut node) = parse_poetry_child(rest.trim(), line_no) {
+                mark_repeated_leaf_and_unmark_parent(&mut b, &mut seen_expanded, col, &mut node);
+                b.push(col as isize, node);
+                b.tree_lines += 1;
+                b.connector_lines += 1;
+                continue;
+            }
+            b.unparsed += 1;
+            continue;
+        }
+
+        // Top-level package line at column 0: `<name> <version> [<description>]`.
+        if !line.starts_with(' ')
+            && let Some(node) = parse_poetry_root(trimmed, line_no)
+        {
+            b.clear_stack();
+            b.push(-1, node);
+            b.tree_lines += 1;
+            continue;
+        }
+
+        b.unparsed += 1;
+    }
+
+    if b.roots.is_empty() || b.connector_lines == 0 || b.unparsed > (b.tree_lines / 15).max(2) {
+        return None;
+    }
+
+    let package_forest = b.roots.len() > 1;
+    Some(b.into_tree(
+        "poetry show --tree",
+        DisplayStyle::Poetry,
+        false,
+        package_forest,
+        None,
+        0,
+    ))
+}
+
+fn is_poetry_standalone_problem(trimmed: &str) -> bool {
+    trimmed.starts_with("Warning:")
+        || trimmed.starts_with("WARNING:")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("Because ")
+        || trimmed.starts_with("SolverProblemError")
+        || trimmed.starts_with("Could not ")
+}
+
+fn parse_poetry_root(trimmed: &str, line: usize) -> Option<TreeNode> {
+    if trimmed.contains('\t') {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let name = parts.next()?;
+    let ver = parts.next()?;
+    if !is_valid_uv_name(name) || !is_poetry_root_version(ver) {
+        return None;
+    }
+    Some(TreeNode::new(name, ver, line))
+}
+
+fn is_poetry_root_version(ver: &str) -> bool {
+    let s = ver
+        .strip_prefix('v')
+        .or_else(|| ver.strip_prefix('V'))
+        .unwrap_or(ver);
+    s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_' | b'!'))
+}
+
+fn parse_poetry_child(raw: &str, line: usize) -> Option<TreeNode> {
+    if raw.is_empty() || raw.contains('\t') {
+        return None;
+    }
+    let mut s = raw.trim();
+    let mut deduped = false;
+    let mut status_tag: Option<String> = None;
+
+    if let Some(before) = s.strip_suffix(" (circular dependency aborted here)") {
+        deduped = true;
+        status_tag = Some("circular".to_owned());
+        s = before.trim_end();
+    } else if let Some(before) = s.strip_suffix(" (*)") {
+        deduped = true;
+        s = before.trim_end();
+    }
+
+    let (name, rest) = match s.split_once(char::is_whitespace) {
+        Some((n, r)) => (n, r.trim()),
+        None => (s, ""),
+    };
+    if !is_valid_uv_name(name) {
+        return None;
+    }
+    if rest.is_empty() {
+        if status_tag.is_some() {
+            return Some(TreeNode {
+                deduped,
+                status_tag,
+                ..TreeNode::new(name, "", line)
+            });
+        }
+        return None;
+    }
+    if !is_poetry_spec(rest) {
+        return None;
+    }
+    Some(TreeNode {
+        deduped,
+        status_tag,
+        ..TreeNode::new(name, rest, line)
+    })
+}
+
+fn is_poetry_spec(spec: &str) -> bool {
+    if spec.is_empty() {
+        return false;
+    }
+    if spec == "*"
+        || spec.starts_with("git+")
+        || spec.starts_with("http://")
+        || spec.starts_with("https://")
+        || spec.starts_with("file://")
+    {
+        return true;
+    }
+    let mut saw_clause = false;
+    for clause in spec.split([',', ' ']).filter(|c| !c.is_empty()) {
+        if matches!(clause, "||" | "|" | "or" | "and" | "-") {
+            continue;
+        }
+        let first = clause.as_bytes()[0];
+        let valid_start = first.is_ascii_digit()
+            || matches!(first, b'=' | b'!' | b'<' | b'>' | b'^' | b'~' | b'*')
+            || ((first == b'v' || first == b'V')
+                && clause.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+        if !valid_start {
+            return false;
+        }
+        if !clause.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'-' | b'+' | b'_' | b'!' | b'=' | b'<' | b'>' | b'^' | b'~' | b'*'
+                )
+        }) {
+            return false;
+        }
+        saw_clause = true;
+    }
+    saw_clause
+}
+
+// ---------------------------------------------------------------------------
+// Parser 9: composer show --tree
+// ---------------------------------------------------------------------------
+
+fn parse_composer_tree(stdout: &str) -> Option<ParsedTree> {
+    let mut b = TreeBuilder::default();
+    let mut seen_expanded: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for (idx, raw) in stdout.lines().enumerate() {
+        if idx >= MAX_LINES {
+            return None;
+        }
+        let line_no = idx + 1;
+        let clean = strip_ansi_cow(raw);
+        let line = clean.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            b.clear_stack();
+            continue;
+        }
+
+        if is_composer_standalone_problem(trimmed) {
+            b.problem(trimmed, line_no);
+            continue;
+        }
+
+        if let Some((col, rest)) = split_tree_prefix(line, false) {
+            if b.stack.is_empty() {
+                b.unparsed += 1;
+                continue;
+            }
+            if let Some(mut node) = parse_composer_child(rest.trim(), line_no) {
+                mark_repeated_leaf_and_unmark_parent(&mut b, &mut seen_expanded, col, &mut node);
+                b.push(col as isize, node);
+                b.tree_lines += 1;
+                b.connector_lines += 1;
+                continue;
+            }
+            b.unparsed += 1;
+            continue;
+        }
+
+        if !line.starts_with(' ')
+            && let Some(node) = parse_composer_root(trimmed, line_no)
+        {
+            b.clear_stack();
+            b.push(-1, node);
+            b.tree_lines += 1;
+            continue;
+        }
+
+        b.unparsed += 1;
+    }
+
+    if b.roots.is_empty() || b.connector_lines == 0 || b.unparsed > (b.tree_lines / 15).max(2) {
+        return None;
+    }
+
+    let package_forest = b.roots.len() > 1;
+    Some(b.into_tree(
+        "composer show --tree",
+        DisplayStyle::Composer,
+        false,
+        package_forest,
+        None,
+        0,
+    ))
+}
+
+fn is_composer_standalone_problem(trimmed: &str) -> bool {
+    trimmed.starts_with("Warning:")
+        || trimmed.starts_with("WARNING:")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("Deprecation Notice:")
+        || (trimmed.starts_with("Package ") && trimmed.contains(" is abandoned"))
+        || trimmed.starts_with("The lock file is not up to date")
+}
+
+fn is_valid_composer_name(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if let Some((vendor, pkg)) = s.split_once('/') {
+        return !vendor.is_empty()
+            && !pkg.is_empty()
+            && !pkg.contains('/')
+            && vendor
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && pkg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    }
+    // Platform & Composer virtual packages (`php`, `ext-json`, `lib-pcre`, `composer-runtime-api`).
+    matches!(
+        s,
+        "php" | "php-64bit" | "php-ipv6" | "php-zts" | "php-debug" | "hhvm"
+    ) || s.starts_with("ext-")
+        || s.starts_with("lib-")
+        || s.starts_with("composer-")
+}
+
+fn is_composer_root_version(ver: &str) -> bool {
+    if ver.is_empty() {
+        return false;
+    }
+    if ver == "self.version" || ver.starts_with("dev-") {
+        return true;
+    }
+    let s = ver
+        .strip_prefix('v')
+        .or_else(|| ver.strip_prefix('V'))
+        .unwrap_or(ver);
+    s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+}
+
+fn parse_composer_root(trimmed: &str, line: usize) -> Option<TreeNode> {
+    if trimmed.contains('\t') {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let name = parts.next()?;
+    let ver = parts.next()?;
+    if !is_valid_composer_name(name) || !is_composer_root_version(ver) {
+        return None;
+    }
+    Some(TreeNode::new(name, ver, line))
+}
+
+fn parse_composer_child(raw: &str, line: usize) -> Option<TreeNode> {
+    if raw.is_empty() || raw.contains('\t') {
+        return None;
+    }
+    let mut s = raw.trim();
+    let mut deduped = false;
+    let mut status_tag: Option<String> = None;
+
+    if let Some(before) = s.strip_suffix(" (circular dependency aborted here)") {
+        deduped = true;
+        status_tag = Some("circular".to_owned());
+        s = before.trim_end();
+    } else if let Some(before) = s.strip_suffix(" (*)") {
+        deduped = true;
+        s = before.trim_end();
+    }
+
+    let (name, rest) = match s.split_once(char::is_whitespace) {
+        Some((n, r)) => (n, r.trim()),
+        None => (s, ""),
+    };
+    if !is_valid_composer_name(name) {
+        return None;
+    }
+    if rest.is_empty() {
+        if status_tag.is_some() {
+            return Some(TreeNode {
+                deduped,
+                status_tag,
+                ..TreeNode::new(name, "", line)
+            });
+        }
+        return None;
+    }
+    if !is_composer_constraint(rest) {
+        return None;
+    }
+    Some(TreeNode {
+        deduped,
+        status_tag,
+        ..TreeNode::new(name, rest, line)
+    })
+}
+
+fn is_composer_constraint(spec: &str) -> bool {
+    if spec.is_empty() {
+        return false;
+    }
+    let mut saw_clause = false;
+    for tok in spec.split([',', ' ']).filter(|t| !t.is_empty()) {
+        if matches!(tok, "||" | "|" | "-" | "as") {
+            continue;
+        }
+        if tok == "*" || tok == "self.version" || tok.starts_with("dev-") {
+            saw_clause = true;
+            continue;
+        }
+        let first = tok.as_bytes()[0];
+        let valid_start = first.is_ascii_digit()
+            || matches!(first, b'^' | b'~' | b'>' | b'<' | b'=' | b'!' | b'*' | b'@')
+            || ((first == b'v' || first == b'V')
+                && tok.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+        if !valid_start {
+            return false;
+        }
+        if !tok.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'-'
+                        | b'+'
+                        | b'_'
+                        | b'^'
+                        | b'~'
+                        | b'>'
+                        | b'<'
+                        | b'='
+                        | b'!'
+                        | b'*'
+                        | b'@'
+                )
+        }) {
+            return false;
+        }
+        saw_clause = true;
+    }
+    saw_clause
+}
+
+// ---------------------------------------------------------------------------
+// Parser 10: mix deps.tree
+// ---------------------------------------------------------------------------
+
+fn parse_mix_tree(stdout: &str) -> Option<ParsedTree> {
+    let mut b = TreeBuilder::default();
+    let mut seen_expanded: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut in_diverged_block = false;
+
+    for (idx, raw) in stdout.lines().enumerate() {
+        if idx >= MAX_LINES {
+            return None;
+        }
+        let line_no = idx + 1;
+        let clean = strip_ansi_cow(raw);
+        let line = clean.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            in_diverged_block = false;
+            continue;
+        }
+
+        // Umbrella sub-app banner (`==> my_app_web`).
+        if trimmed.starts_with("==> ") {
+            in_diverged_block = false;
+            b.clear_stack();
+            continue;
+        }
+
+        if is_mix_standalone_problem(trimmed) {
+            in_diverged_block = trimmed.starts_with("Dependencies have diverged:");
+            b.problem(trimmed, line_no);
+            continue;
+        }
+        if in_diverged_block && line.starts_with(' ') && split_tree_prefix(line, false).is_none() {
+            b.problem(trimmed, line_no);
+            continue;
+        }
+        in_diverged_block = false;
+
+        if let Some((col, rest)) = split_tree_prefix(line, false) {
+            if b.stack.is_empty() {
+                b.unparsed += 1;
+                continue;
+            }
+            if let Some((mut node, override_prob)) = parse_mix_child(rest.trim(), line_no) {
+                if let Some(msg) = override_prob {
+                    b.problem(msg, line_no);
+                }
+                mark_repeated_leaf_and_unmark_parent(&mut b, &mut seen_expanded, col, &mut node);
+                b.push(col as isize, node);
+                b.tree_lines += 1;
+                b.connector_lines += 1;
+                continue;
+            }
+            b.unparsed += 1;
+            continue;
+        }
+
+        // Root OTP application line at column 0: `my_app`.
+        if !line.starts_with(' ') && is_valid_mix_name(trimmed) {
+            b.clear_stack();
+            b.push(-1, TreeNode::new(trimmed, "", line_no));
+            b.tree_lines += 1;
+            continue;
+        }
+
+        b.unparsed += 1;
+    }
+
+    if b.roots.is_empty() || b.connector_lines == 0 || b.unparsed > (b.tree_lines / 15).max(2) {
+        return None;
+    }
+
+    Some(b.into_tree("mix deps.tree", DisplayStyle::Mix, false, false, None, 0))
+}
+
+fn is_mix_standalone_problem(trimmed: &str) -> bool {
+    trimmed.starts_with("warning:")
+        || trimmed.starts_with("Warning:")
+        || trimmed.starts_with("error:")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("** (")
+        || trimmed.starts_with("Dependencies have diverged:")
+        || trimmed.starts_with("* ") && trimmed.contains("override")
+}
+
+fn is_valid_mix_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn parse_mix_child(raw: &str, line: usize) -> Option<(TreeNode, Option<String>)> {
+    if raw.is_empty() || raw.contains('\t') {
+        return None;
+    }
+    let mut s = raw.trim();
+    let mut status_tag: Option<String> = None;
+    let mut problem: Option<String> = None;
+    let mut section: Option<String> = None;
+    let mut saw_source = false;
+
+    // Peel trailing override markers (`* override`, `(override)`, `[override]`, `[override: true]`).
+    loop {
+        if let Some(before) = s
+            .strip_suffix(" * override")
+            .or_else(|| s.strip_suffix(" (override)"))
+            .or_else(|| s.strip_suffix(" (overridden)"))
+            .or_else(|| s.strip_suffix(" [override]"))
+            .or_else(|| s.strip_suffix(" [override: true]"))
+        {
+            status_tag = Some("override".to_owned());
+            problem = Some(raw.trim().to_owned());
+            s = before.trim_end();
+        } else if let Some(before) = s.strip_suffix(" (optional)") {
+            if section.is_none() {
+                section = Some("optional".to_owned());
+            }
+            s = before.trim_end();
+        } else {
+            break;
+        }
+    }
+
+    // Peel trailing source tag in parentheses: `(Hex package)`, `(../local_app)`, `(https://...)`.
+    if s.ends_with(')')
+        && let Some(open) = s.rfind(" (")
+    {
+        let inner = s[open + 2..s.len() - 1].trim();
+        if !inner.is_empty() {
+            saw_source = true;
+            if inner.eq_ignore_ascii_case("Hex package") {
+                // Default Hex source; keep output compact.
+            } else if inner.starts_with("http://")
+                || inner.starts_with("https://")
+                || inner.starts_with("git@")
+                || inner.starts_with("git://")
+            {
+                section = Some("git".to_owned());
+            } else {
+                section = Some(inner.to_owned());
+            }
+            s = s[..open].trim_end();
+        }
+    }
+
+    let (name, req) = match s.split_once(char::is_whitespace) {
+        Some((n, r)) => (n, r.trim()),
+        None => (s, ""),
+    };
+    if !is_valid_mix_name(name) {
+        return None;
+    }
+    if !req.is_empty() && !is_mix_requirement(req) {
+        return None;
+    }
+    if req.is_empty() && !saw_source {
+        return None;
+    }
+
+    Some((
+        TreeNode {
+            section,
+            status_tag,
+            ..TreeNode::new(name, req, line)
+        },
+        problem,
+    ))
+}
+
+fn is_mix_requirement(req: &str) -> bool {
+    let mut saw_ver = false;
+    for tok in req.split_whitespace() {
+        if matches!(
+            tok,
+            "or" | "and" | "~>" | ">=" | "<=" | "==" | "!=" | ">" | "<"
+        ) {
+            continue;
+        }
+        let s = tok
+            .trim_start_matches("~>")
+            .trim_start_matches(">=")
+            .trim_start_matches("<=")
+            .trim_start_matches("==")
+            .trim_start_matches("!=")
+            .trim_start_matches(['>', '<']);
+        if s.is_empty()
+            || !s.as_bytes()[0].is_ascii_digit()
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        {
+            return false;
+        }
+        saw_ver = true;
+    }
+    saw_ver
+}
+
+// ---------------------------------------------------------------------------
+// Parser 11: swift package show-dependencies
+// ---------------------------------------------------------------------------
+
+fn parse_swift_deps(stdout: &str) -> Option<ParsedTree> {
+    let mut b = TreeBuilder::default();
+    let mut seen_expanded: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut saw_explicit_root = false;
+    let mut saw_angle_node = false;
+
+    for (idx, raw) in stdout.lines().enumerate() {
+        if idx >= MAX_LINES {
+            return None;
+        }
+        let line_no = idx + 1;
+        let clean = strip_ansi_cow(raw);
+        let line = clean.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if is_swift_boilerplate(trimmed) {
+            continue;
+        }
+        if is_swift_standalone_problem(trimmed) {
+            b.problem(trimmed, line_no);
+            continue;
+        }
+
+        // Connector line (`|-- `, `` `-- ``, `\-- `, `├── `, `└── `).
+        if let Some((col, rest)) = split_tree_prefix(line, false) {
+            if let Some((mut node, has_angle)) = parse_swift_node(rest.trim(), line_no) {
+                saw_angle_node |= has_angle;
+                mark_repeated_leaf_and_unmark_parent(&mut b, &mut seen_expanded, col, &mut node);
+                b.push(col as isize, node);
+                b.tree_lines += 1;
+                b.connector_lines += 1;
+                continue;
+            }
+            b.unparsed += 1;
+            continue;
+        }
+
+        // Root package line at column 0: `MyApp</path/to/MyApp>` or `MyApp<https://...@1.0.0>`.
+        if !line.starts_with(' ')
+            && let Some((node, has_angle)) = parse_swift_node(trimmed, line_no)
+            && (has_angle || b.roots.is_empty())
+        {
+            saw_explicit_root = true;
+            saw_angle_node |= has_angle;
+            b.clear_stack();
+            b.push(-1, node);
+            b.tree_lines += 1;
+            continue;
+        }
+
+        b.unparsed += 1;
+    }
+
+    if b.roots.is_empty()
+        || b.connector_lines == 0
+        || !saw_angle_node
+        || b.unparsed > (b.tree_lines / 15).max(2)
+    {
+        return None;
+    }
+
+    let package_forest = !saw_explicit_root;
+    Some(b.into_tree(
+        "swift package show-dependencies",
+        DisplayStyle::Swift,
+        false,
+        package_forest,
+        None,
+        0,
+    ))
+}
+
+fn is_swift_boilerplate(trimmed: &str) -> bool {
+    trimmed.starts_with("Fetching ")
+        || trimmed.starts_with("Fetched ")
+        || trimmed.starts_with("Computing version for ")
+        || trimmed.starts_with("Computed ")
+        || trimmed.starts_with("Creating working copy for ")
+        || trimmed.starts_with("Working copy of ")
+}
+
+fn is_swift_standalone_problem(trimmed: &str) -> bool {
+    trimmed.starts_with("error:")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("warning:")
+        || trimmed.starts_with("Warning:")
+        || trimmed.starts_with("fatal error:")
+}
+
+/// Parse `swift-nio<https://github.com/apple/swift-nio.git@2.70.0>` or
+/// `MyApp</Users/dev/MyApp>` into a compact `(TreeNode, had_angle_brackets)`.
+fn parse_swift_node(raw: &str, line: usize) -> Option<(TreeNode, bool)> {
+    if raw.is_empty() || raw.contains('\t') {
+        return None;
+    }
+    if let Some((name_part, rest)) = raw.split_once('<') {
+        let inside = rest.strip_suffix('>')?.trim();
+        let name = name_part.trim();
+        if !is_valid_swift_pkg_name(name) || inside.is_empty() {
+            return None;
+        }
+        // Use the LAST `@` so SSH URLs (`git@github.com:org/repo.git@2.70.0`) split cleanly.
+        let (version, section) = if let Some((loc, ver_cand)) = inside.rsplit_once('@')
+            && !loc.is_empty()
+            && !ver_cand.is_empty()
+            && !ver_cand.contains('/')
+            && !ver_cand.contains(':')
+        {
+            if ver_cand == "unspecified" {
+                (String::new(), Some("local".to_owned()))
+            } else {
+                (ver_cand.to_owned(), None)
+            }
+        } else {
+            (String::new(), None)
+        };
+        return Some((
+            TreeNode {
+                section,
+                ..TreeNode::new(name, version, line)
+            },
+            true,
+        ));
+    }
+    // Plain root name without `<...>` (e.g. `MyApp`).
+    if is_valid_swift_pkg_name(raw) {
+        return Some((TreeNode::new(raw, "", line), false));
+    }
+    None
+}
+
+fn is_valid_swift_pkg_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains(char::is_whitespace)
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+// ---------------------------------------------------------------------------
+// Parser 12: dotnet list [<PROJ>] package
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DotnetSectionKind {
+    Standard,
+    Outdated,
+    Deprecated,
+    Vulnerable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DotnetTableTier {
+    TopLevel,
+    Transitive,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DotnetTableHeader {
+    tier: DotnetTableTier,
+    kind: DotnetSectionKind,
+    has_requested: bool,
+    alternative_col: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct DotnetPkgRow {
+    name: String,
+    requested: Option<String>,
+    resolved: String,
+    latest: Option<String>,
+    severity: Option<String>,
+    advisory_url: Option<String>,
+    deprecation_reason: Option<String>,
+    alternative: Option<String>,
+    auto_referenced: bool,
+    tier: DotnetTableTier,
+    kind: DotnetSectionKind,
+    line: usize,
+}
+
+struct DotnetFramework {
+    name: String,
+    first_line: usize,
+    last_line: usize,
+    top_level: Vec<DotnetPkgRow>,
+    transitive: Vec<DotnetPkgRow>,
+}
+
+struct DotnetProject {
+    name: String,
+    first_line: usize,
+    last_line: usize,
+    empty_note: Option<String>,
+    frameworks: Vec<DotnetFramework>,
+}
+
+struct ParsedDotnetPackages {
+    projects: Vec<DotnetProject>,
+    problems: Vec<ProblemLine>,
+    total_lines: usize,
+}
+
+fn parse_dotnet_packages(stdout: &str) -> Option<ParsedDotnetPackages> {
+    let mut projects: Vec<DotnetProject> = Vec::new();
+    let mut problems: Vec<ProblemLine> = Vec::new();
+    let mut current_table: Option<DotnetTableHeader> = None;
+    let mut in_sources_banner = false;
+    let mut total_rows = 0usize;
+    let mut parsed_lines = 0usize;
+    let mut unparsed = 0usize;
+    let mut total_lines = 0usize;
+
+    for (idx, raw) in stdout.lines().enumerate() {
+        if idx >= MAX_LINES {
+            return None;
+        }
+        let line_no = idx + 1;
+        total_lines = line_no;
+        let clean = strip_ansi_cow(raw);
+        let line = clean.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            in_sources_banner = false;
+            continue;
+        }
+
+        if trimmed == "The following sources were used:" {
+            in_sources_banner = true;
+            parsed_lines += 1;
+            continue;
+        }
+        if in_sources_banner && line.starts_with(' ') {
+            parsed_lines += 1;
+            continue;
+        }
+        in_sources_banner = false;
+
+        // Auto-referenced legend (`(A) : Auto-referenced package.`).
+        if trimmed.starts_with("(A)") && trimmed.contains("Auto-referenced") {
+            parsed_lines += 1;
+            continue;
+        }
+
+        // Problem / warning / error lines (always preserved at top).
+        if is_dotnet_problem_line(trimmed) {
+            problems.push(ProblemLine {
+                text: trimmed.to_owned(),
+                line: line_no,
+            });
+            parsed_lines += 1;
+            continue;
+        }
+
+        // Project banner: `Project 'MyApp' has ...` or ``Project `MyApp` has ...``.
+        if let Some((proj_name, empty_note)) = parse_dotnet_project_header(trimmed) {
+            current_table = None;
+            projects.push(DotnetProject {
+                name: proj_name,
+                first_line: line_no,
+                last_line: line_no,
+                empty_note,
+                frameworks: Vec::new(),
+            });
+            parsed_lines += 1;
+            continue;
+        }
+
+        // Target framework header: `[net8.0]:`.
+        if let Some(tfm) = parse_dotnet_tfm_header(trimmed) {
+            let Some(proj) = projects.last_mut() else {
+                unparsed += 1;
+                continue;
+            };
+            current_table = None;
+            proj.last_line = line_no;
+            proj.frameworks.push(DotnetFramework {
+                name: tfm,
+                first_line: line_no,
+                last_line: line_no,
+                top_level: Vec::new(),
+                transitive: Vec::new(),
+            });
+            parsed_lines += 1;
+            continue;
+        }
+
+        // Table header (`Top-level Package ...` or `Transitive Package ...`).
+        if let Some(hdr) = parse_dotnet_table_header(line) {
+            if projects.last().and_then(|p| p.frameworks.last()).is_none() {
+                unparsed += 1;
+                continue;
+            }
+            current_table = Some(hdr);
+            if let Some(proj) = projects.last_mut() {
+                proj.last_line = line_no;
+                if let Some(fw) = proj.frameworks.last_mut() {
+                    fw.last_line = line_no;
+                }
+            }
+            parsed_lines += 1;
+            continue;
+        }
+
+        // Package row: `> Microsoft.AspNetCore.OpenApi   8.0.8   8.0.8`.
+        if trimmed.starts_with("> ")
+            && let Some(hdr) = current_table
+            && let Some(proj) = projects.last_mut()
+            && let Some(fw) = proj.frameworks.last_mut()
+            && let Some(row) = parse_dotnet_pkg_row(line, hdr, line_no)
+        {
+            proj.last_line = line_no;
+            fw.last_line = line_no;
+            match hdr.tier {
+                DotnetTableTier::TopLevel => fw.top_level.push(row),
+                DotnetTableTier::Transitive => fw.transitive.push(row),
+            }
+            total_rows += 1;
+            parsed_lines += 1;
+            continue;
+        }
+
+        unparsed += 1;
+    }
+
+    if projects.is_empty()
+        || (total_rows == 0 && problems.is_empty())
+        || unparsed > (parsed_lines / 10).max(4)
+    {
+        return None;
+    }
+
+    Some(ParsedDotnetPackages {
+        projects,
+        problems,
+        total_lines,
+    })
+}
+
+fn is_dotnet_problem_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("error:")
+        || lower.starts_with("error ")
+        || lower.starts_with("warning:")
+        || lower.starts_with("warning ")
+        || trimmed.starts_with("Unable to ")
+        || trimmed.starts_with("Could not ")
+        || trimmed.starts_with("The following errors occurred")
+        || trimmed.starts_with("Failed to ")
+        || (trimmed.starts_with("Project ") && trimmed.contains("has not been restored"))
+}
+
+fn parse_dotnet_project_header(trimmed: &str) -> Option<(String, Option<String>)> {
+    let rest = trimmed.strip_prefix("Project ")?;
+    let quote = rest.as_bytes().first().copied()?;
+    if quote != b'\'' && quote != b'`' && quote != b'"' {
+        return None;
+    }
+    let after_open = &rest[1..];
+    let end = after_open.find(quote as char)?;
+    let name = after_open[..end].trim();
+    let tail = after_open[end + 1..].trim();
+    if name.is_empty() || !tail.starts_with("has ") {
+        return None;
+    }
+    let empty_note = if tail.starts_with("has no ") {
+        Some(tail.trim_end_matches('.').to_owned())
+    } else {
+        None
+    };
+    Some((name.to_owned(), empty_note))
+}
+
+fn parse_dotnet_tfm_header(trimmed: &str) -> Option<String> {
+    let inner = trimmed.strip_prefix('[')?.strip_suffix("]:")?.trim();
+    if inner.is_empty()
+        || inner.contains(char::is_whitespace)
+        || !inner.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        return None;
+    }
+    Some(inner.to_owned())
+}
+
+fn parse_dotnet_table_header(line: &str) -> Option<DotnetTableHeader> {
+    let trimmed = line.trim();
+    let tier = if trimmed.starts_with("Top-level Package") {
+        DotnetTableTier::TopLevel
+    } else if trimmed.starts_with("Transitive Package") {
+        DotnetTableTier::Transitive
+    } else {
+        return None;
+    };
+    if !trimmed.contains("Resolved") {
+        return None;
+    }
+    let has_requested = trimmed.contains("Requested");
+    let kind = if trimmed.contains("Severity") || trimmed.contains("Advisory URL") {
+        DotnetSectionKind::Vulnerable
+    } else if trimmed.contains("Reason(s)") || trimmed.contains("Deprecation") {
+        DotnetSectionKind::Deprecated
+    } else if trimmed.contains("Latest") {
+        DotnetSectionKind::Outdated
+    } else {
+        DotnetSectionKind::Standard
+    };
+    let alternative_col = line.find("Alternative");
+    Some(DotnetTableHeader {
+        tier,
+        kind,
+        has_requested,
+        alternative_col,
+    })
+}
+
+/// Split a dotnet table row body into tokens, keeping NuGet bracketed ranges
+/// like `[1.0.0, 2.0.0)` together as a single token.
+fn split_dotnet_tokens(s: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'[' | b'(' => depth += 1,
+                b']' | b')' => depth = depth.saturating_sub(1),
+                b if b.is_ascii_whitespace() && depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        tokens.push(&s[start..i]);
+    }
+    tokens
+}
+
+fn parse_dotnet_pkg_row(
+    line: &str,
+    hdr: DotnetTableHeader,
+    line_no: usize,
+) -> Option<DotnetPkgRow> {
+    let gt_pos = line.find("> ")?;
+    let mut body = line[gt_pos + 2..].trim_end();
+    let mut auto_referenced = false;
+    if let Some(before) = body.strip_suffix("(A)") {
+        auto_referenced = true;
+        body = before.trim_end();
+    }
+    if body.is_empty() {
+        return None;
+    }
+
+    match hdr.kind {
+        DotnetSectionKind::Standard => {
+            let toks = split_dotnet_tokens(body);
+            let name = (*toks.first()?).to_owned();
+            let (requested, resolved) = if hdr.has_requested && toks.len() >= 3 {
+                (Some(toks[1].to_owned()), toks[2].to_owned())
+            } else if toks.len() >= 2 {
+                (None, toks[1].to_owned())
+            } else {
+                return None;
+            };
+            Some(DotnetPkgRow {
+                name,
+                requested,
+                resolved,
+                latest: None,
+                severity: None,
+                advisory_url: None,
+                deprecation_reason: None,
+                alternative: None,
+                auto_referenced,
+                tier: hdr.tier,
+                kind: hdr.kind,
+                line: line_no,
+            })
+        }
+        DotnetSectionKind::Outdated => {
+            let not_found_suffix = "Not found at the sources";
+            if let Some(before_nf) = body.strip_suffix(not_found_suffix) {
+                let toks = split_dotnet_tokens(before_nf.trim_end());
+                let name = (*toks.first()?).to_owned();
+                let (requested, resolved) = if hdr.has_requested && toks.len() >= 3 {
+                    (Some(toks[1].to_owned()), toks[2].to_owned())
+                } else if toks.len() >= 2 {
+                    (None, toks[1].to_owned())
+                } else {
+                    return None;
+                };
+                return Some(DotnetPkgRow {
+                    name,
+                    requested,
+                    resolved,
+                    latest: Some(not_found_suffix.to_owned()),
+                    severity: None,
+                    advisory_url: None,
+                    deprecation_reason: None,
+                    alternative: None,
+                    auto_referenced,
+                    tier: hdr.tier,
+                    kind: hdr.kind,
+                    line: line_no,
+                });
+            }
+            let toks = split_dotnet_tokens(body);
+            let name = (*toks.first()?).to_owned();
+            let (requested, resolved, latest) = if hdr.has_requested && toks.len() >= 4 {
+                (
+                    Some(toks[1].to_owned()),
+                    toks[2].to_owned(),
+                    toks[3].to_owned(),
+                )
+            } else if toks.len() >= 3 {
+                (None, toks[1].to_owned(), toks[2].to_owned())
+            } else {
+                return None;
+            };
+            Some(DotnetPkgRow {
+                name,
+                requested,
+                resolved,
+                latest: Some(latest),
+                severity: None,
+                advisory_url: None,
+                deprecation_reason: None,
+                alternative: None,
+                auto_referenced,
+                tier: hdr.tier,
+                kind: hdr.kind,
+                line: line_no,
+            })
+        }
+        DotnetSectionKind::Vulnerable => {
+            let toks = split_dotnet_tokens(body);
+            let name = (*toks.first()?).to_owned();
+            let (requested, resolved, severity, advisory_url) =
+                if hdr.has_requested && toks.len() >= 4 {
+                    (
+                        Some(toks[1].to_owned()),
+                        toks[2].to_owned(),
+                        toks[3].to_owned(),
+                        toks.get(4).map(|s| (*s).to_owned()),
+                    )
+                } else if toks.len() >= 3 {
+                    (
+                        None,
+                        toks[1].to_owned(),
+                        toks[2].to_owned(),
+                        toks.get(3).map(|s| (*s).to_owned()),
+                    )
+                } else {
+                    return None;
+                };
+            Some(DotnetPkgRow {
+                name,
+                requested,
+                resolved,
+                latest: None,
+                severity: Some(severity),
+                advisory_url,
+                deprecation_reason: None,
+                alternative: None,
+                auto_referenced,
+                tier: hdr.tier,
+                kind: hdr.kind,
+                line: line_no,
+            })
+        }
+        DotnetSectionKind::Deprecated => {
+            // Take leading fixed columns (`name`, optional `requested`, `resolved`),
+            // then split the trailing `Reason(s)` + optional `Alternative`.
+            let (name, after_name) = split_first_dotnet_token(body)?;
+            let (requested, resolved, rest_after_resolved) = if hdr.has_requested {
+                let (req, after_req) = split_first_dotnet_token(after_name)?;
+                let (res, after_res) = split_first_dotnet_token(after_req)?;
+                (Some(req.to_owned()), res.to_owned(), after_res)
+            } else {
+                let (res, after_res) = split_first_dotnet_token(after_name)?;
+                (None, res.to_owned(), after_res)
+            };
+            let rest_trimmed = rest_after_resolved.trim();
+            let (reason, alternative) = if rest_trimmed.is_empty() {
+                (None, None)
+            } else if let Some(alt_col) = hdr.alternative_col
+                && alt_col < line.len()
+                && line.is_char_boundary(alt_col)
+                && line.as_bytes()[alt_col.saturating_sub(1)].is_ascii_whitespace()
+            {
+                let res_end_in_line = line.len() - rest_after_resolved.len();
+                if alt_col > res_end_in_line {
+                    let r = line[res_end_in_line..alt_col].trim();
+                    let a = line[alt_col..].trim();
+                    let a_clean = a.strip_suffix("(A)").map_or(a, str::trim_end);
+                    (
+                        (!r.is_empty()).then(|| r.to_owned()),
+                        (!a_clean.is_empty()).then(|| a_clean.to_owned()),
+                    )
+                } else {
+                    split_reason_and_alternative(rest_trimmed)
+                }
+            } else {
+                split_reason_and_alternative(rest_trimmed)
+            };
+            Some(DotnetPkgRow {
+                name: name.to_owned(),
+                requested,
+                resolved,
+                latest: None,
+                severity: None,
+                advisory_url: None,
+                deprecation_reason: reason,
+                alternative,
+                auto_referenced,
+                tier: hdr.tier,
+                kind: hdr.kind,
+                line: line_no,
+            })
+        }
+    }
+}
+
+fn split_first_dotnet_token(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' | b'(' => depth += 1,
+            b']' | b')' => depth = depth.saturating_sub(1),
+            b if b.is_ascii_whitespace() && depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    Some((&trimmed[..i], &trimmed[i..]))
+}
+
+fn split_reason_and_alternative(rest: &str) -> (Option<String>, Option<String>) {
+    if let Some(pos) = rest.find("  ") {
+        let reason = rest[..pos].trim();
+        let alt = rest[pos..].trim();
+        (
+            (!reason.is_empty()).then(|| reason.to_owned()),
+            (!alt.is_empty()).then(|| alt.to_owned()),
+        )
+    } else {
+        (Some(rest.to_owned()), None)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Common analysis helpers (duplicates, problems, transitive counts, hubs)
 // ---------------------------------------------------------------------------
 
@@ -2815,8 +4164,94 @@ struct DuplicateEntry {
     versions: Vec<(String, usize)>,
 }
 
+fn is_concrete_pkg_version(ver: &str) -> bool {
+    if ver.is_empty()
+        || ver.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b',' | b'|' | b'<' | b'>' | b'=' | b'^' | b'~' | b'*' | b'!' | b'('
+                )
+        })
+    {
+        return false;
+    }
+    let s = ver
+        .strip_prefix('v')
+        .or_else(|| ver.strip_prefix('V'))
+        .unwrap_or(ver);
+    s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
+fn is_wildcard_constraint(spec: &str) -> bool {
+    matches!(spec, "*" | "Any" | "any" | ">=0" | ">=0.0.0" | ">= 0.0.0")
+}
+
 fn collect_tree_duplicates(tree: &ParsedTree) -> Vec<DuplicateEntry> {
-    // Key by normalized package name (PEP 503 for pip, exact otherwise).
+    if matches!(
+        tree.style,
+        DisplayStyle::Poetry | DisplayStyle::Composer | DisplayStyle::Mix
+    ) {
+        // Track concrete versions separately from constraints so a concrete root
+        // version (`pydantic 2.9.2`) alongside a child range (`pydantic >=1.7.4`)
+        // is not falsely flagged, while >=2 concrete versions OR >=2 distinct
+        // non-wildcard constraints with no concrete version are highlighted.
+        type SpecBuckets<'a> = (&'a str, BTreeMap<&'a str, usize>, BTreeMap<&'a str, usize>);
+        let mut by_pkg: BTreeMap<Cow<'_, str>, SpecBuckets<'_>> = BTreeMap::new();
+        for (idx, node) in tree.nodes.iter().enumerate() {
+            if tree.config_roots && tree.roots.contains(&idx) {
+                continue;
+            }
+            if node.version.is_empty() || node.constraint || is_wildcard_constraint(&node.version) {
+                continue;
+            }
+            let key: Cow<'_, str> = match tree.style {
+                DisplayStyle::Poetry => {
+                    let base = node.name.split('[').next().unwrap_or(&node.name);
+                    Cow::Owned(base.to_ascii_lowercase().replace('_', "-"))
+                }
+                DisplayStyle::Composer => Cow::Owned(node.name.to_ascii_lowercase()),
+                _ => Cow::Borrowed(node.name.as_str()),
+            };
+            let entry = by_pkg
+                .entry(key)
+                .or_insert_with(|| (node.name.as_str(), BTreeMap::new(), BTreeMap::new()));
+            let bucket = if is_concrete_pkg_version(&node.version) {
+                &mut entry.1
+            } else {
+                &mut entry.2
+            };
+            bucket
+                .entry(node.version.as_str())
+                .and_modify(|first| *first = (*first).min(node.line))
+                .or_insert(node.line);
+        }
+
+        let mut dups = Vec::new();
+        for (_key, (display_name, concrete, constraints)) in by_pkg {
+            let chosen = if concrete.len() >= 2 {
+                Some(concrete)
+            } else if concrete.is_empty() && constraints.len() >= 2 {
+                Some(constraints)
+            } else {
+                None
+            };
+            if let Some(vers) = chosen {
+                let mut list: Vec<(String, usize)> = vers
+                    .into_iter()
+                    .map(|(v, line)| (v.to_owned(), line))
+                    .collect();
+                list.sort_by(|(va, _), (vb, _)| version_cmp(va, vb));
+                dups.push(DuplicateEntry {
+                    name: display_name.to_owned(),
+                    versions: list,
+                });
+            }
+        }
+        return dups;
+    }
+
+    // Key by normalized package name (PEP 503 for pip/uv, exact otherwise).
     let mut by_pkg: BTreeMap<Cow<'_, str>, (&str, BTreeMap<&str, usize>)> = BTreeMap::new();
     for (idx, node) in tree.nodes.iter().enumerate() {
         if tree.config_roots && tree.roots.contains(&idx) {
@@ -2949,7 +4384,13 @@ fn format_pkg_ver(name: &str, version: &str, style: DisplayStyle) -> String {
         return name.to_owned();
     }
     match style {
-        DisplayStyle::Cargo | DisplayStyle::Pub | DisplayStyle::Uv => format!("{name} {version}"),
+        DisplayStyle::Cargo
+        | DisplayStyle::Pub
+        | DisplayStyle::Uv
+        | DisplayStyle::Poetry
+        | DisplayStyle::Composer
+        | DisplayStyle::Mix
+        | DisplayStyle::Swift => format!("{name} {version}"),
         DisplayStyle::Js => format!("{name}@{version}"),
         DisplayStyle::Pip => format!("{name}=={version}"),
         DisplayStyle::Maven | DisplayStyle::Gradle => format!("{name}:{version}"),
@@ -3145,7 +4586,14 @@ fn render_forward_tree(tree: &ParsedTree, raw_len: usize, budget: usize) -> Opti
     let dups_multi = format_duplicates_multiline(&dups);
     let dups_inline = format_duplicates_inline(&dups);
     let resolutions_block = format_resolutions(&resolutions);
-    let hubs_line = if tree.style == DisplayStyle::Pub {
+    let hubs_line = if matches!(
+        tree.style,
+        DisplayStyle::Pub
+            | DisplayStyle::Poetry
+            | DisplayStyle::Composer
+            | DisplayStyle::Mix
+            | DisplayStyle::Swift
+    ) {
         let repeated = collect_pub_repeated_subtrees(tree);
         if repeated.is_empty() {
             String::new()
@@ -4180,6 +5628,504 @@ fn bfs_reachable_count<'a>(adj: &GoAdj<'a>, start: GoNodeKey<'a>) -> usize {
         }
     }
     visited.len().saturating_sub(1)
+}
+
+// ---------------------------------------------------------------------------
+// Renderer D: `dotnet list [<PROJ>] package`
+// ---------------------------------------------------------------------------
+
+fn dotnet_severity_rank(sev: &str) -> u8 {
+    match sev.to_ascii_lowercase().as_str() {
+        "critical" => 0,
+        "high" => 1,
+        "moderate" | "medium" => 2,
+        "low" => 3,
+        _ => 4,
+    }
+}
+
+fn collect_dotnet_duplicates(parsed: &ParsedDotnetPackages) -> Vec<DuplicateEntry> {
+    let mut by_pkg: BTreeMap<String, (String, BTreeMap<String, usize>)> = BTreeMap::new();
+    for proj in &parsed.projects {
+        for fw in &proj.frameworks {
+            for row in fw.top_level.iter().chain(&fw.transitive) {
+                if row.resolved.is_empty() {
+                    continue;
+                }
+                let key = row.name.to_ascii_lowercase();
+                let entry = by_pkg
+                    .entry(key)
+                    .or_insert_with(|| (row.name.clone(), BTreeMap::new()));
+                entry
+                    .1
+                    .entry(row.resolved.clone())
+                    .and_modify(|first| *first = (*first).min(row.line))
+                    .or_insert(row.line);
+            }
+        }
+    }
+    let mut dups = Vec::new();
+    for (_key, (display_name, vers)) in by_pkg {
+        if vers.len() >= 2 {
+            let mut list: Vec<(String, usize)> = vers.into_iter().collect();
+            list.sort_by(|(va, _), (vb, _)| version_cmp(va, vb));
+            dups.push(DuplicateEntry {
+                name: display_name,
+                versions: list,
+            });
+        }
+    }
+    dups
+}
+
+fn format_dotnet_transitive_groups(rows: &[DotnetPkgRow]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let first_all = rows.iter().map(|r| r.line).min().unwrap_or(1);
+    let last_all = rows.iter().map(|r| r.line).max().unwrap_or(first_all);
+
+    struct PrefixGroup<'a> {
+        prefix: &'a str,
+        count: usize,
+        first_line: usize,
+        last_line: usize,
+        sample_name: &'a str,
+        sample_ver: &'a str,
+    }
+
+    let mut groups: HashMap<&str, PrefixGroup<'_>> = HashMap::new();
+    let mut no_dot_singletons: Vec<&DotnetPkgRow> = Vec::new();
+    for row in rows {
+        if let Some((prefix, _)) = row.name.split_once('.') {
+            groups
+                .entry(prefix)
+                .and_modify(|g| {
+                    g.count += 1;
+                    g.first_line = g.first_line.min(row.line);
+                    g.last_line = g.last_line.max(row.line);
+                })
+                .or_insert(PrefixGroup {
+                    prefix,
+                    count: 1,
+                    first_line: row.line,
+                    last_line: row.line,
+                    sample_name: row.name.as_str(),
+                    sample_ver: row.resolved.as_str(),
+                });
+        } else {
+            no_dot_singletons.push(row);
+        }
+    }
+
+    let mut multi: Vec<PrefixGroup<'_>> = Vec::new();
+    let mut singles: Vec<(&str, &str, usize)> = no_dot_singletons
+        .into_iter()
+        .map(|r| (r.name.as_str(), r.resolved.as_str(), r.line))
+        .collect();
+    for (_, g) in groups {
+        if g.count >= 2 {
+            multi.push(g);
+        } else {
+            singles.push((g.sample_name, g.sample_ver, g.first_line));
+        }
+    }
+    multi.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.first_line.cmp(&b.first_line))
+            .then_with(|| a.prefix.cmp(b.prefix))
+    });
+    singles.sort_by_key(|&(_, _, line)| line);
+
+    let mut parts: Vec<String> = Vec::new();
+    for g in multi {
+        parts.push(format!(
+            "{}.* ×{} {}",
+            g.prefix,
+            g.count,
+            stdout_tag(g.first_line, g.last_line)
+        ));
+    }
+    if singles.len() <= 3 {
+        for (name, ver, line) in singles {
+            parts.push(format!("{name} {ver} [stdout:{line}]"));
+        }
+    } else if !singles.is_empty() {
+        let s_first = singles.first().map_or(first_all, |s| s.2);
+        let s_last = singles.last().map_or(last_all, |s| s.2);
+        parts.push(format!(
+            "+{} other {}",
+            singles.len(),
+            stdout_tag(s_first, s_last)
+        ));
+    }
+
+    format!(
+        "  transitive ({}) {}: {}\n",
+        rows.len(),
+        stdout_tag(first_all, last_all),
+        parts.join(", ")
+    )
+}
+
+fn render_dotnet_packages(
+    parsed: &ParsedDotnetPackages,
+    raw_len: usize,
+    budget: usize,
+) -> Option<String> {
+    let mut top_total = 0usize;
+    let mut trans_total = 0usize;
+    let mut empty_projects = 0usize;
+    let mut total_frameworks = 0usize;
+
+    let mut vuln_rows: Vec<(&str, &str, &DotnetPkgRow)> = Vec::new();
+    let mut dep_rows: Vec<(&str, &str, &DotnetPkgRow)> = Vec::new();
+    let mut out_rows: Vec<(&str, &str, &DotnetPkgRow)> = Vec::new();
+
+    for proj in &parsed.projects {
+        if proj.frameworks.is_empty() {
+            empty_projects += 1;
+            continue;
+        }
+        for fw in &proj.frameworks {
+            total_frameworks += 1;
+            top_total += fw.top_level.len();
+            trans_total += fw.transitive.len();
+            for row in fw.top_level.iter().chain(&fw.transitive) {
+                match row.kind {
+                    DotnetSectionKind::Vulnerable => {
+                        vuln_rows.push((proj.name.as_str(), fw.name.as_str(), row));
+                    }
+                    DotnetSectionKind::Deprecated => {
+                        dep_rows.push((proj.name.as_str(), fw.name.as_str(), row));
+                    }
+                    DotnetSectionKind::Outdated => {
+                        out_rows.push((proj.name.as_str(), fw.name.as_str(), row));
+                    }
+                    DotnetSectionKind::Standard => {}
+                }
+            }
+        }
+    }
+
+    vuln_rows.sort_by(|(_, _, a), (_, _, b)| {
+        let ra = dotnet_severity_rank(a.severity.as_deref().unwrap_or(""));
+        let rb = dotnet_severity_rank(b.severity.as_deref().unwrap_or(""));
+        ra.cmp(&rb).then_with(|| a.line.cmp(&b.line))
+    });
+
+    let multi_scope = parsed.projects.len() > 1 || total_frameworks > 1;
+    let dups = collect_dotnet_duplicates(parsed);
+
+    // Header summary.
+    let mut counts: Vec<String> = Vec::new();
+    if top_total > 0 {
+        counts.push(format!("{top_total} top-level"));
+    }
+    if trans_total > 0 {
+        counts.push(format!("{trans_total} transitive"));
+    }
+    let mut alerts: Vec<String> = Vec::new();
+    if !vuln_rows.is_empty() {
+        alerts.push(format!("{} vulnerable", vuln_rows.len()));
+    }
+    if !dep_rows.is_empty() {
+        alerts.push(format!("{} deprecated", dep_rows.len()));
+    }
+    if !out_rows.is_empty() {
+        alerts.push(format!("{} outdated", out_rows.len()));
+    }
+    let subject = if parsed.projects.len() == 1 && parsed.projects[0].frameworks.len() == 1 {
+        format!(
+            "Project '{}' [{}]",
+            parsed.projects[0].name, parsed.projects[0].frameworks[0].name
+        )
+    } else if parsed.projects.len() == 1 {
+        format!(
+            "Project '{}' ({} frameworks)",
+            parsed.projects[0].name,
+            parsed.projects[0].frameworks.len()
+        )
+    } else {
+        let empty_note = if empty_projects > 0 {
+            format!(" ({empty_projects} empty)")
+        } else {
+            String::new()
+        };
+        format!("{} projects{empty_note}", parsed.projects.len())
+    };
+    let mut meta = counts.join(", ");
+    if !alerts.is_empty() {
+        if !meta.is_empty() {
+            meta.push_str(" · ");
+        }
+        meta.push_str(&alerts.join(", "));
+    }
+    let header = if meta.is_empty() {
+        format!(
+            "dotnet list package: {subject} ({} lines)\n",
+            parsed.total_lines
+        )
+    } else {
+        format!(
+            "dotnet list package: {subject} · {meta} ({} lines)\n",
+            parsed.total_lines
+        )
+    };
+
+    let problems_block = format_problems(&parsed.problems);
+
+    // Pinned vulnerable rows (100% preserved first with severity, advisory URL, [stdout:N]).
+    let mut vuln_block = String::new();
+    if !vuln_rows.is_empty() {
+        let _ = writeln!(vuln_block, "vulnerable ({}):", vuln_rows.len());
+        for (proj, tfm, row) in &vuln_rows {
+            let sev = row.severity.as_deref().unwrap_or("Unknown");
+            let scope = if multi_scope {
+                format!("{proj} [{tfm}] ")
+            } else {
+                String::new()
+            };
+            let tier_note = if row.tier == DotnetTableTier::Transitive {
+                " (transitive)"
+            } else {
+                ""
+            };
+            let adv = match &row.advisory_url {
+                Some(url) => format!(" — {url}"),
+                None => String::new(),
+            };
+            let _ = writeln!(
+                vuln_block,
+                "  [{sev}] {scope}{} {}{tier_note}{adv} [stdout:{}]",
+                row.name, row.resolved, row.line
+            );
+        }
+    }
+
+    // Pinned deprecated rows (100% preserved first with reason/alternative + [stdout:N]).
+    let mut dep_block = String::new();
+    if !dep_rows.is_empty() {
+        let _ = writeln!(dep_block, "deprecated ({}):", dep_rows.len());
+        for (proj, tfm, row) in &dep_rows {
+            let scope = if multi_scope {
+                format!("{proj} [{tfm}] ")
+            } else {
+                String::new()
+            };
+            let tier_note = if row.tier == DotnetTableTier::Transitive {
+                " (transitive)"
+            } else {
+                ""
+            };
+            let reason = match (&row.deprecation_reason, &row.alternative) {
+                (Some(r), Some(a)) => format!(" — {r} -> {a}"),
+                (Some(r), None) => format!(" — {r}"),
+                (None, Some(a)) => format!(" -> {a}"),
+                (None, None) => String::new(),
+            };
+            let _ = writeln!(
+                dep_block,
+                "  {scope}{} {}{tier_note}{reason} [stdout:{}]",
+                row.name, row.resolved, row.line
+            );
+        }
+    }
+
+    // Pinned outdated rows (`Resolved -> Latest` + [stdout:N]).
+    let mut out_entries: Vec<RenderedEntry> = Vec::new();
+    if !out_rows.is_empty() {
+        let first = out_rows.iter().map(|(_, _, r)| r.line).min().unwrap_or(1);
+        let last = out_rows
+            .iter()
+            .map(|(_, _, r)| r.line)
+            .max()
+            .unwrap_or(first);
+        out_entries.push(RenderedEntry {
+            text: format!("outdated ({}):\n", out_rows.len()),
+            first_line: first,
+            last_line: last,
+            is_header: true,
+        });
+        for (proj, tfm, row) in &out_rows {
+            let scope = if multi_scope {
+                format!("{proj} [{tfm}] ")
+            } else {
+                String::new()
+            };
+            let tier_note = if row.tier == DotnetTableTier::Transitive {
+                " (transitive)"
+            } else {
+                ""
+            };
+            let latest = row.latest.as_deref().unwrap_or("?");
+            out_entries.push(RenderedEntry {
+                text: format!(
+                    "  {scope}{} {} -> {latest}{tier_note} [stdout:{}]\n",
+                    row.name, row.resolved, row.line
+                ),
+                first_line: row.line,
+                last_line: row.line,
+                is_header: false,
+            });
+        }
+    }
+
+    let dups_multi = format_duplicates_multiline(&dups);
+    let dups_inline = format_duplicates_inline(&dups);
+
+    // Per-project & per-TFM standard listing entries.
+    let mut project_entries: Vec<RenderedEntry> = Vec::new();
+    for proj in &parsed.projects {
+        if proj.frameworks.is_empty() {
+            if let Some(note) = &proj.empty_note {
+                project_entries.push(RenderedEntry {
+                    text: format!(
+                        "Project '{}': {note} {}\n",
+                        proj.name,
+                        stdout_tag(proj.first_line, proj.last_line)
+                    ),
+                    first_line: proj.first_line,
+                    last_line: proj.last_line,
+                    is_header: false,
+                });
+            }
+            continue;
+        }
+        for fw in &proj.frameworks {
+            let std_top: Vec<&DotnetPkgRow> = fw
+                .top_level
+                .iter()
+                .filter(|r| r.kind == DotnetSectionKind::Standard)
+                .collect();
+            let std_trans: Vec<DotnetPkgRow> = fw
+                .transitive
+                .iter()
+                .filter(|r| r.kind == DotnetSectionKind::Standard)
+                .cloned()
+                .collect();
+            let non_std_count = (fw.top_level.len() + fw.transitive.len())
+                .saturating_sub(std_top.len() + std_trans.len());
+
+            if std_top.is_empty() && std_trans.is_empty() {
+                if non_std_count > 0 {
+                    project_entries.push(RenderedEntry {
+                        text: format!(
+                            "Project '{}' [{}]: {} top-level, {} transitive flagged {}\n",
+                            proj.name,
+                            fw.name,
+                            fw.top_level.len(),
+                            fw.transitive.len(),
+                            stdout_tag(fw.first_line, fw.last_line)
+                        ),
+                        first_line: fw.first_line,
+                        last_line: fw.last_line,
+                        is_header: false,
+                    });
+                }
+                continue;
+            }
+
+            project_entries.push(RenderedEntry {
+                text: format!(
+                    "Project '{}' [{}] {}:\n",
+                    proj.name,
+                    fw.name,
+                    stdout_tag(fw.first_line, fw.last_line)
+                ),
+                first_line: fw.first_line,
+                last_line: fw.last_line,
+                is_header: true,
+            });
+            if !std_top.is_empty() {
+                let first = std_top
+                    .iter()
+                    .map(|r| r.line)
+                    .min()
+                    .unwrap_or(fw.first_line);
+                let last = std_top.iter().map(|r| r.line).max().unwrap_or(first);
+                project_entries.push(RenderedEntry {
+                    text: format!("  top-level ({}):\n", std_top.len()),
+                    first_line: first,
+                    last_line: last,
+                    is_header: true,
+                });
+                for row in std_top {
+                    let req_note = match &row.requested {
+                        Some(req) if req != &row.resolved => format!(" (req {req})"),
+                        _ => String::new(),
+                    };
+                    let auto_note = if row.auto_referenced { " (A)" } else { "" };
+                    project_entries.push(RenderedEntry {
+                        text: format!(
+                            "    {} {}{req_note}{auto_note} [stdout:{}]\n",
+                            row.name, row.resolved, row.line
+                        ),
+                        first_line: row.line,
+                        last_line: row.line,
+                        is_header: false,
+                    });
+                }
+            }
+            if !std_trans.is_empty() {
+                let t_first = std_trans
+                    .iter()
+                    .map(|r| r.line)
+                    .min()
+                    .unwrap_or(fw.first_line);
+                let t_last = std_trans.iter().map(|r| r.line).max().unwrap_or(t_first);
+                project_entries.push(RenderedEntry {
+                    text: format_dotnet_transitive_groups(&std_trans),
+                    first_line: t_first,
+                    last_line: t_last,
+                    is_header: false,
+                });
+            }
+        }
+    }
+
+    // Tier 1: full report (header + problems + pinned alerts + multiline dups + project breakdown).
+    let mut tier1 = format!("{header}{problems_block}{vuln_block}{dep_block}");
+    for e in &out_entries {
+        tier1.push_str(&e.text);
+    }
+    tier1.push_str(&dups_multi);
+    for e in &project_entries {
+        tier1.push_str(&e.text);
+    }
+    if let Some(out) = fit_smaller(tier1, raw_len, budget) {
+        return Some(out);
+    }
+
+    // Tier 2: compact inline duplicates.
+    if !dups_inline.is_empty() {
+        let mut tier2 = format!("{header}{problems_block}{vuln_block}{dep_block}");
+        for e in &out_entries {
+            tier2.push_str(&e.text);
+        }
+        tier2.push_str(&dups_inline);
+        for e in &project_entries {
+            tier2.push_str(&e.text);
+        }
+        if let Some(out) = fit_smaller(tier2, raw_len, budget) {
+            return Some(out);
+        }
+    }
+
+    // Never truncate entries just to beat `raw_len` when raw already fits in `budget`.
+    if budget >= raw_len {
+        return None;
+    }
+
+    // Tier 3: pin header + 100% problems + 100% vulnerable + 100% deprecated + inline dups,
+    // and truncate remaining outdated/project entries with exact `[stdout:A-B]`.
+    let fixed = format!("{header}{problems_block}{vuln_block}{dep_block}{dups_inline}");
+    let mut combined: Vec<RenderedEntry> =
+        Vec::with_capacity(out_entries.len() + project_entries.len());
+    combined.extend(out_entries);
+    combined.extend(project_entries);
+    fit_truncated_entries(&fixed, &combined, "more entries", raw_len, budget)
 }
 
 // ---------------------------------------------------------------------------
@@ -5737,5 +7683,822 @@ httpx v0.27.2
             uv_pip_out.contains("fastapi v0.115.4") && uv_pip_out.contains("httpx v0.27.2"),
             "{uv_pip_out}"
         );
+    }
+
+    #[test]
+    fn poetry_show_tree_unicode_ascii_duplicates_and_bypasses() {
+        // Detection & fail-closed bypasses.
+        for supported in [
+            &["poetry", "show", "--tree"][..],
+            &["poetry", "show", "-t"][..],
+            &["poetry", "show", "--tree", "--no-ansi"][..],
+            &["poetry", "--no-ansi", "show", "-t", "fastapi"][..],
+            &["poetry", "show", "-nt", "--only", "main"][..],
+        ] {
+            assert!(is_supported(supported), "expected supported: {supported:?}");
+        }
+        for rejected in [
+            &["poetry", "show"][..],
+            &["poetry", "show", "fastapi"][..],
+            &["poetry", "show", "--", "--tree"][..],
+            &["poetry", "show", "--tree", "--help"][..],
+            &["poetry", "show", "-t", "-h"][..],
+            &["poetry", "show", "--tree", "--outdated"][..],
+            &["poetry", "show", "--tree", "--latest"][..],
+            &["poetry", "show", "--tree", "--json"][..],
+        ] {
+            assert!(!is_supported(rejected), "expected rejected: {rejected:?}");
+        }
+
+        // Realistic multi-package Poetry tree with long descriptions, repeated subtrees,
+        // ANSI color, a warning, and a concrete multi-version duplicate (`pydantic-core`).
+        let mut lines = vec![
+            "Warning: The lock file is not up to date with the latest changes in pyproject.toml."
+                .to_owned(),
+            "\x1b[32mfastapi\x1b[0m 0.115.0 FastAPI framework, high performance, easy to learn, fast to code, ready for production"
+                .to_owned(),
+            "├── pydantic >=1.7.4,<3.0.0".to_owned(),
+            "│   ├── annotated-types >=0.4.0".to_owned(),
+            "│   ├── pydantic-core 2.23.4".to_owned(),
+            "│   │   └── typing-extensions >=4.6.0,!=4.7.0".to_owned(),
+            "│   └── typing-extensions >=4.6.1".to_owned(),
+            "└── starlette >=0.37.2,<0.40.0".to_owned(),
+            "    └── anyio >=3.4.0,<5".to_owned(),
+            "        ├── idna >=2.8".to_owned(),
+            "        └── sniffio >=1.1".to_owned(),
+        ];
+        for i in 1..=5 {
+            lines.push(format!(
+                "service-client-{i} 1.{i}.0 Internal HTTP client wrapper library for microservice #{i} with retries"
+            ));
+            lines.push("├── httpx >=0.27.0,<1.0.0".to_owned());
+            lines.push("│   ├── anyio >=3.4.0,<5".to_owned());
+            lines.push("│   │   ├── idna >=2.8".to_owned());
+            lines.push("│   │   └── sniffio >=1.1".to_owned());
+            lines.push("│   ├── certifi *".to_owned());
+            lines.push("│   └── httpcore ==1.*".to_owned());
+            lines.push("│       ├── certifi *".to_owned());
+            lines.push("│       └── h11 >=0.13,<0.15".to_owned());
+            lines.push("└── pydantic >=1.7.4,<3.0.0".to_owned());
+            lines.push("    ├── annotated-types >=0.4.0".to_owned());
+            lines.push(if i == 5 {
+                "    └── pydantic-core 2.20.1".to_owned()
+            } else {
+                "    └── pydantic-core 2.23.4".to_owned()
+            });
+        }
+        let raw = lines.join("\n") + "\n";
+
+        let out = format_words(&["poetry", "show", "--tree"], &raw, 4000)
+            .expect("poetry show --tree should compact");
+        let pct = 100.0 * (1.0 - out.len() as f64 / raw.len() as f64);
+        println!(
+            "MEASURED poetry show --tree ({}L): {} -> {} B ({pct:.1}%)",
+            lines.len(),
+            raw.len(),
+            out.len()
+        );
+        assert!(pct > 65.0, "expected >65% savings:\n{out}");
+        assert!(out.starts_with("poetry show --tree: 6 top-level"), "{out}");
+        assert!(
+            out.contains("Warning: The lock file is not up to date") && out.contains("[stdout:1]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("duplicates (2):")
+                && out.contains("pydantic-core (2.20.1 [stdout:71], 2.23.4 [stdout:5])")
+                && out
+                    .contains("typing-extensions (>=4.6.0,!=4.7.0 [stdout:6], >=4.6.1 [stdout:7])"),
+            "{out}"
+        );
+        assert!(
+            out.contains("fastapi 0.115.0 (+9 transitive) [stdout:2-11]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("repeated subtrees:")
+                && out.contains("anyio >=3.4.0,<5 (×6) [stdout:9-11]"),
+            "{out}"
+        );
+
+        // ASCII tree variant (`|--`, `\--`, `|`) must also parse cleanly.
+        let ascii = "\
+fastapi 0.115.0 FastAPI framework, high performance, easy to learn
+|-- pydantic >=1.7.4,<3.0.0
+|   |-- annotated-types >=0.4.0
+|   \\-- pydantic-core 2.23.4
+|       \\-- typing-extensions >=4.6.0
+\\-- starlette >=0.37.2,<0.40.0
+    \\-- anyio >=3.4.0,<5
+        |-- idna >=2.8
+        \\-- sniffio >=1.1
+httpx 0.27.2 The next generation HTTP client with async support
+|-- anyio >=3.4.0,<5
+|   |-- idna >=2.8
+|   \\-- sniffio >=1.1
+|-- certifi *
+\\-- httpcore ==1.*
+    |-- certifi *
+    \\-- h11 >=0.13,<0.15
+";
+        let ascii_out = format_words(&["poetry", "show", "-t", "--no-ansi"], ascii, 4000)
+            .expect("ASCII poetry show --tree should compact");
+        assert!(ascii_out.len() < ascii.len(), "{ascii_out}");
+        assert!(
+            ascii_out.contains("fastapi 0.115.0 (+8 transitive) [stdout:1-9]"),
+            "{ascii_out}"
+        );
+        assert!(
+            ascii_out.contains("httpx 0.27.2 (+6 transitive) [stdout:10-17]"),
+            "{ascii_out}"
+        );
+
+        // Plain flat `poetry show` output (no tree connectors) and JSON must fail closed.
+        let flat = "\
+annotated-types   0.7.0   Reusable constraint types
+anyio             4.6.2   High level compatibility layer
+fastapi           0.115.0 FastAPI framework
+";
+        assert!(format_words(&["poetry", "show", "--tree"], flat, 4000).is_none());
+        assert!(format_words(&["poetry", "show", "--tree"], "{\"packages\":[]}", 4000).is_none());
+    }
+
+    #[test]
+    fn composer_show_tree_unicode_ascii_abandoned_duplicates_and_bypasses() {
+        for supported in [
+            &["composer", "show", "--tree"][..],
+            &["composer", "show", "-t"][..],
+            &["composer", "show", "--tree", "--no-ansi"][..],
+            &["composer", "--no-ansi", "show", "-t", "laravel/framework"][..],
+            &["composer.phar", "show", "--tree"][..],
+        ] {
+            assert!(is_supported(supported), "expected supported: {supported:?}");
+        }
+        for rejected in [
+            &["composer", "show"][..],
+            &["composer", "show", "laravel/framework"][..],
+            &["composer", "show", "--", "--tree"][..],
+            &["composer", "show", "--tree", "-f", "json"][..],
+            &["composer", "show", "--tree", "--format", "json"][..],
+            &["composer", "show", "--tree", "--format=json"][..],
+            &["composer", "show", "-t", "-fjson"][..],
+            &["composer", "show", "-tfjson"][..],
+            &["composer", "show", "--tree", "--help"][..],
+            &["composer", "show", "-t", "-h"][..],
+        ] {
+            assert!(!is_supported(rejected), "expected rejected: {rejected:?}");
+        }
+
+        let mut lines = vec![
+            "Package swiftmailer/swiftmailer is abandoned, you should avoid using it. Use symfony/mailer instead."
+                .to_owned(),
+            "laravel/framework v11.20.0 The Laravel Framework.".to_owned(),
+            "├── nesbot/carbon ^2.72.2 || ^3.8.4".to_owned(),
+            "│   ├── psr/clock ^1.0".to_owned(),
+            "│   └── symfony/translation ^6.0 || ^7.0".to_owned(),
+            "│       ├── psr/container ^1.1 || ^2.0".to_owned(),
+            "│       └── symfony/deprecation-contracts ^2.5 || ^3".to_owned(),
+            "├── symfony/console ^7.0".to_owned(),
+            "│   ├── symfony/deprecation-contracts ^2.5 || ^3".to_owned(),
+            "│   ├── symfony/polyfill-mbstring ~1.0".to_owned(),
+            "│   └── symfony/service-contracts ^2.5 || ^3".to_owned(),
+            "└── php ^8.2".to_owned(),
+        ];
+        for i in 1..=5 {
+            lines.push(format!(
+                "acme/bundle-{i} v2.{i}.0 Acme enterprise Symfony and Laravel integration bundle #{i}"
+            ));
+            lines.push("├── nesbot/carbon ^2.72.2 || ^3.8.4".to_owned());
+            lines.push("│   ├── psr/clock ^1.0".to_owned());
+            lines.push("│   └── symfony/translation ^6.0 || ^7.0".to_owned());
+            lines.push("│       ├── psr/container ^1.1 || ^2.0".to_owned());
+            lines.push("│       └── symfony/deprecation-contracts ^2.5 || ^3".to_owned());
+            lines.push(if i == 5 {
+                "├── symfony/console ^6.0".to_owned()
+            } else {
+                "├── symfony/console ^7.0".to_owned()
+            });
+            lines.push("│   ├── symfony/deprecation-contracts ^2.5 || ^3".to_owned());
+            lines.push("│   └── symfony/polyfill-mbstring ~1.0".to_owned());
+            lines.push("└── ext-json *".to_owned());
+        }
+        let raw = lines.join("\n") + "\n";
+
+        let out = format_words(&["composer", "show", "--tree"], &raw, 4000)
+            .expect("composer show --tree should compact");
+        let pct = 100.0 * (1.0 - out.len() as f64 / raw.len() as f64);
+        println!(
+            "MEASURED composer show --tree ({}L): {} -> {} B ({pct:.1}%)",
+            lines.len(),
+            raw.len(),
+            out.len()
+        );
+        assert!(pct > 65.0, "expected >65% savings:\n{out}");
+        assert!(
+            out.starts_with("composer show --tree: 6 top-level"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Package swiftmailer/swiftmailer is abandoned")
+                && out.contains("[stdout:1]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("duplicates (1):")
+                && out.contains("symfony/console (^6.0 [stdout:59], ^7.0 [stdout:8])"),
+            "{out}"
+        );
+        assert!(
+            out.contains("laravel/framework v11.20.0 (+9 transitive) [stdout:2-12]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("repeated subtrees:")
+                && out.contains("nesbot/carbon ^2.72.2 || ^3.8.4 (×6) [stdout:3-7]"),
+            "{out}"
+        );
+
+        // ASCII tree variant (`|--`, `` `-- ``).
+        let ascii = "\
+laravel/framework v11.20.0 The Laravel Framework.
+|-- nesbot/carbon ^2.72.2 || ^3.8.4
+|   |-- psr/clock ^1.0
+|   `-- symfony/translation ^6.0 || ^7.0
+|       |-- psr/container ^1.1 || ^2.0
+|       `-- symfony/deprecation-contracts ^2.5 || ^3
+`-- symfony/console ^7.0
+    |-- symfony/deprecation-contracts ^2.5 || ^3
+    `-- symfony/polyfill-mbstring ~1.0
+";
+        let ascii_out = format_words(&["composer", "show", "-t"], ascii, 4000)
+            .expect("ASCII composer show --tree should compact");
+        assert!(ascii_out.len() < ascii.len(), "{ascii_out}");
+        assert!(
+            ascii_out.contains("nesbot/carbon ^2.72.2 || ^3.8.4 (+4 transitive) [stdout:2-6]"),
+            "{ascii_out}"
+        );
+        assert!(
+            format_words(&["composer", "show", "--tree"], "{\"installed\":[]}", 4000).is_none()
+        );
+    }
+
+    #[test]
+    fn mix_deps_tree_overrides_umbrella_duplicates_and_bypasses() {
+        for supported in [
+            &["mix", "deps.tree"][..],
+            &["mix", "deps.tree", "--only", "prod"][..],
+            &["mix", "deps.tree", "--format", "pretty"][..],
+        ] {
+            assert!(is_supported(supported), "expected supported: {supported:?}");
+        }
+        for rejected in [
+            &["mix", "deps.tree", "--format", "dot"][..],
+            &["mix", "deps.tree", "--format=dot"][..],
+            &["mix", "deps.tree", "--help"][..],
+            &["mix", "deps.tree", "-h"][..],
+            &["mix", "deps.get"][..],
+        ] {
+            assert!(!is_supported(rejected), "expected rejected: {rejected:?}");
+        }
+
+        let raw = "\
+my_app
+├── phoenix ~> 1.7.14 (Hex package)
+│   ├── plug ~> 1.14 (Hex package)
+│   │   ├── mime ~> 1.0 or ~> 2.0 (Hex package)
+│   │   ├── plug_crypto ~> 1.1.1 or ~> 1.2 or ~> 2.0 (Hex package)
+│   │   └── telemetry ~> 0.4.3 or ~> 1.0 (Hex package)
+│   ├── jason ~> 1.0 (Hex package)
+│   ├── phoenix_pubsub ~> 2.1 (Hex package)
+│   └── websock_adapter ~> 0.5.3 (Hex package)
+│       ├── bandit >= 0.6.0 (Hex package)
+│       │   ├── plug ~> 1.14 (Hex package)
+│       │   │   ├── mime ~> 1.0 or ~> 2.0 (Hex package)
+│       │   │   └── telemetry ~> 0.4.3 or ~> 1.0 (Hex package)
+│       │   └── thousand_island ~> 1.0 (Hex package)
+│       │       └── telemetry ~> 0.4 or ~> 1.0 (Hex package)
+│       └── plug ~> 1.14 (Hex package)
+│           ├── mime ~> 1.0 or ~> 2.0 (Hex package)
+│           └── telemetry ~> 0.4.3 or ~> 1.0 (Hex package)
+├── ecto_sql ~> 3.11 (Hex package)
+│   ├── ecto ~> 3.11.0 (Hex package)
+│   │   ├── decimal ~> 2.0 (Hex package)
+│   │   ├── jason ~> 1.0 (Hex package)
+│   │   └── telemetry ~> 0.4 or ~> 1.0 (Hex package)
+│   └── postgrex ~> 0.16 or ~> 1.0 (Hex package)
+│       ├── db_connection ~> 2.1 (Hex package)
+│       │   └── telemetry ~> 0.4 or ~> 1.0 (Hex package)
+│       └── decimal ~> 1.5 or ~> 2.0 (Hex package)
+├── telemetry ~> 1.2 (Hex package) * override
+└── shared_core (../shared_core)
+    └── jason ~> 1.0 (Hex package)
+";
+        let out =
+            format_words(&["mix", "deps.tree"], raw, 4000).expect("mix deps.tree should compact");
+        let pct = 100.0 * (1.0 - out.len() as f64 / raw.len() as f64);
+        println!(
+            "MEASURED mix deps.tree (30L): {} -> {} B ({pct:.1}%)",
+            raw.len(),
+            out.len()
+        );
+        assert!(pct > 50.0, "expected >50% savings:\n{out}");
+        assert!(out.starts_with("mix deps.tree: my_app"), "{out}");
+        // Override pinned in problems AND tagged on direct dep.
+        assert!(
+            out.contains("problems (1):")
+                && out.contains("telemetry ~> 1.2 (Hex package) * override [stdout:28]"),
+            "{out}"
+        );
+        // Duplicate version requirements surfaced (`decimal`, `telemetry`).
+        assert!(
+            out.contains("duplicates (2):") && out.contains("decimal ("),
+            "{out}"
+        );
+        assert!(
+            out.contains("phoenix ~> 1.7.14 (+10 transitive) [stdout:2-18]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("ecto_sql ~> 3.11 (+7 transitive) [stdout:19-27]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("shared_core [../shared_core] (+1 transitive) [stdout:29-30]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("repeated subtrees:") && out.contains("plug ~> 1.14 (×3) [stdout:3-6]"),
+            "{out}"
+        );
+
+        // Umbrella project with `==> app` banners.
+        let umbrella = "\
+==> my_core
+my_core
+├── ecto_sql ~> 3.11 (Hex package)
+│   ├── ecto ~> 3.11.0 (Hex package)
+│   │   ├── decimal ~> 2.0 (Hex package)
+│   │   └── telemetry ~> 1.0 (Hex package)
+│   └── postgrex ~> 0.18 (Hex package)
+│       ├── db_connection ~> 2.1 (Hex package)
+│       └── decimal ~> 2.0 (Hex package)
+└── jason ~> 1.4 (Hex package)
+
+==> my_web
+my_web
+├── my_core (../my_core)
+├── phoenix ~> 1.7.14 (Hex package)
+│   ├── plug ~> 1.15 (Hex package)
+│   │   ├── mime ~> 2.0 (Hex package)
+│   │   └── telemetry ~> 1.0 (Hex package)
+│   └── jason ~> 1.4 (Hex package)
+└── bandit ~> 1.5 (Hex package)
+    └── plug ~> 1.15 (Hex package)
+        ├── mime ~> 2.0 (Hex package)
+        └── telemetry ~> 1.0 (Hex package)
+";
+        let umb_out =
+            format_words(&["mix", "deps.tree"], umbrella, 4000).expect("umbrella mix deps.tree");
+        assert!(umb_out.len() < umbrella.len(), "{umb_out}");
+        assert!(
+            umb_out.starts_with("mix deps.tree: 2 roots (my_core, my_web)"),
+            "{umb_out}"
+        );
+        assert!(
+            umb_out.contains("my_core (2 direct) [stdout:2-10]:"),
+            "{umb_out}"
+        );
+        assert!(
+            umb_out.contains("my_web (3 direct) [stdout:13-23]:"),
+            "{umb_out}"
+        );
+
+        // DOT output must fail closed even if invoked without `--format dot`.
+        let dot = "digraph \"dependency tree\" {\n  \"my_app\" -> \"phoenix\"\n}\n";
+        assert!(format_words(&["mix", "deps.tree"], dot, 4000).is_none());
+    }
+
+    #[test]
+    fn swift_package_show_dependencies_compacts_urls_and_bypasses_machine_formats() {
+        for supported in [
+            &["swift", "package", "show-dependencies"][..],
+            &["swift", "package", "show-dependencies", "--format", "text"][..],
+            &[
+                "swift",
+                "package",
+                "--package-path",
+                "packages/core",
+                "show-dependencies",
+            ][..],
+        ] {
+            assert!(is_supported(supported), "expected supported: {supported:?}");
+        }
+        for rejected in [
+            &["swift", "package", "show-dependencies", "--format", "json"][..],
+            &["swift", "package", "show-dependencies", "--format=dot"][..],
+            &[
+                "swift",
+                "package",
+                "show-dependencies",
+                "--format",
+                "flatlist",
+            ][..],
+            &["swift", "package", "show-dependencies", "--help"][..],
+            &["swift", "package", "show-dependencies", "-h"][..],
+            &["swift", "package", "show-dependencies", "-o", "deps.txt"][..],
+            &[
+                "swift",
+                "package",
+                "show-dependencies",
+                "--output-path",
+                "deps.txt",
+            ][..],
+        ] {
+            assert!(!is_supported(rejected), "expected rejected: {rejected:?}");
+        }
+
+        // 1. Default SwiftPM output without root line (exact shape from SwiftPM CLI) + repeated subtrees.
+        let raw_no_root = "\
+|-- vapor<https://github.com/vapor/vapor.git@4.102.0>
+|   |-- swift-nio<https://github.com/apple/swift-nio.git@2.70.0>
+|   |   |-- swift-atomics<https://github.com/apple/swift-atomics.git@1.2.0>
+|   |   |-- swift-collections<https://github.com/apple/swift-collections.git@1.1.2>
+|   |   `-- swift-system<https://github.com/apple/swift-system.git@1.3.2>
+|   |-- swift-nio-ssl<https://github.com/apple/swift-nio-ssl.git@2.27.2>
+|   |   `-- swift-nio<https://github.com/apple/swift-nio.git@2.70.0>
+|   |       |-- swift-atomics<https://github.com/apple/swift-atomics.git@1.2.0>
+|   |       `-- swift-collections<https://github.com/apple/swift-collections.git@1.1.2>
+|   `-- swift-log<https://github.com/apple/swift-log.git@1.6.1>
+|-- fluent-postgres-driver<https://github.com/vapor/fluent-postgres-driver.git@2.9.2>
+|   |-- postgres-nio<https://github.com/vapor/postgres-nio.git@1.22.0>
+|   |   |-- swift-nio<https://github.com/apple/swift-nio.git@2.70.0>
+|   |   |   |-- swift-atomics<https://github.com/apple/swift-atomics.git@1.2.0>
+|   |   |   `-- swift-collections<https://github.com/apple/swift-collections.git@1.1.2>
+|   |   `-- swift-log<https://github.com/apple/swift-log.git@1.6.1>
+|   `-- swift-metrics<https://github.com/apple/swift-metrics.git@2.5.0>
+`-- internal-kit<git@github.com:acme/internal-kit.git@1.4.0>
+    |-- swift-nio<https://github.com/apple/swift-nio.git@2.70.0>
+    `-- local-shared</Users/dev/Packages/local-shared@unspecified>
+";
+        let out = format_words(
+            &["swift", "package", "show-dependencies"],
+            raw_no_root,
+            4000,
+        )
+        .expect("swift package show-dependencies should compact");
+        let pct = 100.0 * (1.0 - out.len() as f64 / raw_no_root.len() as f64);
+        println!(
+            "MEASURED swift package show-dependencies (20L): {} -> {} B ({pct:.1}%)",
+            raw_no_root.len(),
+            out.len()
+        );
+        assert!(pct > 70.0, "expected >70% savings:\n{out}");
+        assert!(
+            out.starts_with("swift package show-dependencies: 3 top-level"),
+            "{out}"
+        );
+        // Verbose git URLs are stripped into clean `<pkg> <ver>`, with exact `[stdout:A-B]` pointers.
+        assert!(!out.contains("https://github.com/"), "{out}");
+        assert!(
+            out.contains("vapor 4.102.0 (+6 transitive) [stdout:1-10]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("fluent-postgres-driver 2.9.2 (+6 transitive) [stdout:11-17]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("internal-kit 1.4.0 (+2 transitive) [stdout:18-20]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("repeated subtrees:")
+                && out.contains("swift-nio 2.70.0 (×4) [stdout:2-5]"),
+            "{out}"
+        );
+
+        // 2. Explicit root line `App<...>` + Unicode connectors + duplicate detection.
+        let raw_with_root = "\
+Fetching https://github.com/apple/swift-nio.git
+MyServer</Users/dev/MyServer>
+├── swift-nio<https://github.com/apple/swift-nio.git@2.70.0>
+│   ├── swift-atomics<https://github.com/apple/swift-atomics.git@1.2.0>
+│   └── swift-collections<https://github.com/apple/swift-collections.git@1.1.2>
+└── swift-log<https://github.com/apple/swift-log.git@1.6.1>
+    └── swift-atomics<https://github.com/apple/swift-atomics.git@1.1.0>
+";
+        let root_out = format_words(
+            &["swift", "package", "show-dependencies"],
+            raw_with_root,
+            4000,
+        )
+        .expect("rooted swift package show-dependencies should compact");
+        assert!(
+            root_out.starts_with("swift package show-dependencies: MyServer"),
+            "{root_out}"
+        );
+        assert!(
+            root_out.contains("duplicates (1):")
+                && root_out.contains("swift-atomics (1.1.0 [stdout:7], 1.2.0 [stdout:4])"),
+            "{root_out}"
+        );
+        assert!(
+            root_out.contains("swift-nio 2.70.0 (+2 transitive) [stdout:3-5]"),
+            "{root_out}"
+        );
+
+        // Fail closed on DOT, JSON, and flatlist output.
+        let dot = "digraph DependenciesGraph {\n  \"MyServer\" -> \"swift-nio\"\n}\n";
+        let flatlist = "swift-nio\nswift-atomics\nswift-collections\nswift-log\n";
+        assert!(format_words(&["swift", "package", "show-dependencies"], dot, 4000).is_none());
+        assert!(format_words(&["swift", "package", "show-dependencies"], flatlist, 4000).is_none());
+        assert!(
+            format_words(
+                &["swift", "package", "show-dependencies"],
+                "{\"name\":\"MyServer\"}",
+                4000
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn dotnet_list_package_transitive_grouping_alerts_pinning_and_bypasses() {
+        for supported in [
+            &["dotnet", "list", "package"][..],
+            &["dotnet", "list", "package", "--include-transitive"][..],
+            &["dotnet", "list", "MyApp.csproj", "package", "--vulnerable"][..],
+            &[
+                "dotnet",
+                "list",
+                "src/Api/Api.csproj",
+                "package",
+                "-f",
+                "net8.0",
+                "--deprecated",
+            ][..],
+            &["dotnet", "list", "package", "--outdated"][..],
+            &["dotnet", "list", "package", "--format", "console"][..],
+        ] {
+            assert!(is_supported(supported), "expected supported: {supported:?}");
+        }
+        for rejected in [
+            &["dotnet", "list", "package", "--format", "json"][..],
+            &["dotnet", "list", "package", "--format=json"][..],
+            &[
+                "dotnet",
+                "list",
+                "MyApp.csproj",
+                "package",
+                "--format",
+                "json",
+            ][..],
+            &["dotnet", "list", "package", "--help"][..],
+            &["dotnet", "list", "package", "-h"][..],
+            &["dotnet", "list", "package", "-?"][..],
+            &["dotnet", "list", "package", "--interactive"][..],
+            &["dotnet", "list", "package", "--output-version", "1"][..],
+            &["dotnet", "list", "reference"][..],
+        ] {
+            assert!(!is_supported(rejected), "expected rejected: {rejected:?}");
+        }
+
+        // 1. Massive `--include-transitive` output (~95 transitive rows across Microsoft.*, System.*, Serilog.*).
+        let mut trans_lines = vec![
+            "Project 'MyApp' has the following package references".to_owned(),
+            "   [net8.0]: ".to_owned(),
+            "   Top-level Package                     Requested   Resolved".to_owned(),
+            "   > Microsoft.AspNetCore.OpenApi        8.0.8       8.0.8".to_owned(),
+            "   > Newtonsoft.Json                     13.0.1      13.0.1".to_owned(),
+            "   > Npgsql                              [8.0.0, )   8.0.4".to_owned(),
+            "   > Serilog.AspNetCore                  8.0.2       8.0.2   (A)".to_owned(),
+            String::new(),
+            "   Transitive Package                                Resolved".to_owned(),
+        ];
+        let ms_first = trans_lines.len() + 1;
+        for i in 1..=42 {
+            trans_lines.push(format!(
+                "   > Microsoft.Extensions.Component{i:02}            8.0.0"
+            ));
+        }
+        let ms_last = trans_lines.len();
+        let sys_first = trans_lines.len() + 1;
+        for i in 1..=38 {
+            trans_lines.push(format!(
+                "   > System.Runtime.Feature{i:02}                    8.0.4"
+            ));
+        }
+        let sys_last = trans_lines.len();
+        let serilog_first = trans_lines.len() + 1;
+        for i in 1..=4 {
+            trans_lines.push(format!(
+                "   > Serilog.Sinks.Target{i:02}                      5.0.0"
+            ));
+        }
+        let serilog_last = trans_lines.len();
+        let polly_line = trans_lines.len() + 1;
+        trans_lines.push("   > Polly                                           8.4.1".to_owned());
+        let trans_raw = trans_lines.join("\n") + "\n";
+
+        let trans_out = format_words(
+            &["dotnet", "list", "package", "--include-transitive"],
+            &trans_raw,
+            4000,
+        )
+        .expect("dotnet list package --include-transitive should compact");
+        let pct = 100.0 * (1.0 - trans_out.len() as f64 / trans_raw.len() as f64);
+        println!(
+            "MEASURED dotnet list package --include-transitive ({}L): {} -> {} B ({pct:.1}%)",
+            trans_lines.len(),
+            trans_raw.len(),
+            trans_out.len()
+        );
+        assert!(pct > 85.0, "expected >85% savings:\n{trans_out}");
+        assert!(
+            trans_out.starts_with(
+                "dotnet list package: Project 'MyApp' [net8.0] · 4 top-level, 85 transitive"
+            ),
+            "{trans_out}"
+        );
+        assert!(
+            trans_out.contains("Microsoft.AspNetCore.OpenApi 8.0.8 [stdout:4]"),
+            "{trans_out}"
+        );
+        assert!(
+            trans_out.contains("Npgsql 8.0.4 (req [8.0.0, )) [stdout:6]"),
+            "{trans_out}"
+        );
+        assert!(
+            trans_out.contains("Serilog.AspNetCore 8.0.2 (A) [stdout:7]"),
+            "{trans_out}"
+        );
+        assert!(
+            trans_out.contains(&format!("Microsoft.* ×42 [stdout:{ms_first}-{ms_last}]")),
+            "{trans_out}"
+        );
+        assert!(
+            trans_out.contains(&format!("System.* ×38 [stdout:{sys_first}-{sys_last}]")),
+            "{trans_out}"
+        );
+        assert!(
+            trans_out.contains(&format!(
+                "Serilog.* ×4 [stdout:{serilog_first}-{serilog_last}]"
+            )),
+            "{trans_out}"
+        );
+        assert!(
+            trans_out.contains(&format!("Polly 8.4.1 [stdout:{polly_line}]")),
+            "{trans_out}"
+        );
+
+        // 2. `--vulnerable` pins ALL vulnerable rows FIRST sorted by severity with exact URLs + [stdout:N].
+        let vuln_raw = "\
+The following sources were used:
+   https://api.nuget.org/v3/index.json
+
+Project 'MyApp' has the following vulnerable packages
+   [net8.0]: 
+   Top-level Package                                 Resolved   Severity   Advisory URL
+   > Newtonsoft.Json                                 12.0.3     Moderate   https://github.com/advisories/GHSA-5crp-9r3c-p9vr
+   > System.Net.Http                                 4.3.0      Critical   https://github.com/advisories/GHSA-7jgj-8wvc-jh57
+
+   Transitive Package                                Resolved   Severity   Advisory URL
+   > System.Text.Json                                8.0.3      High       https://github.com/advisories/GHSA-hh2w-p6rv-p4pp
+
+Project 'MyTests' has no vulnerable packages given the current sources.
+";
+        let vuln_out = format_words(
+            &["dotnet", "list", "MyApp.csproj", "package", "--vulnerable"],
+            vuln_raw,
+            4000,
+        )
+        .expect("dotnet list package --vulnerable should compact");
+        assert!(vuln_out.len() < vuln_raw.len(), "{vuln_out}");
+        assert!(vuln_out.contains("vulnerable (3):"), "{vuln_out}");
+        let pos_crit = vuln_out
+            .find("[Critical] MyApp [net8.0] System.Net.Http 4.3.0 — https://github.com/advisories/GHSA-7jgj-8wvc-jh57 [stdout:8]")
+            .expect("Critical row must be pinned");
+        let pos_high = vuln_out
+            .find("[High] MyApp [net8.0] System.Text.Json 8.0.3 (transitive) — https://github.com/advisories/GHSA-hh2w-p6rv-p4pp [stdout:11]")
+            .expect("High transitive row must be pinned");
+        let pos_mod = vuln_out
+            .find("[Moderate] MyApp [net8.0] Newtonsoft.Json 12.0.3 — https://github.com/advisories/GHSA-5crp-9r3c-p9vr [stdout:7]")
+            .expect("Moderate row must be pinned");
+        assert!(
+            pos_crit < pos_high && pos_high < pos_mod,
+            "vulnerabilities must be ordered Critical -> High -> Moderate:\n{vuln_out}"
+        );
+
+        // 3. `--deprecated` and `--outdated` pin all deprecated/outdated rows + errors first.
+        let dep_raw = "\
+The following sources were used:
+   https://api.nuget.org/v3/index.json
+
+warning : Project 'Legacy' uses an older package format.
+Project `MyApp` has the following deprecated packages
+   [net8.0]: 
+   Top-level Package                     Resolved   Deprecation Reason(s)       Alternative
+   > Microsoft.AspNet.Mvc                5.2.7      Legacy                      Microsoft.AspNetCore.Mvc >= 2.2.0
+   > Legacy.Crypto                       1.0.0      Critical Bugs, Legacy
+
+   Transitive Package                    Resolved   Deprecation Reason(s)       Alternative
+   > System.Data.SqlClient               4.8.6      Legacy                      Microsoft.Data.SqlClient >= 5.0.0
+";
+        let dep_out = format_words(
+            &["dotnet", "list", "package", "--deprecated"],
+            dep_raw,
+            4000,
+        )
+        .expect("dotnet list package --deprecated should compact");
+        assert!(dep_out.len() < dep_raw.len(), "{dep_out}");
+        assert!(
+            dep_out.contains("problems (1):")
+                && dep_out.contains(
+                    "warning : Project 'Legacy' uses an older package format. [stdout:4]"
+                ),
+            "{dep_out}"
+        );
+        assert!(
+            dep_out.contains(
+                "Microsoft.AspNet.Mvc 5.2.7 — Legacy -> Microsoft.AspNetCore.Mvc >= 2.2.0 [stdout:8]"
+            ),
+            "{dep_out}"
+        );
+        assert!(
+            dep_out.contains("Legacy.Crypto 1.0.0 — Critical Bugs, Legacy [stdout:9]"),
+            "{dep_out}"
+        );
+        assert!(
+            dep_out.contains(
+                "System.Data.SqlClient 4.8.6 (transitive) — Legacy -> Microsoft.Data.SqlClient >= 5.0.0 [stdout:12]"
+            ),
+            "{dep_out}"
+        );
+
+        let outdated_raw = "\
+The following sources were used:
+   https://api.nuget.org/v3/index.json
+
+Project 'Api' has the following updates to its packages
+   [net8.0]: 
+   Top-level Package                     Requested   Resolved   Latest
+   > Microsoft.AspNetCore.OpenApi        8.0.8       8.0.8      8.0.11
+   > Newtonsoft.Json                     13.0.1      13.0.1     13.0.3
+   > Internal.Pkg                        1.0.0       1.0.0      Not found at the sources
+
+Project 'Worker' has the following updates to its packages
+   [net8.0]: 
+   Top-level Package                     Requested   Resolved   Latest
+   > Newtonsoft.Json                     12.0.3      12.0.3     13.0.3
+   Transitive Package                                Resolved   Latest
+   > System.Text.Json                                8.0.4      8.0.5
+";
+        let outdated_out = format_words(
+            &["dotnet", "list", "package", "--outdated"],
+            outdated_raw,
+            4000,
+        )
+        .expect("dotnet list package --outdated should compact");
+        assert!(outdated_out.len() < outdated_raw.len(), "{outdated_out}");
+        assert!(
+            outdated_out.contains("outdated (5):")
+                && outdated_out.contains(
+                    "Api [net8.0] Microsoft.AspNetCore.OpenApi 8.0.8 -> 8.0.11 [stdout:7]"
+                )
+                && outdated_out.contains(
+                    "Api [net8.0] Internal.Pkg 1.0.0 -> Not found at the sources [stdout:9]"
+                )
+                && outdated_out.contains(
+                    "Worker [net8.0] System.Text.Json 8.0.4 -> 8.0.5 (transitive) [stdout:16]"
+                ),
+            "{outdated_out}"
+        );
+        // Cross-project version duplicate highlighted!
+        assert!(
+            outdated_out.contains("duplicates (1):")
+                && outdated_out.contains("Newtonsoft.Json (12.0.3 [stdout:14], 13.0.1 [stdout:8])"),
+            "{outdated_out}"
+        );
+
+        // Tight budget truncation keeps 100% of problems + vulnerable rows and folds tail with [stdout:A-B].
+        let tight = format_words(
+            &["dotnet", "list", "package", "--include-transitive"],
+            &trans_raw,
+            320,
+        )
+        .expect("tight budget dotnet list package should truncate cleanly");
+        assert!(tight.len() <= 320, "exceeded budget: {}", tight.len());
+        assert!(tight.contains("+") && tight.contains("[stdout:"), "{tight}");
+
+        // JSON stdout and unrelated prose fail closed.
+        assert!(
+            format_words(
+                &["dotnet", "list", "package"],
+                "{\"version\":1,\"projects\":[]}",
+                4000
+            )
+            .is_none()
+        );
+        assert!(format_words(&["dotnet", "list", "package"], "hello world\n", 4000).is_none());
     }
 }

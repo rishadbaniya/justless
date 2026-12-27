@@ -1435,6 +1435,9 @@ fn structured_profile_label(words: &[&str], raw_words: &[&str], budget: usize) -
         };
         return Some(label.to_owned());
     }
+    if let Some(deptree) = known::deptree_profile(words) {
+        return Some(deptree.to_owned());
+    }
     if json_output(raw_words) {
         return Some("json".to_owned());
     }
@@ -4165,6 +4168,157 @@ replace = []
 
         // Strictly read-only: zero files created or modified.
         assert_eq!(snapshot_tree(&base), before);
+        assert!(!project.join(".justless").exists());
+    }
+
+    #[test]
+    fn show_reports_deptree_profile_and_bypasses_for_polyglot_dependency_trees() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let missing_user = base.join("missing.toml");
+        let ws = test_workspace(&project);
+
+        for argv in [
+            vec!["show", "--json", "--", "poetry", "show", "--tree"],
+            vec!["show", "--json", "--", "composer", "show", "--tree"],
+            vec!["show", "--json", "--", "mix", "deps.tree"],
+            vec![
+                "show",
+                "--json",
+                "--",
+                "swift",
+                "package",
+                "show-dependencies",
+            ],
+            vec![
+                "show",
+                "--json",
+                "--",
+                "dotnet",
+                "list",
+                "package",
+                "--include-transitive",
+            ],
+            vec![
+                "show",
+                "--json",
+                "--",
+                "dotnet",
+                "list",
+                "MyApp.csproj",
+                "package",
+                "--vulnerable",
+            ],
+        ] {
+            let raw = exec_cli(&ws, Some(&missing_user), &argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                parsed["match_kind"], "builtin_profile",
+                "{argv:?} => {parsed}"
+            );
+            assert_eq!(parsed["profile"], "deptree", "{argv:?} => {parsed}");
+            assert_eq!(parsed["routed_by_hooks"], true, "{argv:?} => {parsed}");
+            assert_eq!(parsed["known_routes"], true, "{argv:?} => {parsed}");
+        }
+
+        // Human-readable `filters show` text also reports `deptree` clearly.
+        let text = exec_cli(
+            &ws,
+            Some(&missing_user),
+            &["show", "--", "poetry", "show", "--tree"],
+            b"",
+        )
+        .unwrap();
+        assert!(
+            text.contains("built-in structured profile (deptree)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Routed by hooks: yes (built-in known::routes)"),
+            "{text}"
+        );
+
+        // Bypass forms report `none` and `routed_by_hooks: false`.
+        for bypass in [
+            vec!["show", "--json", "--", "poetry", "show"],
+            vec!["show", "--json", "--", "poetry", "show", "--tree", "--help"],
+            vec!["show", "--json", "--", "composer", "show"],
+            vec![
+                "show", "--json", "--", "composer", "show", "--tree", "-f", "json",
+            ],
+            vec![
+                "show",
+                "--json",
+                "--",
+                "mix",
+                "deps.tree",
+                "--format",
+                "dot",
+            ],
+            vec![
+                "show",
+                "--json",
+                "--",
+                "swift",
+                "package",
+                "show-dependencies",
+                "--format",
+                "json",
+            ],
+            vec![
+                "show",
+                "--json",
+                "--",
+                "swift",
+                "package",
+                "show-dependencies",
+                "--format",
+                "dot",
+            ],
+            vec![
+                "show",
+                "--json",
+                "--",
+                "swift",
+                "package",
+                "show-dependencies",
+                "--format",
+                "flatlist",
+            ],
+            vec![
+                "show", "--json", "--", "dotnet", "list", "package", "--format", "json",
+            ],
+            vec![
+                "show",
+                "--json",
+                "--",
+                "dotnet",
+                "list",
+                "MyApp.csproj",
+                "package",
+                "--format=json",
+            ],
+            vec!["show", "--json", "--", "dotnet", "list", "package", "-h"],
+        ] {
+            let raw = exec_cli(&ws, Some(&missing_user), &bypass, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["match_kind"], "none", "{bypass:?} => {parsed}");
+            assert_eq!(parsed["routed_by_hooks"], false, "{bypass:?} => {parsed}");
+        }
+
+        // `npm ls --json` still resolves to `json` profile, never `deptree`.
+        let npm_json_raw = exec_cli(
+            &ws,
+            Some(&missing_user),
+            &["show", "--json", "--", "npm", "ls", "--json"],
+            b"",
+        )
+        .unwrap();
+        let npm_json: Value = serde_json::from_str(&npm_json_raw).unwrap();
+        assert_eq!(npm_json["match_kind"], "builtin_profile");
+        assert_eq!(npm_json["profile"], "json");
         assert!(!project.join(".justless").exists());
     }
 }

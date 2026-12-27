@@ -166,6 +166,22 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["mix", "format"], &[]),
     (&["mix", "test"], &[]),
     (&["mix", "deps.get"], &[]),
+    (&["mix", "deps.tree"], &["--format", "-h", "--help"]),
+    (
+        &["swift", "package", "show-dependencies"],
+        &["--format", "-o", "--output-path", "-h", "--help"],
+    ),
+    (
+        &["dotnet", "list", "package"],
+        &[
+            "--format",
+            "--output-version",
+            "--interactive",
+            "-h",
+            "--help",
+            "-?",
+        ],
+    ),
     (&["ctest"], &[]),
     (&["bazel", "build"], &[]),
     (&["bazel", "test"], &[]),
@@ -724,9 +740,916 @@ fn container_stats_oneshot(words: &[&str]) -> bool {
     no_stream
 }
 
+/// Whether `val` is an acceptable path argument: non-empty and not a flag, and
+/// inside the workspace when `require_local` is true.
+fn valid_path_arg(val: &str, require_local: bool) -> bool {
+    if require_local {
+        crate::filters::is_local_dir(val)
+    } else {
+        !val.is_empty() && !val.starts_with('-')
+    }
+}
+
+/// Whether `args` (after `poetry`) invoke `poetry show --tree` / `-t` in
+/// display mode, bypassing plain `poetry show`, `--help`/`-h`, machine formats,
+/// and incompatible modes (`--outdated`, `--latest`, `--why`).
+pub fn is_poetry_show_tree_args(args: &[&str], require_local_dir: bool) -> bool {
+    let mut rest = args;
+    while let Some((&arg, tail)) = rest.split_first() {
+        if arg == "show" {
+            rest = tail;
+            return poetry_show_tail_is_tree(rest, require_local_dir);
+        }
+        if matches!(
+            arg,
+            "--no-ansi"
+                | "--ansi"
+                | "-n"
+                | "--no-interaction"
+                | "-q"
+                | "--quiet"
+                | "-v"
+                | "-vv"
+                | "-vvv"
+                | "--verbose"
+                | "--no-plugins"
+                | "--no-cache"
+        ) {
+            rest = tail;
+        } else if let Some(dir) = arg.strip_prefix("--directory=") {
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            rest = tail;
+        } else if matches!(arg, "-C" | "--directory") {
+            let Some((&dir, after)) = tail.split_first() else {
+                return false;
+            };
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            rest = after;
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+fn poetry_show_tail_is_tree(tail: &[&str], require_local_dir: bool) -> bool {
+    let mut has_tree = false;
+    let mut i = 0;
+    while i < tail.len() {
+        let arg = tail[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--tree" || arg == "-t" {
+            has_tree = true;
+            i += 1;
+            continue;
+        }
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if matches!(
+            flag,
+            "-h" | "--help"
+                | "-V"
+                | "--version"
+                | "--json"
+                | "-f"
+                | "--format"
+                | "-o"
+                | "--outdated"
+                | "-l"
+                | "--latest"
+                | "--why"
+        ) || (arg.starts_with("-f") && arg.len() > 2)
+        {
+            return false;
+        }
+        if let Some(dir) = arg.strip_prefix("--directory=") {
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-C" | "--directory") {
+            let Some(&dir) = tail.get(i + 1) else {
+                return false;
+            };
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(arg, "--only" | "--with" | "--without") {
+            let Some(&val) = tail.get(i + 1) else {
+                return false;
+            };
+            if val.starts_with('-') {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        // Short option clusters such as `-nt`, `-qt`, `-vt`, `-tT`.
+        if let Some(cluster) = arg
+            .strip_prefix('-')
+            .filter(|s| s.len() > 1 && !s.starts_with('-'))
+        {
+            for (idx, ch) in cluster.char_indices() {
+                match ch {
+                    't' => has_tree = true,
+                    'n' | 'q' | 'v' | 'a' | 'T' => {}
+                    'C' => {
+                        let attached = &cluster[idx + 1..];
+                        if !attached.is_empty() {
+                            if !valid_path_arg(attached, require_local_dir) {
+                                return false;
+                            }
+                        } else {
+                            let Some(&dir) = tail.get(i + 1) else {
+                                return false;
+                            };
+                            if !valid_path_arg(dir, require_local_dir) {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--tree=") {
+            return false;
+        }
+        i += 1;
+    }
+    has_tree
+}
+
+/// Whether `args` (after `composer`) invoke `composer show --tree` / `-t` in
+/// display mode, bypassing plain `composer show`, `-f`/`--format json`,
+/// `--help`/`-h`, and non-tree listing flags.
+pub fn is_composer_show_tree_args(
+    args: &[&str],
+    require_local_dir: bool,
+    allow_text_format: bool,
+) -> bool {
+    let mut rest = args;
+    while let Some((&arg, tail)) = rest.split_first() {
+        if arg == "show" {
+            return composer_show_tail_is_tree(tail, require_local_dir, allow_text_format);
+        }
+        if matches!(
+            arg,
+            "--no-ansi"
+                | "--ansi"
+                | "-n"
+                | "--no-interaction"
+                | "-q"
+                | "--quiet"
+                | "-v"
+                | "-vv"
+                | "-vvv"
+                | "--verbose"
+                | "--no-plugins"
+                | "--no-scripts"
+                | "--no-cache"
+                | "--profile"
+        ) {
+            rest = tail;
+        } else if let Some(dir) = arg.strip_prefix("--working-dir=") {
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            rest = tail;
+        } else if matches!(arg, "-d" | "--working-dir") {
+            let Some((&dir, after)) = tail.split_first() else {
+                return false;
+            };
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            rest = after;
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+fn composer_show_tail_is_tree(
+    tail: &[&str],
+    require_local_dir: bool,
+    allow_text_format: bool,
+) -> bool {
+    let mut has_tree = false;
+    let mut i = 0;
+    while i < tail.len() {
+        let arg = tail[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--tree" || arg == "-t" {
+            has_tree = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-f" || arg == "--format" {
+            let val = tail.get(i + 1).copied();
+            if !(allow_text_format && val == Some("text")) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--format=") {
+            if !(allow_text_format && val == "text") {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-f")
+            && !val.is_empty()
+        {
+            if !(allow_text_format && val == "text") {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if matches!(
+            flag,
+            "-h" | "--help"
+                | "-V"
+                | "--version"
+                | "--json"
+                | "-N"
+                | "--name-only"
+                | "-P"
+                | "--path"
+                | "-o"
+                | "--outdated"
+                | "-l"
+                | "--latest"
+                | "--raw"
+        ) || arg.starts_with("--tree=")
+        {
+            return false;
+        }
+        if let Some(dir) = arg.strip_prefix("--working-dir=") {
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-d" | "--working-dir") {
+            let Some(&dir) = tail.get(i + 1) else {
+                return false;
+            };
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(cluster) = arg
+            .strip_prefix('-')
+            .filter(|s| s.len() > 1 && !s.starts_with('-'))
+        {
+            for (idx, ch) in cluster.char_indices() {
+                match ch {
+                    't' => has_tree = true,
+                    'n' | 'q' | 'v' | 'a' | 'D' | 'p' | 's' | 'i' => {}
+                    'f' => {
+                        let attached = &cluster[idx + 1..];
+                        let val = if !attached.is_empty() {
+                            Some(attached)
+                        } else {
+                            let next = tail.get(i + 1).copied();
+                            if next.is_some() {
+                                i += 1;
+                            }
+                            next
+                        };
+                        if !(allow_text_format && val == Some("text")) {
+                            return false;
+                        }
+                        break;
+                    }
+                    'd' => {
+                        let attached = &cluster[idx + 1..];
+                        if !attached.is_empty() {
+                            if !valid_path_arg(attached, require_local_dir) {
+                                return false;
+                            }
+                        } else {
+                            let Some(&dir) = tail.get(i + 1) else {
+                                return false;
+                            };
+                            if !valid_path_arg(dir, require_local_dir) {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    has_tree
+}
+
+/// Whether `args` (after `mix`) invoke `mix deps.tree` in display mode,
+/// bypassing `--format dot`, `--help`, and `-h`.
+pub fn is_mix_deps_tree_args(args: &[&str], allow_pretty_format: bool) -> bool {
+    let ["deps.tree", tail @ ..] = args else {
+        return false;
+    };
+    let mut i = 0;
+    while i < tail.len() {
+        let arg = tail[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--format" {
+            let val = tail.get(i + 1).copied();
+            if !(allow_pretty_format && val == Some("pretty")) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--format=") {
+            if !(allow_pretty_format && val == "pretty") {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if matches!(flag, "-h" | "--help" | "--json" | "--version" | "-v") {
+            return false;
+        }
+        if matches!(arg, "--only" | "--target" | "--exclude") {
+            if tail.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `args` (after `swift`) invoke `swift package show-dependencies` in
+/// default text mode, strictly bypassing `--format json|dot|flatlist`, `-o`,
+/// `--output-path`, `--help`, and `-h`.
+pub fn is_swift_show_dependencies_args(
+    args: &[&str],
+    require_local_dir: bool,
+    allow_text_format: bool,
+) -> bool {
+    let ["package", rest @ ..] = args else {
+        return false;
+    };
+    let mut rest = rest;
+    let mut saw_sub = false;
+    while let Some((&arg, tail)) = rest.split_first() {
+        if arg == "show-dependencies" {
+            saw_sub = true;
+            rest = tail;
+            break;
+        }
+        if matches!(
+            arg,
+            "-v" | "--verbose" | "--very-verbose" | "-q" | "--quiet" | "--disable-sandbox"
+        ) {
+            rest = tail;
+        } else if let Some(dir) = arg
+            .strip_prefix("--package-path=")
+            .or_else(|| arg.strip_prefix("--scratch-path="))
+            .or_else(|| arg.strip_prefix("--build-path="))
+        {
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            rest = tail;
+        } else if matches!(arg, "--package-path" | "--scratch-path" | "--build-path") {
+            let Some((&dir, after)) = tail.split_first() else {
+                return false;
+            };
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            rest = after;
+        } else {
+            return false;
+        }
+    }
+    if !saw_sub {
+        return false;
+    }
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--format" {
+            let val = rest.get(i + 1).copied();
+            if !(allow_text_format && val == Some("text")) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--format=") {
+            if !(allow_text_format && val == "text") {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if matches!(
+            flag,
+            "-o" | "--output-path" | "-h" | "--help" | "--version" | "--json"
+        ) || (arg.starts_with("-o") && arg.len() > 2)
+        {
+            return false;
+        }
+        if let Some(dir) = arg
+            .strip_prefix("--package-path=")
+            .or_else(|| arg.strip_prefix("--scratch-path="))
+            .or_else(|| arg.strip_prefix("--build-path="))
+        {
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "--package-path" | "--scratch-path" | "--build-path") {
+            let Some(&dir) = rest.get(i + 1) else {
+                return false;
+            };
+            if !valid_path_arg(dir, require_local_dir) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `args` (after `dotnet`) invoke `dotnet list [<PROJ>] package` in
+/// console display mode, strictly bypassing `--format json`, `--output-version`,
+/// `--interactive`, `--help`, `-h`, and `-?`.
+pub fn is_dotnet_list_package_args(
+    args: &[&str],
+    require_local_proj: bool,
+    allow_console_format: bool,
+) -> bool {
+    let tail = match args {
+        ["list", "package", rest @ ..] => rest,
+        ["list", proj, "package", rest @ ..]
+            if *proj != "package" && valid_path_arg(proj, require_local_proj) =>
+        {
+            rest
+        }
+        _ => return false,
+    };
+    let mut i = 0;
+    while i < tail.len() {
+        let arg = tail[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--format" {
+            let val = tail.get(i + 1).copied();
+            if !(allow_console_format && val == Some("console")) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--format=") {
+            if !(allow_console_format && val == "console") {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if matches!(
+            flag,
+            "--output-version" | "--interactive" | "-h" | "--help" | "-?" | "--version" | "--json"
+        ) {
+            return false;
+        }
+        // `-f` / `--framework` selects target framework (NOT `--format`).
+        if matches!(
+            arg,
+            "-f" | "--framework" | "-v" | "--verbosity" | "-s" | "--source" | "--config"
+        ) {
+            if tail.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Normalize a program name for cross-platform matching (`path/to/poetry.exe` -> `poetry`).
+fn normalized_program(raw: &str) -> Option<String> {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(raw);
+    let base = base.rsplit('\\').next().unwrap_or(base);
+    let lower = base.to_ascii_lowercase();
+    let stripped = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .unwrap_or(&lower);
+    (!stripped.is_empty()).then(|| stripped.to_owned())
+}
+
+/// Conditional read-only dependency-tree invocations that cannot be represented
+/// as an unconditional command prefix in [`ROUTED`]:
+/// - `poetry show --tree` / `-t` (plain `poetry show` stays unrouted)
+/// - `composer show --tree` / `-t` (plain `composer show` stays unrouted)
+/// - `dotnet list <LOCAL_PROJ> package` (bare `dotnet list package` is in `ROUTED`)
+/// - `swift package --package-path <LOCAL_DIR> show-dependencies`
+fn deptree_conditional(words: &[&str]) -> bool {
+    let words = crate::filters::unwrap_tool(words);
+    let Some((&program, args)) = words.split_first() else {
+        return false;
+    };
+    let Some(program) = normalized_program(program) else {
+        return false;
+    };
+    match program.as_str() {
+        "poetry" => is_poetry_show_tree_args(args, true),
+        "composer" | "composer.phar" => is_composer_show_tree_args(args, true, false),
+        "dotnet" => {
+            matches!(args, ["list", proj, "package", ..] if *proj != "package")
+                && is_dotnet_list_package_args(args, true, false)
+        }
+        "swift" => {
+            args.first() == Some(&"package")
+                && args.get(1) != Some(&"show-dependencies")
+                && is_swift_show_dependencies_args(args, true, false)
+        }
+        _ => false,
+    }
+}
+
+/// Built-in structured profile label (`"deptree"`) when `words` invoke any
+/// supported dependency-tree / dependency-graph command in display mode
+/// (shared with `justless_analytics::filters_cli` for `filters show`).
+pub fn deptree_profile(words: &[&str]) -> Option<&'static str> {
+    let owned = crate::wrappers::effective(words);
+    let refs: Vec<&str> = match &owned {
+        Some(w) => w.iter().map(String::as_str).collect(),
+        None => words.to_vec(),
+    };
+    let tool = crate::filters::unwrap_tool(&refs);
+    let (&program, mut rest) = tool.split_first()?;
+    let mut prog = normalized_program(program)?;
+
+    if matches!(prog.as_str(), "python" | "python3")
+        && let ["-m", "pipdeptree", tail @ ..] = rest
+    {
+        prog = "pipdeptree".to_owned();
+        rest = tail;
+    }
+
+    let matched = match prog.as_str() {
+        "poetry" => is_poetry_show_tree_args(rest, false),
+        "composer" | "composer.phar" => is_composer_show_tree_args(rest, false, true),
+        "mix" => is_mix_deps_tree_args(rest, true),
+        "swift" => is_swift_show_dependencies_args(rest, false, true),
+        "dotnet" => is_dotnet_list_package_args(rest, false, true),
+        "cargo" => is_cargo_tree_profile(rest),
+        "npm" | "pnpm" => {
+            crate::filters::js_workspace_args(prog.as_str(), rest).is_some_and(|args| {
+                matches!(args, ["ls" | "list", tail @ ..] if !tail.iter().any(|&a| {
+                    matches!(
+                        a,
+                        "--json"
+                            | "-j"
+                            | "--parseable"
+                            | "-p"
+                            | "--long"
+                            | "-l"
+                            | "--ndjson"
+                            | "--yaml"
+                    ) || a.starts_with("--json=")
+                        || a.starts_with("--parseable=")
+                        || a.starts_with("--long=")
+                }))
+            })
+        }
+        "yarn" => crate::filters::js_workspace_args("yarn", rest).is_some_and(|args| {
+            matches!(args, ["list" | "ls", tail @ ..] if !tail.iter().any(|&a| {
+                matches!(a, "--json" | "-j" | "--ndjson") || a.starts_with("--json=")
+            }))
+        }),
+        "pipdeptree" => !rest.iter().any(|&a| {
+            matches!(
+                a,
+                "--json"
+                    | "--json-tree"
+                    | "-j"
+                    | "--graph-output"
+                    | "--mermaid"
+                    | "--freeze"
+                    | "-f"
+            ) || a.starts_with("--graph-output=")
+                || a.starts_with("--json")
+        }),
+        "uv" => is_uv_tree_profile(rest),
+        "go" => {
+            let mut r = rest;
+            while let ["-C", _, tail @ ..] = r {
+                r = tail;
+            }
+            matches!(r, ["mod", "graph", tail @ ..] if !tail.iter().any(|&a| {
+                matches!(a, "-json" | "--json") || a.starts_with("-f") || a.starts_with("--format")
+            }))
+        }
+        "mvn" | "mvnw" | "mvnd" => {
+            let mut has_goal = false;
+            let mut ok = true;
+            for &arg in rest {
+                if let Some(val) = arg.strip_prefix("-DoutputType=")
+                    && !val.eq_ignore_ascii_case("text")
+                {
+                    ok = false;
+                    break;
+                }
+                if arg == "dependency:tree"
+                    || (arg.ends_with(":tree") && arg.contains("dependency"))
+                {
+                    has_goal = true;
+                }
+            }
+            ok && has_goal
+        }
+        "gradle" | "gradlew" => {
+            !rest.iter().any(|&a| matches!(a, "--json" | "-j"))
+                && rest.iter().any(|&a| {
+                    !a.starts_with('-') && (a == "dependencies" || a.ends_with(":dependencies"))
+                })
+        }
+        "dart" | "flutter" => is_pub_deps_profile(rest),
+        _ => false,
+    };
+    matched.then_some("deptree")
+}
+
+fn is_cargo_tree_profile(mut rest: &[&str]) -> bool {
+    let mut saw_tree = false;
+    while let Some((&arg, tail)) = rest.split_first() {
+        if arg == "tree" {
+            saw_tree = true;
+            rest = tail;
+            break;
+        }
+        if arg.starts_with('+')
+            || matches!(
+                arg,
+                "-q" | "--quiet" | "-v" | "--verbose" | "--offline" | "--locked" | "--frozen"
+            )
+            || arg.starts_with("--color=")
+            || arg.starts_with("--manifest-path=")
+            || arg.starts_with("--config=")
+        {
+            rest = tail;
+        } else if matches!(
+            arg,
+            "--color" | "--manifest-path" | "--config" | "-Z" | "-C"
+        ) && !tail.is_empty()
+        {
+            rest = &tail[1..];
+        } else {
+            return false;
+        }
+    }
+    if !saw_tree {
+        return false;
+    }
+    let non_tree_fmt = |fmt: &str| {
+        fmt.contains('\t')
+            || fmt.contains("\\t")
+            || fmt.contains('|')
+            || fmt.contains(',')
+            || !fmt.contains("{p}")
+    };
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--prefix" {
+            if rest.get(i + 1).copied() == Some("none") {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--prefix=") {
+            if val == "none" {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "-f" || arg == "--format" {
+            if rest.get(i + 1).copied().is_some_and(non_tree_fmt) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(fmt) = arg.strip_prefix("--format=") {
+            if non_tree_fmt(fmt) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "--json" | "--message-format=json" | "-h" | "--help") {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_uv_tree_profile(mut args: &[&str]) -> bool {
+    while let Some((&arg, tail)) = args.split_first() {
+        if matches!(arg, "tree" | "pip") {
+            break;
+        }
+        if matches!(
+            arg,
+            "-q" | "--quiet"
+                | "-v"
+                | "--verbose"
+                | "--offline"
+                | "--no-progress"
+                | "--no-config"
+                | "--native-tls"
+                | "--no-cache"
+                | "-n"
+                | "--managed-python"
+                | "--no-managed-python"
+                | "--no-python-downloads"
+        ) || arg.starts_with("--directory=")
+            || arg.starts_with("--project=")
+            || arg.starts_with("--config-file=")
+            || arg.starts_with("--cache-dir=")
+            || arg.starts_with("--color=")
+        {
+            args = tail;
+        } else if matches!(
+            arg,
+            "--directory" | "--project" | "--config-file" | "--cache-dir" | "--color"
+        ) && !tail.is_empty()
+        {
+            args = &tail[1..];
+        } else {
+            return false;
+        }
+    }
+    let tail = match args {
+        ["tree", tail @ ..] | ["pip", "tree", tail @ ..] => tail,
+        _ => return false,
+    };
+    !tail.iter().take_while(|&&a| a != "--").any(|&a| {
+        let flag = a.split_once('=').map_or(a, |(f, _)| f);
+        matches!(
+            flag,
+            "-h" | "--help" | "-V" | "--version" | "--json" | "--outdated" | "--show-sizes"
+        )
+    })
+}
+
+fn is_pub_deps_profile(mut args: &[&str]) -> bool {
+    let mut saw_pub = false;
+    while let Some((&arg, tail)) = args.split_first() {
+        if arg == "pub" {
+            saw_pub = true;
+            args = tail;
+            break;
+        }
+        if matches!(
+            arg,
+            "--no-color"
+                | "--color"
+                | "--suppress-analytics"
+                | "--disable-analytics"
+                | "--no-version-check"
+                | "-v"
+                | "--verbose"
+        ) || arg.starts_with("--directory=")
+        {
+            args = tail;
+        } else if matches!(arg, "-C" | "--directory") && !tail.is_empty() {
+            args = &tail[1..];
+        } else {
+            return false;
+        }
+    }
+    if !saw_pub {
+        return false;
+    }
+    let mut saw_deps = false;
+    while let Some((&arg, tail)) = args.split_first() {
+        if arg == "deps" {
+            saw_deps = true;
+            args = tail;
+            break;
+        }
+        if matches!(arg, "--no-color" | "--color" | "-v" | "--verbose")
+            || arg.starts_with("--directory=")
+        {
+            args = tail;
+        } else if matches!(arg, "-C" | "--directory") && !tail.is_empty() {
+            args = &tail[1..];
+        } else {
+            return false;
+        }
+    }
+    if !saw_deps {
+        return false;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "--json" | "-h" | "--help" | "--executables") {
+            return false;
+        }
+        if let Some(style) = arg
+            .strip_prefix("--style=")
+            .or_else(|| arg.strip_prefix("-s="))
+        {
+            if style != "tree" {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-s" | "--style") {
+            if args.get(i + 1).copied() != Some("tree") {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(arg, "-C" | "--directory") {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Whether the hooks route this command for its preview alone.
 pub fn listed(words: &[&str]) -> bool {
-    longest(ROUTED, words).is_some() || container_stats_oneshot(words)
+    longest(ROUTED, words).is_some() || container_stats_oneshot(words) || deptree_conditional(words)
 }
 
 /// Whether the hooks may route this invocation: a listed command with none of
@@ -737,7 +1660,7 @@ pub fn routes(words: &[&str]) -> bool {
     };
     let refs: Vec<&str> = unwrapped.iter().map(String::as_str).collect();
     let tool = crate::filters::unwrap_tool(&refs);
-    if container_stats_oneshot(tool) {
+    if container_stats_oneshot(tool) || deptree_conditional(tool) {
         return true;
     }
     longest(ROUTED, tool).is_some_and(|except| {
@@ -1698,5 +2621,162 @@ mod tests {
             progress_match(&["kubectl", "rollout", "restart", "deploy/api"]),
             None
         );
+    }
+
+    #[test]
+    fn polyglot_deptree_commands_route_safely_and_bypass_machine_or_non_tree_modes() {
+        for allowed in [
+            "poetry show --tree",
+            "poetry show -t",
+            "poetry show --tree --no-ansi",
+            "poetry --no-ansi show -t fastapi",
+            "poetry -C apps/api show --tree",
+            "poetry show -nt --only main",
+            "composer show --tree",
+            "composer show -t",
+            "composer show --tree --no-ansi",
+            "composer -d packages/web show --tree",
+            "composer show -t laravel/framework",
+            "mix deps.tree",
+            "mix deps.tree --only prod",
+            "swift package show-dependencies",
+            "swift package --package-path packages/core show-dependencies",
+            "dotnet list package",
+            "dotnet list package --include-transitive",
+            "dotnet list package --vulnerable",
+            "dotnet list package --deprecated",
+            "dotnet list package --outdated",
+            "dotnet list package -f net8.0 --include-transitive",
+            "dotnet list MyApp.csproj package --include-transitive",
+            "dotnet list src/Api/Api.csproj package --vulnerable",
+            "timeout 10 poetry show --tree",
+            "timeout 10 dotnet list MyApp.csproj package --outdated",
+        ] {
+            let words: Vec<&str> = allowed.split(' ').collect();
+            assert!(routes(&words), "expected routed: {allowed}");
+            assert!(!approvable(&words), "must never auto-approve: {allowed}");
+            assert!(
+                !legacy_hook(&words) && profile(&words).is_none(),
+                "must not duplicate legacy_hook or profile: {allowed}"
+            );
+            assert_eq!(
+                deptree_profile(&words),
+                Some("deptree"),
+                "expected deptree_profile: {allowed}"
+            );
+        }
+
+        for rejected in [
+            // Plain `poetry show` / `composer show` without `--tree`/`-t` must stay unrouted.
+            "poetry show",
+            "poetry show fastapi",
+            "poetry show -- --tree",
+            "poetry show --tree --help",
+            "poetry show -t -h",
+            "poetry show --tree --outdated",
+            "poetry show --tree --latest",
+            "poetry show --tree --why fastapi",
+            "poetry show --tree --json",
+            "poetry -C /tmp show --tree",
+            "poetry --directory ../outside show --tree",
+            "composer show",
+            "composer show laravel/framework",
+            "composer show -- --tree",
+            "composer show --tree -f json",
+            "composer show --tree --format json",
+            "composer show --tree --format=json",
+            "composer show -t -fjson",
+            "composer show -tfjson",
+            "composer show --tree --help",
+            "composer show -t -h",
+            "composer show --tree --name-only",
+            "composer show --tree --outdated",
+            "composer -d /tmp show --tree",
+            "composer --working-dir ../outside show --tree",
+            // `mix deps.tree` machine/help bypasses.
+            "mix deps.tree --format dot",
+            "mix deps.tree --format=dot",
+            "mix deps.tree --help",
+            "mix deps.tree -h",
+            // `swift package show-dependencies` machine/output/help/escaping-path bypasses.
+            "swift package show-dependencies --format json",
+            "swift package show-dependencies --format=json",
+            "swift package show-dependencies --format dot",
+            "swift package show-dependencies --format=dot",
+            "swift package show-dependencies --format flatlist",
+            "swift package show-dependencies --format=flatlist",
+            "swift package show-dependencies -o deps.txt",
+            "swift package show-dependencies --output-path deps.txt",
+            "swift package show-dependencies --help",
+            "swift package show-dependencies -h",
+            "swift package --package-path /tmp show-dependencies",
+            "swift package --package-path ../outside show-dependencies",
+            // `dotnet list [<PROJ>] package` machine/interactive/help/non-package bypasses.
+            "dotnet list package --format json",
+            "dotnet list package --format=json",
+            "dotnet list MyApp.csproj package --format json",
+            "dotnet list MyApp.csproj package --format=json",
+            "dotnet list package --output-version 1",
+            "dotnet list package --interactive",
+            "dotnet list package --help",
+            "dotnet list package -h",
+            "dotnet list package -?",
+            "dotnet list MyApp.csproj package --help",
+            "dotnet list MyApp.csproj package -h",
+            "dotnet list reference",
+            "dotnet list MyApp.csproj reference",
+            "dotnet list /etc/passwd package",
+            "dotnet list ../outside.csproj package",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert!(!routes(&words), "must stay unrouted: {rejected}");
+        }
+
+        // Verify `deptree_profile` also fails closed on all machine/help/non-tree forms
+        // while still recognizing existing deptree tools (and letting `npm ls --json` fall through).
+        for profile_rejected in [
+            "poetry show",
+            "poetry show --tree --help",
+            "composer show",
+            "composer show --tree -f json",
+            "composer show --tree --format=json",
+            "mix deps.tree --format dot",
+            "swift package show-dependencies --format json",
+            "swift package show-dependencies --format dot",
+            "swift package show-dependencies --format flatlist",
+            "dotnet list package --format json",
+            "dotnet list MyApp.csproj package --format=json",
+            "dotnet list package --help",
+            "npm ls --json",
+            "dart pub deps --json",
+            "uv tree --outdated",
+        ] {
+            let words: Vec<&str> = profile_rejected.split(' ').collect();
+            assert_eq!(
+                deptree_profile(&words),
+                None,
+                "must not match deptree_profile: {profile_rejected}"
+            );
+        }
+        for existing in [
+            "cargo tree",
+            "npm ls",
+            "pnpm list",
+            "yarn list",
+            "pipdeptree",
+            "uv tree",
+            "go mod graph",
+            "mvn dependency:tree",
+            "gradle dependencies",
+            "dart pub deps",
+            "flutter pub deps",
+        ] {
+            let words: Vec<&str> = existing.split(' ').collect();
+            assert_eq!(
+                deptree_profile(&words),
+                Some("deptree"),
+                "expected deptree_profile for existing tool: {existing}"
+            );
+        }
     }
 }
