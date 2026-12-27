@@ -4,11 +4,11 @@
 //! Planning only reads. It resolves both paths strictly inside the workspace,
 //! snapshots a digest of the moved file and of every file it will edit, and
 //! finds each import with the language's parser: Tree-sitter for JavaScript,
-//! TypeScript, Python, Go, C/C++, Zig, Java, Kotlin, Ruby and PHP, and syn for
-//! Rust. An edit replaces only the bytes of one specifier, package name or path
-//! segment, never text in comments or strings. A specifier is rewritten only
-//! when its new spelling resolves, after the move, to the file it named before;
-//! anything else is listed for manual review.
+//! TypeScript, Python, Go, C/C++, Zig, Java, Kotlin, C#, Ruby, PHP, Elixir and
+//! Swift, and syn for Rust. An edit replaces only the bytes of one specifier,
+//! package name or path segment, never text in comments or strings. A specifier
+//! is rewritten only when its new spelling resolves, after the move, to the file
+//! it named before; anything else is listed for manual review.
 //!
 //! Applying takes the edit lock, checks every digest again, refuses an edit that
 //! leaves a file unparseable, moves the file without replacing anything at the
@@ -170,8 +170,11 @@ enum Family {
     Zig,
     Java,
     Kotlin,
+    CSharp,
     Ruby,
     Php,
+    Elixir,
+    Swift,
     Other,
 }
 
@@ -202,8 +205,11 @@ fn family(file: &str, text: Option<&str>) -> (Family, Option<Grammar>) {
         let mapped = match grammar {
             Grammar::Java => Family::Java,
             Grammar::Kotlin => Family::Kotlin,
+            Grammar::CSharp => Family::CSharp,
             Grammar::Ruby => Family::Ruby,
             Grammar::Php => Family::Php,
+            Grammar::Elixir => Family::Elixir,
+            Grammar::Swift => Family::Swift,
             other => match other.family() {
                 Grammar::JavaScript => Family::Script,
                 Grammar::Python => Family::Python,
@@ -343,8 +349,11 @@ pub fn plan_move(
         }
         Family::Java => planner.plan_java(),
         Family::Kotlin => planner.plan_kotlin(),
+        Family::CSharp => planner.plan_csharp(),
         Family::Ruby => planner.plan_ruby(),
         Family::Php => planner.plan_php(),
+        Family::Elixir => planner.plan_elixir(),
+        Family::Swift => planner.plan_swift(),
         Family::Other => {
             planner.notes.push(format!(
                 "no import rewriting was attempted for {} files; the file is moved as is",
@@ -5941,6 +5950,2731 @@ impl Planner<'_> {
 }
 
 // ---------------------------------------------------------------------------
+// C#
+// ---------------------------------------------------------------------------
+
+fn csharp_identifier(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_alphanumeric() || c == '_') {
+        return false;
+    }
+    !matches!(
+        segment,
+        "abstract"
+            | "as"
+            | "base"
+            | "bool"
+            | "break"
+            | "byte"
+            | "case"
+            | "catch"
+            | "char"
+            | "checked"
+            | "class"
+            | "const"
+            | "continue"
+            | "decimal"
+            | "default"
+            | "delegate"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "event"
+            | "explicit"
+            | "extern"
+            | "false"
+            | "finally"
+            | "fixed"
+            | "float"
+            | "for"
+            | "foreach"
+            | "goto"
+            | "if"
+            | "implicit"
+            | "in"
+            | "int"
+            | "interface"
+            | "internal"
+            | "is"
+            | "lock"
+            | "long"
+            | "namespace"
+            | "new"
+            | "null"
+            | "object"
+            | "operator"
+            | "out"
+            | "override"
+            | "params"
+            | "private"
+            | "protected"
+            | "public"
+            | "readonly"
+            | "ref"
+            | "return"
+            | "sbyte"
+            | "sealed"
+            | "short"
+            | "sizeof"
+            | "stackalloc"
+            | "static"
+            | "string"
+            | "struct"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "uint"
+            | "ulong"
+            | "unchecked"
+            | "unsafe"
+            | "ushort"
+            | "using"
+            | "virtual"
+            | "void"
+            | "volatile"
+            | "while"
+    )
+}
+
+fn csharp_dotted_name(node: tree_sitter::Node<'_>, text: &str) -> Option<(String, bool)> {
+    fn collect(
+        node: tree_sitter::Node<'_>,
+        text: &str,
+        out: &mut Vec<String>,
+        global_prefix: &mut bool,
+    ) -> bool {
+        match node.kind() {
+            "identifier" => {
+                let s = node_text(node, text);
+                if s.is_empty() {
+                    return false;
+                }
+                out.push(s.to_owned());
+                true
+            }
+            "qualified_name" => {
+                let Some(qualifier) = node.child_by_field_name("qualifier") else {
+                    return false;
+                };
+                let Some(name) = node.child_by_field_name("name") else {
+                    return false;
+                };
+                collect(qualifier, text, out, global_prefix)
+                    && collect(name, text, out, global_prefix)
+            }
+            "alias_qualified_name" => {
+                let Some(alias) = node.child_by_field_name("alias") else {
+                    return false;
+                };
+                let Some(name) = node.child_by_field_name("name") else {
+                    return false;
+                };
+                if node_text(alias, text) == "global" {
+                    *global_prefix = true;
+                    collect(name, text, out, global_prefix)
+                } else {
+                    false
+                }
+            }
+            "member_access_expression" => {
+                let Some(expr) = node.child_by_field_name("expression") else {
+                    return false;
+                };
+                let Some(name) = node.child_by_field_name("name") else {
+                    return false;
+                };
+                collect(expr, text, out, global_prefix) && collect(name, text, out, global_prefix)
+            }
+            _ => false,
+        }
+    }
+    let mut parts = Vec::new();
+    let mut global_prefix = false;
+    collect(node, text, &mut parts, &mut global_prefix).then(|| (parts.join("."), global_prefix))
+}
+
+struct CSharpUsing {
+    is_global: bool,
+    is_static: bool,
+    alias: Option<String>,
+    has_global_prefix: bool,
+    rewritable: bool,
+    target: String,
+    range: Range<usize>,
+    line: usize,
+}
+
+enum CSharpReflection {
+    Literal { line: usize, value: String },
+    Dynamic { line: usize, raw: String },
+}
+
+struct CSharpInfo {
+    namespaces: Vec<(String, Range<usize>, usize)>,
+    has_nested_namespace: bool,
+    top_types: Vec<String>,
+    usings: Vec<CSharpUsing>,
+    reflections: Vec<CSharpReflection>,
+    fqn_refs: Vec<(usize, String)>,
+    tree: tree_sitter::Tree,
+}
+
+fn csharp_static_string(node: tree_sitter::Node<'_>, text: &str) -> Option<String> {
+    match node.kind() {
+        "string_literal" => {
+            let raw = node_text(node, text);
+            if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
+                return None;
+            }
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "escape_sequence" {
+                    return None;
+                }
+            }
+            Some(raw[1..raw.len() - 1].to_owned())
+        }
+        "verbatim_string_literal" => {
+            let raw = node_text(node, text);
+            let inner = raw.strip_prefix("@\"")?.strip_suffix('"')?;
+            (!inner.contains("\"\"")).then(|| inner.to_owned())
+        }
+        "raw_string_literal" => {
+            let mut cursor = node.walk();
+            let content = node
+                .named_children(&mut cursor)
+                .find(|c| c.kind() == "raw_string_content")?;
+            Some(node_text(content, text).trim().to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn csharp_is_type_decl_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class_declaration"
+            | "struct_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "delegate_declaration"
+    )
+}
+
+fn csharp_collect_top_types(
+    parent: tree_sitter::Node<'_>,
+    text: &str,
+    out: &mut Vec<String>,
+    has_nested_ns: &mut bool,
+) {
+    let mut cursor = parent.walk();
+    for child in parent.named_children(&mut cursor) {
+        if csharp_is_type_decl_kind(child.kind()) {
+            if let Some(name) = child
+                .child_by_field_name("name")
+                .map(|n| node_text(n, text))
+                .filter(|s| !s.is_empty())
+            {
+                out.push(name.to_owned());
+            }
+        } else if child.kind() == "namespace_declaration" {
+            *has_nested_ns = true;
+            if let Some(body) = child.child_by_field_name("body") {
+                csharp_collect_top_types(body, text, out, has_nested_ns);
+            }
+        }
+    }
+}
+
+fn parse_csharp_info(text: &str) -> Option<CSharpInfo> {
+    let tree = parse_tree(Grammar::CSharp, text)?;
+    let mut namespaces = Vec::new();
+    let mut has_nested_namespace = false;
+    let mut top_types = Vec::new();
+    let mut usings = Vec::new();
+    let mut reflections = Vec::new();
+    let mut fqn_refs = Vec::new();
+
+    {
+        let root = tree.root_node();
+        let mut rcur = root.walk();
+        for child in root.named_children(&mut rcur) {
+            match child.kind() {
+                "file_scoped_namespace_declaration" => {
+                    if let Some(name_node) = child.child_by_field_name("name")
+                        && let Some((ns, has_global)) = csharp_dotted_name(name_node, text)
+                        && !has_global
+                    {
+                        let range = name_node.byte_range();
+                        namespaces.push((ns, range.clone(), line_of(text, range.start)));
+                    }
+                }
+                "namespace_declaration" => {
+                    if let Some(name_node) = child.child_by_field_name("name")
+                        && let Some((ns, has_global)) = csharp_dotted_name(name_node, text)
+                        && !has_global
+                    {
+                        let range = name_node.byte_range();
+                        namespaces.push((ns, range.clone(), line_of(text, range.start)));
+                    }
+                    if let Some(body) = child.child_by_field_name("body") {
+                        csharp_collect_top_types(
+                            body,
+                            text,
+                            &mut top_types,
+                            &mut has_nested_namespace,
+                        );
+                    }
+                }
+                kind if csharp_is_type_decl_kind(kind) => {
+                    if let Some(name) = child
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, text))
+                        .filter(|s| !s.is_empty())
+                    {
+                        top_types.push(name.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    walk_tree(&tree, |node| {
+        match node.kind() {
+            "comment" => return false,
+            "using_directive" => {
+                let mut is_global = false;
+                let mut is_static = false;
+                for i in 0..node.child_count() {
+                    if let Some(ch) = node.child(i as u32) {
+                        match ch.kind() {
+                            "global" => is_global = true,
+                            "static" => is_static = true,
+                            _ => {}
+                        }
+                    }
+                }
+                let alias_node = node.child_by_field_name("name");
+                let alias = alias_node
+                    .map(|n| node_text(n, text))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let mut cur = node.walk();
+                let target_node = node
+                    .named_children(&mut cur)
+                    .find(|ch| Some(*ch) != alias_node);
+                if let Some(target_node) = target_node {
+                    let range = target_node.byte_range();
+                    let line = line_of(text, range.start);
+                    if let Some((target, has_global_prefix)) = csharp_dotted_name(target_node, text)
+                    {
+                        usings.push(CSharpUsing {
+                            is_global,
+                            is_static,
+                            alias,
+                            has_global_prefix,
+                            rewritable: !has_global_prefix,
+                            target,
+                            range,
+                            line,
+                        });
+                    } else {
+                        let raw = node_text(target_node, text).trim().to_owned();
+                        if !raw.is_empty() {
+                            usings.push(CSharpUsing {
+                                is_global,
+                                is_static,
+                                alias,
+                                has_global_prefix: raw.starts_with("global::"),
+                                rewritable: false,
+                                target: raw,
+                                range,
+                                line,
+                            });
+                        }
+                    }
+                }
+                return false;
+            }
+            "file_scoped_namespace_declaration" => return false,
+            "invocation_expression" => {
+                if let Some(func) = node.child_by_field_name("function")
+                    && func.kind() == "member_access_expression"
+                    && func
+                        .child_by_field_name("name")
+                        .is_some_and(|n| node_text(n, text) == "GetType")
+                    && func.child_by_field_name("expression").is_some_and(|expr| {
+                        matches!(
+                            node_text(expr, text),
+                            "Type" | "System.Type" | "global::System.Type"
+                        )
+                    })
+                    && let Some(arg0) = node
+                        .child_by_field_name("arguments")
+                        .and_then(|args| args.named_child(0))
+                        .map(|arg| {
+                            if arg.kind() == "argument" {
+                                arg.named_child(0).unwrap_or(arg)
+                            } else {
+                                arg
+                            }
+                        })
+                {
+                    let line = line_of(text, arg0.start_byte());
+                    if let Some(value) = csharp_static_string(arg0, text) {
+                        reflections.push(CSharpReflection::Literal { line, value });
+                    } else {
+                        reflections.push(CSharpReflection::Dynamic {
+                            line,
+                            raw: node_text(node, text).to_owned(),
+                        });
+                    }
+                }
+            }
+            "qualified_name" | "member_access_expression" => {
+                let in_ns_header = node.parent().is_some_and(|p| {
+                    p.kind() == "namespace_declaration"
+                        && p.child_by_field_name("name") == Some(node)
+                });
+                let parent_is_chain = node.parent().is_some_and(|p| {
+                    matches!(
+                        p.kind(),
+                        "qualified_name" | "member_access_expression" | "alias_qualified_name"
+                    )
+                });
+                if !in_ns_header
+                    && !parent_is_chain
+                    && let Some((fqn, _)) = csharp_dotted_name(node, text)
+                {
+                    fqn_refs.push((line_of(text, node.start_byte()), fqn));
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+
+    Some(CSharpInfo {
+        namespaces,
+        has_nested_namespace,
+        top_types,
+        usings,
+        reflections,
+        fqn_refs,
+        tree,
+    })
+}
+
+fn csharp_unqualified_refs(
+    info: &CSharpInfo,
+    text: &str,
+    targets: &BTreeSet<String>,
+) -> BTreeMap<String, usize> {
+    let aliased_names: BTreeSet<&str> = info
+        .usings
+        .iter()
+        .filter_map(|u| u.alias.as_deref())
+        .collect();
+    let mut found = BTreeMap::new();
+    walk_tree(&info.tree, |node| {
+        let kind = node.kind();
+        if matches!(
+            kind,
+            "using_directive"
+                | "file_scoped_namespace_declaration"
+                | "comment"
+                | "string_literal"
+                | "verbatim_string_literal"
+                | "raw_string_literal"
+                | "character_literal"
+                | "interpolated_string_text"
+        ) {
+            return false;
+        }
+        if kind == "identifier" {
+            let name = node_text(node, text);
+            if targets.contains(name) && !aliased_names.contains(name) && !found.contains_key(name)
+            {
+                let parent = node.parent();
+                let skip = parent.is_some_and(|p| match p.kind() {
+                    "member_access_expression" | "qualified_name" | "alias_qualified_name" => {
+                        p.child_by_field_name("name") == Some(node)
+                    }
+                    "member_binding_expression" => p.child_by_field_name("name") == Some(node),
+                    "namespace_declaration" => p.child_by_field_name("name") == Some(node),
+                    pk if csharp_is_type_decl_kind(pk) => {
+                        p.child_by_field_name("name") == Some(node)
+                    }
+                    _ => false,
+                });
+                if !skip {
+                    found.insert(name.to_owned(), line_of(text, node.start_byte()));
+                }
+            }
+        }
+        true
+    });
+    found
+}
+
+fn csharp_find_csproj(files: &BTreeSet<String>, dir: &str) -> Option<(String, String)> {
+    let mut cur = dir;
+    loop {
+        let prefix = if cur.is_empty() {
+            String::new()
+        } else {
+            format!("{cur}/")
+        };
+        if let Some(found) = files.iter().find(|file| {
+            file.ends_with(".csproj")
+                && file.starts_with(&prefix)
+                && !file[prefix.len()..].contains('/')
+        }) {
+            return Some((found.clone(), cur.to_owned()));
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = parent_dir(cur);
+    }
+}
+
+fn csharp_strip_xml_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            for b in after[..end + 3].bytes() {
+                if b == b'\n' {
+                    out.push('\n');
+                }
+            }
+            rest = &after[end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn csharp_csproj_root_namespace(xml: &str, csproj_path: &str) -> Option<String> {
+    let clean = csharp_strip_xml_comments(xml);
+    let lower = clean.to_ascii_lowercase();
+    if let Some(open) = lower.find("<rootnamespace>")
+        && let Some(close) = lower[open + 15..].find("</rootnamespace>")
+    {
+        let raw = clean[open + 15..open + 15 + close].trim();
+        if !raw.is_empty() && !raw.contains("$(") {
+            return Some(raw.to_owned());
+        }
+    }
+    let stem = file_name(csproj_path).strip_suffix(".csproj")?;
+    (!stem.is_empty()).then(|| stem.to_owned())
+}
+
+fn csharp_rel_under<'a>(dir: &'a str, root: &str) -> Option<&'a str> {
+    if root.is_empty() {
+        Some(dir)
+    } else if dir == root {
+        Some("")
+    } else {
+        dir.strip_prefix(&format!("{root}/"))
+    }
+}
+
+fn csharp_join_ns(root_ns: &str, rel_dir: &str) -> String {
+    let rel_dotted = rel_dir.replace('/', ".");
+    match (root_ns.is_empty(), rel_dotted.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => rel_dotted,
+        (false, true) => root_ns.to_owned(),
+        (false, false) => format!("{root_ns}.{rel_dotted}"),
+    }
+}
+
+fn csharp_infer_root_ns<'a>(old_ns: &'a str, old_rel: &str) -> Option<&'a str> {
+    if old_rel.is_empty() {
+        return Some(old_ns);
+    }
+    let old_rel_dotted = old_rel.replace('/', ".");
+    if old_ns == old_rel_dotted {
+        Some("")
+    } else {
+        old_ns.strip_suffix(&format!(".{old_rel_dotted}"))
+    }
+}
+
+enum CSharpNsMove {
+    Unchanged,
+    Changed { old_ns: String, new_ns: String },
+    InvalidNewNs { old_ns: String, reason: String },
+    ToGlobalNs { old_ns: String },
+    FromGlobalNs { suggested: String },
+    Unknown,
+}
+
+fn csharp_derive_new_namespace(
+    old_dir: &str,
+    new_dir: &str,
+    old_ns: Option<&str>,
+    old_proj_dir: Option<&str>,
+    new_proj_dir: Option<&str>,
+    new_root_ns: Option<&str>,
+) -> CSharpNsMove {
+    if old_dir == new_dir {
+        return CSharpNsMove::Unchanged;
+    }
+    let Some(old_ns) = old_ns else {
+        if let (Some(proj_dir), Some(root_ns)) = (new_proj_dir, new_root_ns)
+            && let Some(new_rel) = csharp_rel_under(new_dir, proj_dir)
+        {
+            let suggested = csharp_join_ns(root_ns, new_rel);
+            if !suggested.is_empty() && suggested.split('.').all(csharp_identifier) {
+                return CSharpNsMove::FromGlobalNs { suggested };
+            }
+        }
+        for root in ["src", "source", "tests", "test"] {
+            if let Some(rel) = csharp_rel_under(new_dir, root)
+                && !rel.is_empty()
+            {
+                let suggested = rel.replace('/', ".");
+                if suggested.split('.').all(csharp_identifier) {
+                    return CSharpNsMove::FromGlobalNs { suggested };
+                }
+            }
+        }
+        return CSharpNsMove::Unknown;
+    };
+
+    let candidate_new_ns: Option<String> = (|| {
+        // 1. Project directory beside `*.csproj` (RootNamespace + relative subdirectories).
+        if let Some(proj_dir) = old_proj_dir
+            && let Some(old_rel) = csharp_rel_under(old_dir, proj_dir)
+            && let Some(root_ns) = csharp_infer_root_ns(old_ns, old_rel)
+        {
+            if new_proj_dir == Some(proj_dir)
+                && let Some(new_rel) = csharp_rel_under(new_dir, proj_dir)
+            {
+                return Some(csharp_join_ns(root_ns, new_rel));
+            }
+            if let (Some(npd), Some(nrns)) = (new_proj_dir, new_root_ns)
+                && npd != proj_dir
+                && let Some(new_rel) = csharp_rel_under(new_dir, npd)
+            {
+                return Some(csharp_join_ns(nrns, new_rel));
+            }
+        }
+
+        // 2. Full declared namespace matches directory suffix (e.g. `src/Acme/Billing` -> `Acme.Billing`).
+        let old_ns_path = old_ns.replace('.', "/");
+        let full_match_root = if old_dir == old_ns_path {
+            Some("")
+        } else {
+            old_dir.strip_suffix(&format!("/{old_ns_path}"))
+        };
+        if let Some(root) = full_match_root
+            && let Some(new_rel) = csharp_rel_under(new_dir, root)
+        {
+            return Some(new_rel.replace('/', "."));
+        }
+
+        // 3. Standard source roots (`src/`, `tests/`, etc.) with inferred prefix root namespace.
+        for root in ["src", "source", "tests", "test"] {
+            if let Some(old_rel) = csharp_rel_under(old_dir, root)
+                && let Some(root_ns) = csharp_infer_root_ns(old_ns, old_rel)
+                && let Some(new_rel) = csharp_rel_under(new_dir, root)
+            {
+                return Some(csharp_join_ns(root_ns, new_rel));
+            }
+        }
+
+        // 4. Bare workspace directory with inferred prefix root namespace (e.g. `Billing/Tax.cs` with `Acme.Billing`).
+        if let Some(root_ns) = csharp_infer_root_ns(old_ns, old_dir) {
+            return Some(csharp_join_ns(root_ns, new_dir));
+        }
+
+        None
+    })();
+
+    let Some(new_ns) = candidate_new_ns else {
+        return CSharpNsMove::InvalidNewNs {
+            old_ns: old_ns.to_owned(),
+            reason: format!(
+                "declared namespace `{old_ns}` does not match directory `{old_dir}` -> `{new_dir}`; namespace and usings were not rewritten"
+            ),
+        };
+    };
+
+    if new_ns.is_empty() {
+        return CSharpNsMove::ToGlobalNs {
+            old_ns: old_ns.to_owned(),
+        };
+    }
+    if new_ns == old_ns {
+        return CSharpNsMove::Unchanged;
+    }
+    if let Some(bad) = new_ns.split('.').find(|seg| !csharp_identifier(seg)) {
+        return CSharpNsMove::InvalidNewNs {
+            old_ns: old_ns.to_owned(),
+            reason: format!(
+                "destination namespace `{new_ns}` contains invalid C# identifier segment `{bad}`; namespace and usings were not rewritten"
+            ),
+        };
+    }
+    CSharpNsMove::Changed {
+        old_ns: old_ns.to_owned(),
+        new_ns,
+    }
+}
+
+fn csharp_glob_seg_matches(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    for &pc in &p {
+        let mut next = vec![false; t.len() + 1];
+        if pc == '*' {
+            let mut seen = false;
+            for j in 0..=t.len() {
+                seen |= dp[j];
+                next[j] = seen;
+            }
+        } else {
+            for j in 0..t.len() {
+                if dp[j] && (pc == '?' || pc.eq_ignore_ascii_case(&t[j])) {
+                    next[j + 1] = true;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[t.len()]
+}
+
+fn csharp_msbuild_glob_matches(pattern: &str, path: &str) -> bool {
+    let pat_segs: Vec<&str> = segments(pattern);
+    let path_segs: Vec<&str> = segments(path);
+    let mut dp = vec![false; path_segs.len() + 1];
+    dp[0] = true;
+    for &ps in &pat_segs {
+        let mut next = vec![false; path_segs.len() + 1];
+        if ps == "**" {
+            let mut seen = false;
+            for j in 0..=path_segs.len() {
+                seen |= dp[j];
+                next[j] = seen;
+            }
+        } else {
+            for j in 0..path_segs.len() {
+                if dp[j] && csharp_glob_seg_matches(ps, path_segs[j]) {
+                    next[j + 1] = true;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[path_segs.len()]
+}
+
+fn csharp_csproj_item_entries(xml: &str) -> Vec<(usize, String, String, String)> {
+    let clean = csharp_strip_xml_comments(xml);
+    let mut found = Vec::new();
+    let bytes = clean.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let tag_start = i;
+        let Some(rel_end) = clean[i..].find('>') else {
+            break;
+        };
+        let tag_end = i + rel_end + 1;
+        let tag = &clean[tag_start..tag_end];
+        i = tag_end;
+        let trimmed = tag.trim_start_matches('<').trim_start();
+        if trimmed.starts_with('/') || trimmed.starts_with('?') || trimmed.starts_with('!') {
+            continue;
+        }
+        let tag_name_end = trimmed
+            .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .unwrap_or(trimmed.len());
+        let tag_name = &trimmed[..tag_name_end];
+        if !matches!(
+            tag_name.to_ascii_lowercase().as_str(),
+            "compile" | "none" | "content" | "embeddedresource"
+        ) {
+            continue;
+        }
+        let mut rest = &trimmed[tag_name_end..];
+        let line = line_of(&clean, tag_start);
+        while let Some(eq) = rest.find('=') {
+            let attr = rest[..eq]
+                .split_whitespace()
+                .last()
+                .unwrap_or_default()
+                .trim();
+            let after_eq = rest[eq + 1..].trim_start();
+            let Some(quote) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'') else {
+                rest = after_eq;
+                continue;
+            };
+            let after_q = &after_eq[1..];
+            let Some(close_q) = after_q.find(quote) else {
+                break;
+            };
+            let value = &after_q[..close_q];
+            rest = &after_q[close_q + 1..];
+            if matches!(
+                attr.to_ascii_lowercase().as_str(),
+                "include" | "update" | "remove"
+            ) {
+                for item in value.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    found.push((line, tag_name.to_owned(), attr.to_owned(), item.to_owned()));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn csharp_type_get_type_matches(value: &str, old_ns: &str, moved_types: &BTreeSet<String>) -> bool {
+    let type_name = value.split(',').next().unwrap_or(value).trim();
+    moved_types.iter().any(|ty| {
+        let full = format!("{old_ns}.{ty}");
+        type_name == full
+            || type_name.starts_with(&format!("{full}+"))
+            || type_name.starts_with(&format!("{full}`"))
+    })
+}
+
+impl Planner<'_> {
+    fn plan_csharp_csproj_reviews(&mut self) {
+        let csproj_files: Vec<String> = self
+            .editable
+            .iter()
+            .filter(|f| f.ends_with(".csproj"))
+            .cloned()
+            .collect();
+        for csproj in csproj_files {
+            let Some(source) = self.read(&csproj) else {
+                continue;
+            };
+            let proj_dir = parent_dir(&csproj);
+            for (line, tag, attr, raw_item) in csharp_csproj_item_entries(&source.text) {
+                let norm = raw_item.replace('\\', "/");
+                let has_glob = norm.contains(['*', '?']);
+                let is_absolute =
+                    norm.starts_with('/') || norm.contains("://") || norm.contains("$(");
+                if is_absolute {
+                    if include_dir_suffix_matches(&norm, &self.old) {
+                        self.flag(
+                            &csproj,
+                            line,
+                            &raw_item,
+                            format!(
+                                ".csproj <{tag} {attr}=\"{raw_item}\"> may reference `{}`; update manually",
+                                self.old
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                if has_glob {
+                    let full_pat = if proj_dir.is_empty() {
+                        norm.trim_start_matches("./").to_owned()
+                    } else {
+                        format!("{proj_dir}/{}", norm.trim_start_matches("./"))
+                    };
+                    let matches_old = csharp_msbuild_glob_matches(&full_pat, &self.old);
+                    let matches_new = csharp_msbuild_glob_matches(&full_pat, &self.new);
+                    if matches_old != matches_new {
+                        self.flag(
+                            &csproj,
+                            line,
+                            &raw_item,
+                            format!(
+                                ".csproj <{tag} {attr}=\"{raw_item}\"> glob coverage changes across `{}` -> `{}`; verify manually",
+                                self.old, self.new
+                            ),
+                        );
+                    }
+                } else if let Some(resolved) = join_relative(proj_dir, &norm) {
+                    if resolved == self.old || resolved.eq_ignore_ascii_case(&self.old) {
+                        self.flag(
+                            &csproj,
+                            line,
+                            &raw_item,
+                            format!(
+                                ".csproj <{tag} {attr}=\"{raw_item}\"> explicitly names moved file `{}`; update manually",
+                                self.old
+                            ),
+                        );
+                    } else if resolved == self.new || resolved.eq_ignore_ascii_case(&self.new) {
+                        self.flag(
+                            &csproj,
+                            line,
+                            &raw_item,
+                            format!(
+                                ".csproj <{tag} {attr}=\"{raw_item}\"> explicitly names destination `{}`; review manually",
+                                self.new
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Plans a C# `.cs` file move: updates block- or file-scoped `namespace`
+    /// declarations and unambiguous `using` / `using static` / alias directives
+    /// when a namespace or type moves cleanly, and reports `global using`,
+    /// `.csproj` `<Compile Include=...>` entries, wildcard/same-namespace
+    /// implicit references, and `Type.GetType(...)` calls under
+    /// `needs_manual_review`.
+    fn plan_csharp(&mut self) -> bool {
+        if !Grammar::CSharp.is_available() {
+            self.notes.push(
+                "C# grammar is not enabled in this build, so namespace and using directives were not rewritten"
+                    .to_owned(),
+            );
+            return false;
+        }
+        self.plan_csharp_csproj_reviews();
+
+        let Some(old_source) = self.read(&self.old) else {
+            return false;
+        };
+        let Some(old_info) = parse_csharp_info(&old_source.text) else {
+            return false;
+        };
+
+        let old_dir = parent_dir(&self.old).to_owned();
+        let new_dir = parent_dir(&self.new).to_owned();
+        let old_proj = csharp_find_csproj(&self.before, &old_dir);
+        let new_proj = csharp_find_csproj(&self.after, &new_dir);
+        let new_root_ns = new_proj.as_ref().and_then(|(csproj, _)| {
+            self.read_text(csproj)
+                .and_then(|s| csharp_csproj_root_namespace(&s.text, csproj))
+        });
+
+        if old_proj != new_proj && (old_proj.is_some() || new_proj.is_some()) {
+            let from_proj = old_proj.as_ref().map_or("(none)", |(p, _)| p.as_str());
+            let to_proj = new_proj.as_ref().map_or("(none)", |(p, _)| p.as_str());
+            self.flag(
+                &self.old.clone(),
+                1,
+                &format!("{from_proj} -> {to_proj}"),
+                "moving across .csproj project boundaries; verify <ProjectReference> and assembly visibility manually",
+            );
+        }
+
+        if old_info.has_nested_namespace || old_info.namespaces.len() > 1 {
+            if old_dir != new_dir {
+                let first = old_info
+                    .namespaces
+                    .first()
+                    .map_or((String::from("namespace"), 1usize), |(ns, _, line)| {
+                        (ns.clone(), *line)
+                    });
+                self.flag(
+                    &self.old.clone(),
+                    first.1,
+                    &first.0,
+                    "file declares multiple or nested namespaces; namespace and usings were not rewritten automatically",
+                );
+            }
+            return true;
+        }
+
+        let old_ns_decl = old_info.namespaces.first().cloned();
+        let ns_move = csharp_derive_new_namespace(
+            &old_dir,
+            &new_dir,
+            old_ns_decl.as_ref().map(|(ns, _, _)| ns.as_str()),
+            old_proj.as_ref().map(|(_, dir)| dir.as_str()),
+            new_proj.as_ref().map(|(_, dir)| dir.as_str()),
+            new_root_ns.as_deref(),
+        );
+
+        let (old_ns, new_ns) = match ns_move {
+            CSharpNsMove::Unchanged => return true,
+            CSharpNsMove::Changed { old_ns, new_ns } => (old_ns, new_ns),
+            CSharpNsMove::InvalidNewNs { old_ns, reason } => {
+                let line = old_ns_decl.as_ref().map_or(1, |(_, _, line)| *line);
+                self.flag(&self.old.clone(), line, &old_ns, reason);
+                return true;
+            }
+            CSharpNsMove::ToGlobalNs { old_ns } => {
+                let line = old_ns_decl.as_ref().map_or(1, |(_, _, line)| *line);
+                self.flag(
+                    &self.old.clone(),
+                    line,
+                    &old_ns,
+                    "moving into the global namespace removes the namespace declaration; update namespace and usings manually",
+                );
+                return true;
+            }
+            CSharpNsMove::FromGlobalNs { suggested } => {
+                self.flag(
+                    &self.old.clone(),
+                    1,
+                    &suggested,
+                    format!(
+                        "moved file has no namespace declaration; add `namespace {suggested};` and update callers manually"
+                    ),
+                );
+                return true;
+            }
+            CSharpNsMove::Unknown => return true,
+        };
+
+        if let Some((_, ns_range, _)) = old_ns_decl {
+            self.edit(&old_source, ns_range, new_ns.clone());
+        }
+
+        let mut moved_types: BTreeSet<String> = old_info.top_types.iter().cloned().collect();
+        let old_stem = file_name(&self.old)
+            .strip_suffix(".cs")
+            .unwrap_or(file_name(&self.old));
+        if moved_types.is_empty() && csharp_identifier(old_stem) {
+            moved_types.insert(old_stem.to_owned());
+        }
+
+        let cs_files = self.files_of(Family::CSharp);
+        let mut parsed_cs: Vec<(Source, CSharpInfo)> = Vec::new();
+        let mut old_ns_has_siblings = false;
+        let mut sibling_old_ns_types: BTreeSet<String> = BTreeSet::new();
+        let mut ambiguous_types: BTreeSet<String> = BTreeSet::new();
+
+        for file in cs_files {
+            if file == self.old {
+                continue;
+            }
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            let Some(info) = parse_csharp_info(&source.text) else {
+                continue;
+            };
+            let declares_old_ns = info.namespaces.iter().any(|(ns, _, _)| ns == &old_ns);
+            if declares_old_ns {
+                old_ns_has_siblings = true;
+                for ty in &info.top_types {
+                    if moved_types.contains(ty) {
+                        ambiguous_types.insert(ty.clone());
+                    } else {
+                        sibling_old_ns_types.insert(ty.clone());
+                    }
+                }
+            }
+            parsed_cs.push((source, info));
+        }
+
+        let unambiguous_types: BTreeSet<String> =
+            moved_types.difference(&ambiguous_types).cloned().collect();
+        let moved_list: String = moved_types.iter().cloned().collect::<Vec<_>>().join(", ");
+
+        // Outbound same-namespace implicit references inside the moved file.
+        if !sibling_old_ns_types.is_empty() {
+            let refs = csharp_unqualified_refs(&old_info, &old_source.text, &sibling_old_ns_types);
+            for (sibling, line) in refs {
+                self.flag(
+                    &self.old.clone(),
+                    line,
+                    &sibling,
+                    format!(
+                        "moved file implicitly referenced same-namespace type `{sibling}` from `{old_ns}`; add `using {old_ns};`"
+                    ),
+                );
+            }
+        }
+
+        for (source, info) in &parsed_cs {
+            let already_uses_new_ns = info.usings.iter().any(|u| {
+                !u.is_global
+                    && !u.is_static
+                    && u.alias.is_none()
+                    && !u.has_global_prefix
+                    && u.target == new_ns
+            });
+
+            for u in &info.usings {
+                let target_is_old_ns = u.target == old_ns;
+                let static_or_alias_rewritten = (u.is_static || u.alias.is_some())
+                    .then(|| jvm_rewrite_fqn(&u.target, &old_ns, &new_ns, &unambiguous_types, true))
+                    .flatten();
+                let static_or_alias_names_moved = (u.is_static || u.alias.is_some())
+                    && (jvm_rewrite_fqn(&u.target, &old_ns, &new_ns, &moved_types, true).is_some()
+                        || (!u.rewritable
+                            && moved_types
+                                .iter()
+                                .any(|ty| u.target.contains(&format!("{old_ns}.{ty}")))));
+
+                if u.is_global {
+                    if target_is_old_ns || static_or_alias_names_moved {
+                        self.flag(
+                            &source.path,
+                            u.line,
+                            &format!("global using {}", u.target),
+                            format!(
+                                "global using directive affects the entire compilation across `{old_ns}` -> `{new_ns}`; update manually"
+                            ),
+                        );
+                    }
+                    continue;
+                }
+
+                if u.is_static || u.alias.is_some() {
+                    if u.rewritable
+                        && let Some(rewritten) = static_or_alias_rewritten
+                    {
+                        self.edit(source, u.range.clone(), rewritten);
+                    } else if static_or_alias_names_moved {
+                        let kind = if u.is_static {
+                            "using static"
+                        } else {
+                            "using alias"
+                        };
+                        self.flag(
+                            &source.path,
+                            u.line,
+                            &u.target,
+                            format!(
+                                "{kind} `{}` could not be rewritten unambiguously across `{old_ns}` -> `{new_ns}`; update manually",
+                                u.target
+                            ),
+                        );
+                    }
+                    continue;
+                }
+
+                // Plain namespace-level `using Foo.Bar;`.
+                if target_is_old_ns {
+                    if !old_ns_has_siblings && u.rewritable && !already_uses_new_ns {
+                        self.edit(source, u.range.clone(), new_ns.clone());
+                    } else if already_uses_new_ns {
+                        self.flag(
+                            &source.path,
+                            u.line,
+                            &u.target,
+                            format!(
+                                "file already has `using {new_ns};`; remove or update `using {old_ns};` manually"
+                            ),
+                        );
+                    } else {
+                        self.flag(
+                            &source.path,
+                            u.line,
+                            &u.target,
+                            format!(
+                                "wildcard namespace `using {old_ns};` still covers remaining types in `{old_ns}`; add `using {new_ns};` manually if moved type(s) ({moved_list}) are used"
+                            ),
+                        );
+                    }
+                }
+            }
+
+            for refl in &info.reflections {
+                match refl {
+                    CSharpReflection::Literal { line, value } => {
+                        if csharp_type_get_type_matches(value, &old_ns, &moved_types) {
+                            self.flag(
+                                &source.path,
+                                *line,
+                                value,
+                                format!(
+                                    "Type.GetType reflection string names moved type in `{old_ns}`; update to `{new_ns}` manually"
+                                ),
+                            );
+                        }
+                    }
+                    CSharpReflection::Dynamic { line, raw } => {
+                        if raw.contains(&old_ns) || moved_types.iter().any(|ty| raw.contains(ty)) {
+                            self.flag(
+                                &source.path,
+                                *line,
+                                raw,
+                                "dynamic Type.GetType expression may load a moved type; review manually",
+                            );
+                        }
+                    }
+                }
+            }
+
+            for (line, fqn) in &info.fqn_refs {
+                if jvm_rewrite_fqn(fqn, &old_ns, &new_ns, &moved_types, true).is_some() {
+                    self.flag(
+                        &source.path,
+                        *line,
+                        fqn,
+                        format!(
+                            "fully-qualified reference `{fqn}` crosses namespace move `{old_ns}` -> `{new_ns}`; update manually"
+                        ),
+                    );
+                }
+            }
+
+            if info.namespaces.iter().any(|(ns, _, _)| ns == &old_ns) && !moved_types.is_empty() {
+                let refs = csharp_unqualified_refs(info, &source.text, &moved_types);
+                for (ty, line) in refs {
+                    self.flag(
+                        &source.path,
+                        line,
+                        &ty,
+                        format!(
+                            "same-namespace reference to `{ty}` crosses namespace move `{old_ns}` -> `{new_ns}`; add `using {new_ns};`"
+                        ),
+                    );
+                }
+            }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Elixir
+// ---------------------------------------------------------------------------
+
+fn elixir_clean_alias(raw: &str) -> String {
+    if raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        raw.chars().filter(|c| !c.is_whitespace()).collect()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn elixir_static_string(node: tree_sitter::Node<'_>, text: &str) -> Option<(Range<usize>, String)> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let range = node.byte_range();
+    let raw = text.get(range.clone())?;
+    if raw.starts_with("\"\"\"") || raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
+        return None;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if matches!(child.kind(), "interpolation" | "escape_sequence") {
+            return None;
+        }
+    }
+    let content = range.start + 1..range.end - 1;
+    Some((content.clone(), text[content].to_owned()))
+}
+
+fn elixir_snake_to_pascal(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for part in seg.split('_').filter(|p| !p.is_empty()) {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            for up in first.to_uppercase() {
+                out.push(up);
+            }
+            out.push_str(chars.as_str());
+        }
+    }
+    out
+}
+
+fn elixir_strip_root(path: &str) -> Option<&str> {
+    if let Some(rest) = path.strip_prefix("lib/") {
+        return Some(rest);
+    }
+    if let Some(rest) = path.strip_prefix("test/") {
+        return Some(rest);
+    }
+    if let Some(after_apps) = path.strip_prefix("apps/")
+        && let Some((_, rest)) = after_apps.split_once('/')
+    {
+        if let Some(lib_rest) = rest.strip_prefix("lib/") {
+            return Some(lib_rest);
+        }
+        if let Some(test_rest) = rest.strip_prefix("test/") {
+            return Some(test_rest);
+        }
+    }
+    None
+}
+
+fn elixir_conventional_module(path: &str, declared: Option<&str>) -> Option<String> {
+    let rel = elixir_strip_root(path)?;
+    let no_ext = rel
+        .strip_suffix(".exs")
+        .or_else(|| rel.strip_suffix(".ex"))?;
+    let declared_parts: Vec<&str> = declared.map_or_else(Vec::new, |d| d.split('.').collect());
+    let mut parts = Vec::new();
+    for (idx, seg) in segments(no_ext).into_iter().enumerate() {
+        let pascal = elixir_snake_to_pascal(seg);
+        if pascal.is_empty() {
+            return None;
+        }
+        if let Some(&decl_seg) = declared_parts.get(idx)
+            && decl_seg.eq_ignore_ascii_case(&pascal)
+        {
+            parts.push(decl_seg.to_owned());
+        } else {
+            parts.push(pascal);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
+enum ElixirRequireFile {
+    RelativeToDir {
+        content: Range<usize>,
+        value: String,
+    },
+    RelativeToRoot {
+        content: Range<usize>,
+        value: String,
+    },
+    Dynamic {
+        start: usize,
+        raw: String,
+    },
+    EvalOrCompile {
+        start: usize,
+        kind: &'static str,
+        value: Option<String>,
+        raw: String,
+    },
+}
+
+struct ElixirDirectiveRef {
+    kind: &'static str,
+    module: String,
+    line: usize,
+}
+
+struct ElixirInfo {
+    modules: Vec<(String, usize)>,
+    directives: Vec<ElixirDirectiveRef>,
+    qualified_refs: Vec<(String, usize)>,
+    require_files: Vec<ElixirRequireFile>,
+}
+
+fn elixir_dot_call_parts<'a>(
+    call: tree_sitter::Node<'a>,
+    text: &'a str,
+) -> Option<(&'a str, &'a str, tree_sitter::Node<'a>)> {
+    if call.kind() != "call" {
+        return None;
+    }
+    let target = call.child_by_field_name("target")?;
+    if target.kind() != "dot" {
+        return None;
+    }
+    let left = target.child_by_field_name("left")?;
+    let right = target.child_by_field_name("right")?;
+    if left.kind() != "alias" || right.kind() != "identifier" {
+        return None;
+    }
+    let mut cur = call.walk();
+    let args = call
+        .named_children(&mut cur)
+        .find(|c| c.kind() == "arguments")?;
+    Some((node_text(left, text), node_text(right, text), args))
+}
+
+fn elixir_is_dir_ident(node: tree_sitter::Node<'_>, text: &str) -> bool {
+    node.kind() == "identifier" && node_text(node, text) == "__DIR__"
+}
+
+fn elixir_path_relative_to_dir(
+    node: tree_sitter::Node<'_>,
+    text: &str,
+) -> Option<(Range<usize>, String)> {
+    let (module, func, args) = elixir_dot_call_parts(node, text)?;
+    if module != "Path" {
+        return None;
+    }
+    let arg0 = args.named_child(0)?;
+    let arg1 = args.named_child(1)?;
+    if args.named_child_count() != 2 {
+        return None;
+    }
+    match func {
+        "expand" if elixir_is_dir_ident(arg1, text) => elixir_static_string(arg0, text),
+        "join" if elixir_is_dir_ident(arg0, text) => elixir_static_string(arg1, text),
+        _ => None,
+    }
+}
+
+fn elixir_resolve_alias_node(
+    node: tree_sitter::Node<'_>,
+    text: &str,
+    enclosing: &[String],
+) -> Option<String> {
+    match node.kind() {
+        "alias" => Some(elixir_clean_alias(node_text(node, text))),
+        "identifier" if node_text(node, text) == "__MODULE__" => {
+            (!enclosing.is_empty()).then(|| enclosing.join("."))
+        }
+        "dot" => {
+            let left =
+                elixir_resolve_alias_node(node.child_by_field_name("left")?, text, enclosing)?;
+            let right = node.child_by_field_name("right")?;
+            (right.kind() == "alias")
+                .then(|| format!("{left}.{}", elixir_clean_alias(node_text(right, text))))
+        }
+        _ => None,
+    }
+}
+
+fn parse_elixir_info(text: &str) -> Option<ElixirInfo> {
+    let tree = parse_tree(Grammar::Elixir, text)?;
+    let mut modules = Vec::new();
+    let mut directives = Vec::new();
+    let mut qualified_refs = Vec::new();
+    let mut require_files = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        node: tree_sitter::Node<'_>,
+        text: &str,
+        enclosing: &mut Vec<String>,
+        modules: &mut Vec<(String, usize)>,
+        directives: &mut Vec<ElixirDirectiveRef>,
+        qualified_refs: &mut Vec<(String, usize)>,
+        require_files: &mut Vec<ElixirRequireFile>,
+    ) {
+        if node.kind() == "comment" {
+            return;
+        }
+        if node.kind() == "call"
+            && let Some(target) = node.child_by_field_name("target")
+        {
+            if target.kind() == "identifier" {
+                let name = node_text(target, text);
+                let mut cur = node.walk();
+                let args = node
+                    .named_children(&mut cur)
+                    .find(|c| c.kind() == "arguments");
+                match name {
+                    "defmodule" | "defprotocol" => {
+                        if let Some(arg0) = args.and_then(|a| a.named_child(0))
+                            && arg0.kind() == "alias"
+                        {
+                            let raw_name = elixir_clean_alias(node_text(arg0, text));
+                            let full = if enclosing.is_empty() {
+                                raw_name.clone()
+                            } else {
+                                format!("{}.{raw_name}", enclosing.join("."))
+                            };
+                            modules.push((full, line_of(text, arg0.start_byte())));
+                            enclosing.push(raw_name);
+                            let mut ccur = node.walk();
+                            for ch in node.named_children(&mut ccur) {
+                                if ch.kind() == "do_block" {
+                                    visit(
+                                        ch,
+                                        text,
+                                        enclosing,
+                                        modules,
+                                        directives,
+                                        qualified_refs,
+                                        require_files,
+                                    );
+                                }
+                            }
+                            enclosing.pop();
+                            return;
+                        }
+                    }
+                    "alias" | "import" | "use" | "require" => {
+                        let kind = match name {
+                            "alias" => "alias",
+                            "import" => "import",
+                            "use" => "use",
+                            _ => "require",
+                        };
+                        if let Some(arg0) = args.and_then(|a| a.named_child(0)) {
+                            if arg0.kind() == "dot"
+                                && let Some(right) = arg0.child_by_field_name("right")
+                                && right.kind() == "tuple"
+                                && let Some(left) = arg0.child_by_field_name("left")
+                                && let Some(prefix) =
+                                    elixir_resolve_alias_node(left, text, enclosing)
+                            {
+                                let mut tcur = right.walk();
+                                for item in right.named_children(&mut tcur) {
+                                    if item.kind() == "alias" {
+                                        let sub = elixir_clean_alias(node_text(item, text));
+                                        directives.push(ElixirDirectiveRef {
+                                            kind,
+                                            module: format!("{prefix}.{sub}"),
+                                            line: line_of(text, item.start_byte()),
+                                        });
+                                    }
+                                }
+                            } else if let Some(full) =
+                                elixir_resolve_alias_node(arg0, text, enclosing)
+                            {
+                                directives.push(ElixirDirectiveRef {
+                                    kind,
+                                    module: full,
+                                    line: line_of(text, arg0.start_byte()),
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            } else if let Some((module, func, args)) = elixir_dot_call_parts(node, text)
+                && module == "Code"
+                && matches!(func, "require_file" | "eval_file" | "compile_file")
+            {
+                let arg0 = args.named_child(0);
+                let arg1 = args.named_child(1);
+                if func == "require_file" {
+                    if let Some(a0) = arg0 {
+                        if args.named_child_count() == 2
+                            && arg1.is_some_and(|a1| elixir_is_dir_ident(a1, text))
+                        {
+                            if let Some((content, value)) = elixir_static_string(a0, text) {
+                                require_files
+                                    .push(ElixirRequireFile::RelativeToDir { content, value });
+                            } else {
+                                require_files.push(ElixirRequireFile::Dynamic {
+                                    start: node.start_byte(),
+                                    raw: node_text(node, text).to_owned(),
+                                });
+                            }
+                        } else if args.named_child_count() == 1 {
+                            if let Some((content, value)) = elixir_path_relative_to_dir(a0, text) {
+                                require_files
+                                    .push(ElixirRequireFile::RelativeToDir { content, value });
+                            } else if let Some((content, value)) = elixir_static_string(a0, text) {
+                                require_files
+                                    .push(ElixirRequireFile::RelativeToRoot { content, value });
+                            } else {
+                                require_files.push(ElixirRequireFile::Dynamic {
+                                    start: node.start_byte(),
+                                    raw: node_text(node, text).to_owned(),
+                                });
+                            }
+                        } else {
+                            require_files.push(ElixirRequireFile::Dynamic {
+                                start: node.start_byte(),
+                                raw: node_text(node, text).to_owned(),
+                            });
+                        }
+                    }
+                    return;
+                }
+                let kind = if func == "eval_file" {
+                    "Code.eval_file"
+                } else {
+                    "Code.compile_file"
+                };
+                let val = arg0.and_then(|a0| {
+                    elixir_static_string(a0, text)
+                        .or_else(|| elixir_path_relative_to_dir(a0, text))
+                        .map(|(_, v)| v)
+                });
+                require_files.push(ElixirRequireFile::EvalOrCompile {
+                    start: node.start_byte(),
+                    kind,
+                    value: val,
+                    raw: node_text(node, text).to_owned(),
+                });
+                return;
+            }
+        }
+        if node.kind() == "dot"
+            && let Some(left) = node.child_by_field_name("left")
+            && left.kind() == "alias"
+            && node
+                .child_by_field_name("right")
+                .is_some_and(|r| r.kind() == "identifier")
+        {
+            qualified_refs.push((
+                elixir_clean_alias(node_text(left, text)),
+                line_of(text, left.start_byte()),
+            ));
+        }
+
+        let mut cur = node.walk();
+        for child in node.named_children(&mut cur) {
+            visit(
+                child,
+                text,
+                enclosing,
+                modules,
+                directives,
+                qualified_refs,
+                require_files,
+            );
+        }
+    }
+
+    let mut enclosing = Vec::new();
+    visit(
+        tree.root_node(),
+        text,
+        &mut enclosing,
+        &mut modules,
+        &mut directives,
+        &mut qualified_refs,
+        &mut require_files,
+    );
+
+    Some(ElixirInfo {
+        modules,
+        directives,
+        qualified_refs,
+        require_files,
+    })
+}
+
+fn elixir_find_mix_root(files: &BTreeSet<String>, dir: &str) -> String {
+    let mut cur = dir;
+    loop {
+        let candidate = if cur.is_empty() {
+            "mix.exs".to_owned()
+        } else {
+            format!("{cur}/mix.exs")
+        };
+        if files.contains(&candidate) {
+            return cur.to_owned();
+        }
+        if cur.is_empty() {
+            return String::new();
+        }
+        cur = parent_dir(cur);
+    }
+}
+
+fn elixir_module_matches_moved(target: &str, moved_modules: &BTreeSet<String>) -> bool {
+    moved_modules
+        .iter()
+        .any(|m| target == m || target.starts_with(&format!("{m}.")))
+}
+
+impl Planner<'_> {
+    fn plan_elixir_mix_reviews(&mut self, moved_modules: &BTreeSet<String>) {
+        let mix_files: Vec<String> = self
+            .editable
+            .iter()
+            .filter(|f| file_name(f) == "mix.exs")
+            .cloned()
+            .collect();
+        for mix_file in mix_files {
+            if mix_file == self.old {
+                continue;
+            }
+            let Some(source) = self.read(&mix_file) else {
+                continue;
+            };
+            let Some(tree) = parse_tree(Grammar::Elixir, &source.text) else {
+                continue;
+            };
+            let mix_dir = parent_dir(&mix_file);
+            let mut flagged_strings = Vec::new();
+            let mut flagged_aliases = Vec::new();
+            walk_tree(&tree, |node| {
+                if node.kind() == "comment" {
+                    return false;
+                }
+                if node.kind() == "string"
+                    && let Some((content, val)) = elixir_static_string(node, &source.text)
+                {
+                    let line = line_of(&source.text, content.start);
+                    if !val.is_empty() && !val.starts_with('/') && !val.contains("://") {
+                        let norm = val.trim_end_matches('/');
+                        if let Some(resolved) = join_relative(mix_dir, norm) {
+                            if resolved == self.old {
+                                flagged_strings.push((
+                                    line,
+                                    val,
+                                    format!(
+                                        "mix.exs path explicitly references moved file `{}`; update manually",
+                                        self.old
+                                    ),
+                                ));
+                            } else if !resolved.is_empty() {
+                                let prefix = format!("{resolved}/");
+                                let covers_old = self.old.starts_with(&prefix);
+                                let covers_new = self.new.starts_with(&prefix);
+                                if covers_old && !covers_new {
+                                    let reason = format!(
+                                        "mix.exs path `{norm}` included `{}` before the move but does not cover `{}`; review manually",
+                                        self.old, self.new
+                                    );
+                                    flagged_strings.push((line, val, reason));
+                                } else if !covers_old && covers_new {
+                                    let reason = format!(
+                                        "mix.exs path `{norm}` now covers destination `{}`; review manually",
+                                        self.new
+                                    );
+                                    flagged_strings.push((line, val, reason));
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                }
+                if node.kind() == "alias" && !moved_modules.is_empty() {
+                    let alias_name = elixir_clean_alias(node_text(node, &source.text));
+                    if elixir_module_matches_moved(&alias_name, moved_modules) {
+                        flagged_aliases
+                            .push((line_of(&source.text, node.start_byte()), alias_name));
+                    }
+                }
+                true
+            });
+            for (line, spec, reason) in flagged_strings {
+                self.flag(&mix_file, line, &spec, reason);
+            }
+            for (line, alias_name) in flagged_aliases {
+                self.flag(
+                    &mix_file,
+                    line,
+                    &alias_name,
+                    format!(
+                        "mix.exs references module `{alias_name}` declared in `{}`; update manually if module name changes",
+                        self.old
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Plans an Elixir `.ex`/`.exs` file move under `lib/`/`test/`: checks
+    /// `defmodule` naming conventions, rewrites statically resolved relative
+    /// `Code.require_file` paths (both inbound and outbound), and reports
+    /// cross-file `alias`/`import`/`use`/`require`, qualified module calls,
+    /// dynamic loads, and `mix.exs` path/module references under
+    /// `needs_manual_review`.
+    fn plan_elixir(&mut self) -> bool {
+        if !Grammar::Elixir.is_available() {
+            self.notes.push(
+                "Elixir grammar is not enabled in this build, so require_file paths and module directives were not analyzed"
+                    .to_owned(),
+            );
+            return false;
+        }
+        let old_dir = parent_dir(&self.old).to_owned();
+        let new_dir = parent_dir(&self.new).to_owned();
+        let old_name = file_name(&self.old).to_owned();
+        let old_stem = old_name
+            .strip_suffix(".exs")
+            .or_else(|| old_name.strip_suffix(".ex"))
+            .unwrap_or(&old_name)
+            .to_owned();
+        let mix_root = elixir_find_mix_root(&self.before, &old_dir);
+
+        let mut moved_modules: BTreeSet<String> = BTreeSet::new();
+        if let Some(old_source) = self.read(&self.old)
+            && let Some(old_info) = parse_elixir_info(&old_source.text)
+        {
+            for (mod_name, line) in &old_info.modules {
+                moved_modules.insert(mod_name.clone());
+                if let Some(expected) = elixir_conventional_module(&self.new, Some(mod_name))
+                    && expected != *mod_name
+                {
+                    self.flag(
+                        &self.old.clone(),
+                        *line,
+                        mod_name,
+                        format!(
+                            "conventional module name for `{}` is `{expected}`, while file declares `defmodule {mod_name}`; update module name and references manually if renaming",
+                            self.new
+                        ),
+                    );
+                }
+            }
+        }
+
+        self.plan_elixir_mix_reviews(&moved_modules);
+
+        for file in self.files_of(Family::Elixir) {
+            if file_name(&file) == "mix.exs" {
+                continue;
+            }
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            let Some(info) = parse_elixir_info(&source.text) else {
+                continue;
+            };
+            let before_dir = parent_dir(&file).to_owned();
+            let after_dir = parent_dir(self.located(&file)).to_owned();
+
+            for req in info.require_files {
+                match req {
+                    ElixirRequireFile::RelativeToDir { content, value } => {
+                        let line = line_of(&source.text, content.start);
+                        if value.starts_with('/') {
+                            if include_dir_suffix_matches(&value, &self.old) {
+                                self.flag(
+                                    &file,
+                                    line,
+                                    &value,
+                                    "non-relative Code.require_file path matches the moved file; not rewritten",
+                                );
+                            }
+                            continue;
+                        }
+                        let before_target =
+                            join_relative(&before_dir, &value).filter(|p| self.before.contains(p));
+                        let after_target =
+                            join_relative(&after_dir, &value).filter(|p| self.after.contains(p));
+                        match before_target {
+                            Some(target) => {
+                                let names_old = target == self.old;
+                                let desired = if names_old {
+                                    self.new.clone()
+                                } else {
+                                    target.clone()
+                                };
+                                if after_target.as_deref() == Some(desired.as_str()) {
+                                    continue;
+                                }
+                                if !names_old && file != self.old {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "after the move this Code.require_file resolves to {} instead of {target}; not rewritten",
+                                            after_target.as_deref().unwrap_or("no file")
+                                        ),
+                                    );
+                                    continue;
+                                }
+                                let rewritten = relative_preserve_dot_slash(
+                                    &after_dir,
+                                    &desired,
+                                    value.starts_with("./"),
+                                );
+                                let resolves = join_relative(&after_dir, &rewritten).as_deref()
+                                    == Some(desired.as_str());
+                                let printable = !rewritten.contains(['"', '\\', '\n', '\r']);
+                                if resolves && printable {
+                                    self.edit(&source, content, rewritten);
+                                } else {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "cannot express {desired} as a relative Code.require_file path from {}; not rewritten",
+                                            self.located(&file)
+                                        ),
+                                    );
+                                }
+                            }
+                            None => {
+                                if after_target.as_deref() == Some(self.new.as_str()) {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "after the move this Code.require_file resolves to {}; check it",
+                                            self.new
+                                        ),
+                                    );
+                                } else if include_dir_suffix_matches(&value, &self.old) {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        "Code.require_file path did not resolve before the move; not rewritten",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ElixirRequireFile::RelativeToRoot { content, value } => {
+                        let line = line_of(&source.text, content.start);
+                        if value.starts_with('/') {
+                            if include_dir_suffix_matches(&value, &self.old) {
+                                self.flag(
+                                    &file,
+                                    line,
+                                    &value,
+                                    "absolute Code.require_file path matches the moved file; not rewritten",
+                                );
+                            }
+                            continue;
+                        }
+                        let before_target =
+                            join_relative(&mix_root, &value).filter(|p| self.before.contains(p));
+                        if before_target.as_deref() == Some(self.old.as_str()) {
+                            let keep_dot_slash = value.starts_with("./");
+                            let rewritten =
+                                relative_preserve_dot_slash(&mix_root, &self.new, keep_dot_slash);
+                            let resolves = join_relative(&mix_root, &rewritten).as_deref()
+                                == Some(self.new.as_str());
+                            let printable = !rewritten.contains(['"', '\\', '\n', '\r']);
+                            if resolves && printable {
+                                self.edit(&source, content, rewritten);
+                            } else {
+                                self.flag(
+                                    &file,
+                                    line,
+                                    &value,
+                                    format!(
+                                        "cannot express {} relative to project root for Code.require_file; not rewritten",
+                                        self.new
+                                    ),
+                                );
+                            }
+                        } else if include_dir_suffix_matches(&value, &self.old) {
+                            self.flag(
+                                &file,
+                                line,
+                                &value,
+                                "Code.require_file path did not resolve from project root; check manually",
+                            );
+                        }
+                    }
+                    ElixirRequireFile::Dynamic { start, raw } => {
+                        let mentions = raw.contains(&old_stem)
+                            || raw.contains(&old_name)
+                            || (file == self.old && old_dir != new_dir);
+                        if mentions {
+                            self.flag(
+                                &file,
+                                line_of(&source.text, start),
+                                &raw,
+                                "dynamic or interpolated Code.require_file cannot be statically resolved; check manually",
+                            );
+                        }
+                    }
+                    ElixirRequireFile::EvalOrCompile {
+                        start,
+                        kind,
+                        value,
+                        raw,
+                    } => {
+                        let matches = value.as_deref().is_some_and(|v| {
+                            join_relative(&before_dir, v).as_deref() == Some(self.old.as_str())
+                                || join_relative(&mix_root, v).as_deref() == Some(self.old.as_str())
+                                || include_dir_suffix_matches(v, &self.old)
+                        }) || (value.is_none()
+                            && (raw.contains(&old_stem)
+                                || raw.contains(&old_name)
+                                || (file == self.old && old_dir != new_dir)));
+                        if matches {
+                            self.flag(
+                                &file,
+                                line_of(&source.text, start),
+                                value.as_deref().unwrap_or(&raw),
+                                format!("{kind} references the moved file; update manually"),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if file != self.old && !moved_modules.is_empty() {
+                let mut flagged_lines: BTreeSet<(usize, String)> = BTreeSet::new();
+                for dir_ref in info.directives {
+                    if elixir_module_matches_moved(&dir_ref.module, &moved_modules) {
+                        flagged_lines.insert((dir_ref.line, dir_ref.module.clone()));
+                        self.flag(
+                            &file,
+                            dir_ref.line,
+                            &dir_ref.module,
+                            format!(
+                                "`{} {}` references module from moved file `{}`; review if module name changes",
+                                dir_ref.kind, dir_ref.module, self.old
+                            ),
+                        );
+                    }
+                }
+                for (qmod, line) in info.qualified_refs {
+                    if elixir_module_matches_moved(&qmod, &moved_modules)
+                        && !flagged_lines.contains(&(line, qmod.clone()))
+                    {
+                        self.flag(
+                            &file,
+                            line,
+                            &qmod,
+                            format!(
+                                "module call `{qmod}` references module from moved file `{}`; review if module name changes",
+                                self.old
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Swift
+// ---------------------------------------------------------------------------
+
+struct SwiftPackageEntry {
+    line: usize,
+    value: Option<String>,
+    raw: String,
+}
+
+struct SwiftPackageTarget {
+    name: String,
+    root: String,
+    custom_path: Option<(usize, String)>,
+    sources: Vec<SwiftPackageEntry>,
+    has_explicit_sources: bool,
+    exclude: Vec<SwiftPackageEntry>,
+    resources: Vec<SwiftPackageEntry>,
+}
+
+struct SwiftPackageInfo {
+    targets: Vec<SwiftPackageTarget>,
+}
+
+struct SwiftImport {
+    module: String,
+    full: String,
+    testable: bool,
+    line: usize,
+}
+
+struct SwiftInfo {
+    top_decls: Vec<String>,
+    imports: Vec<SwiftImport>,
+    tree: tree_sitter::Tree,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SwiftTargetLoc {
+    pkg_dir: String,
+    name: String,
+    root: String,
+}
+
+fn swift_static_string(node: tree_sitter::Node<'_>, text: &str) -> Option<String> {
+    if node.kind() != "line_string_literal" {
+        return None;
+    }
+    let raw = node_text(node, text);
+    if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
+        return None;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if matches!(child.kind(), "interpolated_expression" | "str_escaped_char") {
+            return None;
+        }
+    }
+    Some(raw[1..raw.len() - 1].to_owned())
+}
+
+fn swift_extract_string_array(
+    value_node: tree_sitter::Node<'_>,
+    text: &str,
+) -> Vec<SwiftPackageEntry> {
+    let mut out = Vec::new();
+    if value_node.kind() == "array_literal" {
+        let mut cursor = value_node.walk();
+        for elem in value_node.named_children(&mut cursor) {
+            let line = line_of(text, elem.start_byte());
+            let raw = node_text(elem, text).to_owned();
+            let value = swift_static_string(elem, text);
+            out.push(SwiftPackageEntry { line, value, raw });
+        }
+    } else {
+        out.push(SwiftPackageEntry {
+            line: line_of(text, value_node.start_byte()),
+            value: None,
+            raw: node_text(value_node, text).to_owned(),
+        });
+    }
+    out
+}
+
+fn swift_extract_resource_array(
+    value_node: tree_sitter::Node<'_>,
+    text: &str,
+) -> Vec<SwiftPackageEntry> {
+    let mut out = Vec::new();
+    if value_node.kind() != "array_literal" {
+        return out;
+    }
+    let mut cursor = value_node.walk();
+    for elem in value_node.named_children(&mut cursor) {
+        if elem.kind() != "call_expression" {
+            continue;
+        }
+        let mut ccur = elem.walk();
+        let Some(suffix) = elem
+            .named_children(&mut ccur)
+            .find(|c| c.kind() == "call_suffix")
+        else {
+            continue;
+        };
+        let mut scur = suffix.walk();
+        let Some(vargs) = suffix
+            .named_children(&mut scur)
+            .find(|c| c.kind() == "value_arguments")
+        else {
+            continue;
+        };
+        if let Some(first_arg) = vargs.named_child(0)
+            && let Some(val) = first_arg.child_by_field_name("value")
+        {
+            out.push(SwiftPackageEntry {
+                line: line_of(text, val.start_byte()),
+                value: swift_static_string(val, text),
+                raw: node_text(val, text).to_owned(),
+            });
+        }
+    }
+    out
+}
+
+fn swift_target_call_method<'a>(call: tree_sitter::Node<'a>, text: &'a str) -> Option<&'a str> {
+    let callee = call.named_child(0)?;
+    match callee.kind() {
+        "navigation_expression" => callee
+            .child_by_field_name("suffix")
+            .and_then(|s| s.child_by_field_name("suffix"))
+            .map(|m| node_text(m, text)),
+        "prefix_expression" => callee
+            .child_by_field_name("operation")
+            .filter(|op| op.kind() == ".")
+            .and_then(|_| callee.child_by_field_name("target"))
+            .map(|t| node_text(t, text)),
+        "simple_identifier" => {
+            let parent = call.parent()?;
+            let is_dot_prefix = parent.kind() == "prefix_expression"
+                && parent
+                    .child_by_field_name("operation")
+                    .is_some_and(|op| op.kind() == ".");
+            is_dot_prefix.then(|| node_text(callee, text))
+        }
+        _ => None,
+    }
+}
+
+fn parse_swift_package(text: &str, pkg_dir: &str) -> Option<SwiftPackageInfo> {
+    let tree = parse_tree(Grammar::Swift, text)?;
+    let mut targets = Vec::new();
+    walk_tree(&tree, |node| {
+        if node.kind().contains("comment") {
+            return false;
+        }
+        if node.kind() == "call_expression"
+            && let Some(method) = swift_target_call_method(node, text)
+        {
+            let mut cur = node.walk();
+            if let Some(suffix) = node
+                .named_children(&mut cur)
+                .find(|c| c.kind() == "call_suffix")
+            {
+                let default_dir = match method {
+                    "target" | "executableTarget" | "macro" | "systemLibrary" => Some("Sources"),
+                    "testTarget" => Some("Tests"),
+                    "plugin" => Some("Plugins"),
+                    _ => None,
+                };
+                if let Some(default_dir) = default_dir {
+                    let mut scur = suffix.walk();
+                    if let Some(vargs) = suffix
+                        .named_children(&mut scur)
+                        .find(|c| c.kind() == "value_arguments")
+                    {
+                        let mut name: Option<String> = None;
+                        let mut custom_path: Option<(usize, String)> = None;
+                        let mut sources = Vec::new();
+                        let mut has_explicit_sources = false;
+                        let mut exclude = Vec::new();
+                        let mut resources = Vec::new();
+                        let mut acur = vargs.walk();
+                        for arg in vargs.named_children(&mut acur) {
+                            if arg.kind() != "value_argument" {
+                                continue;
+                            }
+                            let label = arg
+                                .child_by_field_name("name")
+                                .map(|n| node_text(n, text).trim());
+                            let Some(val) = arg.child_by_field_name("value") else {
+                                continue;
+                            };
+                            match label {
+                                Some("name") => {
+                                    name = swift_static_string(val, text);
+                                }
+                                Some("path") => {
+                                    if let Some(p) = swift_static_string(val, text) {
+                                        custom_path = Some((line_of(text, val.start_byte()), p));
+                                    }
+                                }
+                                Some("sources") => {
+                                    has_explicit_sources = true;
+                                    sources = swift_extract_string_array(val, text);
+                                }
+                                Some("exclude") => {
+                                    exclude = swift_extract_string_array(val, text);
+                                }
+                                Some("resources") => {
+                                    resources = swift_extract_resource_array(val, text);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(name) = name {
+                            let root = if let Some((_, ref rel_path)) = custom_path {
+                                join_relative(pkg_dir, rel_path).unwrap_or_else(|| {
+                                    join_dir(pkg_dir, rel_path.trim_start_matches("./"))
+                                })
+                            } else {
+                                join_dir(pkg_dir, &format!("{default_dir}/{name}"))
+                            };
+                            targets.push(SwiftPackageTarget {
+                                name,
+                                root,
+                                custom_path,
+                                sources,
+                                has_explicit_sources,
+                                exclude,
+                                resources,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        true
+    });
+    Some(SwiftPackageInfo { targets })
+}
+
+fn parse_swift_info(text: &str) -> Option<SwiftInfo> {
+    let tree = parse_tree(Grammar::Swift, text)?;
+    let mut top_decls = Vec::new();
+    let mut imports = Vec::new();
+    {
+        let root = tree.root_node();
+        let mut cur = root.walk();
+        for child in root.named_children(&mut cur) {
+            match child.kind() {
+                "class_declaration" => {
+                    let decl_kind = child
+                        .child_by_field_name("declaration_kind")
+                        .map(|k| node_text(k, text));
+                    if decl_kind != Some("extension")
+                        && let Some(name) = child
+                            .child_by_field_name("name")
+                            .map(|n| node_text(n, text))
+                            .filter(|s| !s.is_empty())
+                    {
+                        top_decls.push(name.to_owned());
+                    }
+                }
+                "protocol_declaration" | "typealias_declaration" | "function_declaration" => {
+                    if let Some(name) = child
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, text))
+                        .filter(|s| !s.is_empty())
+                    {
+                        top_decls.push(name.to_owned());
+                    }
+                }
+                "property_declaration" => {
+                    if let Some(pat) = child.child_by_field_name("name")
+                        && let Some(id) = pat.child_by_field_name("bound_identifier")
+                    {
+                        let name = node_text(id, text);
+                        if !name.is_empty() {
+                            top_decls.push(name.to_owned());
+                        }
+                    }
+                }
+                "import_declaration" => {
+                    let mut testable = false;
+                    let mut id_parts = Vec::new();
+                    let mut icur = child.walk();
+                    for part in child.named_children(&mut icur) {
+                        if part.kind() == "modifiers" && node_text(part, text).contains("@testable")
+                        {
+                            testable = true;
+                        } else if part.kind() == "identifier" {
+                            let mut pcur = part.walk();
+                            for seg in part.named_children(&mut pcur) {
+                                if seg.kind() == "simple_identifier" {
+                                    id_parts.push(node_text(seg, text).to_owned());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(module) = id_parts.first().cloned() {
+                        imports.push(SwiftImport {
+                            module,
+                            full: id_parts.join("."),
+                            testable,
+                            line: line_of(text, child.start_byte()),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(SwiftInfo {
+        top_decls,
+        imports,
+        tree,
+    })
+}
+
+fn swift_unqualified_refs(
+    info: &SwiftInfo,
+    text: &str,
+    targets: &BTreeSet<String>,
+) -> BTreeMap<String, usize> {
+    let mut found = BTreeMap::new();
+    walk_tree(&info.tree, |node| {
+        let kind = node.kind();
+        if kind.contains("comment")
+            || matches!(
+                kind,
+                "import_declaration"
+                    | "line_string_literal"
+                    | "multi_line_string_literal"
+                    | "raw_string_literal"
+            )
+        {
+            return false;
+        }
+        if matches!(kind, "simple_identifier" | "type_identifier") {
+            let name = node_text(node, text);
+            if targets.contains(name) && !found.contains_key(name) {
+                let skip = node.parent().is_some_and(|p| match p.kind() {
+                    "navigation_suffix" => p.child_by_field_name("suffix") == Some(node),
+                    "value_argument_label" => true,
+                    "class_declaration"
+                    | "protocol_declaration"
+                    | "typealias_declaration"
+                    | "function_declaration" => p.child_by_field_name("name") == Some(node),
+                    _ => false,
+                });
+                if !skip {
+                    found.insert(name.to_owned(), line_of(text, node.start_byte()));
+                }
+            }
+        }
+        true
+    });
+    found
+}
+
+fn swift_find_package_root(files: &BTreeSet<String>, dir: &str) -> Option<(String, String)> {
+    let mut cur = dir;
+    loop {
+        let candidate = if cur.is_empty() {
+            "Package.swift".to_owned()
+        } else {
+            format!("{cur}/Package.swift")
+        };
+        if files.contains(&candidate) {
+            return Some((candidate, cur.to_owned()));
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = parent_dir(cur);
+    }
+}
+
+fn swift_path_inside_root(path: &str, root: &str) -> bool {
+    if root.is_empty() {
+        true
+    } else {
+        path == root || path.starts_with(&format!("{root}/"))
+    }
+}
+
+fn swift_target_location(
+    path: &str,
+    pkg_dir: Option<&str>,
+    pkg_info: Option<&SwiftPackageInfo>,
+) -> Option<SwiftTargetLoc> {
+    if let (Some(pdir), Some(info)) = (pkg_dir, pkg_info) {
+        let best = info
+            .targets
+            .iter()
+            .filter(|t| swift_path_inside_root(path, &t.root))
+            .max_by_key(|t| t.root.len());
+        if let Some(target) = best {
+            return Some(SwiftTargetLoc {
+                pkg_dir: pdir.to_owned(),
+                name: target.name.clone(),
+                root: target.root.clone(),
+            });
+        }
+    }
+    let base = pkg_dir.unwrap_or("");
+    let rel = csharp_rel_under(path, base)?;
+    for container in ["Sources", "Tests", "Plugins"] {
+        if let Some(after) = rel.strip_prefix(&format!("{container}/"))
+            && let Some((target_name, _rest)) = after.split_once('/')
+            && !target_name.is_empty()
+        {
+            return Some(SwiftTargetLoc {
+                pkg_dir: base.to_owned(),
+                name: target_name.to_owned(),
+                root: join_dir(base, &format!("{container}/{target_name}")),
+            });
+        }
+    }
+    None
+}
+
+impl Planner<'_> {
+    fn plan_swift_package_reviews(&mut self, pkg_file: &str, pkg_info: &SwiftPackageInfo) {
+        for target in &pkg_info.targets {
+            let old_in_target = swift_path_inside_root(&self.old, &target.root);
+            let new_in_target = swift_path_inside_root(&self.new, &target.root);
+
+            if let Some((line, ref custom_path)) = target.custom_path
+                && old_in_target
+                && !new_in_target
+            {
+                self.flag(
+                    pkg_file,
+                    line,
+                    custom_path,
+                    format!(
+                        "Package.swift target `{}` custom `path:` covered `{}` but does not cover `{}`; review manually",
+                        target.name, self.old, self.new
+                    ),
+                );
+            }
+
+            let mut new_covered_by_sources = false;
+            for entry in &target.sources {
+                match &entry.value {
+                    Some(val) => {
+                        let norm = val.trim_end_matches('/');
+                        let Some(resolved) = join_relative(&target.root, norm) else {
+                            continue;
+                        };
+                        let covers_old =
+                            resolved == self.old || self.old.starts_with(&format!("{resolved}/"));
+                        let covers_new =
+                            resolved == self.new || self.new.starts_with(&format!("{resolved}/"));
+                        if covers_new {
+                            new_covered_by_sources = true;
+                        }
+                        if resolved == self.old {
+                            self.flag(
+                                pkg_file,
+                                entry.line,
+                                val,
+                                format!(
+                                    "Package.swift target `{}` explicit `sources:` entry names moved file `{}`; update manually",
+                                    target.name, self.old
+                                ),
+                            );
+                        } else if resolved == self.new {
+                            self.flag(
+                                pkg_file,
+                                entry.line,
+                                val,
+                                format!(
+                                    "Package.swift target `{}` explicit `sources:` entry names destination `{}`; review manually",
+                                    target.name, self.new
+                                ),
+                            );
+                        } else if covers_old && !covers_new {
+                            self.flag(
+                                pkg_file,
+                                entry.line,
+                                val,
+                                format!(
+                                    "Package.swift target `{}` `sources:` entry `{val}` covered `{}` but does not cover `{}`; update manually",
+                                    target.name, self.old, self.new
+                                ),
+                            );
+                        }
+                    }
+                    None => {
+                        if old_in_target || new_in_target {
+                            self.flag(
+                                pkg_file,
+                                entry.line,
+                                &entry.raw,
+                                format!(
+                                    "Package.swift target `{}` has non-literal `sources:` entry; review manually",
+                                    target.name
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            if target.has_explicit_sources && new_in_target && !new_covered_by_sources {
+                let line = target.sources.first().map_or(1, |e| e.line);
+                self.flag(
+                    pkg_file,
+                    line,
+                    &target.name,
+                    format!(
+                        "Package.swift target `{}` uses an explicit `sources:` list that does not include `{}`; add the destination path manually",
+                        target.name, self.new
+                    ),
+                );
+            }
+
+            for entry in &target.exclude {
+                match &entry.value {
+                    Some(val) => {
+                        let norm = val.trim_end_matches('/');
+                        let Some(resolved) = join_relative(&target.root, norm) else {
+                            continue;
+                        };
+                        let covers_old =
+                            resolved == self.old || self.old.starts_with(&format!("{resolved}/"));
+                        let covers_new =
+                            resolved == self.new || self.new.starts_with(&format!("{resolved}/"));
+                        if resolved == self.old {
+                            self.flag(
+                                pkg_file,
+                                entry.line,
+                                val,
+                                format!(
+                                    "Package.swift target `{}` `exclude:` entry names moved file `{}`; update manually",
+                                    target.name, self.old
+                                ),
+                            );
+                        } else if resolved == self.new {
+                            self.flag(
+                                pkg_file,
+                                entry.line,
+                                val,
+                                format!(
+                                    "Package.swift target `{}` `exclude:` entry excludes destination `{}`; review manually",
+                                    target.name, self.new
+                                ),
+                            );
+                        } else if covers_old != covers_new {
+                            self.flag(
+                                pkg_file,
+                                entry.line,
+                                val,
+                                format!(
+                                    "Package.swift target `{}` `exclude:` directory `{val}` changes coverage across `{}` -> `{}`; review manually",
+                                    target.name, self.old, self.new
+                                ),
+                            );
+                        }
+                    }
+                    None => {
+                        if old_in_target || new_in_target {
+                            self.flag(
+                                pkg_file,
+                                entry.line,
+                                &entry.raw,
+                                format!(
+                                    "Package.swift target `{}` has non-literal `exclude:` entry; review manually",
+                                    target.name
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            for entry in &target.resources {
+                if let Some(ref val) = entry.value
+                    && let Some(resolved) = join_relative(&target.root, val.trim_end_matches('/'))
+                    && (resolved == self.old || resolved == self.new)
+                {
+                    self.flag(
+                        pkg_file,
+                        entry.line,
+                        val,
+                        format!(
+                            "Package.swift target `{}` `resources:` entry names moved path; review manually",
+                            target.name
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Plans a Swift `.swift` file move within SwiftPM packages
+    /// (`Sources/<Target>/...` / `Tests/<Target>/...`), flagging `Package.swift`
+    /// explicit `sources:`/`exclude:` entries and cross-target moves (including
+    /// cross-target `import` and same-target implicit references) under
+    /// `needs_manual_review`.
+    fn plan_swift(&mut self) -> bool {
+        if !Grammar::Swift.is_available() {
+            self.notes.push(
+                "Swift grammar is not enabled in this build, so SwiftPM targets and imports were not analyzed"
+                    .to_owned(),
+            );
+            return false;
+        }
+        if file_name(&self.old) == "Package.swift" {
+            self.flag(
+                &self.old.clone(),
+                1,
+                "Package.swift",
+                "moving Package.swift changes the SwiftPM package root; verify target paths manually",
+            );
+            return true;
+        }
+
+        let old_dir = parent_dir(&self.old).to_owned();
+        let new_dir = parent_dir(&self.new).to_owned();
+        let old_pkg = swift_find_package_root(&self.before, &old_dir);
+        let new_pkg = swift_find_package_root(&self.after, &new_dir);
+
+        let mut pkg_infos: BTreeMap<String, SwiftPackageInfo> = BTreeMap::new();
+        for pkg in old_pkg.iter().chain(new_pkg.iter()) {
+            let (pkg_file, pkg_dir) = pkg;
+            if pkg_infos.contains_key(pkg_file) {
+                continue;
+            }
+            if let Some(source) = self.read(pkg_file)
+                && let Some(info) = parse_swift_package(&source.text, pkg_dir)
+            {
+                self.plan_swift_package_reviews(pkg_file, &info);
+                pkg_infos.insert(pkg_file.clone(), info);
+            }
+        }
+
+        let old_pkg_info = old_pkg.as_ref().and_then(|(f, _)| pkg_infos.get(f));
+        let new_pkg_info = new_pkg.as_ref().and_then(|(f, _)| pkg_infos.get(f));
+        let old_target = swift_target_location(
+            &self.old,
+            old_pkg.as_ref().map(|(_, d)| d.as_str()),
+            old_pkg_info,
+        );
+        let new_target = swift_target_location(
+            &self.new,
+            new_pkg.as_ref().map(|(_, d)| d.as_str()),
+            new_pkg_info,
+        );
+
+        let cross_target = old_target != new_target;
+        if !cross_target {
+            return true;
+        }
+
+        let old_label = old_target
+            .as_ref()
+            .map_or("(no target)", |t| t.name.as_str());
+        let new_label = new_target
+            .as_ref()
+            .map_or("(no target)", |t| t.name.as_str());
+        self.flag(
+            &self.old.clone(),
+            1,
+            &format!("{old_label} -> {new_label}"),
+            format!(
+                "moving across SwiftPM targets (`{old_label}` -> `{new_label}`) changes module boundaries; update `import` declarations, Package.swift dependencies, and `public`/`internal` visibility manually"
+            ),
+        );
+
+        let Some(old_source) = self.read(&self.old) else {
+            return true;
+        };
+        let Some(old_info) = parse_swift_info(&old_source.text) else {
+            return true;
+        };
+        let moved_decls: BTreeSet<String> = old_info.top_decls.iter().cloned().collect();
+
+        if let Some(ref nt) = new_target {
+            for imp in &old_info.imports {
+                if imp.module == nt.name {
+                    self.flag(
+                        &self.old.clone(),
+                        imp.line,
+                        &imp.full,
+                        format!(
+                            "moved file now lives in target `{}`; `import {}` is now a self-import and should be removed",
+                            nt.name, imp.full
+                        ),
+                    );
+                }
+            }
+        }
+
+        let Some(ref ot) = old_target else {
+            return true;
+        };
+        let moved_list: String = moved_decls.iter().cloned().collect::<Vec<_>>().join(", ");
+
+        for file in self.files_of(Family::Swift) {
+            if file == self.old || file_name(&file) == "Package.swift" {
+                continue;
+            }
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            let Some(info) = parse_swift_info(&source.text) else {
+                continue;
+            };
+            for imp in &info.imports {
+                if imp.module == ot.name {
+                    let testable = if imp.testable { "@testable " } else { "" };
+                    let detail = if moved_list.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({moved_list})")
+                    };
+                    self.flag(
+                        &file,
+                        imp.line,
+                        &format!("{testable}import {}", imp.full),
+                        format!(
+                            "Swift import of `{}` may rely on declaration(s){detail} moved from target `{old_label}` to `{new_label}`; update imports and Package.swift dependencies manually",
+                            ot.name
+                        ),
+                    );
+                }
+            }
+            if swift_path_inside_root(&file, &ot.root) && !moved_decls.is_empty() {
+                let refs = swift_unqualified_refs(&info, &source.text, &moved_decls);
+                for (sym, line) in refs {
+                    self.flag(
+                        &file,
+                        line,
+                        &sym,
+                        format!(
+                            "same-target reference to `{sym}` crosses SwiftPM target move `{old_label}` -> `{new_label}`; add `import {new_label}` and target dependency manually"
+                        ),
+                    );
+                }
+            }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rust
 // ---------------------------------------------------------------------------
 
@@ -11300,6 +14034,655 @@ mod tests {
                 "$sub = 'Billing';\n",
                 "include \"$sub/Tax.php\";\n",
             )
+        );
+    }
+
+    #[test]
+    fn csharp_move_rewrites_file_and_block_namespaces_usings_and_flags_globals_csproj_and_reflection()
+     {
+        // Part A: File-scoped namespace in a `.csproj` project where `Tax.cs` is the sole file
+        // in `Acme.Shop.Billing` (unambiguous `using`, `using static`, `using Alias = ...`),
+        // alongside `global using`, `.csproj <Compile Include=...>`, and `Type.GetType(...)`.
+        let (dir, ws) = workspace(&[
+            (
+                "App.csproj",
+                concat!(
+                    "<Project Sdk=\"Microsoft.NET.Sdk\">\n",
+                    "  <PropertyGroup>\n",
+                    "    <RootNamespace>Acme.Shop</RootNamespace>\n",
+                    "  </PropertyGroup>\n",
+                    "  <ItemGroup>\n",
+                    "    <!-- <Compile Include=\"Billing\\Tax.cs\" /> -->\n",
+                    "    <Compile Include=\"Billing\\Tax.cs\" />\n",
+                    "  </ItemGroup>\n",
+                    "</Project>\n",
+                ),
+            ),
+            (
+                "Billing/Tax.cs",
+                concat!(
+                    "namespace Acme.Shop.Billing;\n",
+                    "\n",
+                    "public class Tax\n",
+                    "{\n",
+                    "    public const int Rate = 5;\n",
+                    "    public static int Calc(int n) => n + Rate;\n",
+                    "}\n",
+                ),
+            ),
+            ("GlobalUsings.cs", "global using Acme.Shop.Billing;\n"),
+            (
+                "App/Program.cs",
+                concat!(
+                    "// using Acme.Shop.Billing;\n",
+                    "using Acme.Shop.Billing;\n",
+                    "using static Acme.Shop.Billing.Tax;\n",
+                    "using TaxAlias = Acme.Shop.Billing.Tax;\n",
+                    "using System;\n",
+                    "\n",
+                    "namespace Acme.Shop.App;\n",
+                    "\n",
+                    "public class Program\n",
+                    "{\n",
+                    "    public string Note = \"Acme.Shop.Billing.Tax\";\n",
+                    "    public int Run(string name)\n",
+                    "    {\n",
+                    "        var t = Type.GetType(\"Acme.Shop.Billing.Tax, Acme.Shop\");\n",
+                    "        var d = Type.GetType($\"Acme.Shop.Billing.{name}\");\n",
+                    "        return Calc(Rate) + (t == d ? 0 : 1);\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        let before = snapshot(dir.path());
+        let plan = plan_move(&ws, "Billing/Tax.cs", "Pricing/Tax.cs", true).unwrap();
+        // Dry-run / planning never mutates files on disk.
+        assert_eq!(snapshot(dir.path()), before);
+        assert!(plan.rewriting);
+        assert_eq!(plan.language, "C#");
+
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "GlobalUsings.cs" && r.reason.contains("global using")),
+            "global using must be flagged: {:?}",
+            plan.review
+        );
+        let csproj_flags: Vec<_> = plan
+            .review
+            .iter()
+            .filter(|r| r.file == "App.csproj")
+            .collect();
+        assert_eq!(
+            csproj_flags.len(),
+            1,
+            "expected exactly 1 uncommented .csproj <Compile> flag: {csproj_flags:?}"
+        );
+        assert_eq!(csproj_flags[0].line, 7);
+        assert_eq!(csproj_flags[0].specifier, "Billing\\Tax.cs");
+        assert!(
+            plan.review.iter().any(|r| r.file == "App/Program.cs"
+                && r.specifier == "Acme.Shop.Billing.Tax, Acme.Shop"
+                && r.reason.contains("Type.GetType")),
+            "static Type.GetType must be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "App/Program.cs" && r.reason.contains("dynamic Type.GetType")),
+            "dynamic Type.GetType must be flagged: {:?}",
+            plan.review
+        );
+
+        // Syntax-gate rollback on broken C# edit.
+        let mut broken = plan.clone();
+        broken.files[0].edits[0].new = "Acme..{broken".to_owned();
+        let err = apply_move(&ws, &broken).unwrap_err().to_string();
+        assert!(err.contains("0 files changed"), "{err}");
+        assert_eq!(snapshot(dir.path()), before);
+
+        // Apply valid plan and verify exact rewrites & preserved comments/strings/global using.
+        apply_move(&ws, &plan).unwrap();
+        assert!(!dir.path().join("Billing/Tax.cs").exists());
+        assert!(
+            fs::read_to_string(dir.path().join("Pricing/Tax.cs"))
+                .unwrap()
+                .starts_with("namespace Acme.Shop.Pricing;\n")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("GlobalUsings.cs")).unwrap(),
+            "global using Acme.Shop.Billing;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("App/Program.cs")).unwrap(),
+            concat!(
+                "// using Acme.Shop.Billing;\n",
+                "using Acme.Shop.Pricing;\n",
+                "using static Acme.Shop.Pricing.Tax;\n",
+                "using TaxAlias = Acme.Shop.Pricing.Tax;\n",
+                "using System;\n",
+                "\n",
+                "namespace Acme.Shop.App;\n",
+                "\n",
+                "public class Program\n",
+                "{\n",
+                "    public string Note = \"Acme.Shop.Billing.Tax\";\n",
+                "    public int Run(string name)\n",
+                "    {\n",
+                "        var t = Type.GetType(\"Acme.Shop.Billing.Tax, Acme.Shop\");\n",
+                "        var d = Type.GetType($\"Acme.Shop.Billing.{name}\");\n",
+                "        return Calc(Rate) + (t == d ? 0 : 1);\n",
+                "    }\n",
+                "}\n",
+            )
+        );
+
+        // Part B: Block-scoped namespace under `src/` with a remaining sibling file in `Acme.Billing`:
+        // `using Acme.Billing;` becomes a wildcard review item (NOT rewritten), while `using static`
+        // IS rewritten, and both inbound & outbound same-namespace implicit refs are flagged.
+        let (dir2, ws2) = workspace(&[
+            (
+                "src/Acme/Billing/Tax.cs",
+                concat!(
+                    "namespace Acme.Billing\n",
+                    "{\n",
+                    "    public class Tax\n",
+                    "    {\n",
+                    "        public static int Calc(int n) => n + Helper.Bonus;\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/Acme/Billing/Helper.cs",
+                concat!(
+                    "namespace Acme.Billing\n",
+                    "{\n",
+                    "    public class Helper\n",
+                    "    {\n",
+                    "        public const int Bonus = 1;\n",
+                    "        public static int Total(int n) => Tax.Calc(n);\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/Acme/App/Runner.cs",
+                concat!(
+                    "using Acme.Billing;\n",
+                    "using static Acme.Billing.Tax;\n",
+                    "\n",
+                    "namespace Acme.App\n",
+                    "{\n",
+                    "    public class Runner\n",
+                    "    {\n",
+                    "        public int Run() => Calc(Helper.Bonus);\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        let plan2 = plan_move(
+            &ws2,
+            "src/Acme/Billing/Tax.cs",
+            "src/Acme/Pricing/Tax.cs",
+            true,
+        )
+        .unwrap();
+        assert!(
+            plan2
+                .review
+                .iter()
+                .any(|r| r.file == "src/Acme/App/Runner.cs"
+                    && r.specifier == "Acme.Billing"
+                    && r.reason.contains("wildcard")),
+            "shared namespace `using` must be flagged as wildcard: {:?}",
+            plan2.review
+        );
+        assert!(
+            plan2
+                .review
+                .iter()
+                .any(|r| r.file == "src/Acme/Billing/Helper.cs"
+                    && r.specifier == "Tax"
+                    && r.reason.contains("same-namespace")),
+            "inbound same-namespace ref must be flagged: {:?}",
+            plan2.review
+        );
+        assert!(
+            plan2
+                .review
+                .iter()
+                .any(|r| r.file == "src/Acme/Pricing/Tax.cs"
+                    && r.specifier == "Helper"
+                    && r.reason.contains("same-namespace")),
+            "outbound same-namespace ref must be flagged: {:?}",
+            plan2.review
+        );
+        apply_move(&ws2, &plan2).unwrap();
+        assert!(
+            fs::read_to_string(dir2.path().join("src/Acme/Pricing/Tax.cs"))
+                .unwrap()
+                .starts_with("namespace Acme.Pricing\n{\n")
+        );
+        assert_eq!(
+            fs::read_to_string(dir2.path().join("src/Acme/App/Runner.cs")).unwrap(),
+            concat!(
+                "using Acme.Billing;\n",
+                "using static Acme.Pricing.Tax;\n",
+                "\n",
+                "namespace Acme.App\n",
+                "{\n",
+                "    public class Runner\n",
+                "    {\n",
+                "        public int Run() => Calc(Helper.Bonus);\n",
+                "    }\n",
+                "}\n",
+            )
+        );
+
+        // Invalid C# namespace segment (hyphen) flags manual review with 0 edits.
+        let bad = plan_move(
+            &ws2,
+            "src/Acme/Pricing/Tax.cs",
+            "src/Acme/bad-ns/Tax.cs",
+            true,
+        )
+        .unwrap();
+        assert_eq!(bad.total_edits(), 0);
+        assert!(
+            bad.review
+                .iter()
+                .any(|r| r.reason.contains("invalid C# identifier")),
+            "{:?}",
+            bad.review
+        );
+
+        // Cross-language move (.cs -> .java) is refused.
+        assert!(
+            plan_move(
+                &ws2,
+                "src/Acme/Pricing/Tax.cs",
+                "src/Acme/Pricing/Tax.java",
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn elixir_move_rewrites_require_file_detects_module_conventions_and_flags_directives_and_mix_exs()
+     {
+        let (dir, ws) = workspace(&[
+            (
+                "mix.exs",
+                concat!(
+                    "defmodule Shop.MixProject do\n",
+                    "  use Mix.Project\n",
+                    "\n",
+                    "  def project do\n",
+                    "    [app: :shop, elixirc_paths: [\"lib\", \"test/support\"]]\n",
+                    "  end\n",
+                    "\n",
+                    "  def application do\n",
+                    "    [mod: {Shop.Billing.Tax, []}]\n",
+                    "  end\n",
+                    "end\n",
+                ),
+            ),
+            (
+                "lib/shop/billing/money.exs",
+                "defmodule Shop.Billing.Money do\n  def cents(n), do: n * 100\nend\n",
+            ),
+            (
+                "lib/shop/billing/tax.ex",
+                concat!(
+                    "Code.require_file(\"./money.exs\", __DIR__)\n",
+                    "# Code.require_file(\"./money.exs\", __DIR__)\n",
+                    "defmodule Shop.Billing.Tax do\n",
+                    "  def calc(n), do: n + 1\n",
+                    "end\n",
+                ),
+            ),
+            (
+                "lib/shop/checkout.ex",
+                concat!(
+                    "defmodule Shop.Checkout do\n",
+                    "  alias Shop.Billing.Tax\n",
+                    "  alias Shop.Billing.{Tax, Money}\n",
+                    "  import Shop.Billing.Tax\n",
+                    "  use Shop.Billing.Tax\n",
+                    "  require Shop.Billing.Tax\n",
+                    "  Code.require_file(\"billing/tax.ex\", __DIR__)\n",
+                    "  Code.require_file(Path.expand(\"billing/tax.ex\", __DIR__))\n",
+                    "  Code.require_file(\"lib/shop/billing/tax.ex\")\n",
+                    "  def load(dir), do: Code.require_file(\"#{dir}/tax.ex\", __DIR__)\n",
+                    "end\n",
+                ),
+            ),
+            (
+                "test/support/factory.exs",
+                "defmodule Shop.Factory do\n  def build, do: :ok\nend\n",
+            ),
+        ]);
+
+        let before = snapshot(dir.path());
+        let plan = plan_move(
+            &ws,
+            "lib/shop/billing/tax.ex",
+            "lib/shop/pricing/tax.ex",
+            true,
+        )
+        .unwrap();
+        assert_eq!(snapshot(dir.path()), before);
+        assert!(plan.rewriting);
+        assert_eq!(plan.language, "Elixir");
+
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "lib/shop/pricing/tax.ex"
+                    && r.specifier == "Shop.Billing.Tax"
+                    && r.reason.contains("Shop.Pricing.Tax")),
+            "conventional module mismatch must be flagged: {:?}",
+            plan.review
+        );
+        for directive in ["alias", "import", "use", "require"] {
+            assert!(
+                plan.review.iter().any(|r| r.file == "lib/shop/checkout.ex"
+                    && r.specifier == "Shop.Billing.Tax"
+                    && r.reason.contains(directive)),
+                "missing `{directive}` review flag: {:?}",
+                plan.review
+            );
+        }
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "lib/shop/checkout.ex" && r.reason.contains("interpolated")),
+            "dynamic Code.require_file must be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "mix.exs" && r.specifier == "Shop.Billing.Tax"),
+            "mix.exs module ref must be flagged: {:?}",
+            plan.review
+        );
+
+        // Syntax-gate rollback on broken Elixir edit.
+        let mut broken = plan.clone();
+        broken.files[0].edits[0].new = "bad\" (unclosed".to_owned();
+        let err = apply_move(&ws, &broken).unwrap_err().to_string();
+        assert!(err.contains("0 files changed"), "{err}");
+        assert_eq!(snapshot(dir.path()), before);
+
+        // Apply valid plan and verify inbound/outbound Code.require_file rewrites.
+        apply_move(&ws, &plan).unwrap();
+        assert!(!dir.path().join("lib/shop/billing/tax.ex").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lib/shop/pricing/tax.ex")).unwrap(),
+            concat!(
+                "Code.require_file(\"../billing/money.exs\", __DIR__)\n",
+                "# Code.require_file(\"./money.exs\", __DIR__)\n",
+                "defmodule Shop.Billing.Tax do\n",
+                "  def calc(n), do: n + 1\n",
+                "end\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lib/shop/checkout.ex")).unwrap(),
+            concat!(
+                "defmodule Shop.Checkout do\n",
+                "  alias Shop.Billing.Tax\n",
+                "  alias Shop.Billing.{Tax, Money}\n",
+                "  import Shop.Billing.Tax\n",
+                "  use Shop.Billing.Tax\n",
+                "  require Shop.Billing.Tax\n",
+                "  Code.require_file(\"pricing/tax.ex\", __DIR__)\n",
+                "  Code.require_file(Path.expand(\"pricing/tax.ex\", __DIR__))\n",
+                "  Code.require_file(\"lib/shop/pricing/tax.ex\")\n",
+                "  def load(dir), do: Code.require_file(\"#{dir}/tax.ex\", __DIR__)\n",
+                "end\n",
+            )
+        );
+
+        // Moving out of `test/support` flags `mix.exs` `elixirc_paths` coverage change.
+        let support_plan = plan_move(
+            &ws,
+            "test/support/factory.exs",
+            "test/helpers/factory.exs",
+            true,
+        )
+        .unwrap();
+        assert!(
+            support_plan
+                .review
+                .iter()
+                .any(|r| r.file == "mix.exs" && r.specifier == "test/support"),
+            "mix.exs path coverage change must be flagged: {:?}",
+            support_plan.review
+        );
+
+        // Cross-language move (.ex -> .rb) is refused.
+        assert!(
+            plan_move(
+                &ws,
+                "lib/shop/pricing/tax.ex",
+                "lib/shop/pricing/tax.rb",
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn swift_move_handles_swiftpm_targets_flags_package_manifest_and_cross_target_with_rollback() {
+        let (dir, ws) = workspace(&[
+            (
+                "Package.swift",
+                concat!(
+                    "// swift-tools-version: 5.9\n",
+                    "import PackageDescription\n",
+                    "\n",
+                    "let package = Package(\n",
+                    "    name: \"Shop\",\n",
+                    "    targets: [\n",
+                    "        .target(\n",
+                    "            name: \"Billing\",\n",
+                    "            exclude: [\"Legacy.swift\"],\n",
+                    "            sources: [\"Tax.swift\", \"Helper.swift\"]\n",
+                    "        ),\n",
+                    "        .target(name: \"Pricing\", dependencies: [\"Billing\"]),\n",
+                    "        .testTarget(name: \"BillingTests\", dependencies: [\"Billing\"]),\n",
+                    "    ]\n",
+                    ")\n",
+                ),
+            ),
+            (
+                "Sources/Billing/Tax.swift",
+                concat!(
+                    "public struct Tax {\n",
+                    "    public static func calc(_ n: Int) -> Int { n + 1 }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "Sources/Billing/Helper.swift",
+                "func helperRun() -> Int {\n    Tax.calc(2)\n}\n",
+            ),
+            ("Sources/Billing/Legacy.swift", "let legacy = 0\n"),
+            (
+                "Sources/Pricing/Engine.swift",
+                "import Billing\n\nfunc total() -> Int {\n    Tax.calc(3)\n}\n",
+            ),
+            (
+                "Tests/BillingTests/TaxTests.swift",
+                "@testable import Billing\n\nfunc testCalc() {\n    _ = Tax.calc(4)\n}\n",
+            ),
+        ]);
+
+        // 1. Intra-target move within `Sources/Billing/...`: flags explicit `sources:` entry
+        //    in `Package.swift`, does NOT flag cross-target move, and leaves files untouched on dry-run.
+        let before = snapshot(dir.path());
+        let intra = plan_move(
+            &ws,
+            "Sources/Billing/Tax.swift",
+            "Sources/Billing/Core/Tax.swift",
+            true,
+        )
+        .unwrap();
+        assert_eq!(snapshot(dir.path()), before);
+        assert!(intra.rewriting);
+        assert_eq!(intra.language, "Swift");
+        assert!(
+            intra.review.iter().any(|r| r.file == "Package.swift"
+                && r.specifier == "Tax.swift"
+                && r.reason.contains("sources:")),
+            "Package.swift explicit `sources:` entry must be flagged: {:?}",
+            intra.review
+        );
+        assert!(
+            !intra
+                .review
+                .iter()
+                .any(|r| r.reason.contains("across SwiftPM targets")),
+            "intra-target move must not report cross-target flag: {:?}",
+            intra.review
+        );
+
+        // 2. Syntax-gate rollback on broken Swift edit: abort with 0 files changed.
+        let mut broken = intra.clone();
+        let orig = fs::read_to_string(dir.path().join("Sources/Billing/Tax.swift")).unwrap();
+        let end = orig.find("Tax").unwrap() + 3;
+        broken.files.push(FileEdits {
+            path: "Sources/Billing/Tax.swift".to_owned(),
+            moved: true,
+            digest: digest(orig.as_bytes()),
+            original: orig,
+            edits: vec![Edit {
+                bytes: end - 3..end,
+                line: 1,
+                old: "Tax".to_owned(),
+                new: "Tax {{{".to_owned(),
+            }],
+        });
+        let gate_err = apply_move(&ws, &broken).unwrap_err().to_string();
+        assert!(gate_err.contains("0 files changed"), "{gate_err}");
+        assert_eq!(snapshot(dir.path()), before);
+
+        // 3. Explicit `exclude:` entry in `Package.swift` is flagged.
+        let excl = plan_move(
+            &ws,
+            "Sources/Billing/Legacy.swift",
+            "Sources/Billing/Archive/Legacy.swift",
+            true,
+        )
+        .unwrap();
+        assert!(
+            excl.review.iter().any(|r| r.file == "Package.swift"
+                && r.specifier == "Legacy.swift"
+                && r.reason.contains("exclude:")),
+            "Package.swift `exclude:` entry must be flagged: {:?}",
+            excl.review
+        );
+
+        // 4. Cross-target move (`Sources/Billing/Tax.swift` -> `Sources/Pricing/Tax.swift`):
+        //    flags cross-target boundary, `import Billing`, `@testable import Billing`,
+        //    and same-target implicit ref in `Helper.swift`.
+        let cross = plan_move(
+            &ws,
+            "Sources/Billing/Tax.swift",
+            "Sources/Pricing/Tax.swift",
+            true,
+        )
+        .unwrap();
+        assert_eq!(snapshot(dir.path()), before);
+        assert!(
+            cross
+                .review
+                .iter()
+                .any(|r| r.file == "Sources/Pricing/Tax.swift"
+                    && r.specifier == "Billing -> Pricing"
+                    && r.reason.contains("across SwiftPM targets")),
+            "cross-target boundary must be flagged: {:?}",
+            cross.review
+        );
+        assert!(
+            cross.review.iter().any(
+                |r| r.file == "Sources/Pricing/Engine.swift" && r.specifier == "import Billing"
+            ),
+            "import Billing in Pricing must be flagged: {:?}",
+            cross.review
+        );
+        assert!(
+            cross
+                .review
+                .iter()
+                .any(|r| r.file == "Tests/BillingTests/TaxTests.swift"
+                    && r.specifier == "@testable import Billing"),
+            "@testable import Billing in tests must be flagged: {:?}",
+            cross.review
+        );
+        assert!(
+            cross
+                .review
+                .iter()
+                .any(|r| r.file == "Sources/Billing/Helper.swift"
+                    && r.specifier == "Tax"
+                    && r.reason.contains("same-target")),
+            "same-target implicit ref in Helper.swift must be flagged: {:?}",
+            cross.review
+        );
+
+        // 5. Apply intra-target move cleanly, and verify clean SwiftPM target without explicit
+        //    `sources:`/`exclude:` moves with zero review warnings.
+        apply_move(&ws, &intra).unwrap();
+        assert!(!dir.path().join("Sources/Billing/Tax.swift").exists());
+        assert!(dir.path().join("Sources/Billing/Core/Tax.swift").is_file());
+
+        let (dir2, ws2) = workspace(&[
+            (
+                "Package.swift",
+                concat!(
+                    "// swift-tools-version: 5.9\n",
+                    "import PackageDescription\n",
+                    "let package = Package(name: \"Clean\", targets: [.target(name: \"Core\")])\n",
+                ),
+            ),
+            ("Sources/Core/Money.swift", "public struct Money {}\n"),
+        ]);
+        let clean = plan_move(
+            &ws2,
+            "Sources/Core/Money.swift",
+            "Sources/Core/Models/Money.swift",
+            true,
+        )
+        .unwrap();
+        assert!(clean.rewriting);
+        assert_eq!(clean.total_edits(), 0);
+        assert!(clean.review.is_empty(), "{:?}", clean.review);
+        apply_move(&ws2, &clean).unwrap();
+        assert!(
+            dir2.path()
+                .join("Sources/Core/Models/Money.swift")
+                .is_file()
+        );
+
+        // Cross-language move (.swift -> .c) is refused.
+        assert!(
+            plan_move(
+                &ws2,
+                "Sources/Core/Models/Money.swift",
+                "Sources/Core/Models/Money.c",
+                true
+            )
+            .is_err()
         );
     }
 }

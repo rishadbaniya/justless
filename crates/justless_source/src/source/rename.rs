@@ -4029,11 +4029,17 @@ fn discover_rename_files(
                             == Some(fam)
                     })
                     // JS/TS, Python and Go reach a class member through its
-                    // object, so it never competes with a bare name.
+                    // object, so it never competes with a bare name. Similarly,
+                    // nested local definitions inside JS/TS or Python functions
+                    // are handled lexically by `collect_treesitter_shadow_map`
+                    // and do not cancel file-level imports.
                     && !(matches!(
                         def_family,
                         Some(Grammar::JavaScript | Grammar::Python | Grammar::Go)
                     ) && polyglot_class_member(index, d))
+                    && !(matches!(def_family, Some(Grammar::JavaScript | Grammar::Python))
+                        && symbol_short_and_scope(&d.qualified).1
+                            != Some(d.location.file.as_str()))
             })
             .map(|(_, d)| d.location.file.as_str())
             .collect();
@@ -5366,6 +5372,7 @@ struct RustRenameVisitor<'a> {
     type_param_starts: Vec<usize>,
     trait_impl_types: &'a BTreeSet<String>,
     item_shadows: Vec<(bool, bool)>,
+    block_new_name_shadows: Vec<(bool, bool)>,
     in_block: bool,
     in_matching_owner: bool,
     in_matching_struct_expr: bool,
@@ -5501,6 +5508,18 @@ impl<'a> RustRenameVisitor<'a> {
             .any(|(name, _)| name == self.new_name)
     }
 
+    fn is_new_name_block_type_item(&self) -> bool {
+        self.block_new_name_shadows
+            .last()
+            .is_some_and(|(ty, _)| *ty)
+    }
+
+    fn is_new_name_block_value_item(&self) -> bool {
+        self.block_new_name_shadows
+            .last()
+            .is_some_and(|(_, val)| *val)
+    }
+
     fn refuse_local_capture(&mut self, ident: &syn::Ident, kind_label: &str) {
         if self.error.is_some() {
             return;
@@ -5521,76 +5540,107 @@ impl<'a> RustRenameVisitor<'a> {
             return;
         }
         let mut target_unaliased: Option<(bool, usize)> = None;
-        let mut new_name_import: Option<(bool, usize)> = None;
+        let mut new_name_conflict: Option<(bool, usize, bool)> = None;
 
         for item in items {
-            let syn::Item::Use(u) = item else { continue };
             let is_cfg = Self::item_has_cfg_attr(item);
-            let leading_colon = u.leading_colon.is_some();
-            let mut prefix = Vec::new();
-            Self::visit_use_leaves(&u.tree, &mut prefix, &mut |pfx, leaf| match leaf {
-                syn::UseTree::Name(name) => {
-                    let clean = Self::clean_ident(&name.ident);
-                    if clean == "self" {
-                        if let Some((last, head)) = pfx.split_last()
-                            && !matches!(last.as_str(), "self" | "super" | "crate")
-                        {
-                            if self.is_module() && last == self.old_name {
-                                let matches = if head.is_empty() && !leading_colon {
-                                    self.bare_target_allowed(&name.ident)
-                                } else {
-                                    self.qualified_target_allowed(leading_colon, head, &name.ident)
-                                };
-                                if matches {
-                                    target_unaliased = Some((
+            if let syn::Item::Use(u) = item {
+                let leading_colon = u.leading_colon.is_some();
+                let mut prefix = Vec::new();
+                Self::visit_use_leaves(&u.tree, &mut prefix, &mut |pfx, leaf| match leaf {
+                    syn::UseTree::Name(name) => {
+                        let clean = Self::clean_ident(&name.ident);
+                        if clean == "self" {
+                            if let Some((last, head)) = pfx.split_last()
+                                && !matches!(last.as_str(), "self" | "super" | "crate")
+                            {
+                                if self.is_module() && last == self.old_name {
+                                    let matches = if head.is_empty() && !leading_colon {
+                                        self.bare_target_allowed(&name.ident)
+                                    } else {
+                                        self.qualified_target_allowed(
+                                            leading_colon,
+                                            head,
+                                            &name.ident,
+                                        )
+                                    };
+                                    if matches {
+                                        target_unaliased = Some((
+                                            is_cfg,
+                                            name.ident.span().byte_range().start + self.offset,
+                                        ));
+                                    }
+                                } else if last == self.new_name {
+                                    new_name_conflict = Some((
                                         is_cfg,
                                         name.ident.span().byte_range().start + self.offset,
+                                        true,
                                     ));
                                 }
-                            } else if last == self.new_name {
-                                new_name_import = Some((
+                            }
+                        } else if clean == self.old_name {
+                            let matches = if self.def_kind == "variant" {
+                                self.use_prefix_matches_owner_enum(leading_colon, pfx)
+                            } else if pfx.is_empty() && !leading_colon {
+                                self.bare_target_allowed(&name.ident)
+                            } else {
+                                self.qualified_target_allowed(leading_colon, pfx, &name.ident)
+                            };
+                            if matches {
+                                target_unaliased = Some((
                                     is_cfg,
                                     name.ident.span().byte_range().start + self.offset,
                                 ));
                             }
+                        } else if clean == self.new_name {
+                            new_name_conflict = Some((
+                                is_cfg,
+                                name.ident.span().byte_range().start + self.offset,
+                                true,
+                            ));
                         }
-                    } else if clean == self.old_name {
-                        let matches = if self.def_kind == "variant" {
-                            self.use_prefix_matches_owner_enum(leading_colon, pfx)
-                        } else if pfx.is_empty() && !leading_colon {
-                            self.bare_target_allowed(&name.ident)
-                        } else {
-                            self.qualified_target_allowed(leading_colon, pfx, &name.ident)
-                        };
-                        if matches {
-                            target_unaliased =
-                                Some((is_cfg, name.ident.span().byte_range().start + self.offset));
+                    }
+                    syn::UseTree::Rename(rename) => {
+                        let alias = Self::clean_ident(&rename.rename);
+                        if alias == self.new_name {
+                            new_name_conflict = Some((
+                                is_cfg,
+                                rename.rename.span().byte_range().start + self.offset,
+                                true,
+                            ));
                         }
-                    } else if clean == self.new_name {
-                        new_name_import =
-                            Some((is_cfg, name.ident.span().byte_range().start + self.offset));
                     }
+                    _ => {}
+                });
+            } else if let Some((ident, item_kind)) = Self::item_name_and_kind(item) {
+                let clean = Self::clean_ident(ident);
+                if clean == self.old_name
+                    && !self.in_block
+                    && self.in_target_def_mod()
+                    && (item_kind == self.def_kind
+                        || (self.is_module() && matches!(item_kind, "mod" | "module")))
+                {
+                    target_unaliased =
+                        Some((is_cfg, ident.span().byte_range().start + self.offset));
+                } else if clean == self.new_name && rust_kinds_compete(self.def_kind, item_kind) {
+                    new_name_conflict =
+                        Some((is_cfg, ident.span().byte_range().start + self.offset, false));
                 }
-                syn::UseTree::Rename(rename) => {
-                    let orig = Self::clean_ident(&rename.ident);
-                    let alias = Self::clean_ident(&rename.rename);
-                    if alias == self.new_name && orig != self.old_name {
-                        new_name_import = Some((
-                            is_cfg,
-                            rename.rename.span().byte_range().start + self.offset,
-                        ));
-                    }
-                }
-                _ => {}
-            });
+            }
         }
 
-        if let (Some((t_cfg, _)), Some((n_cfg, n_off))) = (target_unaliased, new_name_import)
+        if let (Some((t_cfg, _)), Some((n_cfg, n_off, is_import))) =
+            (target_unaliased, new_name_conflict)
             && !(t_cfg && n_cfg)
         {
             let line = syntax_check::line_column(self.text, n_off).0;
+            let verb = if is_import {
+                "already imported"
+            } else {
+                "already defined"
+            };
             self.error = Some(anyhow::anyhow!(
-                "name collision: `{}` is already imported at {}:{line} and would conflict with renamed `use` of `{}`",
+                "name collision: `{}` is {verb} at {}:{line} and would conflict with renamed `{}`",
                 self.new_name,
                 self.file,
                 self.old_name,
@@ -7290,10 +7340,15 @@ impl<'a> RustRenameVisitor<'a> {
                         && !leading_colon
                         && self.is_type_like()
                         && Self::clean_ident(&seg.ident) == self.old_name
-                        && self.is_new_name_type_param()
                     {
-                        self.refuse_local_capture(&seg.ident, "type parameter");
-                        return;
+                        if self.is_new_name_type_param() {
+                            self.refuse_local_capture(&seg.ident, "type parameter");
+                            return;
+                        }
+                        if self.is_new_name_block_type_item() {
+                            self.refuse_local_capture(&seg.ident, "local item or import");
+                            return;
+                        }
                     }
                     self.record_ident(&seg.ident);
                 }
@@ -7356,17 +7411,29 @@ impl<'a> RustRenameVisitor<'a> {
                             self.def_kind,
                             "function" | "constant" | "static" | "struct" | "variant"
                         )
-                        && self.is_new_name_shadowed_local()
                     {
-                        self.refuse_local_capture(&last.ident, "local binding");
-                        return;
+                        if self.is_new_name_shadowed_local() {
+                            self.refuse_local_capture(&last.ident, "local binding");
+                            return;
+                        }
+                        if self.is_new_name_block_value_item() {
+                            self.refuse_local_capture(&last.ident, "local item or import");
+                            return;
+                        }
                     }
-                    if matches!(role, RustPathRole::Type | RustPathRole::Struct)
-                        && self.is_type_like()
-                        && self.is_new_name_type_param()
+                    if matches!(
+                        role,
+                        RustPathRole::Type | RustPathRole::Struct | RustPathRole::Trait
+                    ) && self.is_type_like()
                     {
-                        self.refuse_local_capture(&last.ident, "type parameter");
-                        return;
+                        if self.is_new_name_type_param() {
+                            self.refuse_local_capture(&last.ident, "type parameter");
+                            return;
+                        }
+                        if self.is_new_name_block_type_item() {
+                            self.refuse_local_capture(&last.ident, "local item or import");
+                            return;
+                        }
                     }
                 }
                 self.record_ident(&last.ident);
@@ -7542,9 +7609,10 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             self.item_shadows.push((alias_shadow, false));
             self.current_mod.push(Self::clean_ident(&node.ident));
             self.push_mod_scope_frame(items);
+            let prev_in_block = std::mem::replace(&mut self.in_block, false);
+            let prev_block_new = std::mem::take(&mut self.block_new_name_shadows);
             let refs: Vec<&syn::Item> = items.iter().collect();
             self.check_rust_use_collisions(&refs);
-            let prev_in_block = std::mem::replace(&mut self.in_block, false);
             let prev_owner = std::mem::replace(&mut self.in_matching_owner, false);
             let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
             for item in items {
@@ -7552,6 +7620,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             }
             self.locals_floor = prev_floor;
             self.in_matching_owner = prev_owner;
+            self.block_new_name_shadows = prev_block_new;
             self.in_block = prev_in_block;
             if self.active_scope().is_some() {
                 self.scope_frames.pop();
@@ -7577,8 +7646,10 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             });
         let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
         let prev_owner = std::mem::replace(&mut self.in_matching_owner, matches_owner);
+        self.push_type_params(&node.generics);
         self.visit_generics(&node.generics);
         self.visit_fields(&node.fields);
+        self.pop_type_params();
         self.in_matching_owner = prev_owner;
         self.locals_floor = prev_floor;
     }
@@ -7599,10 +7670,12 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             });
         let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
         let prev_owner = std::mem::replace(&mut self.in_matching_owner, matches_owner);
+        self.push_type_params(&node.generics);
         self.visit_generics(&node.generics);
         for variant in &node.variants {
             self.visit_variant(variant);
         }
+        self.pop_type_params();
         self.in_matching_owner = prev_owner;
         self.locals_floor = prev_floor;
     }
@@ -7613,8 +7686,10 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             self.record_ident(&node.ident);
         }
         let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+        self.push_type_params(&node.generics);
         self.visit_generics(&node.generics);
         self.visit_fields_named(&node.fields);
+        self.pop_type_params();
         self.locals_floor = prev_floor;
     }
 
@@ -7659,10 +7734,12 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             self.record_ident(&node.ident);
         }
         let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+        self.push_type_params(&node.generics);
         self.visit_generics(&node.generics);
         for bound in &node.bounds {
             self.visit_type_param_bound(bound);
         }
+        self.pop_type_params();
         self.locals_floor = prev_floor;
     }
 
@@ -7672,8 +7749,10 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             self.record_ident(&node.ident);
         }
         let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+        self.push_type_params(&node.generics);
         self.visit_generics(&node.generics);
         self.visit_type(&node.ty);
+        self.pop_type_params();
         self.locals_floor = prev_floor;
     }
 
@@ -7881,8 +7960,14 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
                     self.bare_target_allowed(ident)
                 }
             {
-                if Self::clean_ident(ident) == self.old_name && self.is_new_name_shadowed_local() {
-                    self.refuse_local_capture(ident, "local binding");
+                if Self::clean_ident(ident) == self.old_name {
+                    if self.is_new_name_shadowed_local() {
+                        self.refuse_local_capture(ident, "local binding");
+                    } else if self.is_new_name_block_value_item() {
+                        self.refuse_local_capture(ident, "local item or import");
+                    } else {
+                        self.record_shorthand_field_value(ident);
+                    }
                 } else {
                     self.record_shorthand_field_value(ident);
                 }
@@ -8325,6 +8410,75 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             })
             .collect();
         self.check_rust_use_collisions(&block_items);
+        let mut block_new_ty = false;
+        let mut block_new_val = false;
+        for item in &block_items {
+            match item {
+                syn::Item::Use(u) => {
+                    let mut pfx = Vec::new();
+                    Self::visit_use_leaves(&u.tree, &mut pfx, &mut |prefix, leaf| match leaf {
+                        syn::UseTree::Name(name) => {
+                            let clean = Self::clean_ident(&name.ident);
+                            if clean == self.new_name
+                                || (clean == "self"
+                                    && prefix.last().map(String::as_str) == Some(self.new_name))
+                            {
+                                block_new_ty = true;
+                                block_new_val = true;
+                            }
+                        }
+                        syn::UseTree::Rename(rename) => {
+                            if Self::clean_ident(&rename.rename) == self.new_name {
+                                block_new_ty = true;
+                                block_new_val = true;
+                            }
+                        }
+                        _ => {}
+                    });
+                }
+                syn::Item::Struct(s) if Self::clean_ident(&s.ident) == self.new_name => {
+                    block_new_ty = true;
+                    if !matches!(s.fields, syn::Fields::Named(_)) {
+                        block_new_val = true;
+                    }
+                }
+                syn::Item::Enum(n) if Self::clean_ident(&n.ident) == self.new_name => {
+                    block_new_ty = true;
+                }
+                syn::Item::Union(n) if Self::clean_ident(&n.ident) == self.new_name => {
+                    block_new_ty = true;
+                }
+                syn::Item::Trait(n) if Self::clean_ident(&n.ident) == self.new_name => {
+                    block_new_ty = true;
+                }
+                syn::Item::TraitAlias(n) if Self::clean_ident(&n.ident) == self.new_name => {
+                    block_new_ty = true;
+                }
+                syn::Item::Type(n) if Self::clean_ident(&n.ident) == self.new_name => {
+                    block_new_ty = true;
+                }
+                syn::Item::Mod(n) if Self::clean_ident(&n.ident) == self.new_name => {
+                    block_new_ty = true;
+                }
+                syn::Item::Fn(n) if Self::clean_ident(&n.sig.ident) == self.new_name => {
+                    block_new_val = true;
+                }
+                syn::Item::Const(n) if Self::clean_ident(&n.ident) == self.new_name => {
+                    block_new_val = true;
+                }
+                syn::Item::Static(n) if Self::clean_ident(&n.ident) == self.new_name => {
+                    block_new_val = true;
+                }
+                _ => {}
+            }
+        }
+        let (prev_new_ty, prev_new_val) = self
+            .block_new_name_shadows
+            .last()
+            .copied()
+            .unwrap_or((false, false));
+        self.block_new_name_shadows
+            .push((prev_new_ty || block_new_ty, prev_new_val || block_new_val));
         let prev_in_block = std::mem::replace(&mut self.in_block, true);
         self.push_scope();
         for stmt in &node.stmts {
@@ -8332,6 +8486,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
         }
         self.pop_scope();
         self.in_block = prev_in_block;
+        self.block_new_name_shadows.pop();
         if self.active_scope().is_some() {
             self.scope_frames.pop();
         }
@@ -9163,6 +9318,7 @@ fn find_rust_identifier_spans(
         type_param_starts: Vec::with_capacity(8),
         trait_impl_types,
         item_shadows: Vec::with_capacity(8),
+        block_new_name_shadows: Vec::with_capacity(8),
         in_block: false,
         in_matching_owner: false,
         in_matching_struct_expr: owner_name.is_none(),
@@ -12855,6 +13011,7 @@ fn find_treesitter_identifier_spans_with_warnings(
                                 .is_some_and(ns_active);
                         } else if is_jsx_intrinsic_tag
                             || is_jsx_namespace
+                            || pkind == "jsx_attribute"
                             || is_import_or_export_alias
                             || is_ns_alias
                             || is_param_binding
@@ -13007,9 +13164,165 @@ fn find_treesitter_identifier_spans_with_warnings(
             ));
         }
     }
+    // Python forward-reference string annotations (`x: "OldType"`, `-> "list[OldType]"`).
+    if family == Grammar::Python && !is_member_def {
+        py_forward_ref_annotation_warnings(
+            &tree,
+            parse_input,
+            ctx,
+            allow_bare,
+            &namespaces,
+            &shadow_map,
+            warnings,
+        );
+    }
     spans.sort_by_key(|(range, _)| (range.start, range.end));
     spans.dedup_by(|a, b| a.0 == b.0);
     Ok(spans)
+}
+
+fn py_contains_qualified_ident(haystack: &str, ns: &str, name: &str) -> bool {
+    let needle = format!("{ns}.{name}");
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(&needle) {
+        let start = from + pos;
+        let end = start + needle.len();
+        let before_ok = start == 0 || (!is_word(bytes[start - 1]) && bytes[start - 1] != b'.');
+        let after_ok = end == bytes.len() || !is_word(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Whether `node` sits inside a Python type annotation (`(type ...)`), excluding
+/// `Literal[...]` values and non-first metadata arguments of `Annotated[...]`.
+fn py_in_forward_ref_type_annotation(node: tree_sitter::Node<'_>, text: &str) -> bool {
+    let mut saw_type = false;
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        match parent.kind() {
+            "type" => {
+                saw_type = true;
+            }
+            "subscript" | "generic_type" => {
+                let base_node = if parent.kind() == "subscript" {
+                    parent.child_by_field_name("value")
+                } else {
+                    parent.named_child(0)
+                };
+                if let Some(base) = base_node {
+                    let base_text = node_text(base, text).trim();
+                    let tail = base_text.rsplit('.').next().unwrap_or(base_text);
+                    if tail == "Literal" {
+                        return false;
+                    }
+                    if tail == "Annotated" {
+                        let first_arg = if parent.kind() == "subscript" {
+                            parent.child_by_field_name("subscript").and_then(|sub| {
+                                if sub.kind() == "tuple" {
+                                    sub.named_child(0)
+                                } else {
+                                    Some(sub)
+                                }
+                            })
+                        } else {
+                            let mut pcur = parent.walk();
+                            parent
+                                .named_children(&mut pcur)
+                                .find(|c| c.kind() == "type_parameter")
+                                .and_then(|tp| tp.named_child(0))
+                        };
+                        if let Some(first) = first_arg
+                            && !(first.start_byte() <= node.start_byte()
+                                && node.end_byte() <= first.end_byte())
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            "function_definition" | "class_definition" | "module" => return saw_type,
+            _ => {}
+        }
+        cur = parent;
+    }
+    saw_type
+}
+
+fn py_forward_ref_annotation_warnings(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    ctx: &PolyglotRenameCtx<'_>,
+    allow_bare: bool,
+    namespaces: &BTreeSet<String>,
+    shadow_map: &ShadowMap,
+    warnings: &mut Vec<String>,
+) {
+    let old_name = ctx.old_name;
+    let shadow_ranges = shadow_map.get(old_name).map(Vec::as_slice).unwrap_or(&[]);
+    let mut seen: BTreeSet<(usize, String)> = BTreeSet::new();
+    walk_nodes(tree, |node| {
+        if node.kind().contains("comment") {
+            return false;
+        }
+        if node.kind() != "string" {
+            return true;
+        }
+        if !py_in_forward_ref_type_annotation(node, text) {
+            return false;
+        }
+        let range = node.byte_range();
+        let raw = node_text(node, text);
+        // Strip optional string prefix (`r`, `u`, `b`, etc.) and matching quotes.
+        let stripped_prefix = raw.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        let content = if stripped_prefix.len() >= 6
+            && ((stripped_prefix.starts_with("\"\"\"") && stripped_prefix.ends_with("\"\"\""))
+                || (stripped_prefix.starts_with("'''") && stripped_prefix.ends_with("'''")))
+        {
+            &stripped_prefix[3..stripped_prefix.len() - 3]
+        } else if stripped_prefix.len() >= 2
+            && ((stripped_prefix.starts_with('"') && stripped_prefix.ends_with('"'))
+                || (stripped_prefix.starts_with('\'') && stripped_prefix.ends_with('\'')))
+        {
+            &stripped_prefix[1..stripped_prefix.len() - 1]
+        } else {
+            return false;
+        };
+        if !contains_ident_word(content, old_name) {
+            return false;
+        }
+        let is_shadowed = shadow_ranges
+            .iter()
+            .any(|r| r.start <= range.start && range.end <= r.end);
+        let bare_hit = allow_bare && !is_shadowed;
+        let ns_hit = namespaces.iter().any(|ns| {
+            let root_ns = ns.split('.').next().unwrap_or(ns.as_str());
+            let ns_shadowed = shadow_map.get(root_ns).is_some_and(|ranges| {
+                ranges
+                    .iter()
+                    .any(|r| r.start <= range.start && range.end <= r.end)
+            });
+            !ns_shadowed && py_contains_qualified_ident(content, ns, old_name)
+        });
+        if bare_hit || ns_hit {
+            let line = syntax_check::line_column(text, range.start).0;
+            if seen.insert((line, raw.to_owned())) {
+                warnings.push(format!(
+                    "{}:L{line} contains forward-reference string annotation {raw} mentioning `{old_name}` (not rewritten automatically); update manually if it names `{}`",
+                    ctx.file, ctx.def_qualified
+                ));
+            }
+        }
+        false
+    });
 }
 
 /// Lines where module-level `__all__` mentions `old_name` outside plain static
@@ -24142,6 +24455,577 @@ mod tests {
                 "from pkg.mod import NewName as OldName\n",
                 "def val(NewName):\n",
                 "    return OldName() + NewName\n",
+            )
+        );
+    }
+
+    #[test]
+    fn rename_tsx_jsx_const_generic_compound_components_and_props_precision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/cards.tsx"),
+            concat!(
+                "export interface CardProps<T> {\n",
+                "  item: T;\n",
+                "}\n",
+                "export const OldCard = <T,>(props: CardProps<T>) => {\n",
+                "  return <section className=\"OldCard\">{String(props.item)}</section>;\n",
+                "};\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/page.tsx"),
+            concat!(
+                "import { OldCard } from \"./cards\";\n",
+                "\n",
+                "export function Page() {\n",
+                "  const shadowed = () => {\n",
+                "    const OldCard = () => <span>local</span>;\n",
+                "    return <OldCard />;\n",
+                "  };\n",
+                "  return (\n",
+                "    <div oldCard={OldCard} OldCard={OldCard} title=\"OldCard\">\n",
+                "      <OldCard<string> item=\"alpha\" />\n",
+                "      <OldCard<number> item={42}>OldCard</OldCard>\n",
+                "      <OldCard.Header title=\"OldCard\"><span>body</span></OldCard.Header>\n",
+                "      {shadowed()}\n",
+                "    </div>\n",
+                "  );\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+        let plan =
+            plan_symbol_rename(&ws, &idx, "src/cards.tsx::OldCard", "NewCard", None, true).unwrap();
+        apply_symbol_rename(&ws, &plan).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("src/cards.tsx")).unwrap(),
+            concat!(
+                "export interface CardProps<T> {\n",
+                "  item: T;\n",
+                "}\n",
+                "export const NewCard = <T,>(props: CardProps<T>) => {\n",
+                "  return <section className=\"OldCard\">{String(props.item)}</section>;\n",
+                "};\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/page.tsx")).unwrap(),
+            concat!(
+                "import { NewCard } from \"./cards\";\n",
+                "\n",
+                "export function Page() {\n",
+                "  const shadowed = () => {\n",
+                "    const OldCard = () => <span>local</span>;\n",
+                "    return <OldCard />;\n",
+                "  };\n",
+                "  return (\n",
+                "    <div oldCard={NewCard} OldCard={NewCard} title=\"OldCard\">\n",
+                "      <NewCard<string> item=\"alpha\" />\n",
+                "      <NewCard<number> item={42}>OldCard</NewCard>\n",
+                "      <NewCard.Header title=\"OldCard\"><span>body</span></NewCard.Header>\n",
+                "      {shadowed()}\n",
+                "    </div>\n",
+                "  );\n",
+                "}\n",
+            )
+        );
+
+        // Lowercase JSX component rename must still fail closed.
+        let idx = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(&ws, &idx, "src/cards.tsx::NewCard", "newCard", None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("intrinsic HTML elements"), "{err}");
+    }
+
+    #[test]
+    fn rename_rust_struct_enum_type_impl_trait_turbofish_self_use_and_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            concat!("pub mod foo;\n", "pub mod other;\n", "pub mod consumer;\n",),
+        )
+        .unwrap();
+        fs::write(root.join("src/other.rs"), "pub struct Taken;\n").unwrap();
+        fs::write(
+            root.join("src/foo.rs"),
+            concat!(
+                "/// OldType doc comment\n",
+                "#[doc = \"OldType\"]\n",
+                "#[serde(rename = \"OldType\")]\n",
+                "pub struct OldType<T>(pub T);\n",
+                "\n",
+                "impl<T> OldType<T> {\n",
+                "    pub fn new(v: T) -> Self {\n",
+                "        Self(v)\n",
+                "    }\n",
+                "}\n",
+                "\n",
+                "pub trait Runner {\n",
+                "    fn run(&self) -> i32;\n",
+                "}\n",
+                "\n",
+                "impl Runner for OldType<i32> {\n",
+                "    fn run(&self) -> i32 {\n",
+                "        self.0\n",
+                "    }\n",
+                "}\n",
+                "\n",
+                "pub enum OldEnum<T> {\n",
+                "    Just(T),\n",
+                "    Empty,\n",
+                "}\n",
+                "\n",
+                "impl<T> OldEnum<T> {\n",
+                "    pub fn wrap(v: T) -> Self {\n",
+                "        Self::Just(v)\n",
+                "    }\n",
+                "}\n",
+                "\n",
+                "pub type OldAlias = OldType<i32>;\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/consumer.rs"),
+            concat!(
+                "use crate::foo::{self, OldAlias, OldEnum, OldType, Runner};\n",
+                "\n",
+                "impl Runner for OldEnum<i32> {\n",
+                "    fn run(&self) -> i32 {\n",
+                "        match self {\n",
+                "            Self::Just(v) => *v,\n",
+                "            Self::Empty => 0,\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+                "\n",
+                "// OldType comment\n",
+                "pub fn demo() -> i32 {\n",
+                "    let a: OldAlias = OldType::<i32>::new(1);\n",
+                "    let b = crate::foo::OldType::<i32>::new(2);\n",
+                "    let c = foo::OldType::<i32>::new(3);\n",
+                "    let d = OldEnum::<i32>::wrap(4);\n",
+                "    let _s = \"OldType\";\n",
+                "    <OldType<i32> as Runner>::run(&a) + b.run() + c.run() + d.run()\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+        let plan_ty =
+            plan_symbol_rename(&ws, &idx, "demo::foo::OldType", "NewType", None, true).unwrap();
+        apply_symbol_rename(&ws, &plan_ty).unwrap();
+
+        let idx = Index::open(&ws).unwrap();
+        let plan_enum =
+            plan_symbol_rename(&ws, &idx, "demo::foo::OldEnum", "NewEnum", None, true).unwrap();
+        apply_symbol_rename(&ws, &plan_enum).unwrap();
+
+        let idx = Index::open(&ws).unwrap();
+        let plan_alias =
+            plan_symbol_rename(&ws, &idx, "demo::foo::OldAlias", "NewAlias", None, true).unwrap();
+        apply_symbol_rename(&ws, &plan_alias).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("src/foo.rs")).unwrap(),
+            concat!(
+                "/// OldType doc comment\n",
+                "#[doc = \"OldType\"]\n",
+                "#[serde(rename = \"OldType\")]\n",
+                "pub struct NewType<T>(pub T);\n",
+                "\n",
+                "impl<T> NewType<T> {\n",
+                "    pub fn new(v: T) -> Self {\n",
+                "        Self(v)\n",
+                "    }\n",
+                "}\n",
+                "\n",
+                "pub trait Runner {\n",
+                "    fn run(&self) -> i32;\n",
+                "}\n",
+                "\n",
+                "impl Runner for NewType<i32> {\n",
+                "    fn run(&self) -> i32 {\n",
+                "        self.0\n",
+                "    }\n",
+                "}\n",
+                "\n",
+                "pub enum NewEnum<T> {\n",
+                "    Just(T),\n",
+                "    Empty,\n",
+                "}\n",
+                "\n",
+                "impl<T> NewEnum<T> {\n",
+                "    pub fn wrap(v: T) -> Self {\n",
+                "        Self::Just(v)\n",
+                "    }\n",
+                "}\n",
+                "\n",
+                "pub type NewAlias = NewType<i32>;\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/consumer.rs")).unwrap(),
+            concat!(
+                "use crate::foo::{self, NewAlias, NewEnum, NewType, Runner};\n",
+                "\n",
+                "impl Runner for NewEnum<i32> {\n",
+                "    fn run(&self) -> i32 {\n",
+                "        match self {\n",
+                "            Self::Just(v) => *v,\n",
+                "            Self::Empty => 0,\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+                "\n",
+                "// OldType comment\n",
+                "pub fn demo() -> i32 {\n",
+                "    let a: NewAlias = NewType::<i32>::new(1);\n",
+                "    let b = crate::foo::NewType::<i32>::new(2);\n",
+                "    let c = foo::NewType::<i32>::new(3);\n",
+                "    let d = NewEnum::<i32>::wrap(4);\n",
+                "    let _s = \"OldType\";\n",
+                "    <NewType<i32> as Runner>::run(&a) + b.run() + c.run() + d.run()\n",
+                "}\n",
+            )
+        );
+
+        // Collision 1: renaming `NewType` -> `foo` conflicts with `use crate::foo::{self, NewType}`.
+        let idx = Index::open(&ws).unwrap();
+        let self_err = plan_symbol_rename(&ws, &idx, "demo::foo::NewType", "foo", None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(self_err.contains("name collision"), "{self_err}");
+
+        // Collision 2: colliding generic type parameter on a `struct` definition fails closed.
+        fs::write(
+            root.join("src/consumer.rs"),
+            concat!(
+                "use crate::foo::{self, NewType};\n",
+                "pub struct Wrap<Taken>(pub NewType<i32>, pub Taken);\n",
+            ),
+        )
+        .unwrap();
+        let idx = Index::open(&ws).unwrap();
+        let struct_tp_err =
+            plan_symbol_rename(&ws, &idx, "demo::foo::NewType", "Taken", None, true)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            struct_tp_err.contains("name collision") && struct_tp_err.contains("type parameter"),
+            "{struct_tp_err}"
+        );
+
+        // Collision 3a: block-scoped local `struct Taken;` fails closed.
+        fs::write(
+            root.join("src/consumer.rs"),
+            concat!(
+                "use crate::foo::{self, NewType};\n",
+                "pub fn block_capture() -> i32 {\n",
+                "    struct Taken;\n",
+                "    let _x = NewType::<i32>::new(1);\n",
+                "    0\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let idx = Index::open(&ws).unwrap();
+        let block_struct_err =
+            plan_symbol_rename(&ws, &idx, "demo::foo::NewType", "Taken", None, true)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            block_struct_err.contains("name collision"),
+            "{block_struct_err}"
+        );
+
+        // Collision 3b: block-scoped local `use crate::other::Taken;` captures
+        // `NewType::<i32>::new(1)` -> fails closed.
+        fs::write(
+            root.join("src/consumer.rs"),
+            concat!(
+                "use crate::foo::{self, NewType};\n",
+                "pub fn block_use_capture() -> i32 {\n",
+                "    use crate::other::Taken;\n",
+                "    let _x = NewType::<i32>::new(1);\n",
+                "    let _t = Taken;\n",
+                "    0\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let idx = Index::open(&ws).unwrap();
+        let block_use_err =
+            plan_symbol_rename(&ws, &idx, "demo::foo::NewType", "Taken", None, true)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            block_use_err.contains("name collision")
+                && block_use_err.contains("local item or import"),
+            "{block_use_err}"
+        );
+
+        // Collision 4: `use crate::other::Taken;` inside the definition file itself conflicts
+        // with renaming `pub struct NewType` -> `Taken`.
+        fs::write(
+            root.join("src/consumer.rs"),
+            "use crate::foo::NewType;\npub fn ok() -> NewType<i32> { NewType::<i32>::new(1) }\n",
+        )
+        .unwrap();
+        let foo_before = fs::read_to_string(root.join("src/foo.rs")).unwrap();
+        fs::write(
+            root.join("src/foo.rs"),
+            format!("use crate::other::Taken;\n{foo_before}"),
+        )
+        .unwrap();
+        let idx = Index::open(&ws).unwrap();
+        let def_use_err = plan_symbol_rename(&ws, &idx, "demo::foo::NewType", "Taken", None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            def_use_err.contains("name collision") && def_use_err.contains("already imported"),
+            "{def_use_err}"
+        );
+    }
+
+    #[test]
+    fn rename_python_decorators_type_annotations_pep604_unions_and_forward_ref_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join("pkg/__init__.py"), "").unwrap();
+        fs::write(
+            root.join("pkg/models.py"),
+            concat!(
+                "def old_dec(fn):\n",
+                "    return fn\n",
+                "\n",
+                "\n",
+                "class OldType:\n",
+                "    label: str = \"OldType\"\n",
+                "\n",
+                "    def clone(self) -> \"OldType\":\n",
+                "        return OldType()\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/service.py"),
+            concat!(
+                "from typing import Annotated, Literal, Optional\n",
+                "from pkg.models import OldType, old_dec\n",
+                "\n",
+                "\n",
+                "@old_dec\n",
+                "def process(\n",
+                "    x: OldType,\n",
+                "    y: \"OldType | None\" = None,\n",
+                "    lit: Literal[\"OldType\"] = \"OldType\",\n",
+                "    meta: Annotated[int, \"OldType doc\"] = 1,\n",
+                "    ann: Annotated[\"OldType\", \"meta\"] | None = None,\n",
+                ") -> list[OldType] | None:\n",
+                "    val: OldType | None = x\n",
+                "    fwd: Optional[\"OldType\"] = y\n",
+                "    text = \"OldType\"\n",
+                "    if val is None or fwd is None or not text:\n",
+                "        return None\n",
+                "    return [val]\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/ns_user.py"),
+            concat!(
+                "import pkg.models as m\n",
+                "\n",
+                "\n",
+                "def build(x: \"m.OldType\") -> m.OldType | None:\n",
+                "    return x\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/aliased.py"),
+            concat!(
+                "from pkg.models import OldType as OT\n",
+                "\n",
+                "\n",
+                "def keep(x: \"OldType\", y: OT) -> OT:\n",
+                "    return y\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+
+        // 1. Rename decorator `old_dec` -> `new_dec`.
+        let idx = Index::open(&ws).unwrap();
+        let dec_plan =
+            plan_symbol_rename(&ws, &idx, "pkg/models.py::old_dec", "new_dec", None, true).unwrap();
+        apply_symbol_rename(&ws, &dec_plan).unwrap();
+        assert!(
+            fs::read_to_string(root.join("pkg/service.py"))
+                .unwrap()
+                .contains("@new_dec\ndef process("),
+        );
+
+        // 2. Rename class `OldType` -> `NewType`: updates annotations and PEP 604 unions,
+        //    preserves all string literals, and emits `needs_manual_review` ONLY for real
+        //    forward-reference string annotations.
+        let idx = Index::open(&ws).unwrap();
+        let plan =
+            plan_symbol_rename(&ws, &idx, "pkg/models.py::OldType", "NewType", None, true).unwrap();
+
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("pkg/models.py:L8") && w.contains("\"OldType\"")),
+            "expected forward-ref warning on models.py clone return type: {:?}",
+            plan.warnings
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("pkg/service.py:L8") && w.contains("\"OldType | None\"")),
+            "expected forward-ref warning on service.py param union string: {:?}",
+            plan.warnings
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("pkg/service.py:L11") && w.contains("\"OldType\"")),
+            "expected forward-ref warning on Annotated first arg: {:?}",
+            plan.warnings
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("pkg/service.py:L14") && w.contains("\"OldType\"")),
+            "expected forward-ref warning on Optional[\"OldType\"]: {:?}",
+            plan.warnings
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("pkg/ns_user.py:L4") && w.contains("\"m.OldType\"")),
+            "expected forward-ref warning on namespace-qualified \"m.OldType\": {:?}",
+            plan.warnings
+        );
+        // Must NOT falsely warn on plain strings, Literal["OldType"], Annotated metadata, or aliased file.
+        assert!(
+            !plan.warnings.iter().any(|w| w.contains("pkg/models.py:L6")),
+            "plain string assignment must not warn: {:?}",
+            plan.warnings
+        );
+        assert!(
+            !plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("pkg/service.py:L9")),
+            "Literal[\"OldType\"] must not warn: {:?}",
+            plan.warnings
+        );
+        assert!(
+            !plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("pkg/service.py:L10")),
+            "Annotated metadata string must not warn: {:?}",
+            plan.warnings
+        );
+        assert!(
+            !plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("pkg/service.py:L15")),
+            "plain local string `text = \"OldType\"` must not warn: {:?}",
+            plan.warnings
+        );
+        assert!(
+            !plan.warnings.iter().any(|w| w.contains("pkg/aliased.py")),
+            "aliased consumer file must not warn for unaliased \"OldType\": {:?}",
+            plan.warnings
+        );
+
+        let rendered = render_rename_plan(&plan, true);
+        assert!(rendered.contains("needs_manual_review (5):"), "{rendered}");
+        let json = rename_plan_json(&plan, true);
+        assert_eq!(json["needs_manual_review"].as_array().unwrap().len(), 5);
+
+        apply_symbol_rename(&ws, &plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/models.py")).unwrap(),
+            concat!(
+                "def new_dec(fn):\n",
+                "    return fn\n",
+                "\n",
+                "\n",
+                "class NewType:\n",
+                "    label: str = \"OldType\"\n",
+                "\n",
+                "    def clone(self) -> \"OldType\":\n",
+                "        return NewType()\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/service.py")).unwrap(),
+            concat!(
+                "from typing import Annotated, Literal, Optional\n",
+                "from pkg.models import NewType, new_dec\n",
+                "\n",
+                "\n",
+                "@new_dec\n",
+                "def process(\n",
+                "    x: NewType,\n",
+                "    y: \"OldType | None\" = None,\n",
+                "    lit: Literal[\"OldType\"] = \"OldType\",\n",
+                "    meta: Annotated[int, \"OldType doc\"] = 1,\n",
+                "    ann: Annotated[\"OldType\", \"meta\"] | None = None,\n",
+                ") -> list[NewType] | None:\n",
+                "    val: NewType | None = x\n",
+                "    fwd: Optional[\"OldType\"] = y\n",
+                "    text = \"OldType\"\n",
+                "    if val is None or fwd is None or not text:\n",
+                "        return None\n",
+                "    return [val]\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/ns_user.py")).unwrap(),
+            concat!(
+                "import pkg.models as m\n",
+                "\n",
+                "\n",
+                "def build(x: \"m.OldType\") -> m.NewType | None:\n",
+                "    return x\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/aliased.py")).unwrap(),
+            concat!(
+                "from pkg.models import NewType as OT\n",
+                "\n",
+                "\n",
+                "def keep(x: \"OldType\", y: OT) -> OT:\n",
+                "    return y\n",
             )
         );
     }
