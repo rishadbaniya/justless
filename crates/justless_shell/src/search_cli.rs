@@ -188,8 +188,16 @@ impl Parsed<'_> {
     pub fn value(&self, names: &[&str]) -> Option<&str> {
         self.seen
             .iter()
-            .find(|(flag, _)| names.contains(flag))
+            .rfind(|(flag, _)| names.contains(flag))
             .and_then(|(_, value)| *value)
+    }
+
+    /// Whether the last seen flag among `on` and `off` belongs to `on`.
+    pub fn effective(&self, on: &[&str], off: &[&str]) -> bool {
+        self.seen
+            .iter()
+            .rfind(|(flag, _)| on.contains(flag) || off.contains(flag))
+            .is_some_and(|(flag, _)| on.contains(flag))
     }
 }
 
@@ -305,8 +313,27 @@ pub fn select(words: &[&str]) -> Option<Profile> {
     }
     if std::ptr::eq(spec, &GREP) {
         // grep prints file names only when it recurses or reads several files.
-        let recursive = parsed.has(&["-r", "-R", "--recursive", "--dereference-recursive"])
-            || parsed.value(&["-d", "--directories"]) == Some("recurse");
+        // Respect last-flag-wins across `-r`/`-R`/`--recursive` and `-d`/`--directories`.
+        let recursive = parsed
+            .seen
+            .iter()
+            .rfind(|(flag, _)| {
+                matches!(
+                    *flag,
+                    "-r" | "-R"
+                        | "--recursive"
+                        | "--dereference-recursive"
+                        | "-d"
+                        | "--directories"
+                )
+            })
+            .is_some_and(|(flag, value)| {
+                if matches!(*flag, "-d" | "--directories") {
+                    *value == Some("recurse")
+                } else {
+                    true
+                }
+            });
         let explicit = parsed.has(&["-e", "--regexp", "-f", "--file"]);
         let files = parsed.positional.len() - usize::from(!explicit).min(parsed.positional.len());
         // One file's numbered lines with context still read as blocks.
@@ -318,17 +345,19 @@ pub fn select(words: &[&str]) -> Option<Profile> {
             return None;
         }
     }
+    if parsed.has_any(spec.lists) {
+        return Some(Profile::Listing);
+    }
     // rg prints file names as headings only on request, and only numbered blocks
-    // read them.
-    if parsed.has(&["--heading"]) && !(parsed.has(CONTEXT) && parsed.has(&["-n", "--line-number"]))
-    {
+    // read them. `--vimgrep` always disables headings, and `search` reads headings
+    // only when `--no-heading` and `-N`/`--no-line-number` are absent.
+    let heading =
+        !parsed.has(&["--vimgrep"]) && parsed.effective(&["--heading"], &["--no-heading"]);
+    let numbered = parsed.has(&["-n", "--line-number"]) && !parsed.has(&["-N", "--no-line-number"]);
+    if heading && (!parsed.has(CONTEXT) || !numbered || parsed.has(&["--no-heading"])) {
         return None;
     }
-    Some(if parsed.has_any(spec.lists) {
-        Profile::Listing
-    } else {
-        Profile::Search
-    })
+    Some(Profile::Search)
 }
 
 /// Options that print lines around each match.
@@ -367,7 +396,7 @@ pub fn operands<'p, 'a>(parsed: &'p Parsed<'a>) -> (Vec<&'a str>, &'p [&'a str])
     let explicit: Vec<&str> = parsed
         .seen
         .iter()
-        .filter(|(flag, _)| matches!(*flag, "-e" | "--regexp"))
+        .filter(|(flag, _)| matches!(*flag, "-e" | "--regexp" | "--match"))
         .filter_map(|(_, value)| *value)
         .collect();
     if explicit.is_empty() && !parsed.has(&["-f", "--file"]) {
@@ -468,40 +497,279 @@ pub fn route(words: &[&str]) -> Option<bool> {
 /// ag skip hidden directories unless asked to search them.
 pub fn exclude_state(words: &[&str]) -> Option<&'static str> {
     let (&program, args) = words.split_first()?;
-    let spec = match basename(program) {
+    let prog = basename(program);
+    let spec = match prog {
         "grep" | "egrep" | "fgrep" => &GREP,
         "ack" | "ack-grep" => &ACK,
         "ag" => &AG,
-        "rg" => &RG,
+        "rg" => &RG_READS,
         _ => return None,
     };
     // Searching inside the state directory on purpose keeps it. A pattern or option
     // value that mentions it does not. Unknown options count every word as a path.
-    let operands = match parse(args, spec) {
+    let parsed = parse(args, spec);
+    if prog == "rg"
+        && parsed.as_ref().is_some_and(|p| {
+            p.has(&[
+                "-h",
+                "--help",
+                "-V",
+                "--version",
+                "--type-list",
+                "--pcre2-version",
+            ])
+        })
+    {
+        return None;
+    }
+    let operands: Vec<&str> = match &parsed {
         Some(parsed) => {
-            let explicit = parsed.has(&["-e", "--regexp", "-f", "--file"]);
-            let pattern = usize::from(!explicit).min(parsed.positional.len());
+            // File-listing modes (`rg --files`, `ack -f`, `ag -g PAT`) take no
+            // positional pattern: every positional operand is a path.
+            let no_positional_pattern = parsed.has(&["-e", "--regexp", "-f", "--file", "--match"])
+                || (prog == "rg" && parsed.has(&["--files"]))
+                || (prog == "ag" && parsed.has(&["-g"]));
+            let pattern = usize::from(!no_positional_pattern).min(parsed.positional.len());
             parsed.positional[pattern..].to_vec()
         }
         None => args.to_vec(),
     };
     if operands
         .iter()
-        .any(|path| path.split('/').any(|part| part == ".justless"))
+        .any(|path| path.split(['/', '\\']).any(|part| part == ".justless"))
     {
         return None;
     }
-    let hidden = || {
-        args.iter().any(|a| {
+    let hidden = || match &parsed {
+        Some(parsed) if prog == "rg" => {
+            parsed.effective(&["--hidden", "-."], &["--no-hidden"])
+                || parsed.has(&["-u", "--unrestricted"])
+        }
+        Some(parsed) if prog == "ag" => parsed.has(&["--hidden", "-u", "--unrestricted"]),
+        _ => args.iter().take_while(|&&a| a != "--").any(|a| {
             matches!(*a, "--hidden" | "--unrestricted")
-                || a.starts_with('-') && !a.starts_with("--") && a.contains(['u', '.'])
-        })
+                || a.starts_with('-')
+                    && !a.starts_with("--")
+                    && (a.contains('u') || (prog == "rg" && a.contains('.')))
+        }),
     };
-    match basename(program) {
+    match prog {
         "grep" | "egrep" | "fgrep" => Some("--exclude-dir=.justless"),
         "ack" | "ack-grep" => Some("--ignore-dir=.justless"),
         "ag" if hidden() => Some("--ignore=.justless"),
         "rg" if hidden() => Some("--glob=!.justless"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_output_and_side_effect_flags_stay_gated() {
+        // Machine formats, counts, NUL separators and custom separators select no profile.
+        for words in [
+            &["rg", "--json", "needle", "src"][..],
+            &["rg", "-c", "needle", "src"][..],
+            &["rg", "--count", "needle", "src"][..],
+            &["rg", "--count-matches", "needle", "src"][..],
+            &["rg", "-0", "-l", "needle", "src"][..],
+            &["rg", "--null", "-l", "needle", "src"][..],
+            &["rg", "--null-data", "needle", "src"][..],
+            &["rg", "--stats", "needle", "src"][..],
+            &["rg", "-q", "needle", "src"][..],
+            &["rg", "--context-separator", "===", "-C2", "needle", "src"][..],
+            &["rg", "--no-context-separator", "-C2", "needle", "src"][..],
+            &["grep", "-rn", "-c", "needle", "src"][..],
+            &["grep", "-rn", "--count", "needle", "src"][..],
+            &["grep", "-rlZ", "needle", "src"][..],
+            &["grep", "-rl", "--null", "needle", "src"][..],
+            &["git", "grep", "-c", "needle"][..],
+            &["git", "grep", "--count", "needle"][..],
+            &["git", "grep", "-z", "-l", "needle"][..],
+            &["git", "grep", "--null", "-l", "needle"][..],
+            &["ag", "-0", "-l", "needle", "src"][..],
+            &["ag", "-c", "needle", "src"][..],
+            &["fd", "-0", "foo"][..],
+            &["fd", "--print0", "foo"][..],
+            &["fd", "--format", "{.}", "foo"][..],
+            &["find", ".", "-print0"][..],
+            &["find", ".", "-printf", "%p\\0"][..],
+            &["find", ".", "-ls"][..],
+            &["git", "ls-files", "-z"][..],
+            &["tree", "-J", "src"][..],
+            &["tree", "-X", "src"][..],
+        ] {
+            assert_eq!(select(words), None, "must gate {words:?}");
+        }
+
+        // Side-effect / external-exec options must fail both `select` and `read_only`.
+        for words in [
+            &["rg", "--pre", "cat", "needle"][..],
+            &["rg", "--pre-glob", "*.pdf", "needle"][..],
+            &["rg", "-z", "needle"][..],
+            &["rg", "--search-zip", "needle"][..],
+            &["rg", "--hostname-bin", "id", "needle"][..],
+            &["fd", "-x", "rm", "foo"][..],
+            &["fd", "--exec", "rm", "foo"][..],
+            &["fd", "-X", "rm", "foo"][..],
+            &["find", ".", "-exec", "rm", "{}", "+"][..],
+            &["find", ".", "-delete"][..],
+            &["tree", "-o", "out.txt", "src"][..],
+        ] {
+            assert_eq!(select(words), None, "side-effect select: {words:?}");
+            assert_eq!(
+                read_only(words),
+                Some(false),
+                "side-effect read_only: {words:?}"
+            );
+        }
+
+        // Read-only machine flags on `rg` still pass `read_only` even though `select` is `None`.
+        for words in [
+            &["rg", "--json", "needle", "src"][..],
+            &["rg", "-c", "needle", "src"][..],
+            &["rg", "-0", "-l", "needle", "src"][..],
+        ] {
+            assert_eq!(read_only(words), Some(true), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn context_heading_vimgrep_and_listing_selection_follow_tool_semantics() {
+        // File-listing flags select `Profile::Listing`, including with `--heading`.
+        for words in [
+            &["rg", "-l", "needle", "src"][..],
+            &["rg", "--files-with-matches", "needle", "src"][..],
+            &["rg", "--files-without-match", "needle", "src"][..],
+            &["rg", "--files", "src"][..],
+            &["rg", "--heading", "-l", "needle", "src"][..],
+            &["rg", "--heading", "--files", "src"][..],
+            &["grep", "-rl", "needle", "src"][..],
+            &["git", "grep", "-l", "needle"][..],
+            &["git", "grep", "--name-only", "needle"][..],
+            &["ag", "-l", "needle", "src"][..],
+            &["ack", "-f", "src"][..],
+            &["fd", "-e", "rs", "src"][..],
+            &["find", "src", "-name", "*.rs", "-type", "f"][..],
+            &["git", "ls-files", "src"][..],
+        ] {
+            assert_eq!(select(words), Some(Profile::Listing), "{words:?}");
+            assert!(
+                !prints_context(words),
+                "listing must not print context: {words:?}"
+            );
+        }
+
+        // Context + heading combinations align with ripgrep and `search.rs`.
+        assert_eq!(
+            select(&["rg", "-n", "-C2", "--heading", "needle", "src"]),
+            Some(Profile::Search)
+        );
+        assert_eq!(
+            select(&["rg", "--heading", "--no-heading", "needle", "src"]),
+            Some(Profile::Search)
+        );
+        assert_eq!(
+            select(&["rg", "--vimgrep", "--heading", "needle", "src"]),
+            Some(Profile::Search)
+        );
+        assert_eq!(select(&["rg", "--heading", "needle", "src"]), None);
+        assert_eq!(
+            select(&["rg", "--heading", "-n", "-N", "-C2", "needle", "src"]),
+            None
+        );
+        assert_eq!(
+            select(&[
+                "rg",
+                "--no-heading",
+                "--heading",
+                "-n",
+                "-C2",
+                "needle",
+                "src"
+            ]),
+            None
+        );
+
+        // `grep` respects last-flag-wins between `-r` and `-d`.
+        assert_eq!(
+            select(&["grep", "-d", "recurse", "needle", "src"]),
+            Some(Profile::Search)
+        );
+        assert_eq!(
+            select(&["grep", "-d", "skip", "-d", "recurse", "needle", "src"]),
+            Some(Profile::Search)
+        );
+        assert_eq!(select(&["grep", "-r", "-d", "skip", "needle", "src"]), None);
+        assert_eq!(
+            select(&["grep", "-d", "recurse", "-d", "skip", "needle", "src"]),
+            None
+        );
+
+        // Context detection across short clusters and long forms.
+        for words in [
+            &["rg", "-nC2", "needle", "src"][..],
+            &["rg", "-A", "3", "needle", "src"][..],
+            &["grep", "-rnB1", "needle", "src"][..],
+            &["git", "grep", "--context=2", "needle"][..],
+            &["ag", "--after", "2", "needle", "src"][..],
+        ] {
+            assert!(prints_context(words), "{words:?}");
+        }
+
+        // `operands` and `matches_every_line` handle `ack --match`, `-e`, and `--`.
+        let (_, ack_parsed) = searched(&["ack", "--match", ".*", "src"]).unwrap();
+        assert_eq!(operands(&ack_parsed), (vec![".*"], &["src"][..]));
+        assert!(matches_every_line(&["ack", "--match", ".*", "src"]));
+        assert!(matches_every_line(&["rg", "-e", "^", "src"]));
+        assert!(!matches_every_line(&["rg", "-l", ".*", "src"]));
+    }
+
+    #[test]
+    fn exclude_state_handles_listing_modes_double_dash_and_hidden_toggles() {
+        // Explicit `.justless` paths are never excluded, including file-listing modes.
+        for words in [
+            &["grep", "-rn", "foo", ".justless"][..],
+            &["grep", "-rn", "foo", ".justless/runs"][..],
+            &["rg", "--files", "--hidden", ".justless"][..],
+            &["rg", "-u", "foo", ".justless/runs"][..],
+            &["ag", "-u", "-g", "foo", ".justless"][..],
+            &["rg", "--hidden", "--no-hidden", "foo", "."][..],
+            &["rg", "--", "-unused", "."][..],
+            &["rg", "-e", "-foo.bar", "."][..],
+            &["rg", "-u", "--version"][..],
+            &["rg", "--hidden", "--help"][..],
+        ] {
+            assert_eq!(exclude_state(words), None, "{words:?}");
+        }
+
+        // Searching for `.justless` as a pattern (not path) or with active hidden flags
+        // still protects `.justless`.
+        assert_eq!(
+            exclude_state(&["grep", "-rn", ".justless", "."]),
+            Some("--exclude-dir=.justless")
+        );
+        assert_eq!(
+            exclude_state(&["rg", "--files", "--hidden", "."]),
+            Some("--glob=!.justless")
+        );
+        assert_eq!(
+            exclude_state(&["rg", "--json", "--hidden", ".justless", "."]),
+            Some("--glob=!.justless")
+        );
+        assert_eq!(
+            exclude_state(&["rg", "-.", "foo", "src"]),
+            Some("--glob=!.justless")
+        );
+        assert_eq!(
+            exclude_state(&["ag", "-u", "foo", "src"]),
+            Some("--ignore=.justless")
+        );
+        assert_eq!(
+            exclude_state(&["ack", "foo", "src"]),
+            Some("--ignore-dir=.justless")
+        );
     }
 }

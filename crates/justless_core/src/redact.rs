@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::workspace::Workspace;
 
 /// Bump whenever a built-in rule changes, so archives scanned clean are scanned again.
-const RULES_VERSION: &str = "7";
+const RULES_VERSION: &str = "8";
 const READ_SIZE: usize = 64 * 1024;
 /// Lines longer than this are redacted in windows instead of being held whole.
 const WINDOW: usize = 1024 * 1024;
@@ -131,6 +131,17 @@ const TRIGGERS: &[&str] = &[
     "glsa_",
     "ATATT3xFfGF0",
     "ntn_",
+    "sntrys_",
+    "sntryu_",
+    "GOCSPX-",
+    "dckr_pat_",
+    "dckr_oat_",
+    ".atlasv1.",
+    "ops_eyJ",
+    "pul-",
+    "pcsk_",
+    "lsv2_pt_",
+    "lsv2_sk_",
     "://",
     "-----BEGIN",
     // A footer can end key body lines whose header is out of view.
@@ -404,7 +415,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         kind: "doppler-token",
-        pattern: r"(?-u)\b(?P<s>dp\.(?:st|pt|ct|sa)\.[A-Za-z0-9_-]{40,})",
+        pattern: r"(?-u)\b(?P<s>dp\.(?:st|pt|ct|sa)\.(?:[A-Za-z0-9_-]{1,32}\.)?[A-Za-z0-9_-]{40,})",
         check: Check::Entropy(3.0),
         tail: r"[A-Za-z0-9_-]",
     },
@@ -491,6 +502,54 @@ const SPECS: &[Spec] = &[
         pattern: r"(?-u)\b(?P<s>ntn_[A-Za-z0-9]{40,})",
         check: Check::Entropy(3.0),
         tail: r"[A-Za-z0-9]",
+    },
+    Spec {
+        kind: "sentry-token",
+        pattern: r"(?-u)\b(?P<s>sntrys_[A-Za-z0-9+/=_-]{40,}|sntryu_[a-f0-9]{64}\b)",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9+/=_-]",
+    },
+    Spec {
+        kind: "google-oauth-secret",
+        pattern: r"(?-u)\b(?P<s>GOCSPX-[A-Za-z0-9_-]{28,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9_-]",
+    },
+    Spec {
+        kind: "docker-token",
+        pattern: r"(?-u)\b(?P<s>dckr_(?:pat|oat)_[A-Za-z0-9_-]{27,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9_-]",
+    },
+    Spec {
+        kind: "terraform-token",
+        pattern: r"(?-u)\b(?P<s>[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{60,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9_=-]",
+    },
+    Spec {
+        kind: "onepassword-token",
+        pattern: r"(?-u)\b(?P<s>ops_eyJ[A-Za-z0-9+/=_-]{100,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9+/=_-]",
+    },
+    Spec {
+        kind: "pulumi-token",
+        pattern: r"(?-u)\b(?P<s>pul-[a-f0-9]{40})\b",
+        check: Check::Entropy(3.0),
+        tail: r"[a-f0-9]",
+    },
+    Spec {
+        kind: "pinecone-key",
+        pattern: r"(?-u)\b(?P<s>pcsk_[A-Za-z0-9_]{50,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9_]",
+    },
+    Spec {
+        kind: "langsmith-key",
+        pattern: r"(?-u)\b(?P<s>lsv2_(?:pt|sk)_[0-9a-f]{32}_[0-9a-f]{10})\b",
+        check: Check::Entropy(3.0),
+        tail: r"[0-9a-f_]",
     },
     // An image reference such as `docker://ubuntu:22.04@sha256:…` has a tag, not a
     // password, before its digest.
@@ -871,30 +930,64 @@ fn candidate_rules(tail: &[u8]) -> u64 {
     if has_word_prefix(tail, b"ntn_", 44) {
         mask |= 1u64 << 46;
     }
-    // 47: URL password (`scheme://user:pass@`: requires `://`, then `:`, >=4 bytes, `@`).
+    // 47: Sentry auth token (`sntrys_` + >=40 -> >=47, or `sntryu_` + 64 hex = 71).
+    if (len >= 47 && contains_bytes(tail, b"sntrys_"))
+        || (len >= 71 && contains_bytes(tail, b"sntryu_"))
+    {
+        mask |= 1u64 << 47;
+    }
+    // 48: Google OAuth 2.0 client secret (`GOCSPX-` + >=28 -> >=35 chars).
+    if len >= 35 && contains_bytes(tail, b"GOCSPX-") {
+        mask |= 1u64 << 48;
+    }
+    // 49: Docker Hub access token (`dckr_pat_`/`dckr_oat_` + >=27 -> >=36 chars).
+    if len >= 36 && contains_any_bytes(tail, &[b"dckr_pat_", b"dckr_oat_"]) {
+        mask |= 1u64 << 49;
+    }
+    // 50: Terraform Cloud / HCP token (14 alnum + `.atlasv1.` + >=60 -> >=83 chars).
+    if len >= 83 && contains_bytes(tail, b".atlasv1.") {
+        mask |= 1u64 << 50;
+    }
+    // 51: 1Password Service Account token (`ops_eyJ` + >=100 -> >=107 chars).
+    if len >= 107 && contains_bytes(tail, b"ops_eyJ") {
+        mask |= 1u64 << 51;
+    }
+    // 52: Pulumi access token (`pul-` + 40 hex = 44 chars).
+    if has_word_prefix(tail, b"pul-", 44) {
+        mask |= 1u64 << 52;
+    }
+    // 53: Pinecone API key (`pcsk_` + >=50 -> >=55 chars).
+    if has_word_prefix(tail, b"pcsk_", 55) {
+        mask |= 1u64 << 53;
+    }
+    // 54: LangSmith API key (`lsv2_pt_`/`lsv2_sk_` + 32 hex + `_` + 10 hex = 51 chars).
+    if len >= 51 && contains_any_bytes(tail, &[b"lsv2_pt_", b"lsv2_sk_"]) {
+        mask |= 1u64 << 54;
+    }
+    // 55: URL password (`scheme://user:pass@`: requires `://`, then `:`, >=4 bytes, `@`).
     if let Some(p) = find_bytes(tail, b"://")
         && let Some(at) = tail[p + 3..].iter().rposition(|&b| b == b'@')
         && at >= 5
         && tail[p + 3..p + 3 + at - 4].contains(&b':')
     {
-        mask |= 1u64 << 47;
+        mask |= 1u64 << 55;
     }
-    // 48: Authorization header (case-insensitive `authorization`, then `:`/`=`, scheme, >=8).
+    // 56: Authorization header (case-insensitive `authorization`, then `:`/`=`, scheme, >=8).
     if len >= 28
         && let Some(p) = find_ascii_icase(tail, b"authorization")
         && len - p >= 28
         && tail[p + 13..].iter().any(|&b| b == b':' || b == b'=')
     {
-        mask |= 1u64 << 48;
+        mask |= 1u64 << 56;
     }
-    // 49: Standalone Bearer token (`bearer` + whitespace + >=16 bytes).
+    // 57: Standalone Bearer token (`bearer` + whitespace + >=16 bytes).
     if len >= 23
         && let Some(p) = find_ascii_icase(tail, b"bearer")
         && len - p >= 23
     {
-        mask |= 1u64 << 49;
+        mask |= 1u64 << 57;
     }
-    // 50: Generic secret assignment (`keyword` >=5 bytes, `=`/`:`, value >=12 bytes).
+    // 58: Generic secret assignment (`keyword` >=5 bytes, `=`/`:`, value >=12 bytes).
     if len >= 18
         && let Some(r) = tail[5..len - 12]
             .iter()
@@ -904,9 +997,9 @@ fn candidate_rules(tail: &[u8]) -> u64 {
             &[b"token", b"secret", b"pass", b"key", b"credential"],
         )
     {
-        mask |= 1u64 << 50;
+        mask |= 1u64 << 58;
     }
-    // 51: CLI secret flag (`--...keyword... <12+ chars>`).
+    // 59: CLI secret flag (`--...keyword... <12+ chars>`).
     if len >= 20
         && let Some(p) = find_bytes(tail, b"--")
         && len - p >= 20
@@ -915,7 +1008,7 @@ fn candidate_rules(tail: &[u8]) -> u64 {
             &[b"token", b"secret", b"pass", b"-key"],
         )
     {
-        mask |= 1u64 << 51;
+        mask |= 1u64 << 59;
     }
 
     mask
@@ -3056,6 +3149,39 @@ mod tests {
             base62("atlassian-api", 48)
         );
         let notion = format!("{}{}", "nt", "n_") + &base62("notion-int", 46);
+        let sentry = format!(
+            "{}{}{}_{}",
+            "sntr",
+            "ys_",
+            base64(br#"{"iat":1700000000,"url":"https://sentry.io","org":"acme"}"#),
+            base62("sentry-sig", 43)
+        );
+        let google_oauth_secret =
+            format!("{}{}", "GOC", "SPX-") + &base62("google-oauth-secret", 28);
+        let docker = format!("{}{}", "dckr_", "pat_") + &base62("docker-pat", 27);
+        let terraform = format!(
+            "{}{}.{}.{}",
+            base62("tf-head", 14),
+            "",
+            concat!("atlas", "v1"),
+            base62("tf-tail", 67)
+        );
+        let onepassword = format!("{}{}{}", "ops_", "eyJ", base62("onepassword-sa", 120));
+        let pulumi = format!("{}{}", "pu", "l-") + &hex_lower("pulumi-access", 40);
+        let pinecone = format!(
+            "{}{}{}_{}",
+            "pcs",
+            "k_",
+            base62("pinecone-id", 6),
+            base62("pinecone-secret", 63)
+        );
+        let langsmith = format!(
+            "{}{}{}_{}",
+            "lsv2_",
+            "pt_",
+            hex_lower("langsmith-a", 32),
+            hex_lower("langsmith-b", 10)
+        );
         let password = base62("url", 10);
         let bearer = base62("bearer", 32);
         let generic = base62("generic", 24);
@@ -3110,6 +3236,22 @@ mod tests {
             ("grafana-token", grafana, "GRAFANA_CLOUD_TOKEN=$"),
             ("atlassian-token", atlassian, "ATLASSIAN_API_TOKEN=$"),
             ("notion-token", notion, "NOTION_TOKEN=$"),
+            ("sentry-token", sentry, "SENTRY_AUTH_TOKEN=$"),
+            (
+                "google-oauth-secret",
+                google_oauth_secret,
+                "GOOGLE_CLIENT_SECRET=$",
+            ),
+            ("docker-token", docker, "DOCKER_PAT=$"),
+            ("terraform-token", terraform, "TF_TOKEN_app_terraform_io=$"),
+            (
+                "onepassword-token",
+                onepassword,
+                "OP_SERVICE_ACCOUNT_TOKEN=$",
+            ),
+            ("pulumi-token", pulumi, "PULUMI_ACCESS_TOKEN=$"),
+            ("pinecone-key", pinecone, "PINECONE_API_KEY=$"),
+            ("langsmith-key", langsmith, "LANGSMITH_API_KEY=$"),
             ("url-password", password, url.as_str()),
             ("authorization", bearer, authorization.as_str()),
             ("secret", generic, "API_KEY=\"$\""),
@@ -3795,7 +3937,7 @@ mod tests {
         assert_eq!(redact(&allowed, line.as_bytes()).1, 0);
         assert_eq!(redact(&redactor(), line.as_bytes()).1, 1);
         assert_ne!(allowed.fingerprint(), redactor().fingerprint());
-        assert!(redactor().fingerprint().starts_with("r7-"));
+        assert!(redactor().fingerprint().starts_with("r8-"));
 
         let error = Redactor::build(&["[".to_owned()], KeySource::Fixed(None))
             .err()
@@ -3837,6 +3979,8 @@ mod tests {
                     || spec.pattern.contains(r"hv[sbr]\.")
                     || spec.pattern.contains("shp(?:at")
                     || spec.pattern.contains("cf[ua]t_")
+                    || spec.pattern.contains("dckr_(?:pat|oat)_")
+                    || spec.pattern.contains("lsv2_(?:pt|sk)_")
                     || spec.pattern.contains("api[_.-]?key"),
                 "{}",
                 spec.kind
@@ -4575,6 +4719,191 @@ mod tests {
             all_bits,
             "uncovered rule bits: {:#066b}",
             all_bits & !covered
+        );
+    }
+
+    #[test]
+    fn wave28_vendor_rules_basic_auth_doppler_env_and_streaming_boundaries() {
+        let redactor = redactor();
+        assert_eq!(SPECS.len(), 60);
+
+        // 1. Multi-variant positives for Wave 28 vendor rules, Doppler env-slug
+        //    service tokens, Age secret keys, and HTTP Basic / Proxy-Authorization.
+        let sentry_user = format!("{}{}", "sntr", "yu_") + &hex_lower("sentry-user", 64);
+        let docker_oat = format!("{}{}", "dckr_", "oat_") + &base62("docker-oat", 27);
+        let langsmith_sk = format!(
+            "{}{}{}_{}",
+            "lsv2_",
+            "sk_",
+            hex_lower("ls-sk-a", 32),
+            hex_lower("ls-sk-b", 10)
+        );
+        let doppler_env = format!("{}{}prd.{}", "dp.", "st.", base62("doppler-prd", 43));
+        let doppler_env_hyphen = format!(
+            "{}{}prod-us_1.{}",
+            "dp.",
+            "st.",
+            base62("doppler-prod-us", 43)
+        );
+        let basic_cred = base64(format!("svc_user:{}", base62("basic-pw", 18)).as_bytes());
+        let proxy_cred = base64(format!("proxy_bot:{}", base62("proxy-pw", 18)).as_bytes());
+        let age_secret =
+            format!("{}{}", "AGE-SECRET-", "KEY-1") + &age_bech32("age-stream-test", 58);
+
+        let positives: Vec<(&str, &str, String)> = vec![
+            (
+                "sentry-token",
+                &sentry_user,
+                format!("SENTRY_TOKEN={sentry_user}\n"),
+            ),
+            (
+                "docker-token",
+                &docker_oat,
+                format!("DOCKER_ORG_TOKEN={docker_oat}\n"),
+            ),
+            (
+                "langsmith-key",
+                &langsmith_sk,
+                format!("LANGCHAIN_API_KEY={langsmith_sk}\n"),
+            ),
+            (
+                "doppler-token",
+                &doppler_env,
+                format!("DOPPLER_TOKEN={doppler_env}\n"),
+            ),
+            (
+                "doppler-token",
+                &doppler_env_hyphen,
+                format!("DOPPLER_TOKEN={doppler_env_hyphen}\n"),
+            ),
+            (
+                "authorization",
+                &basic_cred,
+                format!("Authorization: Basic {basic_cred}\n"),
+            ),
+            (
+                "authorization",
+                &proxy_cred,
+                format!("Proxy-Authorization: Basic {proxy_cred}\n"),
+            ),
+            (
+                "authorization",
+                &basic_cred,
+                format!(r#"{{"headers":{{"Authorization":"Basic {basic_cred}"}}}}"#) + "\n",
+            ),
+            (
+                "age-secret-key",
+                &age_secret,
+                format!("export SOPS_AGE_KEY={age_secret}\n"),
+            ),
+        ];
+
+        for (kind, secret, line) in &positives {
+            assert!(
+                PREFILTER.is_match(line.as_bytes()),
+                "{kind}: prefilter missed"
+            );
+            assert_ne!(candidate_rules(line.as_bytes()), 0, "{kind}: mask was 0");
+            let (out, count) = redact(&redactor, line.as_bytes());
+            let shown = String::from_utf8(out).unwrap();
+            assert_eq!(count, 1, "{kind}: {shown}");
+            assert!(
+                shown.contains(&format!("[redacted:{kind}:")),
+                "{kind}: {shown}"
+            );
+            assert!(!shown.contains(secret), "{kind}: leaked in {shown}");
+            assert_eq!(
+                redactor.bytes(line.as_bytes()).as_ref(),
+                shown.as_bytes(),
+                "{kind}"
+            );
+            // Idempotent after redaction.
+            assert!(
+                matches!(redactor.bytes(shown.as_bytes()), Cow::Borrowed(_)),
+                "{kind}"
+            );
+            // Streaming chunk-boundary parity at chunk sizes 1, 3, and 13.
+            for chunk_size in [1, 3, 13] {
+                let mut engine = Engine::new(&redactor, WINDOW, HOLD);
+                let mut streamed = Vec::new();
+                for chunk in line.as_bytes().chunks(chunk_size) {
+                    engine.feed(chunk, &mut streamed);
+                }
+                engine.finish(&mut streamed);
+                assert_eq!(
+                    streamed,
+                    shown.as_bytes(),
+                    "{kind}: chunk size {chunk_size} diverged"
+                );
+            }
+        }
+
+        // 2. Window-boundary sweep for new vendor rules (including long 1Password and
+        //    Terraform tokens crossing the hold-back cut and window boundary).
+        let (window, hold) = (4096, 512);
+        let filler = base62("w28-filler", 2 * window);
+        let tf = format!(
+            "{}.{}.{}",
+            base62("tf-win-h", 14),
+            concat!("atlas", "v1"),
+            base62("tf-win-t", 67)
+        );
+        let op = format!("{}{}{}", "ops_", "eyJ", base62("op-win", 120));
+        let sentry_org = format!("{}{}", "sntr", "ys_") + &base62("sentry-win", 64);
+        let gocspx = format!("{}{}", "GOC", "SPX-") + &base62("gocspx-win", 28);
+        for offset in (window - hold - 120..window + 120).step_by(19) {
+            for token in [&tf, &op, &sentry_org, &gocspx, &doppler_env, &age_secret] {
+                let line = format!("{} {} {}\n", &filler[..offset], token, &filler[offset..]);
+                let (expected, count) = redact(&redactor, line.as_bytes());
+                assert_eq!(count, 1, "offset {offset} token prefix {}", &token[..6]);
+                assert_eq!(
+                    windowed(&redactor, line.as_bytes(), window, hold),
+                    expected,
+                    "windowed diverged at offset {offset}"
+                );
+            }
+        }
+
+        // 3. Zero false positives on short/malformed/non-secret lookalikes.
+        let negatives = [
+            "Basic authentication is enabled by default\n".to_owned(),
+            "Authorization: Basic ${BASIC_TOKEN}\n".to_owned(),
+            "Authorization: Basic short\n".to_owned(),
+            "const SENTRY_PREFIX = \"sntrys_short\";\n".to_owned(),
+            "const SENTRY_BAD = \"sntryu_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\";\n".to_owned(),
+            "let gocspx_stub = \"GOCSPX-short_placeholder\";\n".to_owned(),
+            "let docker_doc = \"dckr_pat_short\";\n".to_owned(),
+            "let tf_doc = \"short.atlasv1.too_short\";\n".to_owned(),
+            "let op_doc = \"ops_eyJshort\";\n".to_owned(),
+            "let pul_word = \"pul-not-hex-characters-at-all-here-1234567890\";\n".to_owned(),
+            format!("let embedded = \"mypul-{}\";\n", hex_lower("nb-pul", 40)),
+            "let pcsk_doc = \"pcsk_short\";\n".to_owned(),
+            format!("let embedded = \"mypcsk_{}\";\n", base62("nb-pcsk", 60)),
+            "let ls_doc = \"lsv2_pt_short_1234\";\n".to_owned(),
+            "let dp_doc = \"dp.st.prd.short\";\n".to_owned(),
+            "let age_pub = \"age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\";\n".to_owned(),
+        ];
+        for line in &negatives {
+            let (out, count) = redact(&redactor, line.as_bytes());
+            assert_eq!(
+                count,
+                0,
+                "false positive on {line:?} -> {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            assert!(
+                matches!(redactor.bytes(line.as_bytes()), Cow::Borrowed(_)),
+                "{line:?}"
+            );
+        }
+        // Public Age recipient keys (`age1...`) and prose mentioning Basic auth hit 0 rules.
+        assert_eq!(
+            candidate_rules(b"age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"),
+            0
+        );
+        assert_eq!(
+            candidate_rules(b"Basic authentication is enabled by default"),
+            0
         );
     }
 }

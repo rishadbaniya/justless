@@ -65,7 +65,7 @@ pub fn diagnostic_excerpt(directory: &Path, diagnostic: &Diagnostic) -> Result<V
             let diagnostic_text =
                 cargo_message(&text).and_then(|message| rendered_message(&message));
             let text = diagnostic_text.as_deref().unwrap_or(&text).trim_end();
-            let first = text.lines().next().unwrap_or("");
+            let first = final_cr_frame(text.lines().next().unwrap_or(""));
             excerpt.push(format!(
                 "  {}:{line}: {}",
                 diagnostic.stream.name(),
@@ -3095,6 +3095,40 @@ fn rewind_unclosed_marker(bytes: &[u8], end: usize) -> usize {
     end
 }
 
+/// Advance a tail-slice start index past any `[redacted:...]` marker it landed
+/// inside so tail clipping never displays a half-chopped marker.
+fn skip_broken_marker(bytes: &[u8], start: usize) -> usize {
+    const PREFIX: &[u8] = b"[redacted:";
+    const MAX_MARKER_LEN: usize = 64;
+    if start == 0 || start >= bytes.len() {
+        return start;
+    }
+    let lookback = start.saturating_sub(MAX_MARKER_LEN);
+    if let Some(rel) = bytes[lookback..start].iter().rposition(|&b| b == b'[') {
+        let open = lookback + rel;
+        let from_open = &bytes[open..];
+        if from_open.starts_with(PREFIX)
+            && let Some(close_rel) = from_open.iter().position(|&b| b == b']')
+            && open + close_rel >= start
+        {
+            return open + close_rel + 1;
+        }
+    }
+    start
+}
+
+/// The last non-empty carriage-return frame of a line (already trimmed of
+/// trailing `\n`/`\r`), or `line` itself when it contains no bare `\r`.
+#[inline]
+fn final_cr_frame(line: &str) -> &str {
+    if !line.contains('\r') {
+        return line;
+    }
+    line.rsplit('\r')
+        .find(|segment| !segment.trim().is_empty())
+        .unwrap_or(line)
+}
+
 /// A preview cut at a line end to `max_bytes`, with a marker.
 fn fit_lines(preview: &mut Vec<u8>, max_bytes: usize) {
     const MORE: &[u8] = b"[more in full log]\n";
@@ -3304,11 +3338,17 @@ fn scan(
         if !truncated {
             preview.extend_from_slice(&raw);
         } else {
+            let visible = final_cr_frame(line);
             let trimmed = line.trim_start();
-            let diag_body = justless_shell::filters::log_dedup_key(trimmed);
-            let is_warning = ["warning", "WARNING", "WARN ", "WARN:", "[WARN"]
-                .iter()
-                .any(|p| diag_body.starts_with(p));
+            let visible_trimmed = visible.trim_start();
+            let is_warning_text = |s: &str| {
+                let diag_body = justless_shell::filters::log_dedup_key(s);
+                ["warning", "WARNING", "WARN ", "WARN:", "[WARN"]
+                    .iter()
+                    .any(|p| diag_body.starts_with(p))
+            };
+            let is_warning = is_warning_text(trimmed)
+                || (!std::ptr::eq(visible, line) && is_warning_text(visible_trimmed));
             if !failure && !patch && (has_location || is_warning) {
                 section.add(
                     Block::new(Tier::Note, line, shown, line_no),
@@ -3317,7 +3357,10 @@ fn scan(
                     section_store_budget,
                 );
             }
-            let is_diag = failure || justless_shell::filters::diagnostic(trimmed);
+            let is_diag = failure
+                || justless_shell::filters::diagnostic(trimmed)
+                || (!std::ptr::eq(visible, line)
+                    && justless_shell::filters::diagnostic(visible_trimmed));
             if is_diag {
                 progress_context_until = line_no.saturating_add(4);
             }
@@ -3341,7 +3384,13 @@ fn scan(
                 let wanted = tail_limit.saturating_sub(end.len());
                 let mut suffix = raw[raw.len().saturating_sub(wanted)..].to_vec();
                 suffix.extend_from_slice(&end);
-                let suffix = String::from_utf8_lossy(&suffix);
+                // Avoid spurious U+FFFD when the byte-level cut splits a UTF-8 sequence.
+                let skip = suffix
+                    .iter()
+                    .take(3)
+                    .take_while(|&&b| (b & 0xC0) == 0x80)
+                    .count();
+                let suffix = String::from_utf8_lossy(&suffix[skip..]);
                 let suffix = strip_ansi_cow(&suffix);
                 bufs.tail.push(&suffix, true, false, None);
             } else {
@@ -3636,9 +3685,12 @@ impl Excerpt {
         self.closed = true;
         let room = self.limit.saturating_sub(self.text.len() + CUT.len() + 1);
         if room >= 16 {
-            self.text.push_str(&line[..line.floor_char_boundary(room)]);
-            self.text.push_str(CUT);
-            self.text.push('\n');
+            let cut = rewind_unclosed_marker(line.as_bytes(), line.floor_char_boundary(room));
+            if cut > 0 {
+                self.text.push_str(&line[..cut]);
+                self.text.push_str(CUT);
+                self.text.push('\n');
+            }
         }
         false
     }
@@ -3652,13 +3704,14 @@ impl Excerpt {
             self.text.push_str(line);
         } else if self.limit > CUT.len() {
             let start = line.ceil_char_boundary(line.len() - (self.limit - CUT.len()));
+            let start = skip_broken_marker(line.as_bytes(), start);
             self.text.push_str(CUT);
             self.text.push_str(&line[start..]);
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tier {
     /// Errors, panics, tracebacks and failed tests.
     Failure,
@@ -3722,7 +3775,8 @@ const MAX_TRACE_LINES: usize = 512;
 
 impl Block {
     fn new(tier: Tier, line: &str, shown: &str, line_no: usize) -> Self {
-        let trimmed = line.trim_start();
+        let visible = final_cr_frame(line);
+        let trimmed = visible.trim_start();
         let body = justless_shell::filters::log_dedup_key(trimmed);
         let kind = if tier == Tier::Note {
             Follow::Nothing
@@ -3746,13 +3800,14 @@ impl Block {
             text: with_newline(shown),
             first_line: line_no,
             last_line: line_no,
-            indent: indentation(line),
+            indent: indentation(visible),
             kind,
             lines: 0,
             trace: Vec::new(),
             trace_overflow: 0,
             pending_blank: None,
-            compiler_located: is_located_error(line),
+            compiler_located: is_located_error(line)
+                || (!std::ptr::eq(visible, line) && is_located_error(visible)),
         }
     }
 
@@ -4169,8 +4224,17 @@ fn is_exception(body: &str) -> bool {
     (body.contains("Error:") || body.contains("Exception:")) && EXCEPTION.is_match(body)
 }
 
-/// Classify a line that can explain why a command failed.
+/// Classify a line that can explain why a command failed, checking the final
+/// carriage-return frame too when progress overwrites precede a failure.
 fn failure_tier(line: &str) -> Option<Tier> {
+    failure_tier_segment(line).or_else(|| {
+        line.contains('\r')
+            .then(|| failure_tier_segment(final_cr_frame(line)))
+            .flatten()
+    })
+}
+
+fn failure_tier_segment(line: &str) -> Option<Tier> {
     let trimmed = line.trim_start();
     let body = justless_shell::filters::log_dedup_key(trimmed);
     // These prefixes mean a failure wherever they appear, including in indented
@@ -4241,16 +4305,6 @@ fn read_prefix(file: &mut impl BufRead, prefix: &mut Vec<u8>, limit: usize) -> i
 /// Zero-allocation parser equivalent to
 /// `^\s*(?:(?:-->|:::|at)\s+)?([^\r\n]+?):([0-9]+)(?::[0-9]+)?`.
 fn parse_source_line(candidate: &str) -> Option<(&str, usize)> {
-    let line = candidate.split(['\r', '\n']).next().unwrap_or("");
-    let trimmed = line.trim_start();
-    let after_prefix = trimmed
-        .strip_prefix("-->")
-        .or_else(|| trimmed.strip_prefix(":::"))
-        .or_else(|| trimmed.strip_prefix("at"))
-        .and_then(|tail| {
-            let next = tail.trim_start();
-            (next.len() < tail.len()).then_some(next)
-        });
     fn find_in(s: &str) -> Option<(&str, usize)> {
         let bytes = s.as_bytes();
         let mut i = 1;
@@ -4268,7 +4322,25 @@ fn parse_source_line(candidate: &str) -> Option<(&str, usize)> {
         }
         None
     }
-    after_prefix.and_then(find_in).or_else(|| find_in(trimmed))
+    fn parse_one(segment: &str) -> Option<(&str, usize)> {
+        let trimmed = segment.trim_start();
+        let after_prefix = trimmed
+            .strip_prefix("-->")
+            .or_else(|| trimmed.strip_prefix(":::"))
+            .or_else(|| trimmed.strip_prefix("at"))
+            .and_then(|tail| {
+                let next = tail.trim_start();
+                (next.len() < tail.len()).then_some(next)
+            });
+        after_prefix.and_then(find_in).or_else(|| find_in(trimmed))
+    }
+    let line = candidate.split('\n').next().unwrap_or("");
+    let line = line.trim_end_matches('\r');
+    if line.contains('\r') {
+        let visible = final_cr_frame(line);
+        return parse_one(visible).or_else(|| parse_one(line.split('\r').next().unwrap_or("")));
+    }
+    parse_one(line)
 }
 
 fn source_location(
@@ -4276,14 +4348,16 @@ fn source_location(
     locations: &mut Locations,
     text: &str,
 ) -> Option<Location> {
-    if text.contains("File \"")
-        && let Some(captures) = PYTHON_SOURCE.captures(text)
+    let trimmed_nl = text.trim_end_matches(['\n', '\r']);
+    let visible = final_cr_frame(trimmed_nl);
+    if visible.contains("File \"")
+        && let Some(captures) = PYTHON_SOURCE.captures(visible)
     {
         let start = captures[2].parse().ok()?;
         return locate(workspace, locations, &captures[1], start, start);
     }
-    if text.contains("):")
-        && let Some(captures) = TYPESCRIPT_SOURCE.captures(text)
+    if visible.contains("):")
+        && let Some(captures) = TYPESCRIPT_SOURCE.captures(visible)
     {
         let start = captures[2].parse().ok()?;
         return locate(workspace, locations, &captures[1], start, start);
@@ -4291,10 +4365,10 @@ fn source_location(
     if !text.contains(':') {
         return None;
     }
-    let candidate = if text.contains("panicked at ") {
-        text.split_once("panicked at ")?.1
-    } else if text.trim_start().starts_with("at ")
-        && let Some((_, path)) = text.rsplit_once(" (")
+    let candidate = if visible.contains("panicked at ") {
+        visible.split_once("panicked at ")?.1
+    } else if visible.trim_start().starts_with("at ")
+        && let Some((_, path)) = visible.rsplit_once(" (")
     {
         path
     } else {
@@ -4590,23 +4664,61 @@ fn replay_file(path: &Path, stream: Stream, from: usize, to: usize) -> Result<(O
     if from == 1 && to == usize::MAX {
         return Ok(copy_out(&mut file, stream)?);
     }
-    let mut line = Vec::new();
+    match stream {
+        Stream::Stdout => Ok(replay_lines(&mut file, io::stdout().lock(), from, to)?),
+        Stream::Stderr => Ok(replay_lines(&mut file, io::stderr().lock(), from, to)?),
+    }
+}
+
+/// Stream 1-based inclusive line range `from..=to` in O(1) memory without
+/// buffering huge single lines into a `Vec<u8>`.
+fn replay_lines(
+    reader: &mut impl BufRead,
+    mut output: impl Write,
+    from: usize,
+    to: usize,
+) -> io::Result<(Option<u8>, u64)> {
+    let mut line_no = 1usize;
     let mut last = None;
-    let mut printed = 0;
-    for number in 1..=to {
-        if file.read_until(b'\n', &mut line)? == 0 {
+    let mut printed = 0u64;
+    loop {
+        let chunk = loop {
+            match reader.fill_buf() {
+                Ok(buf) => break buf,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        };
+        if chunk.is_empty() {
             break;
         }
-        if number >= from {
-            stream.print(&line)?;
-            printed += line.len() as u64;
-            last = line.last().copied().or(last);
+        let mut consumed = 0usize;
+        let mut done = false;
+        while consumed < chunk.len() {
+            let rest = &chunk[consumed..];
+            let nl = rest.iter().position(|&b| b == b'\n');
+            let len = nl.map_or(rest.len(), |i| i + 1);
+            if line_no >= from {
+                let slice = &rest[..len];
+                output.write_all(slice)?;
+                printed += slice.len() as u64;
+                last = slice.last().copied().or(last);
+            }
+            consumed += len;
+            if nl.is_some() {
+                if line_no >= to {
+                    done = true;
+                    break;
+                }
+                line_no += 1;
+            }
         }
-        line.clear();
+        reader.consume(consumed);
+        if done {
+            break;
+        }
     }
-    if stream == Stream::Stdout {
-        io::stdout().flush()?;
-    }
+    output.flush()?;
     Ok((last, printed))
 }
 
@@ -4956,8 +5068,22 @@ pub fn matches(
                 let text = String::from_utf8_lossy(&window);
                 let text = strip_ansi_cow(&text);
                 if let Some(pos) = text.find(needle) {
-                    let start = text.ceil_char_boundary(pos.saturating_sub(100));
-                    let end = text.floor_char_boundary((start + 400).min(text.len()));
+                    let match_end = pos.saturating_add(needle.len()).min(text.len());
+                    let mut start = text.ceil_char_boundary(pos.saturating_sub(100));
+                    let mut end = text.floor_char_boundary(
+                        start.saturating_add(400).max(match_end).min(text.len()),
+                    );
+                    // When bare carriage returns overwrite progress frames on the
+                    // same line, bound the displayed excerpt to the frame holding
+                    // the match so raw `\r` never corrupts `search` output.
+                    if !needle.contains('\r') && text[start..end].contains('\r') {
+                        if let Some(rel) = text[start..pos].rfind('\r') {
+                            start += rel + 1;
+                        }
+                        if let Some(rel) = text[match_end..end].find('\r') {
+                            end = match_end + rel;
+                        }
+                    }
                     if !emit(stream, line_number, text[start..end].trim_end(), &text) {
                         return Ok(());
                     }
@@ -4971,9 +5097,28 @@ pub fn matches(
             } else if matched {
                 window.clear();
             } else {
-                let drop = window
+                let mut drop = window
                     .len()
                     .saturating_sub(needle.len().saturating_add(256));
+                // Avoid slicing mid-UTF-8 codepoint or mid-CSI ANSI sequence at the
+                // start of the retained overlap window.
+                while drop > 0 && drop < window.len() && (window[drop] & 0xC0) == 0x80 {
+                    drop += 1;
+                }
+                if drop > 0 {
+                    let scan_start = drop.saturating_sub(64);
+                    if let Some(esc_rel) = window[scan_start..drop].iter().rposition(|&b| b == 0x1b)
+                    {
+                        let esc = scan_start + esc_rel;
+                        if window.get(esc + 1) == Some(&b'[')
+                            && !window[esc + 2..drop]
+                                .iter()
+                                .any(|&b| (0x40..=0x7e).contains(&b))
+                        {
+                            drop = esc;
+                        }
+                    }
+                }
                 window.drain(..drop);
             }
         }
@@ -7002,5 +7147,175 @@ tail = 2
         assert_eq!(st.runs_since_audit, 0);
         assert!(st.upper_bytes <= 1_510_000);
         assert!(st.known_dirs <= max_runs);
+    }
+
+    #[test]
+    fn replay_lines_preserves_exact_bytes_across_binary_cr_no_lf_and_huge_lines() {
+        let huge = format!("{}END_HUGE\n", "x".repeat(300_000));
+        let mut payload = Vec::new();
+        payload.extend_from_slice(huge.as_bytes());
+        payload.extend_from_slice(b"line2\0with\xff\xfe\r\n");
+        payload.extend_from_slice(b"step 1\rstep 2\rfinal\n");
+        payload.extend_from_slice(b"last-line-no-newline\0");
+
+        let slice = |from: usize, to: usize| -> (Vec<u8>, Option<u8>, u64) {
+            let mut out = Vec::new();
+            let mut reader = BufReader::with_capacity(4096, &payload[..]);
+            let (last, printed) = replay_lines(&mut reader, &mut out, from, to).unwrap();
+            (out, last, printed)
+        };
+
+        let (out, last, printed) = slice(1, 1);
+        assert_eq!(out, huge.as_bytes());
+        assert_eq!(last, Some(b'\n'));
+        assert_eq!(printed, huge.len() as u64);
+
+        let (out, last, printed) = slice(2, 3);
+        assert_eq!(out, b"line2\0with\xff\xfe\r\nstep 1\rstep 2\rfinal\n");
+        assert_eq!(last, Some(b'\n'));
+        assert_eq!(printed, out.len() as u64);
+
+        let (out, last, printed) = slice(4, usize::MAX);
+        assert_eq!(out, b"last-line-no-newline\0");
+        assert_eq!(last, Some(0));
+        assert_eq!(printed, 21);
+
+        let (out, last, printed) = slice(99, 100);
+        assert!(out.is_empty());
+        assert_eq!((last, printed), (None, 0));
+    }
+
+    #[test]
+    fn matches_and_capture_harden_ansi_cr_long_utf8_nul_and_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root,
+        };
+        fs::create_dir_all(ws.root.join("src")).unwrap();
+        fs::write(ws.root.join("src/lib.rs"), "pub fn run() {}\n").unwrap();
+
+        // 1. Carriage-return progress overwrites before failures, warnings, and source locations.
+        let cr_error = "Downloading 10%\rDownloading 90%\rerror: failed to fetch manifest";
+        assert_eq!(failure_tier(cr_error), Some(Tier::Failure));
+        assert_eq!(
+            parse_source_line("Building 50%\rsrc/lib.rs:1:5: error: mismatched types\r\n"),
+            Some(("src/lib.rs", 1))
+        );
+        let mut locs = Locations::default();
+        let loc = source_location(
+            &ws,
+            &mut locs,
+            "Building 50%\rsrc/lib.rs:1:5: error: mismatched types\n",
+        )
+        .expect("resolved location after CR");
+        assert_eq!((loc.file.as_str(), loc.start), ("src/lib.rs", 1));
+
+        // 2. Excerpt::push and Excerpt::push_end never chop `[redacted:...]` markers.
+        let marker = "[redacted:github-token:01ab]";
+        let line = format!("{} {marker} {}\n", "a".repeat(30), "b".repeat(40));
+        for limit in 35..85 {
+            let mut head = Excerpt::new(limit);
+            head.push(&line);
+            assert!(
+                !head.text.contains("[redac") || head.text.contains(marker),
+                "head Excerpt chopped marker at limit {limit}: {:?}",
+                head.text
+            );
+            let mut tail = Excerpt::new(limit);
+            tail.push_end(&line, true);
+            assert!(
+                !tail.text.contains("github-token:") || tail.text.contains(marker),
+                "tail Excerpt chopped marker at limit {limit}: {:?}",
+                tail.text
+            );
+        }
+
+        // 3. `matches()` across huge (> 256 KiB) UTF-8 + ANSI lines, `\r` overwrites,
+        //    NUL/binary bytes, and secret redaction preserves exact 1-based line numbers.
+        let run_dir = ws.state.join("runs/run-edgecase01");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join("record.json"),
+            r#"{"id":"run-edgecase01","status":1,"raw_bytes":0,"preview_bytes":0,"diagnostics":[],"source_digests":{}}"#,
+        )
+        .unwrap();
+
+        let token = format!("{}{}", "gh", "p_") + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+        let mut stream_bytes = Vec::new();
+        // Line 1: > 262 KiB UTF-8 line with ANSI color right at the boundary + target near the end.
+        let pad_utf8 = "日本🚀".repeat(29_500); // ~295 KB (> SCAN_LINE_LIMIT = 262,144)
+        stream_bytes.extend_from_slice(pad_utf8.as_bytes());
+        stream_bytes.extend_from_slice(b"\x1b[31mBOUNDARY_NEEDLE_L1\x1b[0m tail\n");
+        // Line 2: bare `\r` carriage-return progress frames before an error.
+        stream_bytes
+            .extend_from_slice(b"Downloading 10%\rDownloading 50%\rerror: CR_NEEDLE_L2 failed\r\n");
+        // Line 3: binary/NUL bytes around a needle.
+        stream_bytes.extend_from_slice(b"bin\0\xff\xfe prefix NUL_NEEDLE_L3 \0suffix\n");
+        // Line 4: secret token that must be redacted before search matching.
+        stream_bytes.extend_from_slice(format!("export TOKEN={token} SECRET_LINE_L4\n").as_bytes());
+        fs::write(run_dir.join("stdout"), &stream_bytes).unwrap();
+        fs::write(run_dir.join("stderr"), b"").unwrap();
+
+        // Line 1 found past SCAN_LINE_LIMIT with exact line number 1 and clean ANSI stripping.
+        let f1 = Found::scan(&run_dir, &[Stdout], "BOUNDARY_NEEDLE_L1", true, 10).unwrap();
+        let c1 = f1.choose(10);
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0].1, 1);
+        assert!(c1[0].2.contains("BOUNDARY_NEEDLE_L1") && !c1[0].2.contains('\x1b'));
+
+        // Line 2 matches both the final frame (without raw `\r`) and an earlier frame.
+        let f2 = Found::scan(&run_dir, &[Stdout], "CR_NEEDLE_L2", true, 10).unwrap();
+        let c2 = f2.choose(10);
+        assert_eq!(c2, vec![(Stdout, 2, "error: CR_NEEDLE_L2 failed")]);
+        let f2_early = Found::scan(&run_dir, &[Stdout], "Downloading 10%", true, 10).unwrap();
+        assert_eq!(f2_early.choose(10), vec![(Stdout, 2, "Downloading 10%")]);
+
+        // Line 3 with NUL and invalid UTF-8 keeps exact line number 3 and never panics.
+        let f3 = Found::scan(&run_dir, &[Stdout], "NUL_NEEDLE_L3", true, 10).unwrap();
+        assert_eq!(f3.choose(10).len(), 1);
+        assert_eq!(f3.choose(10)[0].1, 3);
+
+        // Line 4 redacts the token before matching: searching raw token finds nothing;
+        // searching line label shows the redacted marker at line 4.
+        let f4_raw = Found::scan(&run_dir, &[Stdout], &token, true, 10).unwrap();
+        assert_eq!(f4_raw.total(), 0);
+        let f4_red = Found::scan(&run_dir, &[Stdout], "SECRET_LINE_L4", true, 10).unwrap();
+        let c4 = f4_red.choose(10);
+        assert_eq!(c4.len(), 1);
+        assert_eq!(c4[0].1, 4);
+        assert!(c4[0].2.contains("[redacted:github-token") && !c4[0].2.contains(&token));
+
+        // 4. Recording a stream containing huge (>262 KiB) minified UTF-8, CR errors,
+        //    and NUL/binary bytes never panics, keeps archive exact, and avoids U+FFFD
+        //    at the start of a valid UTF-8 minified tail.
+        let huge_utf8 = format!("{}FINAL_TOKEN\n", "あいうえお".repeat(20_000)); // 300 KB
+        let origin = Origin {
+            command: "emit-edge".into(),
+            label: "emit-edge".into(),
+            note: String::new(),
+            outline: None,
+        };
+        let rec = record_cut(
+            &ws,
+            &[OsString::from("emit-edge")],
+            huge_utf8.as_bytes(),
+            0,
+            1024,
+            "edge-huge-utf8",
+            (&origin, &[], false),
+        )
+        .unwrap();
+        let shown = String::from_utf8(rec.previews[0].1.clone()).unwrap();
+        assert!(shown.contains("FINAL_TOKEN"), "{shown}");
+        assert!(
+            !shown.contains('\u{FFFD}'),
+            "valid UTF-8 minified tail must not contain replacement char:\n{shown}"
+        );
+        let archived = fs::read(ws.state.join("runs").join(&rec.run.id).join("stdout")).unwrap();
+        assert_eq!(archived, huge_utf8.as_bytes());
     }
 }
