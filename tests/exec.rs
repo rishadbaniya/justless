@@ -1471,3 +1471,769 @@ exit 5
         assert_eq!(replay.stdout, expected);
     }
 }
+
+#[cfg(unix)]
+fn install_stub(dir: &Path, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn path_with_stubs(stubs: &Path) -> std::ffi::OsString {
+    let mut paths = vec![stubs.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(paths).unwrap()
+}
+
+#[cfg(unix)]
+fn run_with_stubs(cwd: &Path, stubs: &Path, args: &[&str]) -> Output {
+    justless(cwd)
+        .env("PATH", path_with_stubs(stubs))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn wave31_8_helm_history_and_status_compact_with_exact_replay_and_fail_closed() {
+    use std::fmt::Write as _;
+
+    let (_dir, root) = workspace();
+    let stubs = TempDir::new().unwrap();
+
+    let mut hist_raw = String::from(
+        "REVISION\tUPDATED                 \tSTATUS    \tCHART        \tAPP VERSION\tDESCRIPTION\n",
+    );
+    for r in 1..=20 {
+        let _ = writeln!(
+            hist_raw,
+            "{r}\tMon Dec 01 10:00:{:02} 2026\tsuperseded\tweb-1.0.{r}\t1.0.{r}\tUpgrade complete",
+            r % 60
+        );
+    }
+    hist_raw.push_str(
+        "21\tMon Dec 02 11:00:00 2026\tfailed\tweb-1.0.21\t1.0.21\tUpgrade failed: timed out waiting for condition\n",
+    );
+    hist_raw
+        .push_str("22\tMon Dec 02 11:05:00 2026\tdeployed\tweb-1.0.22\t1.0.22\tRollback to 20\n");
+
+    let mut status_raw = String::from(
+        "NAME: web\nLAST DEPLOYED: Mon Dec  2 11:05:00 2026\nNAMESPACE: prod\nSTATUS: deployed\nREVISION: 22\nTEST SUITE: None\nRESOURCES:\n==> v1/Pod(related)\nNAME                    READY   STATUS             RESTARTS   AGE\n",
+    );
+    for i in 1..=16 {
+        let _ = writeln!(
+            status_raw,
+            "web-worker-{i:02}           1/1     Running            0          4h"
+        );
+    }
+    status_raw.push_str("web-migrate-01          0/1     CrashLoopBackOff   5          12m\n");
+    status_raw.push_str("NOTES:\n");
+    for i in 1..=25 {
+        let _ = writeln!(
+            status_raw,
+            "Note line {i:02}: run kubectl port-forward svc/web 8080:80 to inspect the chart."
+        );
+    }
+
+    let json_raw = "[{\"revision\":22,\"status\":\"deployed\",\"chart\":\"web-1.0.22\"}]\n";
+    let hist_file = stubs.path().join("hist.txt");
+    let status_file = stubs.path().join("status.txt");
+    let json_file = stubs.path().join("helm.json");
+    fs::write(&hist_file, &hist_raw).unwrap();
+    fs::write(&status_file, &status_raw).unwrap();
+    fs::write(&json_file, json_raw).unwrap();
+
+    install_stub(
+        stubs.path(),
+        "helm",
+        &format!(
+            r#"for a in "$@"; do
+  case "$a" in
+    -o|--output|--output=*|-o*|--json|--yaml|--debug) cat '{}'; exit 0 ;;
+  esac
+done
+case "$1" in
+  history|hist) cat '{}' ;;
+  status) cat '{}' ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac"#,
+            json_file.display(),
+            hist_file.display(),
+            status_file.display(),
+        ),
+    );
+
+    // 1. `helm history web` compacts cleanly with exact `[stdout:A-B]` & exact log replay.
+    let hist_out = run_with_stubs(
+        &root,
+        stubs.path(),
+        &["run", "--", "helm", "history", "web"],
+    );
+    assert!(hist_out.status.success(), "{}", stderr(&hist_out));
+    let hist_shown = stdout(&hist_out);
+    assert!(hist_shown.len() < hist_raw.len(), "{hist_shown}");
+    contains(&hist_shown, "helm history: 22 revisions");
+    contains(&hist_shown, "#21  failed");
+    contains(&hist_shown, "[stdout:");
+    let hist_id = run_id(&hist_out);
+    let hist_replay = cli(&root, &["log", &hist_id, "--stream", "stdout"]);
+    assert_eq!(stdout(&hist_replay), hist_raw);
+
+    // 2. `helm status web --show-resources` pins unhealthy pod & replays exact log.
+    let st_out = run_with_stubs(
+        &root,
+        stubs.path(),
+        &["run", "--", "helm", "status", "web", "--show-resources"],
+    );
+    assert!(st_out.status.success(), "{}", stderr(&st_out));
+    let st_shown = stdout(&st_out);
+    assert!(st_shown.len() < status_raw.len(), "{st_shown}");
+    contains(&st_shown, "helm status: web");
+    contains(&st_shown, "CrashLoopBackOff");
+    contains(&st_shown, "[stdout:");
+    let st_id = run_id(&st_out);
+    let st_replay = cli(&root, &["log", &st_id, "--stream", "stdout"]);
+    assert_eq!(stdout(&st_replay), status_raw);
+
+    // 3. Machine-format and debug flags fail closed and pass through untouched.
+    for args in [
+        &["run", "--", "helm", "history", "web", "-o", "json"][..],
+        &["run", "--", "helm", "history", "web", "--output=yaml"][..],
+        &["run", "--", "helm", "history", "web", "--json"][..],
+        &["run", "--", "helm", "status", "web", "--yaml"][..],
+        &["run", "--", "helm", "status", "web", "--debug"][..],
+    ] {
+        let out = run_with_stubs(&root, stubs.path(), args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), json_raw, "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn wave31_8_compose_ps_variants_compact_with_exact_replay_and_fail_closed() {
+    use std::fmt::Write as _;
+
+    let (_dir, root) = workspace();
+    let stubs = TempDir::new().unwrap();
+
+    let mut compose_v2 = String::from(
+        "NAME                 IMAGE                  COMMAND                   SERVICE     CREATED       STATUS                       PORTS\n",
+    );
+    for i in 1..=10 {
+        let _ = writeln!(
+            compose_v2,
+            "shop-worker-{i:<2}       ghcr.io/acme/wrk:1.4   \"worker --queues=all\"     worker      3 hours ago   Up 3 hours (healthy)         8080/tcp"
+        );
+    }
+    for i in 1..=6 {
+        let _ = writeln!(
+            compose_v2,
+            "shop-edge-{i:<2}         ghcr.io/acme/edge:1.4  \"nginx -g 'daemon off;'\"  edge        3 hours ago   running                      0.0.0.0:808{i}->80/tcp"
+        );
+    }
+    compose_v2.push_str(
+        "shop-migrate-1       ghcr.io/acme/api:1.4   \"./migrate up\"            migrate     6 min ago     Exited (1) 5 minutes ago\n",
+    );
+
+    let mut podman_raw = String::from(
+        "CONTAINER ID  IMAGE                  COMMAND           CREATED       STATUS                     PORTS      NAMES\n",
+    );
+    for i in 1..=12 {
+        let _ = writeln!(
+            podman_raw,
+            "a1b2c3d4e5{i:02}  ghcr.io/acme/api:1.4   \"./api-server\"    2 hours ago   Up 2 hours (healthy)       8080/tcp   app_api_{i}"
+        );
+    }
+    podman_raw.push_str(
+        "f9e8d7c6b5a4  ghcr.io/acme/cron:1.4  \"./cron-runner\"   1 hour ago    Exited (137) 4 minutes ago            app_cron_1\n",
+    );
+
+    let raw_passthrough = "shop-worker-1\nshop-edge-1\nshop-migrate-1\n";
+    let v2_file = stubs.path().join("compose_v2.txt");
+    let podman_file = stubs.path().join("podman_ps.txt");
+    let pass_file = stubs.path().join("pass.txt");
+    fs::write(&v2_file, &compose_v2).unwrap();
+    fs::write(&podman_file, &podman_raw).unwrap();
+    fs::write(&pass_file, raw_passthrough).unwrap();
+
+    let compose_script = |normal_file: &Path| {
+        format!(
+            r#"for a in "$@"; do
+  case "$a" in
+    --format|--format=*|-q|--quiet|--services|--json) cat '{}'; exit 0 ;;
+  esac
+done
+cat '{}'"#,
+            pass_file.display(),
+            normal_file.display(),
+        )
+    };
+    install_stub(stubs.path(), "docker", &compose_script(&v2_file));
+    install_stub(stubs.path(), "docker-compose", &compose_script(&v2_file));
+    install_stub(stubs.path(), "podman", &compose_script(&podman_file));
+    install_stub(
+        stubs.path(),
+        "podman-compose",
+        &compose_script(&podman_file),
+    );
+
+    for (args, expected_prefix, expected_unhealthy, expected_raw) in [
+        (
+            &["run", "--", "docker", "compose", "ps", "-a"][..],
+            "docker compose ps: 17 containers (1 need attention, 16 healthy)",
+            "shop-migrate-1",
+            compose_v2.as_str(),
+        ),
+        (
+            &["run", "--", "docker-compose", "ps"][..],
+            "docker compose ps: 17 containers (1 need attention, 16 healthy)",
+            "shop-migrate-1",
+            compose_v2.as_str(),
+        ),
+        (
+            &["run", "--", "podman", "compose", "ps", "-a"][..],
+            "podman compose ps: 13 containers (1 need attention, 12 healthy)",
+            "app_cron_1",
+            podman_raw.as_str(),
+        ),
+        (
+            &["run", "--", "podman-compose", "ps", "-a"][..],
+            "podman compose ps: 13 containers (1 need attention, 12 healthy)",
+            "app_cron_1",
+            podman_raw.as_str(),
+        ),
+    ] {
+        let out = run_with_stubs(&root, stubs.path(), args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        let shown = stdout(&out);
+        assert!(shown.len() < expected_raw.len(), "{args:?}:\n{shown}");
+        contains(&shown, expected_prefix);
+        contains(&shown, expected_unhealthy);
+        contains(&shown, "[stdout:");
+        let id = run_id(&out);
+        let replay = cli(&root, &["log", &id, "--stream", "stdout"]);
+        assert_eq!(stdout(&replay), expected_raw, "{args:?}");
+    }
+
+    // Machine/quiet/service-list flags fail closed and pass through untouched.
+    for args in [
+        &["run", "--", "docker", "compose", "ps", "--format", "json"][..],
+        &["run", "--", "docker", "compose", "ps", "-q"][..],
+        &["run", "--", "docker", "compose", "ps", "--services"][..],
+        &["run", "--", "podman", "compose", "ps", "--quiet"][..],
+        &["run", "--", "docker-compose", "ps", "--json"][..],
+        &["run", "--", "podman-compose", "ps", "--format=json"][..],
+    ] {
+        let out = run_with_stubs(&root, stubs.path(), args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), raw_passthrough, "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn wave31_8_gcloud_and_az_service_views_compact_with_exact_replay_and_fail_closed() {
+    use std::fmt::Write as _;
+
+    let (_dir, root) = workspace();
+    let stubs = TempDir::new().unwrap();
+
+    let mut gcloud_run = String::from(
+        "   SERVICE              REGION       URL                                             LAST DEPLOYED BY     LAST DEPLOYED AT\n",
+    );
+    for i in 1..=16 {
+        let _ = writeln!(
+            gcloud_run,
+            "✔  orders-svc-{i:02}        us-central1  https://orders-svc-{i:02}-abc.a.run.app       ci@acme.iam.gservice  2026-12-01T10:00:00Z"
+        );
+    }
+    gcloud_run.push_str(
+        "X  checkout-svc         us-central1  https://checkout-svc-abc.a.run.app            ci@acme.iam.gservice  2026-12-02T11:00:00Z\n",
+    );
+
+    let mut gcloud_gke = String::from(
+        "NAME             LOCATION     MASTER_VERSION   MASTER_IP       MACHINE_TYPE   NODE_VERSION     NUM_NODES  STATUS\n",
+    );
+    for i in 1..=14 {
+        let _ = writeln!(
+            gcloud_gke,
+            "prod-cluster-{i:02}  us-central1  1.31.2-gke.1000  34.10.20.{i:<3}    e2-standard-4  1.31.2-gke.1000  6          RUNNING"
+        );
+    }
+    gcloud_gke.push_str(
+        "staging-cluster  us-east1     1.31.2-gke.1000  34.10.20.99     e2-standard-4  1.31.2-gke.1000  3          DEGRADED\n",
+    );
+
+    let mut az_webapp = String::from(
+        "Name               Location    State    ResourceGroup  DefaultHostName\n\
+         -----------------  ----------  -------  -------------  -------------------------------\n",
+    );
+    for i in 1..=15 {
+        let _ = writeln!(
+            az_webapp,
+            "acme-web-{i:02}        eastus      Running  rg-prod        acme-web-{i:02}.azurewebsites.net"
+        );
+    }
+    az_webapp.push_str(
+        "acme-billing-api   eastus      Stopped  rg-prod        acme-billing-api.azurewebsites.net\n",
+    );
+
+    let mut az_containerapp = String::from(
+        "Name               Location    ResourceGroup  ProvisioningState  RunningStatus\n\
+         -----------------  ----------  -------------  -----------------  -------------\n",
+    );
+    for i in 1..=15 {
+        let _ = writeln!(
+            az_containerapp,
+            "ca-worker-{i:02}       westus2     rg-apps        Succeeded          Running"
+        );
+    }
+    az_containerapp
+        .push_str("ca-ingest-01       westus2     rg-apps        Failed             Stopped\n");
+
+    let machine_raw = "[{\"name\":\"checkout-svc\",\"status\":\"FAILED\"}]\n";
+    let f_run = stubs.path().join("gcloud_run.txt");
+    let f_gke = stubs.path().join("gcloud_gke.txt");
+    let f_web = stubs.path().join("az_web.txt");
+    let f_ca = stubs.path().join("az_ca.txt");
+    let f_mach = stubs.path().join("machine.json");
+    fs::write(&f_run, &gcloud_run).unwrap();
+    fs::write(&f_gke, &gcloud_gke).unwrap();
+    fs::write(&f_web, &az_webapp).unwrap();
+    fs::write(&f_ca, &az_containerapp).unwrap();
+    fs::write(&f_mach, machine_raw).unwrap();
+
+    install_stub(
+        stubs.path(),
+        "gcloud",
+        &format!(
+            r#"for a in "$@"; do
+  case "$a" in
+    --format|--format=*) cat '{}'; exit 0 ;;
+  esac
+done
+case "$1" in
+  run) cat '{}' ;;
+  container) cat '{}' ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac"#,
+            f_mach.display(),
+            f_run.display(),
+            f_gke.display(),
+        ),
+    );
+    install_stub(
+        stubs.path(),
+        "az",
+        &format!(
+            r#"prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ] || [ "$prev" = "--output" ]; then
+    [ "$a" != "table" ] && {{ cat '{}'; exit 0; }}
+  fi
+  case "$a" in
+    --query|--query=*|-ojson|-oyaml|-otsv|--output=json|--output=yaml|--output=tsv) cat '{}'; exit 0 ;;
+  esac
+  prev="$a"
+done
+case "$1" in
+  webapp) cat '{}' ;;
+  containerapp) cat '{}' ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac"#,
+            f_mach.display(),
+            f_mach.display(),
+            f_web.display(),
+            f_ca.display(),
+        ),
+    );
+
+    for (args, expected_label, expected_unhealthy, expected_raw) in [
+        (
+            &["run", "--", "gcloud", "run", "services", "list"][..],
+            "gcloud run services list: 17 row(s) (1 unhealthy/attention, 16 healthy)",
+            "checkout-svc",
+            gcloud_run.as_str(),
+        ),
+        (
+            &["run", "--", "gcloud", "container", "clusters", "list"][..],
+            "gcloud container clusters list: 15 row(s) (1 unhealthy/attention, 14 healthy)",
+            "staging-cluster",
+            gcloud_gke.as_str(),
+        ),
+        (
+            &["run", "--", "az", "webapp", "list", "-o", "table"][..],
+            "az webapp list: 16 row(s) (1 unhealthy/attention, 15 healthy)",
+            "acme-billing-api",
+            az_webapp.as_str(),
+        ),
+        (
+            &["run", "--", "az", "containerapp", "list", "-o", "table"][..],
+            "az containerapp list: 16 row(s) (1 unhealthy/attention, 15 healthy)",
+            "ca-ingest-01",
+            az_containerapp.as_str(),
+        ),
+    ] {
+        let out = run_with_stubs(&root, stubs.path(), args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        let shown = stdout(&out);
+        assert!(shown.len() < expected_raw.len(), "{args:?}:\n{shown}");
+        contains(&shown, expected_label);
+        contains(&shown, expected_unhealthy);
+        contains(&shown, "[stdout:");
+        let id = run_id(&out);
+        let replay = cli(&root, &["log", &id, "--stream", "stdout"]);
+        assert_eq!(stdout(&replay), expected_raw, "{args:?}");
+    }
+
+    // Machine-format and query flags fail closed and pass through untouched.
+    for args in [
+        &[
+            "run", "--", "gcloud", "run", "services", "list", "--format", "json",
+        ][..],
+        &[
+            "run",
+            "--",
+            "gcloud",
+            "container",
+            "clusters",
+            "list",
+            "--format=yaml",
+        ][..],
+        &["run", "--", "az", "webapp", "list", "-o", "json"][..],
+        &["run", "--", "az", "webapp", "list", "-o", "tsv"][..],
+        &[
+            "run",
+            "--",
+            "az",
+            "containerapp",
+            "list",
+            "--query",
+            "[].name",
+        ][..],
+    ] {
+        let out = run_with_stubs(&root, stubs.path(), args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), machine_raw, "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn wave31_8_pip_audit_and_bundle_audit_compact_with_wrappers_reruns_and_fail_closed() {
+    use std::fmt::Write as _;
+
+    let (_dir, root) = workspace();
+    let stubs = TempDir::new().unwrap();
+
+    let mut pip_raw = String::from(
+        "Name            Version  ID                  Fix Versions  Description\n\
+         --------------  -------  ------------------  ------------  ------------------------------------------------------------------\n",
+    );
+    // Enough advisories that the raw table overflows the preview budget, so the
+    // grouped view (which only replaces a preview when it is smaller) takes over.
+    for i in 1..=60 {
+        let _ = writeln!(
+            pip_raw,
+            "low-pkg-{i:02}      1.0.{i:<3}  PYSEC-2025-{i:04}     1.0.{:<8}  Minor advisory description text for package {i} with remediation details",
+            i + 1
+        );
+    }
+    let _ = writeln!(
+        pip_raw,
+        "cryptography    41.0.1   GHSA-xxxx-yyyy-9999 42.0.5        Critical remote authentication bypass vulnerability in TLS parser"
+    );
+
+    let mut ba_raw = String::new();
+    for i in 1..=10 {
+        let _ = write!(
+            ba_raw,
+            "Name: gem-low-{i:02}\nVersion: 1.0.{i}\nCVE: CVE-2025-{i:04}\nCriticality: Low\nURL: https://nvd.nist.gov/vuln/detail/CVE-2025-{i:04}\nTitle: Minor issue in gem {i} during serialization\nSolution: upgrade to >= 1.0.{}\n\n",
+            i + 1
+        );
+    }
+    ba_raw.push_str(
+        "Name: actionpack\nVersion: 7.0.4\nCVE: CVE-2024-55555\nCriticality: Critical\nURL: https://nvd.nist.gov/vuln/detail/CVE-2024-55555\nTitle: Critical XSS vulnerability in actionpack\nSolution: upgrade to ~> 7.0.8\n\nVulnerabilities found!\n",
+    );
+
+    let pass_raw = "{\"dependencies\":[]}\n";
+    let pip_file = stubs.path().join("pip.txt");
+    let ba_file = stubs.path().join("ba.txt");
+    let pass_file = stubs.path().join("pass.json");
+    fs::write(&pip_file, &pip_raw).unwrap();
+    fs::write(&ba_file, &ba_raw).unwrap();
+    fs::write(&pass_file, pass_raw).unwrap();
+
+    install_stub(
+        stubs.path(),
+        "pip-audit",
+        &format!(
+            r#"for a in "$@"; do
+  case "$a" in
+    --fix|-f|-f*|--format|--format=*|--json) cat '{}'; exit 0 ;;
+  esac
+done
+cat '{}'
+exit 1"#,
+            pass_file.display(),
+            pip_file.display(),
+        ),
+    );
+    install_stub(stubs.path(), "uv", r#"shift; exec "$@""#);
+
+    let ba_script = format!(
+        r#"for a in "$@"; do
+  case "$a" in
+    update|-F|-F*|-lu|--update|--json) cat '{}'; exit 0 ;;
+  esac
+done
+cat '{}'
+exit 1"#,
+        pass_file.display(),
+        ba_file.display(),
+    );
+    install_stub(stubs.path(), "bundle-audit", &ba_script);
+    install_stub(stubs.path(), "bundler-audit", &ba_script);
+    install_stub(
+        stubs.path(),
+        "bundle",
+        &format!(
+            r#"case "$1" in
+  exec) shift; exec "$@" ;;
+  audit) shift; exec bundle-audit "$@" ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac"#
+        ),
+    );
+
+    // 1. Direct & wrapped `pip-audit` and `bundle-audit`/`bundler-audit`/`bundle audit`.
+    for (args, expected_needle, expected_raw) in [
+        (
+            &["run", "--fresh", "--", "pip-audit", "--desc"][..],
+            "cryptography",
+            pip_raw.as_str(),
+        ),
+        (
+            &["run", "--fresh", "--", "uv", "run", "pip-audit", "--desc"][..],
+            "cryptography",
+            pip_raw.as_str(),
+        ),
+        (
+            &["run", "--fresh", "--", "bundle-audit", "check"][..],
+            "actionpack",
+            ba_raw.as_str(),
+        ),
+        (
+            &["run", "--fresh", "--", "bundler-audit"][..],
+            "actionpack",
+            ba_raw.as_str(),
+        ),
+        (
+            &["run", "--fresh", "--", "bundle", "audit"][..],
+            "actionpack",
+            ba_raw.as_str(),
+        ),
+        (
+            &["run", "--fresh", "--", "bundle", "exec", "bundle-audit"][..],
+            "actionpack",
+            ba_raw.as_str(),
+        ),
+    ] {
+        let out = run_with_stubs(&root, stubs.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+        let shown = stdout(&out);
+        assert!(shown.len() < expected_raw.len(), "{args:?}:\n{shown}");
+        contains(&shown, expected_needle);
+        contains(&shown, "[stdout:");
+        let id = run_id(&out);
+        let replay = cli(&root, &["log", &id, "--stream", "stdout"]);
+        assert_eq!(stdout(&replay), expected_raw, "{args:?}");
+    }
+
+    // 2. Fail-closed pass-through on mutating / machine-format flags.
+    for args in [
+        &["run", "--", "pip-audit", "--fix"][..],
+        &["run", "--", "pip-audit", "-fjson"][..],
+        &["run", "--", "pip-audit", "--json"][..],
+        &["run", "--", "uv", "run", "pip-audit", "--fix"][..],
+        &["run", "--", "bundle-audit", "update"][..],
+        &["run", "--", "bundle-audit", "check", "-Fjson"][..],
+        &["run", "--", "bundle-audit", "check", "-lu"][..],
+        &["run", "--", "bundle-audit", "check", "--json"][..],
+        &["run", "--", "bundle", "exec", "bundle-audit", "update"][..],
+    ] {
+        let out = run_with_stubs(&root, stubs.path(), args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), pass_raw, "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn wave33_rerun_deltas_status_flips_and_resume_coalescing_e2e() {
+    let (_dir, root) = workspace();
+    let stubs = TempDir::new().unwrap();
+    let state_file = stubs.path().join("pytest_stage");
+
+    let stage1 = "\
+============================= test session starts ==============================
+collected 6 items
+
+tests/test_billing.py .FF...                                             [100%]
+
+=================================== FAILURES ===================================
+_____________________________ test_apply_discount ______________________________
+
+    def test_apply_discount():
+>       assert apply_discount(100, 10) == 90
+E       AssertionError: assert 95 == 90
+
+tests/test_billing.py:14: AssertionError
+_____________________________ test_compute_tax _________________________________
+
+    def test_compute_tax():
+>       assert compute_tax(100) == 20
+E       AssertionError: assert 18 == 20
+
+tests/test_billing.py:22: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_billing.py::test_apply_discount - AssertionError: assert 95 == 90
+FAILED tests/test_billing.py::test_compute_tax - AssertionError: assert 18 == 20
+========================= 2 failed, 4 passed in 0.12s ==========================
+";
+    let stage2 = "\
+============================= test session starts ==============================
+collected 6 items
+
+tests/test_billing.py ..F...                                             [100%]
+
+=================================== FAILURES ===================================
+_____________________________ test_compute_tax _________________________________
+
+    def test_compute_tax():
+>       assert compute_tax(100) == 20
+E       AssertionError: assert 18 == 20
+
+tests/test_billing.py:22: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_billing.py::test_compute_tax - AssertionError: assert 18 == 20
+========================= 1 failed, 5 passed in 0.11s ==========================
+";
+    let stage3 = "\
+============================= test session starts ==============================
+collected 6 items
+
+tests/test_billing.py ......                                             [100%]
+
+============================== 6 passed in 0.09s ===============================
+";
+    let stage4 = "\
+============================= test session starts ==============================
+collected 6 items
+
+tests/test_billing.py .....F                                             [100%]
+
+=================================== FAILURES ===================================
+_____________________________ test_refund_edge _________________________________
+
+    def test_refund_edge():
+>       assert refund(50) == 50
+E       AssertionError: assert 0 == 50
+
+tests/test_billing.py:39: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_billing.py::test_refund_edge - AssertionError: assert 0 == 50
+========================= 1 failed, 5 passed in 0.10s ==========================
+";
+    let f1 = stubs.path().join("s1.txt");
+    let f2 = stubs.path().join("s2.txt");
+    let f3 = stubs.path().join("s3.txt");
+    let f4 = stubs.path().join("s4.txt");
+    fs::write(&f1, stage1).unwrap();
+    fs::write(&f2, stage2).unwrap();
+    fs::write(&f3, stage3).unwrap();
+    fs::write(&f4, stage4).unwrap();
+
+    install_stub(
+        stubs.path(),
+        "pytest",
+        &format!(
+            r#"stage=$(cat '{}')
+case "$stage" in
+  1) cat '{}'; exit 1 ;;
+  2) cat '{}'; exit 1 ;;
+  3) cat '{}'; exit 0 ;;
+  4) cat '{}'; exit 1 ;;
+esac"#,
+            state_file.display(),
+            f1.display(),
+            f2.display(),
+            f3.display(),
+            f4.display(),
+        ),
+    );
+
+    let run_pytest = |stage: &str| {
+        fs::write(&state_file, stage).unwrap();
+        run_with_stubs(&root, stubs.path(), &["run", "--", "pytest"])
+    };
+
+    // 1. Initial failure (2 failing tests).
+    let o1 = run_pytest("1");
+    assert_eq!(o1.status.code(), Some(1));
+    let id1 = run_id(&o1);
+    contains(&stdout(&o1), "test_apply_discount");
+    contains(&stdout(&o1), "test_compute_tax");
+
+    // 2. Identical rerun -> maximally compact unchanged notice, preserving exit 1.
+    let o2 = run_pytest("1");
+    assert_eq!(o2.status.code(), Some(1));
+    let id2 = run_id(&o2);
+    assert_eq!(stdout(&o2), format!("Output unchanged since {id1}.\n"));
+
+    // 3. Partial fix (`test_apply_discount` resolved, `test_compute_tax` still failing at shifted line).
+    let o3 = run_pytest("2");
+    assert_eq!(o3.status.code(), Some(1));
+    let id3 = run_id(&o3);
+    let s3 = stdout(&o3);
+    contains(&s3, &format!("Compared with {id2}:\n"));
+    contains(&s3, "- tests/test_billing.py::test_apply_discount ");
+    contains(&s3, "Still failing: 1 unchanged [stdout:");
+
+    // 4. All passing (`nonzero -> 0`).
+    let o4 = run_pytest("3");
+    assert_eq!(o4.status.code(), Some(0));
+    let id4 = run_id(&o4);
+    let s4 = stdout(&o4);
+    contains(&s4, &format!("Compared with {id3}:\n"));
+    contains(&s4, "- tests/test_billing.py::test_compute_tax ");
+    contains(&s4, "All 1 prior failure(s) resolved.");
+
+    // 5. Regression (`0 -> nonzero`).
+    let o5 = run_pytest("4");
+    assert_eq!(o5.status.code(), Some(1));
+    let id5 = run_id(&o5);
+    let s5 = stdout(&o5);
+    contains(&s5, &format!("Compared with {id4}:\n"));
+    contains(&s5, "+ tests/test_billing.py::test_refund_edge ");
+    contains(&s5, "[stdout:");
+
+    // 6. `justless resume` coalesces all 5 `pytest` runs onto 1 crisp line with
+    //    latest handle, latest exit 1, repeat count ×5, earliest handle, and prior exit 0.
+    let resumed = stdout(&cli(&root, &["resume"]));
+    let run_lines: Vec<&str> = resumed
+        .lines()
+        .filter(|line| line.starts_with("run-"))
+        .collect();
+    assert_eq!(run_lines.len(), 1, "{resumed}");
+    contains(
+        run_lines[0],
+        &format!("{id5} · pytest · exit 1 · ×5 (since {id1}, was exit 0)"),
+    );
+}

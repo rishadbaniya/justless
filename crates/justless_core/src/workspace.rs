@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
@@ -454,6 +455,10 @@ fn load_user_filters() -> Result<Vec<Rule>> {
         .with_context(|| format!("read {}", path.display()))?;
     let parsed = toml_edit::de::from_str::<GlobalFiltersFile>(&text)
         .with_context(|| format!("read {}", path.display()))?;
+    for (index, rule) in parsed.filters.iter().enumerate() {
+        rule.compile()
+            .with_context(|| format!("invalid filters[{index}] in {}", path.display()))?;
+    }
     Ok(parsed.filters)
 }
 
@@ -589,6 +594,95 @@ fn read_git_pointer(path: &Path) -> Option<String> {
     Some(line.to_owned())
 }
 
+/// Legacy Win32 path ceiling below which stripping `\\?\` stays safe without
+/// `longPathsEnabled` (248 leaves room for directory APIs and a NUL terminator).
+const WINDOWS_SAFE_PATH_LEN: usize = 248;
+
+fn is_windows_reserved_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    matches!(stem.len(), 3 | 4)
+        && (stem.eq_ignore_ascii_case("CON")
+            || stem.eq_ignore_ascii_case("PRN")
+            || stem.eq_ignore_ascii_case("AUX")
+            || stem.eq_ignore_ascii_case("NUL")
+            || (stem.len() == 4
+                && (stem[..3].eq_ignore_ascii_case("COM")
+                    || stem[..3].eq_ignore_ascii_case("LPT"))
+                && matches!(stem.as_bytes()[3], b'1'..=b'9')))
+}
+
+fn windows_components_safe(rest: &str) -> bool {
+    rest.split(['\\', '/']).all(|part| {
+        !matches!(part, "." | "..")
+            && !part.ends_with(['.', ' '])
+            && !is_windows_reserved_name(part)
+    })
+}
+
+/// Strips Windows extended-length verbatim prefixes (`\\?\C:\...` -> `C:\...`
+/// and `\\?\UNC\server\share\...` -> `\\server\share\...`) whenever the
+/// normalized path stays safely representable by ordinary Win32 APIs and shells.
+/// Keeps device namespaces (`\\?\Volume{...}\`, `\\?\GLOBALROOT\`,
+/// `\\?\PhysicalDrive0`), paths containing `..`, reserved device names,
+/// trailing dots/spaces, and long paths (`>= 248` chars) intact.
+pub fn normalize_windows_verbatim_str(path: &str) -> Cow<'_, str> {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return Cow::Borrowed(path);
+    };
+    if rest.len() >= 4
+        && rest[..3].eq_ignore_ascii_case("UNC")
+        && matches!(rest.as_bytes()[3], b'\\' | b'/')
+    {
+        let unc = &rest[4..];
+        let mut parts = unc.split(['\\', '/']);
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        if server.is_empty()
+            || share.is_empty()
+            || !windows_components_safe(unc)
+            || unc.len() + 2 >= WINDOWS_SAFE_PATH_LEN
+        {
+            return Cow::Borrowed(path);
+        }
+        return Cow::Owned(format!(r"\\{unc}"));
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && rest.len() < WINDOWS_SAFE_PATH_LEN
+        && windows_components_safe(&rest[3..])
+    {
+        return Cow::Borrowed(rest);
+    }
+    Cow::Borrowed(path)
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(text) => match normalize_windows_verbatim_str(text) {
+            Cow::Borrowed(same) if same.len() == text.len() => path,
+            Cow::Borrowed(trimmed) => PathBuf::from(trimmed),
+            Cow::Owned(normalized) => PathBuf::from(normalized),
+        },
+        None => path,
+    }
+}
+
+fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    #[cfg(windows)]
+    {
+        Ok(strip_windows_verbatim_path(canonical))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(canonical)
+    }
+}
+
 /// Parses a `<root>/.git` regular file (`gitdir: <path>`) and optional
 /// `<gitdir>/commondir` without spawning any subprocesses.
 fn parse_gitfile(root: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
@@ -597,7 +691,7 @@ fn parse_gitfile(root: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     if raw_gitdir.is_empty() {
         return None;
     }
-    let gitdir = root.join(raw_gitdir).canonicalize().ok()?;
+    let gitdir = canonicalize_clean(&root.join(raw_gitdir)).ok()?;
     if !gitdir.is_dir() {
         return None;
     }
@@ -609,7 +703,7 @@ fn parse_gitfile(root: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
             if raw_common.is_empty() {
                 return None;
             }
-            let common = gitdir.join(raw_common).canonicalize().ok()?;
+            let common = canonicalize_clean(&gitdir.join(raw_common)).ok()?;
             if !common.is_dir() {
                 return None;
             }
@@ -634,7 +728,7 @@ fn linked_worktree_common_dir(root: &Path) -> Option<PathBuf> {
     if !fs::symlink_metadata(&worktrees_link).is_ok_and(|meta| meta.is_dir()) {
         return None;
     }
-    let worktrees_dir = worktrees_link.canonicalize().ok()?;
+    let worktrees_dir = canonicalize_clean(&worktrees_link).ok()?;
     if gitdir == worktrees_dir || !gitdir.starts_with(&worktrees_dir) {
         return None;
     }
@@ -643,8 +737,8 @@ fn linked_worktree_common_dir(root: &Path) -> Option<PathBuf> {
     if backptr_raw.is_empty() {
         return None;
     }
-    let backptr = gitdir.join(backptr_raw).canonicalize().ok()?;
-    let expected_gitfile = root.join(".git").canonicalize().ok()?;
+    let backptr = canonicalize_clean(&gitdir.join(backptr_raw)).ok()?;
+    let expected_gitfile = canonicalize_clean(&root.join(".git")).ok()?;
     (backptr == expected_gitfile).then_some(common)
 }
 
@@ -658,7 +752,7 @@ fn linked_worktree_root(entry: &Path, common: &Path, worktrees: &Path) -> Option
     if !fs::symlink_metadata(entry).is_ok_and(|meta| meta.is_dir()) {
         return None;
     }
-    let gitdir = entry.canonicalize().ok()?;
+    let gitdir = canonicalize_clean(entry).ok()?;
     if gitdir == worktrees || !gitdir.starts_with(worktrees) {
         return None;
     }
@@ -687,7 +781,9 @@ pub fn git_common_dir(root: &Path) -> Option<PathBuf> {
     let dot_git = root.join(".git");
     let metadata = fs::symlink_metadata(&dot_git).ok()?;
     if metadata.is_dir() {
-        return dot_git.canonicalize().ok().filter(|path| path.is_dir());
+        return canonicalize_clean(&dot_git)
+            .ok()
+            .filter(|path| path.is_dir());
     }
     if metadata.is_file() {
         let (gitdir, common) = parse_gitfile(root)?;
@@ -746,7 +842,7 @@ pub fn existing_dir(path: &Path) -> Option<PathBuf> {
     }
     for ancestor in path.ancestors() {
         match fs::metadata(ancestor) {
-            Ok(metadata) if metadata.is_dir() => return ancestor.canonicalize().ok(),
+            Ok(metadata) if metadata.is_dir() => return canonicalize_clean(ancestor).ok(),
             // A `cwd` under a file names no directory there.
             Ok(_) => {}
             Err(error) if gone(&error) => {
@@ -793,9 +889,9 @@ impl Workspace {
     /// nearest directory above it that still exists, and the start or root given
     /// stands in for a working directory that was removed.
     fn locate(root: Option<&Path>, start: Option<&Path>, stand_in: bool) -> Result<Self> {
-        let current = std::env::current_dir().and_then(|dir| dir.canonicalize());
+        let current = std::env::current_dir().and_then(|dir| canonicalize_clean(&dir));
         let start = match start {
-            Some(start) => Some(match start.canonicalize() {
+            Some(start) => Some(match canonicalize_clean(start) {
                 Err(error) if stand_in && gone(&error) => existing_dir(start)
                     .ok_or(error)
                     .with_context(|| format!("open {}", start.display()))?,
@@ -804,10 +900,9 @@ impl Workspace {
             None => None,
         };
         let root = match root {
-            Some(root) => Some(
-                root.canonicalize()
-                    .with_context(|| format!("open {}", root.display()))?,
-            ),
+            Some(root) => {
+                Some(canonicalize_clean(root).with_context(|| format!("open {}", root.display()))?)
+            }
             None => None,
         };
         let cwd = match current {
@@ -871,7 +966,7 @@ impl Workspace {
     /// How a printed command starts, for an agent working where this one started.
     pub fn invocation(&self) -> Invocation {
         // A directory that cannot be resolved gets `--root`, which works from anywhere.
-        let origin = self.origin.canonicalize().ok();
+        let origin = canonicalize_clean(&self.origin).ok();
         let found = origin
             .as_deref()
             .is_some_and(|origin| found_root(origin) == self.root);
@@ -914,20 +1009,14 @@ impl Workspace {
             return None;
         }
         let primary_root = common_dir.parent()?;
-        let self_root = self
-            .root
-            .canonicalize()
-            .unwrap_or_else(|_| self.root.clone());
+        let self_root = canonicalize_clean(&self.root).unwrap_or_else(|_| self.root.clone());
         if primary_root == self_root {
             return None;
         }
         let shared_state = primary_root.join(".justless");
         if shared_state == self.state
             || !fs::symlink_metadata(&shared_state).is_ok_and(|meta| meta.is_dir())
-            || self
-                .state
-                .canonicalize()
-                .is_ok_and(|state| state == shared_state)
+            || canonicalize_clean(&self.state).is_ok_and(|state| state == shared_state)
         {
             return None;
         }
@@ -950,14 +1039,12 @@ impl Workspace {
         if !fs::symlink_metadata(&worktrees).is_ok_and(|meta| meta.is_dir()) {
             return Vec::new();
         }
-        let (Ok(worktrees), Ok(entries)) = (worktrees.canonicalize(), fs::read_dir(&worktrees))
+        let (Ok(worktrees), Ok(entries)) =
+            (canonicalize_clean(&worktrees), fs::read_dir(&worktrees))
         else {
             return Vec::new();
         };
-        let own = self
-            .state
-            .canonicalize()
-            .unwrap_or_else(|_| self.state.clone());
+        let own = canonicalize_clean(&self.state).unwrap_or_else(|_| self.state.clone());
         let mut dirs: Vec<PathBuf> = entries
             .flatten()
             .filter_map(|entry| linked_worktree_root(&entry.path(), &common, &worktrees))
@@ -965,7 +1052,7 @@ impl Workspace {
                 let state = root.join(".justless");
                 fs::symlink_metadata(&state)
                     .is_ok_and(|meta| meta.is_dir())
-                    .then(|| state.canonicalize().ok())
+                    .then(|| canonicalize_clean(&state).ok())
                     .flatten()
             })
             .filter(|state| *state != own)
@@ -991,9 +1078,7 @@ impl Workspace {
         for part in relative.components() {
             path.push(part);
         }
-        let canonical = path
-            .canonicalize()
-            .with_context(|| format!("open {file}"))?;
+        let canonical = canonicalize_clean(&path).with_context(|| format!("open {file}"))?;
         let regular_no_symlink = fs::symlink_metadata(&path)
             .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
         ensure!(
@@ -1037,6 +1122,13 @@ impl Workspace {
     }
 
     pub fn relative_file(&self, path: &Path) -> Option<String> {
+        #[cfg(windows)]
+        let normalized_owned = path
+            .to_str()
+            .map(normalize_windows_verbatim_str)
+            .map(|s| PathBuf::from(s.as_ref()));
+        #[cfg(windows)]
+        let path = normalized_owned.as_deref().unwrap_or(path);
         let relative = path.strip_prefix(&self.root).ok()?;
         let name = relative.to_str()?;
         self.source_path(name).ok()?;
@@ -1070,9 +1162,6 @@ impl Workspace {
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                for rule in &user_filters {
-                    rule.compile()?;
-                }
                 return Ok(Settings {
                     filters: user_filters,
                     ..Settings::default()
@@ -1092,14 +1181,15 @@ impl Workspace {
             .with_context(|| format!("read .justless.toml ({})", path.display()))?;
         let mut settings = toml_edit::de::from_str::<Settings>(&text)
             .with_context(|| format!("read .justless.toml ({})", path.display()))?;
+        for (index, rule) in settings.filters.iter().enumerate() {
+            rule.compile().with_context(|| {
+                format!("invalid setting filters[{index}] in {}", path.display())
+            })?;
+        }
         if !user_filters.is_empty() {
             let mut merged = user_filters;
             merged.extend(settings.filters);
             settings.filters = merged;
-        }
-        for rule in &settings.filters {
-            rule.compile()
-                .with_context(|| format!("invalid setting in {}", path.display()))?;
         }
         ensure!(
             settings.context_budget >= 128,
@@ -1142,6 +1232,12 @@ impl Workspace {
             "{}: max_runs must be positive (got {})",
             path.display(),
             settings.max_runs
+        );
+        ensure!(
+            settings.max_archive_bytes > 0,
+            "{}: max_archive_bytes must be positive (got {})",
+            path.display(),
+            settings.max_archive_bytes
         );
         ensure!(
             settings.max_run_bytes > 0,
@@ -1223,7 +1319,9 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 
 pub fn write_text(path: &Path, value: &str) -> Result<()> {
     let mut temporary = NamedTempFile::new_in(path.parent().context("output directory")?)?;
-    if let Ok(metadata) = fs::metadata(path) {
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && !metadata.file_type().is_symlink()
+    {
         temporary
             .as_file()
             .set_permissions(metadata.permissions())?;
@@ -1963,12 +2061,93 @@ on_empty = "failed cleanly"
             std::os::unix::fs::symlink(&outside, root.join("escape.txt")).unwrap();
             std::os::unix::fs::symlink(root.join("src/lib.rs"), root.join("alias.rs")).unwrap();
             std::os::unix::fs::symlink(&base, root.join("parent_link")).unwrap();
-            for bad in ["escape.txt", "alias.rs", "parent_link/outside.txt"] {
+            std::os::unix::fs::symlink(root.join("src"), root.join("inner_dir_link")).unwrap();
+            for bad in [
+                "escape.txt",
+                "alias.rs",
+                "parent_link/outside.txt",
+                "inner_dir_link/lib.rs",
+            ] {
                 assert!(
                     ws.source_path(bad).is_err(),
                     "expected symlink rejection for {bad:?}"
                 );
+                assert_eq!(
+                    ws.relative_file(&root.join(bad)),
+                    None,
+                    "relative_file must reject symlink path {bad:?}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn windows_verbatim_and_unc_paths_normalize_cleanly_while_preserving_special_namespaces() {
+        // Standard local drive verbatim paths strip `\\?\`.
+        assert_eq!(
+            normalize_windows_verbatim_str(r"\\?\C:\Users\dev\repo"),
+            r"C:\Users\dev\repo"
+        );
+        assert_eq!(
+            normalize_windows_verbatim_str(r"\\?\d:\work\proj\src\lib.rs"),
+            r"d:\work\proj\src\lib.rs"
+        );
+        // Verbatim UNC paths normalize to standard `\\server\share\...` form.
+        assert_eq!(
+            normalize_windows_verbatim_str(r"\\?\UNC\fileserver\code\repo"),
+            r"\\fileserver\code\repo"
+        );
+        assert_eq!(
+            normalize_windows_verbatim_str(r"\\?\unc\corp-nas\share\sub\file.rs"),
+            r"\\corp-nas\share\sub\file.rs"
+        );
+        // Plain Unix and ordinary Windows paths pass through untouched without allocating.
+        for plain in [
+            "/Users/dev/repo",
+            "src/lib.rs",
+            r"C:\Users\dev\repo",
+            r"\\fileserver\code\repo",
+        ] {
+            assert!(matches!(
+                normalize_windows_verbatim_str(plain),
+                Cow::Borrowed(s) if s == plain
+            ));
+        }
+        // Device namespaces, malformed UNC, parent traversal, trailing dot/space,
+        // reserved DOS device names, and legacy-MAX_PATH long paths stay verbatim.
+        let long_drive = format!(r"\\?\C:\{}", "segment\\".repeat(34));
+        for keep in [
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\repo",
+            r"\\?\PhysicalDrive0",
+            r"\\?\UNC\",
+            r"\\?\UNC\serveronly",
+            r"\\?\UNC\server\share\..\escape",
+            r"\\?\C:\Users\dev\..\other",
+            r"\\?\C:\Users\dev\trailingdot.",
+            r"\\?\C:\Users\dev\trailingspace ",
+            r"\\?\C:\Users\dev\CON\file.rs",
+            r"\\?\C:\Users\dev\nul.txt",
+            r"\\?\C:\Users\dev\COM1",
+            long_drive.as_str(),
+        ] {
+            assert_eq!(
+                normalize_windows_verbatim_str(keep).as_ref(),
+                keep,
+                "must preserve verbatim prefix for {keep:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_reject_zero_max_archive_bytes_with_exact_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = workspace(&root, &root);
+        let cfg = root.join(".justless.toml");
+        fs::write(&cfg, "max_archive_bytes = 0\n").unwrap();
+        let msg = format!("{:#}", ws.settings().err().expect("zero max_archive_bytes"));
+        assert!(msg.contains(&cfg.display().to_string()), "{msg}");
+        assert!(msg.contains("max_archive_bytes must be positive"), "{msg}");
     }
 }

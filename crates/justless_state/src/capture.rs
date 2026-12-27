@@ -1768,6 +1768,11 @@ impl Capture<'_> {
                 .iter()
                 .map(justless_reports::polyglot_tests::FailureItem::to_summary_item)
                 .collect();
+            if run.summary.outcomes.is_empty()
+                && let Some(first) = poly.text.lines().find(|line| !line.trim().is_empty())
+            {
+                run.summary.outcomes.push(first.trim().to_owned());
+            }
         }
         if lint_fallback && (run.summary.js.is_some() || polyglot_report.is_some()) {
             lint = None;
@@ -1801,11 +1806,16 @@ impl Capture<'_> {
                 .map(|(_, run)| run)
                 .filter(|prior| !prior.unfinished && !run.summary.other_commits(&prior.summary))
         };
-        // A truncated archive holds only a prefix, so its digests cannot show that
-        // two runs printed the same output.
+        // A truncated archive holds only a prefix, and a drained run can still
+        // receive late background output, so neither can prove identical streams.
         run.unchanged = run.produced_bytes.is_empty()
+            && !run.drained
+            && run.digests.len() == Stream::BOTH.len()
             && previous.as_ref().is_some_and(|p| {
-                p.produced_bytes.is_empty() && p.digests == run.digests && p.status == run.status
+                p.produced_bytes.is_empty()
+                    && !p.drained
+                    && p.digests == run.digests
+                    && p.status == run.status
             });
         // A clean build or lint run, in one line, when every line it printed is
         // Cargo's status.
@@ -1865,19 +1875,29 @@ impl Capture<'_> {
         if let Some((_, Some(summary))) = &grouped {
             run.summary = summary.clone();
         }
-        // `cargo test` totals, structured JS/TS test reports, and `xcodebuild`
-        // summaries account for every line of stdout, and of stderr when they
-        // cover it, so they replace what they cover.
+        // `cargo test` totals, structured JS/TS test reports, `xcodebuild`
+        // summaries, and polyglot test reports covering stderr account for every
+        // line of stdout, and of stderr when they cover it, so they replace what
+        // they cover.
+        let poly_has_diff = polyglot_report.is_some()
+            && previous.as_ref().is_some_and(|p| {
+                p.summary.kind == "tests"
+                    && (!run.summary.items.is_empty() || !p.summary.items.is_empty())
+            });
+        let poly_covers_stderr =
+            poly_has_diff && polyglot_report.as_ref().is_some_and(|p| p.covers_stderr);
         let whole = run.summary.cargo.is_some()
             || run.summary.js.is_some()
-            || run.summary.xcodebuild.is_some();
+            || run.summary.xcodebuild.is_some()
+            || poly_covers_stderr;
         let covers_stderr = run
             .summary
             .cargo
             .as_ref()
             .is_some_and(|totals| totals.stderr)
             || run.summary.js.as_ref().is_some_and(|report| report.stderr)
-            || run.summary.xcodebuild.is_some();
+            || run.summary.xcodebuild.is_some()
+            || poly_covers_stderr;
         let covered = if run.summary.js.is_some() {
             let stdout_raw = usize::try_from(lengths[0]).unwrap_or(usize::MAX);
             let stderr_raw = if covers_stderr {
@@ -2007,7 +2027,7 @@ impl Capture<'_> {
                 previews[target].1 = format!("Output unchanged since {}.\n", prior.id).into_bytes();
             }
         } else if let Some(poly) = polyglot_report
-            && previous.is_none()
+            && !poly_has_diff
             && (poly.covers_stderr && !fit_whole[1]
                 || !stdout_fits
                 || poly.text.len() + 64 < shown
@@ -2031,9 +2051,32 @@ impl Capture<'_> {
                 report = true;
                 run.replaced = Some("both".to_owned());
             }
-        } else if let Some(line) = clean.filter(|line| line.len() + 64 < shown) {
+        } else if let Some(mut line) = clean.filter(|line| line.len() + 64 < shown) {
             // Like findings, the line covers both streams. It saves more than the
-            // footer that then names the run, as for the floor.
+            // footer that then names the run, as for the floor. When a prior lint
+            // run failed with findings, note the resolved transition if it fits.
+            if let Some(prior) = &previous
+                && prior.summary.kind == "lint"
+                && !prior.summary.items.is_empty()
+                && prior.status != 0
+                && run.status == 0
+            {
+                let total: usize = prior
+                    .summary
+                    .items
+                    .iter()
+                    .filter_map(|item| item.digest.parse::<usize>().ok())
+                    .sum();
+                let resolved = format!(
+                    "{line}Compared with {}: {total} finding(s) in {} rule(s) resolved (exit {} -> 0).\n",
+                    prior.id,
+                    prior.summary.items.len(),
+                    prior.status
+                );
+                if resolved.len() + 64 < shown && resolved.len() <= max_bytes {
+                    line = resolved;
+                }
+            }
             previews[0].1 = line.into_bytes();
             previews[1].1.clear();
             report = true;
@@ -2128,9 +2171,11 @@ impl Capture<'_> {
             report = true;
             run.replaced = Some("both".to_owned());
         } else if run.produced_bytes.is_empty()
-            && selection.profile.is_none()
+            && (selection.profile.is_none()
+                || selection.profile == Some(justless_shell::filters::Profile::ComposeContainers))
             && run.summary.kind.is_empty()
         {
+            let no_profile = selection.profile.is_none();
             let cur_len = previews[0].1.len();
             let better = |len: usize| !stdout_fits || len + 64 < cur_len;
             let try_rep = |v: Option<String>| {
@@ -2145,15 +2190,18 @@ impl Capture<'_> {
             );
             let allow_merged_cli = cli_tag == Some("security_audit");
             let allow_merged_cloud = is_tf_validate;
+            let allow_cli = no_profile || cli_tag == Some("compose_ps");
             // JSON/tables/CSV reformatted for reading would break a program that parses them, so
             // only output that reaches the agent directly, or that is clipped anyway, is shown
             // as tables/CSV. A stream that fits takes a view only when it saves more than the footer.
-            let can_data = !merged
+            let can_data = no_profile
+                && !merged
                 && !selection.custom
                 && origin.is_none_or(|o| o.outline.is_none())
                 && (direct || !stdout_fits);
+            let mut audit_summary: Option<Summary> = None;
             let picked =
-                (!merged)
+                (no_profile && !merged)
                     .then(|| {
                         try_rep(
                             justless_views::deptree::is_supported(words)
@@ -2167,21 +2215,39 @@ impl Capture<'_> {
                     })
                     .flatten()
                     .or_else(|| {
-                        (!merged)
+                        (no_profile && !merged)
                             .then(|| try_rep(extra_inventory_view(words, &read_stdout, max_bytes)))
                             .flatten()
                     })
                     .or_else(|| {
-                        (!merged || allow_merged_cli)
+                        (allow_cli && (!merged || allow_merged_cli))
                             .then(|| {
-                                try_rep(cli_tag.and_then(|_| read_stdout(VIEW_LIMIT)).and_then(
-                                    |t| justless_views::cli_views::format(words, &t, max_bytes),
-                                ))
+                                let formatted = cli_tag
+                                    .and_then(|_| read_stdout(VIEW_LIMIT))
+                                    .and_then(|t| {
+                                        justless_views::cli_views::format(words, &t, max_bytes)
+                                    })
+                                    .map(|mut view| {
+                                        if cli_tag == Some("security_audit") {
+                                            let summary = audit_summary_from_view(&view);
+                                            if let Some(prior) = &previous
+                                                && let Some(delta) =
+                                                    summary.audit_delta(&prior.id, &prior.summary)
+                                                && view.len() + delta.len() <= max_bytes
+                                                && better(view.len() + delta.len())
+                                            {
+                                                view.push_str(&delta);
+                                            }
+                                            audit_summary = Some(summary);
+                                        }
+                                        view
+                                    });
+                                try_rep(formatted)
                             })
                             .flatten()
                     })
                     .or_else(|| {
-                        (!merged || allow_merged_cloud)
+                        (no_profile && (!merged || allow_merged_cloud))
                             .then(|| {
                                 try_rep(cloud_tag.and_then(|_| read_stdout(VIEW_LIMIT)).and_then(
                                     |t| justless_views::cloud_views::format(words, &t, max_bytes),
@@ -2225,13 +2291,17 @@ impl Capture<'_> {
                             .flatten()
                     });
             if let Some((bytes, is_report)) = picked {
+                if let Some(summary) = audit_summary {
+                    run.summary = summary;
+                }
                 previews[0].1 = bytes;
                 report = is_report;
                 run.replaced = Some(if merged { "both" } else { "stdout" }.to_owned());
             }
             // Real `terraform validate` / `tofu validate` emits diagnostic boxes on
             // stderr when invalid (or warnings on stderr alongside `Success!` on stdout).
-            if !merged
+            if no_profile
+                && !merged
                 && is_tf_validate
                 && lengths[1] > 0
                 && let Some(err_text) = read_redacted_text(
@@ -2555,6 +2625,62 @@ fn read_text(mut file: &File, length: u64, limit: u64) -> Option<String> {
     let mut bytes = Vec::new();
     file.take(length).read_to_end(&mut bytes).ok()?;
     String::from_utf8(bytes).ok()
+}
+
+/// Build a structured `audit` summary from a `cli_views::format_security_audit`
+/// output string so `resume` shows a concise audit headline and subsequent reruns
+/// can report `+` new / `-` resolved advisories. If the view truncated trailing
+/// advisories (`... +N more ...`), `items` stays empty so rerun deltas never
+/// falsely claim a truncated advisory was resolved.
+fn audit_summary_from_view(view: &str) -> Summary {
+    let mut lines = view.lines();
+    let Some(header) = lines.next().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Summary::default();
+    };
+    let mut items = Vec::new();
+    let mut truncated = false;
+    for raw in lines {
+        let line = raw.trim();
+        if line.starts_with("... +") {
+            truncated = true;
+            continue;
+        }
+        if !line.starts_with('[') {
+            continue;
+        }
+        let Some(before_bracket) = line.strip_suffix(']') else {
+            continue;
+        };
+        let Some((body, span)) = before_bracket.rsplit_once(" [stdout:") else {
+            continue;
+        };
+        let (first, last) = match span.split_once('-') {
+            Some((a, b)) => match (a.parse::<usize>(), b.parse::<usize>()) {
+                (Ok(a), Ok(b)) => (a, b),
+                _ => continue,
+            },
+            None => match span.parse::<usize>() {
+                Ok(n) => (n, n),
+                Err(_) => continue,
+            },
+        };
+        let (name, detail) = match body.split_once(": ") {
+            Some((n, d)) => (n.trim(), d.trim()),
+            None => (body.trim(), ""),
+        };
+        let mut item = justless_reports::summary::Item::new(name, detail, first);
+        item.last = last;
+        items.push(item);
+    }
+    if truncated {
+        items.clear();
+    }
+    Summary {
+        kind: "audit".to_owned(),
+        items,
+        outcomes: vec![header.to_owned()],
+        ..Summary::default()
+    }
 }
 
 /// Rewrite exact trailing `[stdout:N]` / `[stdout:A-B]` archive pointers on
@@ -7934,5 +8060,306 @@ tail = 2
         let pip_shown = String::from_utf8(pip_previews[0].1.clone()).unwrap();
         assert!(pip_shown.contains("pip-audit:"), "{pip_shown}");
         assert!(pip_shown.contains("[stdout:"), "{pip_shown}");
+    }
+
+    #[test]
+    fn wave31_8_compose_ps_helm_cloud_and_audit_wire_through_capture() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+
+        let record_cmd = |cmd: &[&str], out: &str, status: i32, max_bytes: usize| {
+            let args: Vec<OsString> = cmd.iter().map(OsString::from).collect();
+            let joined = cmd.join(" ");
+            record_cut(
+                &ws,
+                &args,
+                out.as_bytes(),
+                status,
+                max_bytes,
+                "w33-5-views",
+                (
+                    &Origin {
+                        command: joined.clone(),
+                        label: joined,
+                        note: String::new(),
+                        outline: None,
+                    },
+                    &[],
+                    false,
+                ),
+            )
+            .unwrap()
+        };
+
+        // 1. `podman compose ps` (`CONTAINER ID ... NAMES` format with `Profile::ComposeContainers`!)
+        let mut podman_raw = String::from(
+            "CONTAINER ID  IMAGE                  COMMAND           CREATED       STATUS                     PORTS      NAMES\n",
+        );
+        for i in 1..=12 {
+            let _ = writeln!(
+                podman_raw,
+                "a1b2c3d4e5{i:02}  ghcr.io/acme/api:1.4   \"./api-server\"    2 hours ago   Up 2 hours (healthy)       8080/tcp   app_api_{i}"
+            );
+        }
+        podman_raw.push_str(
+            "f9e8d7c6b5a4  ghcr.io/acme/cron:1.4  \"./cron-runner\"   1 hour ago    Exited (137) 4 minutes ago            app_cron_1\n",
+        );
+        let podman_rec = record_cmd(&["podman", "compose", "ps", "-a"], &podman_raw, 0, 1024);
+        assert!(
+            podman_rec.report,
+            "podman compose ps must fall through to cli_views::compose_ps"
+        );
+        let podman_view = String::from_utf8(podman_rec.previews[0].1.clone()).unwrap();
+        assert!(
+            podman_view.contains("podman compose ps: 13 containers (1 need attention, 12 healthy)"),
+            "{podman_view}"
+        );
+        assert!(podman_view.contains("app_cron_1"), "{podman_view}");
+        assert!(podman_view.contains("[stdout:14]"), "{podman_view}");
+
+        // 2. `docker compose ps` with Compose v2 `running` status (rejected by Inventory,
+        //    so capture must route through `cli_views::compose_ps`!).
+        let mut compose_raw = String::from(
+            "NAME                 IMAGE                  COMMAND                   SERVICE     CREATED       STATUS                       PORTS\n",
+        );
+        for i in 1..=10 {
+            let _ = writeln!(
+                compose_raw,
+                "shop-edge-{i:<2}         ghcr.io/acme/edge:1.4  \"nginx -g 'daemon off;'\"  edge        3 hours ago   running                      0.0.0.0:808{i}->80/tcp"
+            );
+        }
+        compose_raw.push_str(
+            "shop-migrate-1       ghcr.io/acme/api:1.4   \"./migrate up\"            migrate     6 min ago     Exited (1) 5 minutes ago\n",
+        );
+        let compose_rec = record_cmd(&["docker", "compose", "ps", "-a"], &compose_raw, 0, 1024);
+        assert!(compose_rec.report, "docker compose ps running must compact");
+        let compose_view = String::from_utf8(compose_rec.previews[0].1.clone()).unwrap();
+        assert!(
+            compose_view
+                .contains("docker compose ps: 11 containers (1 need attention, 10 healthy)"),
+            "{compose_view}"
+        );
+        assert!(compose_view.contains("shop-migrate-1"), "{compose_view}");
+        assert!(compose_view.contains("[stdout:12]"), "{compose_view}");
+
+        // 3. `helm history` & `helm status` (plus fail-closed `-o json`).
+        let mut helm_hist = String::from(
+            "REVISION\tUPDATED                 \tSTATUS    \tCHART        \tAPP VERSION\tDESCRIPTION\n",
+        );
+        for r in 1..=20 {
+            let _ = writeln!(
+                helm_hist,
+                "{r}\tMon Dec 01 10:00:{:02} 2026\tsuperseded\tweb-1.0.{r}\t1.0.{r}\tUpgrade complete",
+                r % 60
+            );
+        }
+        helm_hist.push_str(
+            "21\tMon Dec 02 11:00:00 2026\tfailed\tweb-1.0.21\t1.0.21\tUpgrade failed: context deadline exceeded\n",
+        );
+        helm_hist.push_str(
+            "22\tMon Dec 02 11:05:00 2026\tdeployed\tweb-1.0.22\t1.0.22\tRollback to 20\n",
+        );
+        let hist_rec = record_cmd(&["helm", "history", "web"], &helm_hist, 0, 1024);
+        assert!(hist_rec.report, "helm history must compact");
+        let hist_view = String::from_utf8(hist_rec.previews[0].1.clone()).unwrap();
+        assert!(
+            hist_view.contains("helm history: 22 revisions"),
+            "{hist_view}"
+        );
+        assert!(hist_view.contains("#21  failed"), "{hist_view}");
+        assert!(hist_view.contains("[stdout:"), "{hist_view}");
+
+        let hist_json = "[{\"revision\":1,\"status\":\"deployed\"}]\n";
+        let hist_json_rec = record_cmd(
+            &["helm", "history", "web", "-o", "json"],
+            hist_json,
+            0,
+            1024,
+        );
+        assert!(!hist_json_rec.report);
+        assert_eq!(hist_json_rec.previews[0].1, hist_json.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rerun_deltas_handle_audit_polyglot_and_never_falsely_match_exit_or_stderr_changes() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        // `load` matches run directories by canonical path (macOS temp dirs
+        // sit behind the `/var` -> `/private/var` symlink).
+        let root = dir.path().canonicalize().unwrap();
+        let ws = test_workspace(&root);
+        let settings = ws.settings().unwrap();
+        let run_capture = |args: &[OsString], stub: &Path, session: &str| {
+            let words: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
+            let selection =
+                justless_shell::filters::Selection::for_run(args, &settings.filters).unwrap();
+            let family = family_of(args, &selection);
+            let mut archive = Archive::create(&ws, &family, &label::label(&words), true).unwrap();
+            let mut cmd = Command::new(stub);
+            cmd.current_dir(&ws.cwd);
+            let status = exit_code(
+                archive
+                    .run(&mut cmd, settings.max_run_bytes, false)
+                    .unwrap()
+                    .unwrap(),
+            );
+            let capture = Capture {
+                workspace: &ws,
+                args,
+                words: &words,
+                selection: &selection,
+                max_bytes: 2048,
+                explicit_budget: true,
+                session,
+                subagent: None,
+                fresh: false,
+                window: false,
+                hook: true,
+                agent_footer: true,
+                merge: false,
+                merged: false,
+                redactor: None,
+                retention: (settings.max_runs, settings.max_archive_bytes),
+                origin: None,
+                pieces: &[],
+                json_grouping: false,
+                lossless_only: false,
+                ends_early: false,
+            };
+            capture.record(&mut archive, family, status, None).unwrap()
+        };
+
+        // 1. Identical stdout + different exit status OR different stderr NEVER matches unchanged.
+        let body = "row payload line for unchanged threshold verification 0123456789\n".repeat(4);
+        let out_file = dir.path().join("probe.out");
+        let err_file = dir.path().join("probe.err");
+        let code_file = dir.path().join("probe.code");
+        fs::write(&out_file, &body).unwrap();
+        fs::write(&err_file, "").unwrap();
+        fs::write(&code_file, "0").unwrap();
+        let probe_stub = fake_script(
+            dir.path(),
+            "probe_cmd",
+            &format!(
+                "cat '{}'; cat '{}' >&2; exit $(cat '{}')",
+                out_file.display(),
+                err_file.display(),
+                code_file.display()
+            ),
+        );
+        let probe_args = vec![OsString::from("probe_cmd")];
+        let ((_, _), _, r1) = run_capture(&probe_args, &probe_stub, "unchanged-check");
+        assert!(!r1.unchanged);
+        // Exact repeat -> unchanged!
+        let ((p2, _), _, r2) = run_capture(&probe_args, &probe_stub, "unchanged-check");
+        assert!(r2.unchanged);
+        assert_eq!(
+            String::from_utf8(p2[0].1.clone()).unwrap(),
+            format!("Output unchanged since {}.\n", r1.id)
+        );
+        // Flip exit code 0 -> 1 with identical stdout/stderr -> NOT unchanged!
+        fs::write(&code_file, "1").unwrap();
+        let ((p3, _), _, r3) = run_capture(&probe_args, &probe_stub, "unchanged-check");
+        assert!(!r3.unchanged);
+        assert_eq!(r3.status, 1);
+        let shown3 = String::from_utf8(p3[0].1.clone()).unwrap();
+        assert!(!shown3.contains("Output unchanged"), "{shown3}");
+        assert!(shown3.starts_with(body.lines().next().unwrap()), "{shown3}");
+        // Change stderr while keeping stdout & exit code identical -> NOT unchanged!
+        fs::write(&err_file, "warning: cache miss\n").unwrap();
+        let ((p4, _), _, r4) = run_capture(&probe_args, &probe_stub, "unchanged-check");
+        assert!(!r4.unchanged);
+        assert_eq!(
+            String::from_utf8(p4[1].1.clone()).unwrap(),
+            "warning: cache miss\n"
+        );
+
+        // 2. `pip-audit` rerun emits a concrete `Compared with` delta when
+        //    advisories change. Wide, padded columns (as pip-audit pads them for
+        //    long package names) let the view plus its delta beat the raw preview.
+        let pip_table = |rows: &[(String, String, String, String, String)]| {
+            let mut out = format!(
+                "{:<40}  {:<10}  {:<36}  {:<14}  {}\n{}  {}  {}  {}  {}\n",
+                "Name",
+                "Version",
+                "ID",
+                "Fix Versions",
+                "Description",
+                "-".repeat(40),
+                "-".repeat(10),
+                "-".repeat(36),
+                "-".repeat(14),
+                "-".repeat(20),
+            );
+            for (name, version, id, fix, desc) in rows {
+                let _ = writeln!(
+                    out,
+                    "{name:<40}  {version:<10}  {id:<36}  {fix:<14}  {desc}"
+                );
+            }
+            out
+        };
+        let pkg_row = |i: usize| {
+            (
+                format!("pkg-{i:02}"),
+                format!("1.0.{i}"),
+                format!("PYSEC-2025-{i:04}"),
+                format!("1.0.{}", i + 1),
+                format!("Advisory {i}"),
+            )
+        };
+        let pip1 = pip_table(&(1..=10).map(pkg_row).collect::<Vec<_>>());
+        let mut rows2: Vec<_> = (2..=10).map(pkg_row).collect();
+        rows2.push((
+            "urllib3".to_owned(),
+            "2.0.0".to_owned(),
+            "CVE-2025-9999".to_owned(),
+            "2.2.3".to_owned(),
+            "Header injection".to_owned(),
+        ));
+        let pip2 = pip_table(&rows2);
+        let pip_file = dir.path().join("pip.out");
+        fs::write(&pip_file, &pip1).unwrap();
+        let pip_stub = fake_script(
+            dir.path(),
+            "pip-audit",
+            &format!("cat '{}'\nexit 1", pip_file.display()),
+        );
+        let pip_args = vec![OsString::from("pip-audit"), OsString::from("--desc")];
+        let ((_, rep1), _, pa1) = run_capture(&pip_args, &pip_stub, "audit-rerun");
+        assert!(rep1);
+        assert_eq!(pa1.summary.kind, "audit");
+        assert_eq!(pa1.summary.items.len(), 10);
+
+        fs::write(&pip_file, &pip2).unwrap();
+        let ((pp2, rep2), _, pa2) = run_capture(&pip_args, &pip_stub, "audit-rerun");
+        assert!(rep2);
+        let shown2 = String::from_utf8(pp2[0].1.clone()).unwrap();
+        assert!(
+            shown2.contains(&format!("Compared with {}:\n", pa1.id)),
+            "{shown2}"
+        );
+        assert!(
+            shown2.contains("\n+ [vulnerability] urllib3 2.0.0 (CVE-2025-9999) ")
+                && shown2.contains("[stdout:12-12]\n"),
+            "{shown2}"
+        );
+        assert!(
+            shown2.contains("\n- [vulnerability] pkg-01 1.0.1 (PYSEC-2025-0001) ")
+                && shown2.contains("[prior stdout:3-3]\n"),
+            "{shown2}"
+        );
+        assert_eq!(pa2.summary.kind, "audit");
+        assert_eq!(pa2.summary.items.len(), 10);
+        // The archive keeps the exact raw stream and the child's exit status.
+        assert_eq!(pa2.status, 1);
+        assert_eq!(
+            fs::read(ws.state.join("runs").join(&pa2.id).join("stdout")).unwrap(),
+            pip2.as_bytes()
+        );
     }
 }

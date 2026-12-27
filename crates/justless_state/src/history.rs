@@ -1457,13 +1457,16 @@ pub fn history(
     }
     let mut report = Report::new(cap);
     let justless = workspace.justless();
+    let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
     let mut count = 0;
     for run in runs {
         let run = run?;
+        let raw_label = command(&run);
+        let label = redact_display(workspace, &mut redactor, &raw_label);
         report.line(format!(
             "{} · {} · {} · {} (epoch ms {})",
             run.id,
-            command(&run),
+            label,
             outcome(&run, &justless),
             age(run.completed_ms),
             run.completed_ms
@@ -1771,39 +1774,99 @@ fn has_any_run(workspace: &Workspace) -> bool {
     false
 }
 
+fn redact_display<'a>(
+    workspace: &Workspace,
+    redactor: &mut Option<Option<&'static justless_core::redact::Redactor>>,
+    text: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    match *redactor.get_or_insert_with(|| justless_core::redact::for_workspace(workspace)) {
+        Some(r) => r.text(text),
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
 /// Recent runs, inspected source and the last pack, with stale source marked.
 /// Returns `None` inside the text when the project has no recorded activity.
 fn activity_text(workspace: &Workspace, cap: usize) -> Result<String> {
+    struct ResumeRun {
+        latest: Run,
+        label: String,
+        key: Option<(String, String, String)>,
+        count: usize,
+        earliest_id: String,
+        prior_status: Option<i32>,
+    }
+
     let mut report = Report::new(cap);
     let activity: Activity = get_or_warn(&workspace.state.join("activity.json"));
     let justless = workspace.justless();
-    let mut has_runs = false;
     let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
     let mut digests: HashMap<String, Option<String>> = HashMap::new();
-    for run in records(workspace, false)?.take(5) {
+    // Coalesce repeated invocations of the exact same command in the same
+    // directory (`command_key`, `cwd`, label) onto one high-signal entry
+    // showing the latest run handle, latest exit status, and repeat span, so a
+    // streak of retries never crowds out earlier distinct commands.
+    let mut recent_runs: Vec<ResumeRun> = Vec::with_capacity(5);
+    for run in records(workspace, false)?.take(32) {
         let run = run?;
-        has_runs = true;
+        let label = command(&run);
+        let key = (!run.unfinished && !run.command_key.is_empty())
+            .then(|| (run.command_key.clone(), run.cwd.clone(), label.clone()));
+        if let Some(ref k) = key
+            && let Some(existing) = recent_runs
+                .iter_mut()
+                .find(|entry| entry.key.as_ref() == Some(k))
+        {
+            existing.count += 1;
+            existing.earliest_id = run.id;
+            if existing.prior_status.is_none() && run.status != existing.latest.status {
+                existing.prior_status = Some(run.status);
+            }
+            continue;
+        }
+        if recent_runs.len() < 5 {
+            let earliest_id = run.id.clone();
+            recent_runs.push(ResumeRun {
+                latest: run,
+                label,
+                key,
+                count: 1,
+                earliest_id,
+                prior_status: None,
+            });
+        }
+    }
+    let has_runs = !recent_runs.is_empty();
+    for entry in recent_runs {
+        let run = entry.latest;
+        let label = redact_display(workspace, &mut redactor, &entry.label);
+        let repeat = if entry.count > 1 {
+            match entry.prior_status {
+                Some(prev) => format!(
+                    " · ×{} (since {}, was exit {prev})",
+                    entry.count, entry.earliest_id
+                ),
+                None => format!(" · ×{} (since {})", entry.count, entry.earliest_id),
+            }
+        } else {
+            String::new()
+        };
+        let headline = run_headline(&run)
+            .map(|h| redact_display(workspace, &mut redactor, &h).into_owned())
+            .map(|h| format!(" · {}", justless_core::text::short(&h, 160)))
+            .unwrap_or_default();
         report.line(format!(
-            "{} · {} · {}{}{}",
+            "{} · {} · {}{}{}{}",
             run.id,
-            command(&run),
+            label,
             outcome(&run, &justless),
+            repeat,
             if run.unchanged {
                 " · unchanged output"
             } else {
                 ""
             },
-            run_headline(&run)
-                .map(|h| {
-                    match *redactor
-                        .get_or_insert_with(|| justless_core::redact::for_workspace(workspace))
-                    {
-                        Some(redactor) => redactor.text(&h).into_owned(),
-                        None => h,
-                    }
-                })
-                .map(|h| format!(" · {}", justless_core::text::short(&h, 160)))
-                .unwrap_or_default()
+            headline
         ));
         for d in run.diagnostics.iter().take(2) {
             let stale = run
@@ -1820,29 +1883,52 @@ fn activity_text(workspace: &Workspace, cap: usize) -> Result<String> {
         }
     }
     // Source ranges and the last pack share the space the runs leave. The pack
-    // keeps up to half of it, so neither list crowds out the other. A line that
-    // does not fit whole is left out, and files are hashed only while their
-    // lines can still fit.
+    // keeps up to half of it, so neither list crowds out the other. Fresh pack
+    // files come before `[source changed]` ones (matching `Read`/`Outline`),
+    // and files are hashed only while their lines can still fit.
     let room = report.left();
-    let mut pack = Vec::new();
+    let mut fresh_pack = Vec::new();
+    let mut stale_pack = Vec::new();
     let mut pack_bytes = 0;
+    let mut checked_pack = 0usize;
+    let partition_pack = activity.last_pack.len() <= 128;
     for (file, digest) in &activity.last_pack {
-        if pack_bytes >= room {
+        if !partition_pack && pack_bytes >= room {
             break;
         }
+        checked_pack += 1;
+        let fresh = current_cached(workspace, &mut digests, file, digest);
         let line = format!(
-            "Last pack: {file}{}",
-            if current_cached(workspace, &mut digests, file, digest) {
-                ""
-            } else {
-                " [source changed]"
-            }
+            "Last pack: {}{}",
+            justless_core::workspace::display_path(file),
+            if fresh { "" } else { " [source changed]" }
         );
-        pack_bytes += line.len() + 1;
-        pack.push(line);
+        if partition_pack {
+            if fresh {
+                fresh_pack.push(line);
+            } else {
+                stale_pack.push(line);
+            }
+        } else {
+            pack_bytes += line.len() + 1;
+            fresh_pack.push(line);
+        }
+    }
+    let mut pack = Vec::new();
+    if partition_pack {
+        for line in fresh_pack.into_iter().chain(stale_pack) {
+            if pack_bytes >= room {
+                break;
+            }
+            pack_bytes += line.len() + 1;
+            pack.push(line);
+        }
+    } else {
+        pack = fresh_pack;
     }
     let reserve = pack_bytes.min(room / 2);
-    let mut dropped = pack.len() < activity.last_pack.len();
+    let mut dropped =
+        pack.len() < activity.last_pack.len() || checked_pack < activity.last_pack.len();
     // Activity keeps the 32 most recent ranges and outlines, newest first.
     // Same-file `Read` ranges with matching staleness coalesce onto one compact
     // line (`Read file:10-40, 120-160`), redundant whole-file outlines are
@@ -3203,6 +3289,147 @@ mod tests {
                 ]
             ),
             alpha.len() as u64
+        );
+    }
+
+    #[test]
+    fn resume_coalesces_duplicate_commands_redacts_labels_and_orders_pack_fresh_first() {
+        let (_dir, ws) = temp_workspace();
+        ws.prepare_state().unwrap();
+        let runs_dir = ws.state.join("runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+        let now = now_ms();
+
+        let write_run = |id: &str,
+                         completed_ms: u64,
+                         status: i32,
+                         label: &str,
+                         family: &str,
+                         command_key: &str,
+                         summary: serde_json::Value| {
+            let dir = runs_dir.join(id);
+            fs::create_dir_all(&dir).unwrap();
+            let rec = serde_json::json!({
+                "id": id,
+                "status": status,
+                "raw_bytes": 1024,
+                "preview_bytes": 120,
+                "footer_bytes": 32,
+                "completed_ms": completed_ms,
+                "family": family,
+                "label": label,
+                "command_key": command_key,
+                "cwd": "",
+                "summary": summary,
+                "diagnostics": [],
+                "source_digests": {},
+            });
+            fs::write(dir.join("record.json"), rec.to_string()).unwrap();
+            fs::write(dir.join("stdout"), "").unwrap();
+            fs::write(dir.join("stderr"), "").unwrap();
+        };
+
+        // Earlier distinct commands before a 4-run retry streak of `cargo test`.
+        let secret = format!("{}{}", "gh", "p_") + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2";
+        write_run(
+            "run-clippy1",
+            now - 600,
+            0,
+            &format!("cargo clippy token={secret}"),
+            "lint",
+            "key-clippy",
+            serde_json::json!({"kind": "", "items": [], "outcomes": []}),
+        );
+        write_run(
+            "run-audit1",
+            now - 500,
+            1,
+            "pip-audit",
+            "other",
+            "key-audit",
+            serde_json::json!({
+                "kind": "audit",
+                "items": [],
+                "outcomes": ["pip-audit: 3 advisories (1 high, 2 low)"]
+            }),
+        );
+        // 4 repeated runs of the exact same `cargo test` command (3 failures -> 1 pass).
+        for (idx, (id, status, ms)) in [
+            ("run-t1", 101, now - 400),
+            ("run-t2", 101, now - 300),
+            ("run-t3", 101, now - 200),
+            ("run-t4", 0, now - 100),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let summary = if idx == 3 {
+                serde_json::json!({
+                    "kind": "tests",
+                    "items": [],
+                    "outcomes": ["test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"]
+                })
+            } else {
+                serde_json::json!({
+                    "kind": "tests",
+                    "items": [{"name": "tests::tax", "detail": "mismatch", "digest": "", "first": 4, "last": 8}],
+                    "outcomes": []
+                })
+            };
+            write_run(
+                id,
+                ms,
+                status,
+                "cargo test",
+                "cargo test",
+                "key-cargo-test",
+                summary,
+            );
+        }
+
+        // Pack with one moved/stale file (`src/old.rs`) and one fresh file (`src/new.rs`).
+        fs::create_dir_all(ws.root.join("src")).unwrap();
+        let fresh_body = "pub fn live() {}\n";
+        fs::write(ws.root.join("src/new.rs"), fresh_body).unwrap();
+        let mut pack = BTreeMap::new();
+        pack.insert("src/a_moved.rs".to_owned(), "stale-digest".to_owned());
+        pack.insert(
+            "src/z_live.rs".to_owned(),
+            capture::source_digest(fresh_body.as_bytes()),
+        );
+        fs::write(ws.root.join("src/z_live.rs"), fresh_body).unwrap();
+        saw_pack(&ws, pack);
+
+        let text = resume_text(&ws, 4000).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        // 4 repeated `cargo test` runs collapse to 1 line showing latest handle,
+        // latest exit 0, ×4 count, earliest handle, prior failure status, and pass headline.
+        assert_eq!(
+            lines[0], "run-t4 · cargo test · exit 0 · ×4 (since run-t1, was exit 101) · 14 passed",
+            "{text}"
+        );
+        // Earlier `pip-audit` and `cargo clippy` runs stay visible (not crowded out!).
+        assert_eq!(
+            lines[1], "run-audit1 · pip-audit · exit 1 · pip-audit: 3 advisories (1 high, 2 low)",
+            "{text}"
+        );
+        assert!(
+            lines[2].starts_with("run-clippy1 · cargo clippy token=[redacted:github-token"),
+            "command label secret must be redacted:\n{}",
+            lines[2]
+        );
+        assert!(
+            !text.contains(&secret),
+            "secret leaked into resume:\n{text}"
+        );
+        // Fresh `Last pack:` file sorts ahead of moved/stale `[source changed]` file.
+        let pos_fresh = text.find("Last pack: src/z_live.rs\n").expect(&text);
+        let pos_stale = text
+            .find("Last pack: src/a_moved.rs [source changed]\n")
+            .expect(&text);
+        assert!(
+            pos_fresh < pos_stale,
+            "fresh pack must precede stale:\n{text}"
         );
     }
 }

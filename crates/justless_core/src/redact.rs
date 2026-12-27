@@ -1507,6 +1507,67 @@ fn hex_digest(value: &[u8]) -> bool {
     value.len() >= 32 && value.iter().all(u8::is_ascii_hexdigit)
 }
 
+/// Standard 36-byte RFC 4122 UUID (`8-4-4-4-12` ASCII hex).
+fn is_uuid(value: &[u8]) -> bool {
+    value.len() == 36
+        && value.iter().enumerate().all(|(i, &b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// Whether the keyword suffix `name` explicitly names a public identifier
+/// (`token_id`, `api_key_id`, `secret_uuid`, `tokenId`, etc.).
+fn is_identifier_suffix(name: &[u8]) -> bool {
+    const CI_SUFFIXES: &[&[u8]] = &[b"_id", b"-id", b".id", b"_uuid", b"-uuid", b".uuid"];
+    if CI_SUFFIXES.iter().any(|suffix| {
+        name.len() >= suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    }) {
+        return true;
+    }
+    matches!(name, b"Id" | b"ID" | b"Uuid" | b"UUID")
+}
+
+/// Whether the keyword suffix `name` explicitly names a non-secret content
+/// digest/checksum/fingerprint (`token_sha256`, `secret_digest`, `key_checksum`).
+fn is_digest_suffix(name: &[u8]) -> bool {
+    const CI_SUFFIXES: &[&[u8]] = &[
+        b"_sha256",
+        b"-sha256",
+        b".sha256",
+        b"_sha512",
+        b"-sha512",
+        b".sha512",
+        b"_sha384",
+        b"-sha384",
+        b"_sha1",
+        b"-sha1",
+        b"_md5",
+        b"-md5",
+        b"_digest",
+        b"-digest",
+        b".digest",
+        b"_checksum",
+        b"-checksum",
+        b".checksum",
+        b"_fingerprint",
+        b"-fingerprint",
+        b".fingerprint",
+    ];
+    if CI_SUFFIXES.iter().any(|suffix| {
+        name.len() >= suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    }) {
+        return true;
+    }
+    matches!(
+        name,
+        b"Sha256" | b"SHA256" | b"Sha512" | b"Digest" | b"Checksum" | b"Fingerprint"
+    )
+}
+
 /// The keyword is part of a file name or path, such as `src/token.rs` or
 /// `secrets/db_password`, as a search prints before each line.
 fn file_name(hay: &[u8], start: usize, name: &[u8]) -> bool {
@@ -2665,8 +2726,12 @@ fn scan_hits(
                 && redactor.accepts(rule.check, value, context)
                 && !inside_marker(hay, whole.start())
                 && !inside_marker(hay, secret.start)
-                // A checksum after a source file name such as `src/to_tokens.rs`.
-                && !(generic && hex_digest(value) && SOURCE_FILE.is_match(name));
+                // A checksum after a source file name or explicit digest/checksum
+                // field, or an RFC 4122 UUID in an explicit `*_id`/`*_uuid` field.
+                && !(generic
+                    && hex_digest(value)
+                    && (SOURCE_FILE.is_match(name) || is_digest_suffix(name)))
+                && !(generic && is_uuid(value) && is_identifier_suffix(name));
             if visit(Hit {
                 start: whole.start(),
                 end: hit_end,
@@ -5272,5 +5337,170 @@ mod tests {
             );
             assert!(matches!(redactor.bytes(clean.as_bytes()), Cow::Borrowed(_)));
         }
+    }
+
+    #[test]
+    fn wave33_utf8_boundaries_crlf_bare_cr_streaming_and_zero_fp_hardening() {
+        let redactor = redactor();
+        assert_eq!(RULES_VERSION, "8");
+        assert!(SPECS.len() <= 64);
+
+        // 1. UTF-8 multibyte boundary safety across 2-, 3-, and 4-byte scalars
+        //    adjacent to secrets, under 1/2/3/5/13-byte streaming chunks and
+        //    tight window/hold cuts.
+        let gh = format!("{}{}", "gh", "p_") + &base62("w33-utf8-gh", 36);
+        let secret = base62("w33-utf8-sec", 22);
+        let utf8_line = format!("café 日本語 🚀 トークン:{gh} — password={secret} 完了✨\n");
+        let (expected_utf8, count) = redact(&redactor, utf8_line.as_bytes());
+        assert_eq!(count, 2);
+        let shown_utf8 = String::from_utf8(expected_utf8.clone()).expect("valid UTF-8");
+        assert!(
+            shown_utf8.contains("café 日本語 🚀 トークン:[redacted:github-token:"),
+            "{shown_utf8}"
+        );
+        assert!(
+            shown_utf8.contains("password=[redacted:secret:"),
+            "{shown_utf8}"
+        );
+        assert!(shown_utf8.ends_with(" 完了✨\n"), "{shown_utf8}");
+        assert!(!shown_utf8.contains(&gh) && !shown_utf8.contains(&secret));
+        assert_eq!(redactor.text(&utf8_line).as_ref(), shown_utf8);
+        for chunk_size in [1, 2, 3, 5, 13] {
+            let mut engine = Engine::new(&redactor, WINDOW, HOLD);
+            let mut streamed = Vec::new();
+            for chunk in utf8_line.as_bytes().chunks(chunk_size) {
+                engine.feed(chunk, &mut streamed);
+            }
+            engine.finish(&mut streamed);
+            assert_eq!(streamed, expected_utf8, "utf8 chunk={chunk_size} diverged");
+        }
+
+        // Long multibyte UTF-8 line crossing window and hold-back boundaries.
+        let (window, hold) = (512, 128);
+        let pad_before = "あé🚀".repeat(70); // 70 * 9 = 630 bytes (> window)
+        let pad_after = "中ü🎉".repeat(60);
+        let long_utf8 = format!("{pad_before} {gh} {pad_after} token={secret} {pad_after}\n");
+        let (expected_long, long_count) = redact(&redactor, long_utf8.as_bytes());
+        assert_eq!(long_count, 2);
+        let windowed_long = windowed(&redactor, long_utf8.as_bytes(), window, hold);
+        assert_eq!(windowed_long, expected_long);
+        let windowed_str = String::from_utf8(windowed_long).expect("windowed valid UTF-8");
+        assert!(!windowed_str.contains(&gh) && !windowed_str.contains(&secret));
+        assert!(windowed_str.starts_with(&pad_before));
+
+        // 2. `\r\n` (CRLF) and bare `\r` streaming consistency across chunk sizes
+        //    (including splits right between `\r` and `\n` and CR-only spinners).
+        let pem_crlf = format!(
+            "before\r\n{}BEGIN RSA PRIVATE KEY-----\r\n{}\r\n{}END RSA PRIVATE KEY-----\r\nafter token={secret}\r\n",
+            "-----",
+            pem_body("w33-crlf-pem", 3).join("\r\n"),
+            "-----"
+        );
+        let bare_cr_nl = format!("loading 10%\rtoken={secret}\rloading 50%\r{gh}\rdone 100%\n");
+        let bare_cr_eof = format!("step 1\rtoken={secret}\r");
+        for (name, sample, expected_hits) in [
+            ("pem-crlf", pem_crlf.as_str(), 2u64),
+            ("bare-cr-nl", bare_cr_nl.as_str(), 2u64),
+            ("bare-cr-eof", bare_cr_eof.as_str(), 1u64),
+        ] {
+            let (expected, hits) = redact(&redactor, sample.as_bytes());
+            assert_eq!(hits, expected_hits, "{name}");
+            let expected_str = String::from_utf8(expected.clone()).unwrap();
+            assert!(
+                !expected_str.contains(&secret) && !expected_str.contains(&gh),
+                "{name}"
+            );
+            assert_eq!(
+                redactor.bytes(sample.as_bytes()).as_ref(),
+                expected.as_slice(),
+                "{name}"
+            );
+            for chunk_size in [1, 2, 3, 7, 13] {
+                let mut engine = Engine::new(&redactor, WINDOW, HOLD);
+                let mut streamed = Vec::new();
+                for chunk in sample.as_bytes().chunks(chunk_size) {
+                    engine.feed(chunk, &mut streamed);
+                }
+                engine.finish(&mut streamed);
+                assert_eq!(streamed, expected, "{name}: chunk={chunk_size} diverged");
+            }
+        }
+        // Long bare-CR spinner stream exceeding window with no `\n`.
+        let cr_spinner = format!(
+            "{}token={secret}\r{}",
+            "Downloading 01%\r".repeat(50),
+            "Downloading 99%\r".repeat(50)
+        );
+        let (expected_cr, cr_hits) = redact(&redactor, cr_spinner.as_bytes());
+        assert_eq!(cr_hits, 1);
+        assert_eq!(
+            windowed(&redactor, cr_spinner.as_bytes(), 512, 128),
+            expected_cr
+        );
+
+        // 3. Zero false positives on ordinary Rust, SQL, URLs, UUIDs, and SHA-256 hashes.
+        let sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let negatives = [
+            // Rust
+            format!("let commit_sha = \"{sha256}\";\n"),
+            format!("let token_sha256 = \"{sha256}\";\n"),
+            format!("let secret_digest = \"{sha256}\";\n"),
+            format!("let token_id = \"{uuid}\";\n"),
+            format!("let api_key_id = Uuid::parse_str(\"{uuid}\")?;\n"),
+            "fn verify_token(token: &AuthToken2, secret: Option<SecretKey>) -> Result<bool> {\n"
+                .to_owned(),
+            // SQL
+            format!(
+                "SELECT id, status FROM sessions WHERE token_id = '{uuid}' AND active = true;\n"
+            ),
+            format!("UPDATE api_keys SET revoked_at = NOW() WHERE api_key_id = '{uuid}';\n"),
+            format!("INSERT INTO blobs (token_checksum) VALUES ('{sha256}');\n"),
+            format!("SELECT * FROM artifacts WHERE secret_sha256 = '{sha256}';\n"),
+            // URLs (no embedded password)
+            format!("https://api.example.com:8443/v1/users/alice@example.com?id={uuid}\n"),
+            format!("https://registry.example.com/v2/app/manifests/sha256:{sha256}\n"),
+            format!("oci://ghcr.io/acme/service:v1.2.3@sha256:{sha256}\n"),
+            "https://user@github.com/acme/repo.git\n".to_owned(),
+            format!("https://auth.example.com/oauth?client_id={uuid}&token_type=bearer\n"),
+            // Bare UUIDs and SHA-256 hashes
+            format!("request_id={uuid} trace={uuid}\n"),
+            format!("sha256 {sha256}  target/release/justless\n"),
+        ];
+        for line in &negatives {
+            let (out, hits) = redact(&redactor, line.as_bytes());
+            assert_eq!(
+                hits,
+                0,
+                "false positive on {line:?} -> {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            assert!(matches!(redactor.bytes(line.as_bytes()), Cow::Borrowed(_)));
+        }
+
+        // Positive controls: `SECRET_KEY=<sha256>` and a non-UUID secret in
+        // `token_id=<random>` MUST still redact.
+        for line in [
+            format!("SECRET_KEY={sha256}\n"),
+            format!("token_id={secret}\n"),
+        ] {
+            let (out, hits) = redact(&redactor, line.as_bytes());
+            assert_eq!(hits, 1, "expected redaction on {line:?}");
+            let shown = String::from_utf8(out).unwrap();
+            assert!(shown.contains("[redacted:secret:"), "{shown}");
+        }
+
+        // 4. Dropped/missing salt key file gracefully falls back to unhashed markers
+        //    without panicking or failing.
+        let tmp = tempfile::tempdir().unwrap();
+        let dropped_key = tmp.path().join(".justless/redact.key");
+        drop(tmp);
+        let fallback = Redactor::build(&[], KeySource::File(dropped_key)).unwrap();
+        let probe = format!("GITHUB_TOKEN={gh}\n");
+        let fallback_out = fallback.text(&probe);
+        assert_eq!(
+            fallback_out.as_ref(),
+            "GITHUB_TOKEN=[redacted:github-token]\n"
+        );
     }
 }

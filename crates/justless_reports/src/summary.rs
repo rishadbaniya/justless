@@ -512,6 +512,8 @@ fn cloud_view_label(words: &[&str]) -> Option<&'static str> {
         "kube_diff" => Some("kubectl diff"),
         "kubectl rollout history" => Some("kubectl rollout history"),
         "helm_manifest" => Some("helm manifest"),
+        "helm history" => Some("helm history"),
+        "helm status" => Some("helm status"),
         "terraform validate" => Some("terraform validate"),
         "tofu validate" => Some("tofu validate"),
         "terragrunt validate" => Some("terragrunt validate"),
@@ -5034,9 +5036,64 @@ impl Summary {
                     self.outcomes.last().cloned()
                 }
             }
-            "inventory" | "search" | "listing" => self.outcomes.first().cloned(),
+            "audit" | "inventory" | "search" | "listing" => self.outcomes.first().cloned(),
             _ => None,
         }
+    }
+
+    /// Concise rerun delta block (`Compared with <id>:`) for security audit
+    /// summaries (`kind == "audit"`), listing newly appeared advisories with
+    /// exact line pointers into the new run and resolved advisories with prior
+    /// line pointers. Returns `None` when kinds do not match or both runs have
+    /// no indexed advisories.
+    pub fn audit_delta(&self, prior_id: &str, old: &Summary) -> Option<String> {
+        if self.kind != "audit"
+            || old.kind != "audit"
+            || (self.items.is_empty() && old.items.is_empty())
+        {
+            return None;
+        }
+        let known = Item::counts(&old.items);
+        let current = Item::counts(&self.items);
+        let mut out = format!("Compared with {prior_id}:\n");
+        let mut unmatched = known.clone();
+        let mut added = 0usize;
+        for item in &self.items {
+            match unmatched.get_mut(&item.key()) {
+                Some(left) if *left > 0 => *left -= 1,
+                _ => {
+                    added += 1;
+                    out.push_str("+ ");
+                    item.write_display(&mut out);
+                    out.push('\n');
+                }
+            }
+        }
+        let mut unmatched = current.clone();
+        let mut resolved = 0usize;
+        for item in &old.items {
+            match unmatched.get_mut(&item.key()) {
+                Some(left) if *left > 0 => *left -= 1,
+                _ => {
+                    resolved += 1;
+                    let _ = writeln!(
+                        out,
+                        "- {} {} [prior {}:{}-{}]",
+                        item.name,
+                        item.detail,
+                        item.stream_name(),
+                        item.first,
+                        item.last
+                    );
+                }
+            }
+        }
+        if added == 0 && resolved == 0 {
+            out.push_str("Advisories unchanged; raw output may differ.\n");
+        } else if self.items.is_empty() && resolved > 0 {
+            let _ = writeln!(out, "All {resolved} prior advisory/advisories resolved.");
+        }
+        Some(out)
     }
 
     pub fn render(&self, previous: Option<(&str, &Summary)>, status: i32) -> Option<String> {
@@ -5154,10 +5211,12 @@ impl Summary {
                 }
             }
             let mut unmatched = current.clone();
+            let mut resolved = 0usize;
             for item in &old.items {
                 match unmatched.get_mut(&item.key()) {
                     Some(left) if *left > 0 => *left -= 1,
                     _ => {
+                        resolved += 1;
                         let _ = writeln!(
                             report,
                             "- {} {} [prior {}:{}-{}]",
@@ -5176,6 +5235,32 @@ impl Summary {
                 } else {
                     "Indexed items unchanged; raw output may differ.\n"
                 });
+            }
+            if self.kind == "tests" {
+                if status == 0 && self.items.is_empty() && resolved > 0 {
+                    let _ = writeln!(report, "All {resolved} prior failure(s) resolved.");
+                } else if self.js.is_none() && !remaining.is_empty() {
+                    let mut ptrs = String::new();
+                    for (idx, item) in remaining.iter().take(6).enumerate() {
+                        if idx > 0 {
+                            ptrs.push_str(", ");
+                        }
+                        if item.first == item.last {
+                            let _ = write!(ptrs, "{}:{}", item.stream_name(), item.first);
+                        } else {
+                            let _ =
+                                write!(ptrs, "{}:{}-{}", item.stream_name(), item.first, item.last);
+                        }
+                    }
+                    if remaining.len() > 6 {
+                        let _ = write!(ptrs, ", +{} more", remaining.len() - 6);
+                    }
+                    let _ = writeln!(
+                        report,
+                        "Still failing: {} unchanged [{ptrs}]",
+                        remaining.len()
+                    );
+                }
             }
             if self.kind == "plan"
                 && let Some(plan) = &self.plan
@@ -5316,6 +5401,14 @@ impl Summary {
         }
         if let Some(totals) = self.cargo.as_ref().filter(|_| self.kind == "tests") {
             if totals.nextest_summary.is_some() {
+                if totals.nextest_failures.len() > self.items.len() {
+                    for fail in &totals.nextest_failures {
+                        if !self.items.iter().any(|item| fail.contains(&item.name)) {
+                            report.push_str(fail);
+                            report.push('\n');
+                        }
+                    }
+                }
                 report.push_str(&totals.render_nextest_summary());
             } else {
                 report.push_str(&totals.render());
@@ -9005,6 +9098,148 @@ Tests: 5, Assertions: 8, Risky: 1.
                 "Tests\\Unit\\BrokenTest > parses config syntax error, unexpected token \"}\" [stdout:2-2]"
             ),
             "{pf}"
+        );
+    }
+
+    #[test]
+    fn wave31_8_cloud_views_compactor_labels_and_crisp_rerun_deltas() {
+        // 1. Wave 31-8 `helm history`, `helm status`, `gcloud run/container`,
+        //    and `az webapp/containerapp` labels + fail-closed machine flags.
+        for (words, expected) in [
+            (&["helm", "history", "web"][..], "helm history"),
+            (&["helm", "-n", "prod", "hist", "web"][..], "helm history"),
+            (&["helm", "status", "web"][..], "helm status"),
+            (
+                &["helm", "-n", "prod", "status", "web", "--show-resources"][..],
+                "helm status",
+            ),
+            (&["gcloud", "run", "services", "list"][..], "gcloud list"),
+            (
+                &["gcloud", "container", "clusters", "list"][..],
+                "gcloud list",
+            ),
+            (&["az", "webapp", "list", "-o", "table"][..], "az list"),
+            (
+                &["az", "containerapp", "list", "-o", "table"][..],
+                "az list",
+            ),
+        ] {
+            assert_eq!(compactor_label(words), Some(expected), "{words:?}");
+        }
+        for rejected in [
+            &["helm", "history", "web", "-o", "json"][..],
+            &["helm", "history", "web", "--output=yaml"][..],
+            &["helm", "history", "web", "--json"][..],
+            &["helm", "history", "web", "--yaml"][..],
+            &["helm", "history", "web", "--debug"][..],
+            &["helm", "status", "web", "-o", "json"][..],
+            &["helm", "status", "web", "--output", "yaml"][..],
+            &["helm", "status", "web", "--debug"][..],
+            &["gcloud", "run", "services", "list", "--format", "json"][..],
+            &["gcloud", "container", "clusters", "list", "--format=yaml"][..],
+            &["az", "webapp", "list", "-o", "json"][..],
+            &["az", "webapp", "list", "-o", "tsv"][..],
+            &["az", "containerapp", "list", "--query", "[].name"][..],
+        ] {
+            assert_eq!(compactor_label(rejected), None, "{rejected:?}");
+        }
+
+        // 2. Test rerun deltas: partial fix keeps exact new-run line pointers for
+        //    still-failing tests, full recovery marks `nonzero -> 0` resolution,
+        //    and `0 -> nonzero` regression surfaces `+` new failures with pointers.
+        let r1 = Summary {
+            kind: "tests".into(),
+            items: vec![
+                Item::new("tests::alpha", "expected 1, got 2", 10),
+                Item::new("tests::beta", "panic at src/b.rs:5", 22),
+            ],
+            outcomes: vec!["test result: FAILED. 3 passed; 2 failed; 0 ignored".into()],
+            ..Summary::default()
+        };
+        let r2 = Summary {
+            kind: "tests".into(),
+            items: vec![
+                Item::new("tests::beta", "panic at src/b.rs:5", 14),
+                Item::new("tests::gamma", "timeout at src/g.rs:9", 30),
+            ],
+            outcomes: vec!["test result: FAILED. 3 passed; 2 failed; 0 ignored".into()],
+            ..Summary::default()
+        };
+        let delta_partial = r2.render(Some(("run-1", &r1)), 101).unwrap();
+        assert!(
+            delta_partial.contains("Compared with run-1:\n"),
+            "{delta_partial}"
+        );
+        assert!(
+            delta_partial.contains("+ tests::gamma timeout at src/g.rs:9 [stdout:30-30]\n"),
+            "{delta_partial}"
+        );
+        assert!(
+            delta_partial.contains("- tests::alpha expected 1, got 2 [prior stdout:10-10]\n"),
+            "{delta_partial}"
+        );
+        assert!(
+            delta_partial.contains("Still failing: 1 unchanged [stdout:14]\n"),
+            "must preserve exact new-run line pointer for still-failing test:\n{delta_partial}"
+        );
+
+        let r3_pass = Summary {
+            kind: "tests".into(),
+            items: Vec::new(),
+            outcomes: vec!["test result: ok. 5 passed; 0 failed; 0 ignored".into()],
+            ..Summary::default()
+        };
+        let delta_pass = r3_pass.render(Some(("run-2", &r2)), 0).unwrap();
+        assert!(
+            delta_pass.contains("All 2 prior failure(s) resolved.\n"),
+            "{delta_pass}"
+        );
+        assert!(delta_pass.contains("- tests::beta "), "{delta_pass}");
+        assert!(delta_pass.contains("- tests::gamma "), "{delta_pass}");
+
+        let r4_regress = Summary {
+            kind: "tests".into(),
+            items: vec![Item::new("tests::delta", "assert_eq failed", 18)],
+            outcomes: vec!["test result: FAILED. 4 passed; 1 failed; 0 ignored".into()],
+            ..Summary::default()
+        };
+        let delta_regress = r4_regress.render(Some(("run-3", &r3_pass)), 101).unwrap();
+        assert!(
+            delta_regress.contains("+ tests::delta assert_eq failed [stdout:18-18]\n"),
+            "{delta_regress}"
+        );
+
+        // 3. Audit summary headline & delta (`audit_delta`).
+        let audit1 = Summary {
+            kind: "audit".into(),
+            items: vec![
+                Item::new("[CRITICAL] cryptography (GHSA-1)", "auth bypass", 8),
+                Item::new("[LOW] pkg-a (PYSEC-1)", "minor warning", 12),
+            ],
+            outcomes: vec!["pip-audit: 2 advisories (1 critical, 1 low)".into()],
+            ..Summary::default()
+        };
+        assert_eq!(
+            audit1.headline().as_deref(),
+            Some("pip-audit: 2 advisories (1 critical, 1 low)")
+        );
+        let audit2 = Summary {
+            kind: "audit".into(),
+            items: vec![
+                Item::new("[HIGH] urllib3 (CVE-2025-9999)", "header injection", 5),
+                Item::new("[LOW] pkg-a (PYSEC-1)", "minor warning", 10),
+            ],
+            outcomes: vec!["pip-audit: 2 advisories (1 high, 1 low)".into()],
+            ..Summary::default()
+        };
+        let adelta = audit2.audit_delta("run-a1", &audit1).unwrap();
+        assert!(
+            adelta.contains("+ [HIGH] urllib3 (CVE-2025-9999) header injection [stdout:5-5]\n"),
+            "{adelta}"
+        );
+        assert!(
+            adelta.contains("- [CRITICAL] cryptography (GHSA-1) auth bypass [prior stdout:8-8]\n"),
+            "{adelta}"
         );
     }
 }
