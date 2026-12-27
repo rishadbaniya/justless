@@ -2512,13 +2512,17 @@ struct Edit {
 fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> Result<()> {
     let mut input = String::new();
     match args.value_of("replacement-file") {
-        Some(path) => input = fs::read_to_string(path)?,
+        Some(path) => {
+            input = fs::read_to_string(path)
+                .with_context(|| format!("read replacement file {path}"))?;
+        }
         None => {
             io::stdin().read_to_string(&mut input)?;
         }
     }
-    let edits: Vec<Edit> = if args.is_present("batch") {
-        serde_json::from_str(&input)?
+    let is_batch = args.is_present("batch");
+    let edits: Vec<Edit> = if is_batch {
+        serde_json::from_str(&input).context("parse --batch JSON array of edits")?
     } else {
         vec![Edit {
             selector: args.value_of("selector").unwrap().into(),
@@ -2537,9 +2541,16 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
         source.index(file)?;
     }
     let mut resolved = Vec::new();
-    for edit in edits {
-        let span = source.resolve(&edit.selector, args.value_of("revision"), true)?;
-        let after = matches!(edit.mode, Mode::After);
+    for (idx, edit) in edits.into_iter().enumerate() {
+        let span = source
+            .resolve(&edit.selector, args.value_of("revision"), true)
+            .map_err(|err| {
+                if is_batch {
+                    anyhow::anyhow!("batch edit #{} (`{}`): {err}", idx + 1, edit.selector)
+                } else {
+                    err
+                }
+            })?;
         let span = match edit.mode {
             Mode::Replace => span,
             Mode::Before => {
@@ -2552,22 +2563,45 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
             }
         };
         ensure!(!edit.replacement.contains('\0'), "replacement must be text");
-        resolved.push((span, edit.replacement, after, edit.selector));
+        resolved.push((span, edit.replacement, edit.mode, edit.selector));
     }
-    resolved.sort_by_key(|(range, _, _, _)| (range.start, range.end));
+    resolved.sort_by_key(|(range, _, mode, _)| {
+        let mode_rank: u8 = match mode {
+            Mode::After => 0,
+            Mode::Before => 1,
+            Mode::Replace => 2,
+        };
+        (range.start, range.end, mode_rank)
+    });
     for pair in resolved.windows(2) {
-        if !(pair[0].0.end <= pair[1].0.start && pair[0].0.start != pair[1].0.start) {
-            let line_span = |range: &std::ops::Range<usize>| {
+        let (a_range, _, a_mode, a_sel) = &pair[0];
+        let (b_range, _, b_mode, b_sel) = &pair[1];
+        let allowed_after_before_replace = a_range.is_empty()
+            && matches!(a_mode, Mode::After)
+            && matches!(b_mode, Mode::Replace)
+            && !b_range.is_empty()
+            && a_range.start == b_range.start;
+        let disjoint = a_range.end <= b_range.start
+            && (a_range.start != b_range.start || allowed_after_before_replace);
+        if !disjoint {
+            let fmt_loc = |sel: &str, mode: Mode, range: &std::ops::Range<usize>| {
                 let first = source.line(range.start);
                 let last = source.line(range.end.saturating_sub(1).max(range.start));
-                (first, last)
+                let lines = if first == last {
+                    format!("L{first}")
+                } else {
+                    format!("L{first}-{last}")
+                };
+                match mode {
+                    Mode::Replace => format!("`{sel}` {lines}"),
+                    Mode::Before => format!("`{sel}` (before, {lines})"),
+                    Mode::After => format!("`{sel}` (after, {lines})"),
+                }
             };
-            let (a1, a2) = line_span(&pair[0].0);
-            let (b1, b2) = line_span(&pair[1].0);
             bail!(
-                "overlapping edits (`{}` L{a1}-{a2} and `{}` L{b1}-{b2}); batch rejected",
-                pair[0].3,
-                pair[1].3
+                "overlapping edits ({} and {}); batch rejected",
+                fmt_loc(a_sel, *a_mode, a_range),
+                fmt_loc(b_sel, *b_mode, b_range),
             );
         }
     }
@@ -2584,12 +2618,12 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
     };
     let mut edited = String::new();
     let mut offset = 0;
-    for (range, replacement, after, _) in &mut resolved {
+    for (range, replacement, mode, _) in &mut resolved {
         if preserve_crlf {
             normalize_lf_to_crlf(replacement);
         }
         edited.push_str(&source.text[offset..range.start]);
-        if *after
+        if matches!(mode, Mode::After)
             && range.start == source.text.len()
             && !replacement.is_empty()
             && !replacement.starts_with(['\n', '\r'])
@@ -5046,5 +5080,132 @@ mod tests {
         .unwrap();
         assert_eq!(parsed["kind"], "operation|index");
         assert_eq!(parsed["shown_files"], 2);
+    }
+
+    #[test]
+    fn edit_batch_disjoint_after_replace_crlf_no_eof_and_batch_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+        let edit_cmd = commands()
+            .into_iter()
+            .find(|cmd| cmd.get_name() == "edit")
+            .unwrap();
+
+        let run_edit_file = |file: &str, args: &[&str], payload: &str| -> Result<()> {
+            let tmp_in = dir.path().join(".edit_batch_payload.tmp");
+            fs::write(&tmp_in, payload).unwrap();
+            let mut argv = vec!["edit", file, "--replacement-file", tmp_in.to_str().unwrap()];
+            argv.extend_from_slice(args);
+            let matches = edit_cmd.clone().try_get_matches_from(argv).unwrap();
+            let snap = Snapshot::open(&ws, file)?;
+            edit(&ws, file, snap, &matches)
+        };
+
+        // 1. Multi-hunk same-file batch on pure-CRLF file WITHOUT trailing newline:
+        //    reverse-ordered JSON with `after L1`, `replace L2`, and `after L2` (EOF)
+        //    preserves pure CRLF and missing trailing newline cleanly.
+        let crlf_no_eof = "pub fn a() -> u8 { 1 }\r\npub fn b() -> u8 { 2 }";
+        fs::write(dir.path().join("batch_win.rs"), crlf_no_eof).unwrap();
+        let snap = Snapshot::open(&ws, "batch_win.rs").unwrap();
+        let rev = snap.revision.clone();
+
+        // Exact-byte expansion on CRLF + no-trailing-LF preserves verbatim bytes.
+        let expanded = prepare_expand(&ws, "batch_win.rs", "L1-L2", None, true).unwrap();
+        assert_eq!(
+            &expanded.source.text[expanded.spans[0].span.clone()],
+            crlf_no_eof
+        );
+
+        let batch_payload = serde_json::json!([
+            {"selector": "L2", "mode": "after", "replacement": "pub fn c() -> u8 {\n    3\n}"},
+            {"selector": "L2", "mode": "replace", "replacement": "pub fn b() -> u8 {\n    20\n}"},
+            {"selector": "L1", "mode": "after", "replacement": "pub fn mid() -> u8 { 10 }\n"}
+        ])
+        .to_string();
+        run_edit_file(
+            "batch_win.rs",
+            &["--batch", "--revision", &rev],
+            &batch_payload,
+        )
+        .unwrap();
+        let after = fs::read_to_string(dir.path().join("batch_win.rs")).unwrap();
+        assert_eq!(
+            after,
+            concat!(
+                "pub fn a() -> u8 { 1 }\r\n",
+                "pub fn mid() -> u8 { 10 }\r\n",
+                "pub fn b() -> u8 {\r\n    20\r\n}\r\n",
+                "pub fn c() -> u8 {\r\n    3\r\n}",
+            )
+        );
+        assert!(is_pure_crlf(&after));
+        assert!(!after.ends_with('\n'));
+
+        // 2. Stale embedded revision on batch edit #2 rejects the whole batch with index + guidance.
+        let cur_rev = Snapshot::open(&ws, "batch_win.rs").unwrap().revision;
+        let stale_batch = serde_json::json!([
+            {"selector": format!("{cur_rev}#L1"), "replacement": "pub fn a() -> u8 { 9 }\n"},
+            {"selector": "000000000000000000000000#L2", "replacement": "pub fn mid() -> u8 { 9 }\n"}
+        ])
+        .to_string();
+        let stale_err = run_edit_file("batch_win.rs", &["--batch"], &stale_batch)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            stale_err.contains("batch edit #2")
+                && stale_err.contains("stale revision")
+                && stale_err.contains(&cur_rev)
+                && stale_err.contains("read batch_win.rs --outline"),
+            "{stale_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("batch_win.rs")).unwrap(),
+            after
+        );
+
+        // 3. Same-offset `after L1` + `before L2` and `before L2` + `replace L2` reject cleanly
+        //    with clear mode/line diagnostics and leave file untouched.
+        let collide_ins = serde_json::json!([
+            {"selector": "L1", "mode": "after", "replacement": "// a\n"},
+            {"selector": "L2", "mode": "before", "replacement": "// b\n"}
+        ])
+        .to_string();
+        let ins_err = run_edit_file(
+            "batch_win.rs",
+            &["--batch", "--revision", &cur_rev],
+            &collide_ins,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            ins_err.contains("overlapping edits")
+                && ins_err.contains("(after, L2)")
+                && ins_err.contains("(before, L2)")
+                && ins_err.contains("batch rejected"),
+            "{ins_err}"
+        );
+
+        let before_plus_replace = serde_json::json!([
+            {"selector": "L2", "mode": "before", "replacement": "// before\n"},
+            {"selector": "L2", "mode": "replace", "replacement": "pub fn mid() -> u8 { 99 }\n"}
+        ])
+        .to_string();
+        let br_err = run_edit_file(
+            "batch_win.rs",
+            &["--batch", "--revision", &cur_rev],
+            &before_plus_replace,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            br_err.contains("overlapping edits")
+                && br_err.contains("(before, L2)")
+                && br_err.contains("batch rejected"),
+            "{br_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("batch_win.rs")).unwrap(),
+            after
+        );
     }
 }

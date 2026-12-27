@@ -4,11 +4,11 @@
 //! Planning only reads. It resolves both paths strictly inside the workspace,
 //! snapshots a digest of the moved file and of every file it will edit, and
 //! finds each import with the language's parser: Tree-sitter for JavaScript,
-//! TypeScript, Python, Go, C/C++ and Zig, and syn for Rust. An edit replaces
-//! only the bytes of one specifier or one path segment, never text in comments
-//! or strings. A specifier is rewritten only when its new spelling resolves,
-//! after the move, to the file it named before; anything else is listed for
-//! manual review.
+//! TypeScript, Python, Go, C/C++, Zig, Java, Kotlin, Ruby and PHP, and syn for
+//! Rust. An edit replaces only the bytes of one specifier, package name or path
+//! segment, never text in comments or strings. A specifier is rewritten only
+//! when its new spelling resolves, after the move, to the file it named before;
+//! anything else is listed for manual review.
 //!
 //! Applying takes the edit lock, checks every digest again, refuses an edit that
 //! leaves a file unparseable, moves the file without replacing anything at the
@@ -168,6 +168,10 @@ enum Family {
     Go,
     C,
     Zig,
+    Java,
+    Kotlin,
+    Ruby,
+    Php,
     Other,
 }
 
@@ -194,16 +198,22 @@ fn family(file: &str, text: Option<&str>) -> (Family, Option<Grammar>) {
     let grammar = text
         .and_then(|text| Grammar::detect(file, text))
         .or_else(|| Grammar::for_file(file));
-    if let Some(family) = grammar.map(Grammar::family) {
-        let mapped = match family {
-            Grammar::JavaScript => Family::Script,
-            Grammar::Python => Family::Python,
-            Grammar::Go => Family::Go,
-            Grammar::C => Family::C,
-            Grammar::Zig => Family::Zig,
-            _ => Family::Other,
+    if let Some(grammar) = grammar {
+        let mapped = match grammar {
+            Grammar::Java => Family::Java,
+            Grammar::Kotlin => Family::Kotlin,
+            Grammar::Ruby => Family::Ruby,
+            Grammar::Php => Family::Php,
+            other => match other.family() {
+                Grammar::JavaScript => Family::Script,
+                Grammar::Python => Family::Python,
+                Grammar::Go => Family::Go,
+                Grammar::C => Family::C,
+                Grammar::Zig => Family::Zig,
+                _ => Family::Other,
+            },
         };
-        return (mapped, grammar);
+        return (mapped, Some(grammar));
     }
     if let Some(extra) = c_extra_header_kind(file) {
         return (Family::C, extra);
@@ -331,6 +341,10 @@ pub fn plan_move(
             planner.plan_zig();
             true
         }
+        Family::Java => planner.plan_java(),
+        Family::Kotlin => planner.plan_kotlin(),
+        Family::Ruby => planner.plan_ruby(),
+        Family::Php => planner.plan_php(),
         Family::Other => {
             planner.notes.push(format!(
                 "no import rewriting was attempted for {} files; the file is moved as is",
@@ -3737,6 +3751,2192 @@ impl Planner<'_> {
                     .to_owned(),
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Java and Kotlin
+// ---------------------------------------------------------------------------
+
+const JVM_SOURCE_ROOTS: &[&str] = &[
+    "src/integrationTest/kotlin",
+    "src/integrationTest/java",
+    "src/main/kotlin",
+    "src/test/kotlin",
+    "src/main/java",
+    "src/test/java",
+    "src/it/kotlin",
+    "src/it/java",
+    "src/kotlin",
+    "src/java",
+    "src",
+    "kotlin",
+    "java",
+    "tests",
+    "test",
+];
+
+const JVM_MULTI_SEG_ROOTS: &[&str] = &[
+    "src/integrationTest/kotlin",
+    "src/integrationTest/java",
+    "src/main/kotlin",
+    "src/test/kotlin",
+    "src/main/java",
+    "src/test/java",
+    "src/it/kotlin",
+    "src/it/java",
+    "src/kotlin",
+    "src/java",
+];
+
+fn jvm_identifier(segment: &str, kotlin: bool) -> bool {
+    let mut chars = segment.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_' || (!kotlin && first == '$')) {
+        return false;
+    }
+    if !chars.all(|c| c.is_alphanumeric() || c == '_' || (!kotlin && c == '$')) {
+        return false;
+    }
+    if matches!(
+        segment,
+        "abstract"
+            | "assert"
+            | "boolean"
+            | "break"
+            | "byte"
+            | "case"
+            | "catch"
+            | "char"
+            | "class"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extends"
+            | "false"
+            | "final"
+            | "finally"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "implements"
+            | "import"
+            | "instanceof"
+            | "int"
+            | "interface"
+            | "long"
+            | "native"
+            | "new"
+            | "null"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "return"
+            | "short"
+            | "static"
+            | "strictfp"
+            | "super"
+            | "switch"
+            | "synchronized"
+            | "this"
+            | "throw"
+            | "throws"
+            | "transient"
+            | "true"
+            | "try"
+            | "void"
+            | "volatile"
+            | "while"
+    ) {
+        return false;
+    }
+    if kotlin
+        && matches!(
+            segment,
+            "as" | "fun" | "in" | "is" | "object" | "typealias" | "typeof" | "val" | "var" | "when"
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn jvm_strip_source_root(dir: &str) -> Option<(String, String)> {
+    for root in JVM_SOURCE_ROOTS {
+        if dir == *root {
+            return Some(((*root).to_owned(), String::new()));
+        }
+        if let Some(rest) = dir.strip_prefix(&format!("{root}/")) {
+            return Some(((*root).to_owned(), rest.to_owned()));
+        }
+    }
+    for root in JVM_MULTI_SEG_ROOTS {
+        if let Some(idx) = dir.find(&format!("/{root}/")) {
+            let full_root = &dir[..idx + 1 + root.len()];
+            let rest = &dir[idx + 2 + root.len()..];
+            return Some((full_root.to_owned(), rest.to_owned()));
+        }
+        if dir.ends_with(&format!("/{root}")) {
+            return Some((dir.to_owned(), String::new()));
+        }
+    }
+    None
+}
+
+enum JvmPkgMove {
+    Unchanged,
+    Changed { old_pkg: String, new_pkg: String },
+    InvalidNewPkg { old_pkg: String, reason: String },
+    ToDefaultPkg { old_pkg: String },
+    FromDefaultPkg { new_pkg: String },
+    Unknown,
+}
+
+fn jvm_derive_new_package(
+    old_dir: &str,
+    new_dir: &str,
+    old_pkg: Option<&str>,
+    kotlin: bool,
+) -> JvmPkgMove {
+    if old_dir == new_dir {
+        return JvmPkgMove::Unchanged;
+    }
+    let Some(old_pkg) = old_pkg else {
+        if let Some((_, rel)) = jvm_strip_source_root(new_dir)
+            && !rel.is_empty()
+        {
+            let candidate = rel.replace('/', ".");
+            if candidate.split('.').all(|seg| jvm_identifier(seg, kotlin)) {
+                return JvmPkgMove::FromDefaultPkg { new_pkg: candidate };
+            }
+        }
+        return JvmPkgMove::Unknown;
+    };
+
+    let old_pkg_path = old_pkg.replace('.', "/");
+    let derived_root = if old_dir == old_pkg_path {
+        Some("")
+    } else {
+        old_dir.strip_suffix(&format!("/{old_pkg_path}"))
+    };
+    let Some(root) = derived_root else {
+        return JvmPkgMove::InvalidNewPkg {
+            old_pkg: old_pkg.to_owned(),
+            reason: format!(
+                "declared package `{old_pkg}` does not match source directory `{old_dir}`; package and imports were not rewritten"
+            ),
+        };
+    };
+
+    let new_rel = if root.is_empty() {
+        if let Some((_, rel)) = jvm_strip_source_root(new_dir) {
+            Some(rel)
+        } else {
+            Some(new_dir.to_owned())
+        }
+    } else if new_dir == root {
+        Some(String::new())
+    } else if let Some(rest) = new_dir.strip_prefix(&format!("{root}/")) {
+        Some(rest.to_owned())
+    } else {
+        jvm_strip_source_root(new_dir).map(|(_, rel)| rel)
+    };
+
+    let Some(new_rel) = new_rel else {
+        return JvmPkgMove::InvalidNewPkg {
+            old_pkg: old_pkg.to_owned(),
+            reason: format!(
+                "destination directory `{new_dir}` is outside package source root `{root}`; package and imports were not rewritten"
+            ),
+        };
+    };
+    if new_rel.is_empty() {
+        return JvmPkgMove::ToDefaultPkg {
+            old_pkg: old_pkg.to_owned(),
+        };
+    }
+    let new_pkg = new_rel.replace('/', ".");
+    if new_pkg == old_pkg {
+        return JvmPkgMove::Unchanged;
+    }
+    if let Some(bad) = new_pkg.split('.').find(|seg| !jvm_identifier(seg, kotlin)) {
+        return JvmPkgMove::InvalidNewPkg {
+            old_pkg: old_pkg.to_owned(),
+            reason: format!(
+                "destination package `{new_pkg}` contains invalid identifier segment `{bad}`; package and imports were not rewritten"
+            ),
+        };
+    }
+    JvmPkgMove::Changed {
+        old_pkg: old_pkg.to_owned(),
+        new_pkg,
+    }
+}
+
+fn java_dotted_name(node: tree_sitter::Node<'_>, text: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    fn collect(node: tree_sitter::Node<'_>, text: &str, out: &mut Vec<String>) -> bool {
+        match node.kind() {
+            "identifier" | "type_identifier" => {
+                let s = node_text(node, text);
+                if s.is_empty() {
+                    return false;
+                }
+                out.push(s.to_owned());
+                true
+            }
+            "scoped_identifier" => {
+                let Some(scope) = node.child_by_field_name("scope") else {
+                    return false;
+                };
+                let Some(name) = node.child_by_field_name("name") else {
+                    return false;
+                };
+                collect(scope, text, out) && collect(name, text, out)
+            }
+            "scoped_type_identifier" => {
+                let mut cursor = node.walk();
+                let mut any = false;
+                for child in node.named_children(&mut cursor) {
+                    if matches!(
+                        child.kind(),
+                        "identifier"
+                            | "type_identifier"
+                            | "scoped_identifier"
+                            | "scoped_type_identifier"
+                    ) {
+                        if !collect(child, text, out) {
+                            return false;
+                        }
+                        any = true;
+                    }
+                }
+                any
+            }
+            _ => false,
+        }
+    }
+    collect(node, text, &mut parts).then(|| parts.join("."))
+}
+
+struct JavaImport {
+    is_static: bool,
+    is_wildcard: bool,
+    fqn: String,
+    range: Range<usize>,
+    line: usize,
+}
+
+enum JavaReflection {
+    Literal { line: usize, value: String },
+    Dynamic { line: usize, raw: String },
+}
+
+struct JavaInfo {
+    package: Option<(String, Range<usize>)>,
+    top_types: Vec<String>,
+    imports: Vec<JavaImport>,
+    reflections: Vec<JavaReflection>,
+    fqn_refs: Vec<(usize, String)>,
+    tree: tree_sitter::Tree,
+}
+
+fn java_string_literal_value(node: tree_sitter::Node<'_>, text: &str) -> Option<String> {
+    if node.kind() != "string_literal" {
+        return None;
+    }
+    let raw = node_text(node, text);
+    if raw.starts_with("\"\"\"") || raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
+        return None;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if matches!(child.kind(), "escape_sequence" | "string_interpolation") {
+            return None;
+        }
+    }
+    Some(raw[1..raw.len() - 1].to_owned())
+}
+
+fn parse_java_info(text: &str) -> Option<JavaInfo> {
+    let tree = parse_tree(Grammar::Java, text)?;
+    let mut package = None;
+    let mut top_types = Vec::new();
+    let mut imports = Vec::new();
+    let mut reflections = Vec::new();
+    let mut fqn_refs = Vec::new();
+
+    {
+        let root = tree.root_node();
+        let mut rcur = root.walk();
+        for child in root.named_children(&mut rcur) {
+            match child.kind() {
+                "package_declaration" if package.is_none() => {
+                    let mut cur = child.walk();
+                    if let Some(name_node) = child
+                        .named_children(&mut cur)
+                        .find(|n| matches!(n.kind(), "scoped_identifier" | "identifier"))
+                        && let Some(fqn) = java_dotted_name(name_node, text)
+                    {
+                        package = Some((fqn, name_node.byte_range()));
+                    }
+                }
+                "import_declaration" => {
+                    let mut is_static = false;
+                    let mut is_wildcard = false;
+                    let mut name_node = None;
+                    for i in 0..child.child_count() {
+                        let Some(part) = child.child(i as u32) else {
+                            continue;
+                        };
+                        match part.kind() {
+                            "static" => is_static = true,
+                            "asterisk" => is_wildcard = true,
+                            "scoped_identifier" | "identifier" => name_node = Some(part),
+                            _ => {}
+                        }
+                    }
+                    if let Some(name_node) = name_node
+                        && let Some(fqn) = java_dotted_name(name_node, text)
+                    {
+                        let range = name_node.byte_range();
+                        imports.push(JavaImport {
+                            is_static,
+                            is_wildcard,
+                            fqn,
+                            line: line_of(text, range.start),
+                            range,
+                        });
+                    }
+                }
+                "class_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "record_declaration"
+                | "annotation_type_declaration" => {
+                    if let Some(name) = child
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, text))
+                        .filter(|s| !s.is_empty())
+                    {
+                        top_types.push(name.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    walk_tree(&tree, |node| {
+        match node.kind() {
+            "package_declaration" | "import_declaration" | "line_comment" | "block_comment" => {
+                return false;
+            }
+            "method_invocation" => {
+                if node
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, text) == "forName")
+                    && node.child_by_field_name("object").is_some_and(|obj| {
+                        let o = node_text(obj, text);
+                        o == "Class" || o == "java.lang.Class"
+                    })
+                    && let Some(arg0) = node
+                        .child_by_field_name("arguments")
+                        .and_then(|args| args.named_child(0))
+                {
+                    let line = line_of(text, arg0.start_byte());
+                    if let Some(value) = java_string_literal_value(arg0, text) {
+                        reflections.push(JavaReflection::Literal { line, value });
+                    } else {
+                        reflections.push(JavaReflection::Dynamic {
+                            line,
+                            raw: node_text(node, text).to_owned(),
+                        });
+                    }
+                }
+            }
+            "scoped_identifier" | "scoped_type_identifier" => {
+                let parent_is_scoped = node.parent().is_some_and(|p| {
+                    matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier")
+                });
+                if !parent_is_scoped && let Some(fqn) = java_dotted_name(node, text) {
+                    fqn_refs.push((line_of(text, node.start_byte()), fqn));
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+
+    Some(JavaInfo {
+        package,
+        top_types,
+        imports,
+        reflections,
+        fqn_refs,
+        tree,
+    })
+}
+
+fn java_unqualified_refs(
+    info: &JavaInfo,
+    text: &str,
+    targets: &BTreeSet<String>,
+) -> BTreeMap<String, usize> {
+    let explicitly_imported: BTreeSet<String> = info
+        .imports
+        .iter()
+        .filter(|imp| !imp.is_static && !imp.is_wildcard)
+        .filter_map(|imp| imp.fqn.rsplit_once('.').map(|(_, name)| name.to_owned()))
+        .collect();
+    let mut found = BTreeMap::new();
+    walk_tree(&info.tree, |node| {
+        let kind = node.kind();
+        if matches!(
+            kind,
+            "package_declaration"
+                | "import_declaration"
+                | "line_comment"
+                | "block_comment"
+                | "string_literal"
+                | "character_literal"
+        ) {
+            return false;
+        }
+        if matches!(kind, "identifier" | "type_identifier") {
+            let name = node_text(node, text);
+            if targets.contains(name)
+                && !explicitly_imported.contains(name)
+                && !found.contains_key(name)
+            {
+                let parent = node.parent();
+                let is_member_rhs = parent.is_some_and(|p| match p.kind() {
+                    "field_access" => p.child_by_field_name("field") == Some(node),
+                    "method_invocation" => {
+                        p.child_by_field_name("name") == Some(node)
+                            && p.child_by_field_name("object").is_some()
+                    }
+                    "scoped_identifier" => p.child_by_field_name("name") == Some(node),
+                    "scoped_type_identifier" => p.named_child(0) != Some(node),
+                    _ => false,
+                });
+                if !is_member_rhs {
+                    found.insert(name.to_owned(), line_of(text, node.start_byte()));
+                }
+            }
+        }
+        true
+    });
+    found
+}
+
+fn kotlin_dotted_name(node: tree_sitter::Node<'_>, text: &str) -> Option<String> {
+    if node.kind() != "qualified_identifier" {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "identifier" {
+            let s = node_text(child, text);
+            if s.is_empty() {
+                return None;
+            }
+            parts.push(s.to_owned());
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
+struct KotlinDecl {
+    name: String,
+    is_type: bool,
+}
+
+struct KotlinImport {
+    is_wildcard: bool,
+    fqn: String,
+    range: Range<usize>,
+    line: usize,
+}
+
+struct KotlinInfo {
+    package: Option<(String, Range<usize>)>,
+    top_decls: Vec<KotlinDecl>,
+    imports: Vec<KotlinImport>,
+    fqn_refs: Vec<(usize, String)>,
+    tree: tree_sitter::Tree,
+}
+
+fn parse_kotlin_info(text: &str) -> Option<KotlinInfo> {
+    let tree = parse_tree(Grammar::Kotlin, text)?;
+    let mut package = None;
+    let mut top_decls = Vec::new();
+    let mut imports = Vec::new();
+    let mut fqn_refs = Vec::new();
+
+    {
+        let root = tree.root_node();
+        let mut rcur = root.walk();
+        for child in root.named_children(&mut rcur) {
+            match child.kind() {
+                "package_header" if package.is_none() => {
+                    let mut cur = child.walk();
+                    if let Some(qid) = child
+                        .named_children(&mut cur)
+                        .find(|n| n.kind() == "qualified_identifier")
+                        && let Some(fqn) = kotlin_dotted_name(qid, text)
+                    {
+                        package = Some((fqn, qid.byte_range()));
+                    }
+                }
+                "import" => {
+                    let mut is_wildcard = false;
+                    let mut qid = None;
+                    for i in 0..child.child_count() {
+                        let Some(part) = child.child(i as u32) else {
+                            continue;
+                        };
+                        if part.kind() == "*" {
+                            is_wildcard = true;
+                        } else if part.kind() == "qualified_identifier" {
+                            qid = Some(part);
+                        }
+                    }
+                    if let Some(qid) = qid
+                        && let Some(fqn) = kotlin_dotted_name(qid, text)
+                    {
+                        let range = qid.byte_range();
+                        imports.push(KotlinImport {
+                            is_wildcard,
+                            fqn,
+                            line: line_of(text, range.start),
+                            range,
+                        });
+                    }
+                }
+                "class_declaration" | "object_declaration" => {
+                    if let Some(name) = child
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, text))
+                        .filter(|s| !s.is_empty())
+                    {
+                        top_decls.push(KotlinDecl {
+                            name: name.to_owned(),
+                            is_type: true,
+                        });
+                    }
+                }
+                "type_alias" => {
+                    if let Some(name) = child
+                        .child_by_field_name("type")
+                        .map(|n| node_text(n, text))
+                        .filter(|s| !s.is_empty())
+                    {
+                        top_decls.push(KotlinDecl {
+                            name: name.to_owned(),
+                            is_type: true,
+                        });
+                    }
+                }
+                "function_declaration" => {
+                    if let Some(name) = child
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, text))
+                        .filter(|s| !s.is_empty())
+                    {
+                        top_decls.push(KotlinDecl {
+                            name: name.to_owned(),
+                            is_type: false,
+                        });
+                    }
+                }
+                "property_declaration" => {
+                    let mut cur = child.walk();
+                    for sub in child.named_children(&mut cur) {
+                        if sub.kind() == "variable_declaration"
+                            && let Some(id) = sub
+                                .named_child(0)
+                                .filter(|n| n.kind() == "identifier")
+                                .map(|n| node_text(n, text))
+                                .filter(|s| !s.is_empty())
+                        {
+                            top_decls.push(KotlinDecl {
+                                name: id.to_owned(),
+                                is_type: false,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    walk_tree(&tree, |node| {
+        let kind = node.kind();
+        if matches!(
+            kind,
+            "package_header"
+                | "import"
+                | "line_comment"
+                | "multiline_comment"
+                | "string_literal"
+                | "character_literal"
+        ) {
+            return false;
+        }
+        if matches!(kind, "navigation_expression" | "user_type") {
+            let parent_same = node
+                .parent()
+                .is_some_and(|p| matches!(p.kind(), "navigation_expression" | "user_type"));
+            if !parent_same {
+                let raw = node_text(node, text);
+                if raw.contains('.') {
+                    let clean: String = raw
+                        .chars()
+                        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+                        .collect();
+                    if clean.contains('.') {
+                        fqn_refs.push((line_of(text, node.start_byte()), clean));
+                    }
+                }
+            }
+        }
+        true
+    });
+
+    Some(KotlinInfo {
+        package,
+        top_decls,
+        imports,
+        fqn_refs,
+        tree,
+    })
+}
+
+fn kotlin_unqualified_refs(
+    info: &KotlinInfo,
+    text: &str,
+    targets: &BTreeSet<String>,
+) -> BTreeMap<String, usize> {
+    let explicitly_imported: BTreeSet<String> = info
+        .imports
+        .iter()
+        .filter(|imp| !imp.is_wildcard)
+        .filter_map(|imp| imp.fqn.rsplit_once('.').map(|(_, name)| name.to_owned()))
+        .collect();
+    let mut found = BTreeMap::new();
+    walk_tree(&info.tree, |node| {
+        let kind = node.kind();
+        if matches!(
+            kind,
+            "package_header"
+                | "import"
+                | "line_comment"
+                | "multiline_comment"
+                | "string_literal"
+                | "character_literal"
+        ) {
+            return false;
+        }
+        if kind == "identifier" {
+            let name = node_text(node, text);
+            if targets.contains(name)
+                && !explicitly_imported.contains(name)
+                && !found.contains_key(name)
+            {
+                let parent = node.parent();
+                let is_member_rhs = parent.is_some_and(|p| match p.kind() {
+                    "navigation_suffix" => true,
+                    "navigation_expression" => p.named_child(0) != Some(node),
+                    "value_argument" => p.child_by_field_name("name") == Some(node),
+                    _ => false,
+                });
+                if !is_member_rhs {
+                    found.insert(name.to_owned(), line_of(text, node.start_byte()));
+                }
+            }
+        }
+        true
+    });
+    found
+}
+
+fn jvm_rewrite_fqn(
+    fqn: &str,
+    old_pkg: &str,
+    new_pkg: &str,
+    syms: &BTreeSet<String>,
+    allow_nested: bool,
+) -> Option<String> {
+    let rest = fqn.strip_prefix(&format!("{old_pkg}."))?;
+    let head = rest.split('.').next()?;
+    if !syms.contains(head) {
+        return None;
+    }
+    if !allow_nested && rest.contains('.') {
+        return None;
+    }
+    Some(format!("{new_pkg}.{rest}"))
+}
+
+impl Planner<'_> {
+    /// Plans a Java `.java` file move: rewrites the moved file's `package`
+    /// declaration and exact `import` / `import static` statements across Java
+    /// (and Kotlin) files when unambiguously resolved, and lists wildcard
+    /// imports, same-package implicit references, and `Class.forName`
+    /// reflection under `needs_manual_review`.
+    fn plan_java(&mut self) -> bool {
+        let Some(old_source) = self.read(&self.old) else {
+            return false;
+        };
+        let Some(old_info) = parse_java_info(&old_source.text) else {
+            self.notes.push(
+                "Java grammar is not enabled in this build, so package and imports were not rewritten"
+                    .to_owned(),
+            );
+            return false;
+        };
+
+        let old_dir = parent_dir(&self.old).to_owned();
+        let new_dir = parent_dir(&self.new).to_owned();
+        let old_stem = file_name(&self.old)
+            .strip_suffix(".java")
+            .unwrap_or(file_name(&self.old))
+            .to_owned();
+        let new_stem = file_name(&self.new)
+            .strip_suffix(".java")
+            .unwrap_or(file_name(&self.new))
+            .to_owned();
+        let stem_changed = old_stem != new_stem;
+
+        let old_pkg_decl = old_info.package.clone();
+        let pkg_move = jvm_derive_new_package(
+            &old_dir,
+            &new_dir,
+            old_pkg_decl.as_ref().map(|(p, _)| p.as_str()),
+            false,
+        );
+
+        if stem_changed && old_info.top_types.iter().any(|t| t == &old_stem) {
+            self.flag(
+                &self.old.clone(),
+                1,
+                &old_stem,
+                format!(
+                    "filename changed from {old_stem}.java to {new_stem}.java, but type `{old_stem}` was not renamed; rename the class or use `justless rename`"
+                ),
+            );
+        }
+
+        let (old_pkg, new_pkg) = match pkg_move {
+            JvmPkgMove::Unchanged => return true,
+            JvmPkgMove::Changed { old_pkg, new_pkg } => (old_pkg, new_pkg),
+            JvmPkgMove::InvalidNewPkg { old_pkg, reason } => {
+                let line = old_pkg_decl
+                    .as_ref()
+                    .map_or(1, |(_, r)| line_of(&old_source.text, r.start));
+                self.flag(&self.old.clone(), line, &old_pkg, reason);
+                return true;
+            }
+            JvmPkgMove::ToDefaultPkg { old_pkg } => {
+                let line = old_pkg_decl
+                    .as_ref()
+                    .map_or(1, |(_, r)| line_of(&old_source.text, r.start));
+                self.flag(
+                    &self.old.clone(),
+                    line,
+                    &old_pkg,
+                    "moving into the unnamed default package removes the package declaration; update package and imports manually",
+                );
+                return true;
+            }
+            JvmPkgMove::FromDefaultPkg { new_pkg } => {
+                self.flag(
+                    &self.old.clone(),
+                    1,
+                    &new_pkg,
+                    format!(
+                        "moved file has no package declaration; add `package {new_pkg};` and update callers manually"
+                    ),
+                );
+                return true;
+            }
+            JvmPkgMove::Unknown => return true,
+        };
+
+        if let Some((_, pkg_range)) = old_pkg_decl {
+            self.edit(&old_source, pkg_range, new_pkg.clone());
+        }
+
+        let mut moved_types: BTreeSet<String> = old_info.top_types.iter().cloned().collect();
+        if moved_types.is_empty() && jvm_identifier(&old_stem, false) {
+            moved_types.insert(old_stem.clone());
+        }
+
+        let java_files = self.files_of(Family::Java);
+        let kotlin_files = self.files_of(Family::Kotlin);
+
+        // Scan other Java files once to collect sibling types in `old_pkg`
+        // (for ambiguity detection and outbound same-package checks) and all
+        // inbound imports/reflection/same-package references.
+        let mut parsed_java: Vec<(Source, JavaInfo)> = Vec::new();
+        let mut sibling_old_pkg_types: BTreeSet<String> = BTreeSet::new();
+        let mut ambiguous_types: BTreeSet<String> = BTreeSet::new();
+
+        for file in java_files {
+            if file == self.old {
+                continue;
+            }
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            let Some(info) = parse_java_info(&source.text) else {
+                continue;
+            };
+            if info.package.as_ref().map(|(p, _)| p.as_str()) == Some(old_pkg.as_str()) {
+                for ty in &info.top_types {
+                    if moved_types.contains(ty) {
+                        ambiguous_types.insert(ty.clone());
+                    } else {
+                        sibling_old_pkg_types.insert(ty.clone());
+                    }
+                }
+            }
+            parsed_java.push((source, info));
+        }
+
+        let mut parsed_kotlin: Vec<(Source, KotlinInfo)> = Vec::new();
+        for file in kotlin_files {
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            let Some(info) = parse_kotlin_info(&source.text) else {
+                continue;
+            };
+            if info.package.as_ref().map(|(p, _)| p.as_str()) == Some(old_pkg.as_str()) {
+                for decl in &info.top_decls {
+                    if moved_types.contains(&decl.name) {
+                        ambiguous_types.insert(decl.name.clone());
+                    } else {
+                        sibling_old_pkg_types.insert(decl.name.clone());
+                    }
+                }
+            }
+            parsed_kotlin.push((source, info));
+        }
+
+        let unambiguous_types: BTreeSet<String> = if stem_changed {
+            BTreeSet::new()
+        } else {
+            moved_types.difference(&ambiguous_types).cloned().collect()
+        };
+        let moved_list: String = moved_types.iter().cloned().collect::<Vec<_>>().join(", ");
+
+        // Outbound same-package implicit references inside the moved file.
+        if !sibling_old_pkg_types.is_empty() {
+            let refs = java_unqualified_refs(&old_info, &old_source.text, &sibling_old_pkg_types);
+            for (sibling, line) in refs {
+                self.flag(
+                    &self.old.clone(),
+                    line,
+                    &sibling,
+                    format!(
+                        "moved file implicitly referenced same-package type `{sibling}` from `{old_pkg}`; add `import {old_pkg}.{sibling};`"
+                    ),
+                );
+            }
+        }
+
+        // Inbound Java imports, reflection, inline FQN, and same-package refs.
+        for (source, info) in &parsed_java {
+            for imp in &info.imports {
+                if !imp.is_static && imp.is_wildcard {
+                    if imp.fqn == old_pkg {
+                        self.flag(
+                            &source.path,
+                            imp.line,
+                            &format!("{}.*", imp.fqn),
+                            format!(
+                                "wildcard import from `{old_pkg}` may rely on moved type(s) ({moved_list}); update to `{new_pkg}` manually if used"
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                if let Some(rewritten) =
+                    jvm_rewrite_fqn(&imp.fqn, &old_pkg, &new_pkg, &unambiguous_types, true)
+                {
+                    // Static non-wildcard must name a member on the class (`old_pkg.Class.member`).
+                    let is_valid_static_member = !imp.is_static
+                        || imp.is_wildcard
+                        || imp
+                            .fqn
+                            .strip_prefix(&format!("{old_pkg}."))
+                            .is_some_and(|rest| rest.contains('.'));
+                    if is_valid_static_member {
+                        self.edit(source, imp.range.clone(), rewritten);
+                    }
+                } else if jvm_rewrite_fqn(&imp.fqn, &old_pkg, &new_pkg, &moved_types, true)
+                    .is_some()
+                {
+                    let reason = if stem_changed {
+                        format!(
+                            "filename changed from {old_stem}.java to {new_stem}.java; import `{}` not rewritten automatically",
+                            imp.fqn
+                        )
+                    } else {
+                        format!(
+                            "ambiguous type in `{old_pkg}`; import `{}` was not rewritten",
+                            imp.fqn
+                        )
+                    };
+                    self.flag(&source.path, imp.line, &imp.fqn, reason);
+                }
+            }
+
+            for refl in &info.reflections {
+                match refl {
+                    JavaReflection::Literal { line, value } => {
+                        let matches_moved = moved_types.iter().any(|ty| {
+                            let full = format!("{old_pkg}.{ty}");
+                            value == &full || value.starts_with(&format!("{full}$"))
+                        });
+                        if matches_moved {
+                            self.flag(
+                                &source.path,
+                                *line,
+                                value,
+                                format!(
+                                    "Class.forName reflection string names moved class in `{old_pkg}`; update to `{new_pkg}` manually"
+                                ),
+                            );
+                        }
+                    }
+                    JavaReflection::Dynamic { line, raw } => {
+                        if raw.contains(&old_pkg) || moved_types.iter().any(|ty| raw.contains(ty)) {
+                            self.flag(
+                                &source.path,
+                                *line,
+                                raw,
+                                "dynamic Class.forName expression may load the moved class; review manually",
+                            );
+                        }
+                    }
+                }
+            }
+
+            for (line, fqn) in &info.fqn_refs {
+                if jvm_rewrite_fqn(fqn, &old_pkg, &new_pkg, &moved_types, true).is_some() {
+                    self.flag(
+                        &source.path,
+                        *line,
+                        fqn,
+                        format!(
+                            "fully-qualified reference `{fqn}` crosses package move `{old_pkg}` -> `{new_pkg}`; update manually"
+                        ),
+                    );
+                }
+            }
+
+            if info.package.as_ref().map(|(p, _)| p.as_str()) == Some(old_pkg.as_str()) {
+                let refs = java_unqualified_refs(info, &source.text, &moved_types);
+                for (ty, line) in refs {
+                    self.flag(
+                        &source.path,
+                        line,
+                        &ty,
+                        format!(
+                            "same-package reference to `{ty}` crosses package move `{old_pkg}` -> `{new_pkg}`; add `import {new_pkg}.{ty};`"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // Cross-JVM: Kotlin files importing or implicitly referencing the moved Java class.
+        self.plan_jvm_kotlin_inbound(
+            &parsed_kotlin,
+            &old_pkg,
+            &new_pkg,
+            &moved_types,
+            &unambiguous_types,
+            &moved_list,
+        );
+        true
+    }
+
+    /// Plans a Kotlin `.kt`/`.kts` file move: rewrites the moved file's
+    /// `package` header and exact `import` statements across Kotlin (and Java)
+    /// files when unambiguously resolved, and reports wildcard imports and
+    /// same-package cross-package calls under `needs_manual_review`.
+    fn plan_kotlin(&mut self) -> bool {
+        let Some(old_source) = self.read(&self.old) else {
+            return false;
+        };
+        let Some(old_info) = parse_kotlin_info(&old_source.text) else {
+            self.notes.push(
+                "Kotlin grammar is not enabled in this build, so package and imports were not rewritten"
+                    .to_owned(),
+            );
+            return false;
+        };
+
+        let old_dir = parent_dir(&self.old).to_owned();
+        let new_dir = parent_dir(&self.new).to_owned();
+        let old_pkg_decl = old_info.package.clone();
+        let pkg_move = jvm_derive_new_package(
+            &old_dir,
+            &new_dir,
+            old_pkg_decl.as_ref().map(|(p, _)| p.as_str()),
+            true,
+        );
+
+        let (old_pkg, new_pkg) = match pkg_move {
+            JvmPkgMove::Unchanged => return true,
+            JvmPkgMove::Changed { old_pkg, new_pkg } => (old_pkg, new_pkg),
+            JvmPkgMove::InvalidNewPkg { old_pkg, reason } => {
+                let line = old_pkg_decl
+                    .as_ref()
+                    .map_or(1, |(_, r)| line_of(&old_source.text, r.start));
+                self.flag(&self.old.clone(), line, &old_pkg, reason);
+                return true;
+            }
+            JvmPkgMove::ToDefaultPkg { old_pkg } => {
+                let line = old_pkg_decl
+                    .as_ref()
+                    .map_or(1, |(_, r)| line_of(&old_source.text, r.start));
+                self.flag(
+                    &self.old.clone(),
+                    line,
+                    &old_pkg,
+                    "moving into the unnamed default package removes the package header; update package and imports manually",
+                );
+                return true;
+            }
+            JvmPkgMove::FromDefaultPkg { new_pkg } => {
+                self.flag(
+                    &self.old.clone(),
+                    1,
+                    &new_pkg,
+                    format!(
+                        "moved file has no package header; add `package {new_pkg}` and update callers manually"
+                    ),
+                );
+                return true;
+            }
+            JvmPkgMove::Unknown => return true,
+        };
+
+        if let Some((_, pkg_range)) = old_pkg_decl {
+            self.edit(&old_source, pkg_range, new_pkg.clone());
+        }
+
+        let moved_syms: BTreeSet<String> =
+            old_info.top_decls.iter().map(|d| d.name.clone()).collect();
+        let moved_types: BTreeSet<String> = old_info
+            .top_decls
+            .iter()
+            .filter(|d| d.is_type)
+            .map(|d| d.name.clone())
+            .collect();
+        let old_stem = file_name(&self.old)
+            .strip_suffix(".kt")
+            .or_else(|| file_name(&self.old).strip_suffix(".kts"))
+            .unwrap_or(file_name(&self.old))
+            .to_owned();
+        let facade_name = format!("{old_stem}Kt");
+
+        let kotlin_files = self.files_of(Family::Kotlin);
+        let java_files = self.files_of(Family::Java);
+
+        let mut parsed_kotlin: Vec<(Source, KotlinInfo)> = Vec::new();
+        let mut sibling_old_pkg_syms: BTreeSet<String> = BTreeSet::new();
+        let mut ambiguous_syms: BTreeSet<String> = BTreeSet::new();
+
+        for file in kotlin_files {
+            if file == self.old {
+                continue;
+            }
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            let Some(info) = parse_kotlin_info(&source.text) else {
+                continue;
+            };
+            if info.package.as_ref().map(|(p, _)| p.as_str()) == Some(old_pkg.as_str()) {
+                for decl in &info.top_decls {
+                    if moved_syms.contains(&decl.name) {
+                        ambiguous_syms.insert(decl.name.clone());
+                    } else {
+                        sibling_old_pkg_syms.insert(decl.name.clone());
+                    }
+                }
+            }
+            parsed_kotlin.push((source, info));
+        }
+
+        let mut parsed_java: Vec<(Source, JavaInfo)> = Vec::new();
+        for file in java_files {
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            let Some(info) = parse_java_info(&source.text) else {
+                continue;
+            };
+            if info.package.as_ref().map(|(p, _)| p.as_str()) == Some(old_pkg.as_str()) {
+                for ty in &info.top_types {
+                    if moved_syms.contains(ty) {
+                        ambiguous_syms.insert(ty.clone());
+                    } else {
+                        sibling_old_pkg_syms.insert(ty.clone());
+                    }
+                }
+            }
+            parsed_java.push((source, info));
+        }
+
+        let unambiguous_syms: BTreeSet<String> =
+            moved_syms.difference(&ambiguous_syms).cloned().collect();
+        let unambiguous_types: BTreeSet<String> =
+            moved_types.difference(&ambiguous_syms).cloned().collect();
+        let moved_list: String = moved_syms.iter().cloned().collect::<Vec<_>>().join(", ");
+
+        // Outbound same-package implicit references inside the moved Kotlin file.
+        if !sibling_old_pkg_syms.is_empty() {
+            let refs = kotlin_unqualified_refs(&old_info, &old_source.text, &sibling_old_pkg_syms);
+            for (sibling, line) in refs {
+                self.flag(
+                    &self.old.clone(),
+                    line,
+                    &sibling,
+                    format!(
+                        "moved file implicitly referenced same-package declaration `{sibling}` from `{old_pkg}`; add `import {old_pkg}.{sibling}`"
+                    ),
+                );
+            }
+        }
+
+        self.plan_jvm_kotlin_inbound(
+            &parsed_kotlin,
+            &old_pkg,
+            &new_pkg,
+            &moved_syms,
+            &unambiguous_syms,
+            &moved_list,
+        );
+
+        // Cross-JVM: Java files importing moved Kotlin classes or `*Kt` file facade.
+        for (source, info) in &parsed_java {
+            for imp in &info.imports {
+                if !imp.is_static && imp.is_wildcard {
+                    if imp.fqn == old_pkg {
+                        self.flag(
+                            &source.path,
+                            imp.line,
+                            &format!("{}.*", imp.fqn),
+                            format!(
+                                "wildcard import from `{old_pkg}` may rely on moved Kotlin declaration(s) ({moved_list}); review manually"
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                if let Some(rewritten) =
+                    jvm_rewrite_fqn(&imp.fqn, &old_pkg, &new_pkg, &unambiguous_types, true)
+                {
+                    self.edit(source, imp.range.clone(), rewritten);
+                } else if imp.fqn == format!("{old_pkg}.{facade_name}")
+                    || imp.fqn.starts_with(&format!("{old_pkg}.{facade_name}."))
+                {
+                    self.flag(
+                        &source.path,
+                        imp.line,
+                        &imp.fqn,
+                        format!(
+                            "Java import references Kotlin file facade `{facade_name}` from `{old_pkg}`; update manually"
+                        ),
+                    );
+                }
+            }
+            if info.package.as_ref().map(|(p, _)| p.as_str()) == Some(old_pkg.as_str())
+                && !moved_types.is_empty()
+            {
+                let refs = java_unqualified_refs(info, &source.text, &moved_types);
+                for (ty, line) in refs {
+                    self.flag(
+                        &source.path,
+                        line,
+                        &ty,
+                        format!(
+                            "same-package Java reference to `{ty}` crosses Kotlin package move `{old_pkg}` -> `{new_pkg}`; add `import {new_pkg}.{ty};`"
+                        ),
+                    );
+                }
+            }
+        }
+        true
+    }
+
+    fn plan_jvm_kotlin_inbound(
+        &mut self,
+        parsed_kotlin: &[(Source, KotlinInfo)],
+        old_pkg: &str,
+        new_pkg: &str,
+        moved_syms: &BTreeSet<String>,
+        unambiguous_syms: &BTreeSet<String>,
+        moved_list: &str,
+    ) {
+        for (source, info) in parsed_kotlin {
+            for imp in &info.imports {
+                if imp.is_wildcard {
+                    if imp.fqn == old_pkg {
+                        self.flag(
+                            &source.path,
+                            imp.line,
+                            &format!("{}.*", imp.fqn),
+                            format!(
+                                "wildcard import `import {old_pkg}.*` may rely on moved declaration(s) ({moved_list}); update to `{new_pkg}` manually if used"
+                            ),
+                        );
+                    } else if let Some(rewritten) =
+                        jvm_rewrite_fqn(&imp.fqn, old_pkg, new_pkg, unambiguous_syms, true)
+                    {
+                        self.edit(source, imp.range.clone(), rewritten);
+                    }
+                    continue;
+                }
+                if let Some(rewritten) =
+                    jvm_rewrite_fqn(&imp.fqn, old_pkg, new_pkg, unambiguous_syms, true)
+                {
+                    self.edit(source, imp.range.clone(), rewritten);
+                } else if jvm_rewrite_fqn(&imp.fqn, old_pkg, new_pkg, moved_syms, true).is_some() {
+                    self.flag(
+                        &source.path,
+                        imp.line,
+                        &imp.fqn,
+                        format!(
+                            "ambiguous declaration in `{old_pkg}`; import `{}` was not rewritten",
+                            imp.fqn
+                        ),
+                    );
+                }
+            }
+
+            for (line, fqn) in &info.fqn_refs {
+                if jvm_rewrite_fqn(fqn, old_pkg, new_pkg, moved_syms, true).is_some() {
+                    self.flag(
+                        &source.path,
+                        *line,
+                        fqn,
+                        format!(
+                            "fully-qualified reference `{fqn}` crosses package move `{old_pkg}` -> `{new_pkg}`; update manually"
+                        ),
+                    );
+                }
+            }
+
+            if info.package.as_ref().map(|(p, _)| p.as_str()) == Some(old_pkg)
+                && !moved_syms.is_empty()
+            {
+                let refs = kotlin_unqualified_refs(info, &source.text, moved_syms);
+                for (sym, line) in refs {
+                    self.flag(
+                        &source.path,
+                        line,
+                        &sym,
+                        format!(
+                            "same-package reference to `{sym}` crosses package move `{old_pkg}` -> `{new_pkg}`; add `import {new_pkg}.{sym}`"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ruby
+// ---------------------------------------------------------------------------
+
+enum RubyLoad {
+    RequireRelativeStatic {
+        content: Range<usize>,
+        value: String,
+    },
+    RequireRelativeDynamic {
+        start: usize,
+        raw: String,
+    },
+    RequireStatic {
+        start: usize,
+        value: String,
+    },
+    RequireDynamic {
+        start: usize,
+        raw: String,
+    },
+    AutoloadStatic {
+        start: usize,
+        value: String,
+    },
+    AutoloadDynamic {
+        start: usize,
+        raw: String,
+    },
+}
+
+fn ruby_static_string(node: tree_sitter::Node<'_>, text: &str) -> Option<(Range<usize>, String)> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let range = node.byte_range();
+    if range.len() < 2 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let quote = bytes[range.start];
+    if !matches!(quote, b'\'' | b'"') || bytes[range.end - 1] != quote {
+        return None;
+    }
+    let mut has_dynamic = false;
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if matches!(cur.kind(), "interpolation" | "escape_sequence") {
+            has_dynamic = true;
+            break;
+        }
+        let mut cursor = cur.walk();
+        for ch in cur.named_children(&mut cursor) {
+            stack.push(ch);
+        }
+    }
+    if has_dynamic {
+        return None;
+    }
+    let content = range.start + 1..range.end - 1;
+    Some((content.clone(), text[content].to_owned()))
+}
+
+fn ruby_loads(text: &str) -> Option<Vec<RubyLoad>> {
+    let tree = parse_tree(Grammar::Ruby, text)?;
+    let mut loads = Vec::new();
+    walk_tree(&tree, |node| {
+        if node.kind() == "comment" {
+            return false;
+        }
+        if node.kind() == "call" {
+            let receiver_ok = node
+                .child_by_field_name("receiver")
+                .is_none_or(|r| matches!(node_text(r, text), "Kernel" | "::Kernel" | "self"));
+            if !receiver_ok {
+                return true;
+            }
+            let Some(method) = node
+                .child_by_field_name("method")
+                .map(|m| node_text(m, text))
+            else {
+                return true;
+            };
+            let args = node.child_by_field_name("arguments");
+            match method {
+                "require_relative" => {
+                    if let Some(arg0) = args.and_then(|a| a.named_child(0)) {
+                        if let Some((content, value)) = ruby_static_string(arg0, text) {
+                            loads.push(RubyLoad::RequireRelativeStatic { content, value });
+                        } else {
+                            loads.push(RubyLoad::RequireRelativeDynamic {
+                                start: node.start_byte(),
+                                raw: node_text(node, text).to_owned(),
+                            });
+                        }
+                    }
+                    return false;
+                }
+                "require" | "load" => {
+                    if let Some(arg0) = args.and_then(|a| a.named_child(0)) {
+                        if let Some((content, value)) = ruby_static_string(arg0, text) {
+                            loads.push(RubyLoad::RequireStatic {
+                                start: content.start,
+                                value,
+                            });
+                        } else {
+                            loads.push(RubyLoad::RequireDynamic {
+                                start: node.start_byte(),
+                                raw: node_text(node, text).to_owned(),
+                            });
+                        }
+                    }
+                    return false;
+                }
+                "autoload" => {
+                    if let Some(arg1) = args.and_then(|a| a.named_child(1)) {
+                        if let Some((content, value)) = ruby_static_string(arg1, text) {
+                            loads.push(RubyLoad::AutoloadStatic {
+                                start: content.start,
+                                value,
+                            });
+                        } else {
+                            loads.push(RubyLoad::AutoloadDynamic {
+                                start: node.start_byte(),
+                                raw: node_text(node, text).to_owned(),
+                            });
+                        }
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    });
+    Some(loads)
+}
+
+fn ruby_resolve_relative(files: &BTreeSet<String>, dir: &str, spec: &str) -> Option<String> {
+    if spec.is_empty() || spec.starts_with('/') {
+        return None;
+    }
+    if spec.ends_with(".rb") {
+        let candidate = join_relative(dir, spec)?;
+        return files.contains(&candidate).then_some(candidate);
+    }
+    if let Some(with_rb) = join_relative(dir, &format!("{spec}.rb"))
+        && files.contains(&with_rb)
+    {
+        return Some(with_rb);
+    }
+    let exact = join_relative(dir, spec)?;
+    files.contains(&exact).then_some(exact)
+}
+
+fn ruby_load_path_matches(spec: &str, old_path: &str) -> bool {
+    let spec_clean = spec.trim_start_matches("./").trim_end_matches(".rb");
+    if spec_clean.is_empty() {
+        return false;
+    }
+    let old_no_ext = old_path.strip_suffix(".rb").unwrap_or(old_path);
+    old_no_ext == spec_clean || old_no_ext.ends_with(&format!("/{spec_clean}"))
+}
+
+impl Planner<'_> {
+    /// Rewrites statically resolved Ruby `require_relative` paths (both inbound
+    /// and outbound across directory moves) while preserving `.rb` and `./`
+    /// style, and lists dynamic/interpolated `require_relative`, `require`, and
+    /// `autoload` references under `needs_manual_review`.
+    fn plan_ruby(&mut self) -> bool {
+        let old_name = file_name(&self.old).to_owned();
+        let old_stem = old_name.strip_suffix(".rb").unwrap_or(&old_name).to_owned();
+        let mut parser_missing = false;
+
+        for file in self.files_of(Family::Ruby) {
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            if !source.text.contains("require")
+                && !source.text.contains("autoload")
+                && !source.text.contains("load")
+            {
+                continue;
+            }
+            let Some(loads) = ruby_loads(&source.text) else {
+                parser_missing = true;
+                continue;
+            };
+            let before_dir = parent_dir(&file).to_owned();
+            let after_dir = parent_dir(self.located(&file)).to_owned();
+
+            for load in loads {
+                match load {
+                    RubyLoad::RequireRelativeStatic { content, value } => {
+                        let line = line_of(&source.text, content.start);
+                        let before_target =
+                            ruby_resolve_relative(&self.before, &before_dir, &value);
+                        let after_target = ruby_resolve_relative(&self.after, &after_dir, &value);
+                        match before_target {
+                            Some(target) => {
+                                let names_old = target == self.old;
+                                let desired = if names_old {
+                                    self.new.clone()
+                                } else {
+                                    target.clone()
+                                };
+                                if after_target.as_deref() == Some(desired.as_str()) {
+                                    continue;
+                                }
+                                if !names_old && file != self.old {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "after the move this require_relative resolves to {} instead of {target}; not rewritten",
+                                            after_target.as_deref().unwrap_or("no file")
+                                        ),
+                                    );
+                                    continue;
+                                }
+                                let keep_ext = value.ends_with(".rb");
+                                let desired_spec_target = if keep_ext {
+                                    desired.as_str()
+                                } else {
+                                    desired.strip_suffix(".rb").unwrap_or(desired.as_str())
+                                };
+                                let rewritten = relative_preserve_dot_slash(
+                                    &after_dir,
+                                    desired_spec_target,
+                                    value.starts_with("./"),
+                                );
+                                let resolves =
+                                    ruby_resolve_relative(&self.after, &after_dir, &rewritten)
+                                        .as_deref()
+                                        == Some(desired.as_str());
+                                let printable = !rewritten.contains(['\'', '"', '\\', '\n', '\r']);
+                                if resolves && printable {
+                                    self.edit(&source, content, rewritten);
+                                } else {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "cannot express {desired} as a require_relative path from {}; not rewritten",
+                                            self.located(&file)
+                                        ),
+                                    );
+                                }
+                            }
+                            None => {
+                                if after_target.as_deref() == Some(self.new.as_str()) {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "after the move this require_relative resolves to {}; check it",
+                                            self.new
+                                        ),
+                                    );
+                                } else if ruby_load_path_matches(&value, &self.old) {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        "require_relative path did not resolve before the move; not rewritten",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    RubyLoad::RequireRelativeDynamic { start, raw } => {
+                        self.flag(
+                            &file,
+                            line_of(&source.text, start),
+                            &raw,
+                            "dynamic or interpolated require_relative cannot be statically resolved; check if it references the moved file",
+                        );
+                    }
+                    RubyLoad::RequireStatic { start, value } => {
+                        if ruby_load_path_matches(&value, &self.old) {
+                            self.flag(
+                                &file,
+                                line_of(&source.text, start),
+                                &value,
+                                format!(
+                                    "require uses $LOAD_PATH and is not rewritten; check if `{value}` loads `{}`",
+                                    self.old
+                                ),
+                            );
+                        }
+                    }
+                    RubyLoad::RequireDynamic { start, raw } => {
+                        let mentions = raw.contains(&old_stem)
+                            || raw.contains(&old_name)
+                            || (file == self.old && before_dir != after_dir)
+                            || raw.contains("__FILE__")
+                            || raw.contains("__dir__");
+                        if mentions {
+                            self.flag(
+                                &file,
+                                line_of(&source.text, start),
+                                &raw,
+                                "dynamic require expression cannot be statically resolved; check if it references the moved file",
+                            );
+                        }
+                    }
+                    RubyLoad::AutoloadStatic { start, value } => {
+                        if ruby_load_path_matches(&value, &self.old) {
+                            self.flag(
+                                &file,
+                                line_of(&source.text, start),
+                                &value,
+                                format!(
+                                    "autoload uses $LOAD_PATH and is not rewritten; check if `{value}` loads `{}`",
+                                    self.old
+                                ),
+                            );
+                        }
+                    }
+                    RubyLoad::AutoloadDynamic { start, raw } => {
+                        if raw.contains(&old_stem)
+                            || raw.contains(&old_name)
+                            || (file == self.old && before_dir != after_dir)
+                        {
+                            self.flag(
+                                &file,
+                                line_of(&source.text, start),
+                                &raw,
+                                "dynamic autoload expression cannot be statically resolved; check if it references the moved file",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if parser_missing {
+            self.notes.push(
+                "Ruby grammar is not enabled in this build, so require_relative paths were not rewritten"
+                    .to_owned(),
+            );
+            return false;
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PHP
+// ---------------------------------------------------------------------------
+
+enum PhpInclude {
+    RelativeString {
+        content: Range<usize>,
+        value: String,
+        escaped: bool,
+    },
+    DirConcat {
+        content: Range<usize>,
+        value: String,
+        escaped: bool,
+    },
+    Dynamic {
+        start: usize,
+        raw: String,
+    },
+}
+
+struct PhpUseRef {
+    line: usize,
+    fqn: String,
+}
+
+struct PhpInfo {
+    includes: Vec<PhpInclude>,
+    namespaces: Vec<(usize, String)>,
+    top_types: Vec<String>,
+    uses: Vec<PhpUseRef>,
+}
+
+fn php_unwrap_parens(mut node: tree_sitter::Node<'_>) -> tree_sitter::Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = node.named_child(0) else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
+fn php_static_string(
+    node: tree_sitter::Node<'_>,
+    text: &str,
+) -> Option<(Range<usize>, String, bool)> {
+    let range = node.byte_range();
+    let raw = text.get(range.clone())?;
+    match node.kind() {
+        "string" => {
+            let offset = usize::from(raw.starts_with(['b', 'B']));
+            if raw.len() < offset + 2
+                || raw.as_bytes()[offset] != b'\''
+                || raw.as_bytes()[raw.len() - 1] != b'\''
+            {
+                return None;
+            }
+            let mut escaped = false;
+            let mut cursor = node.walk();
+            for ch in node.named_children(&mut cursor) {
+                if ch.kind() == "escape_sequence" {
+                    escaped = true;
+                }
+            }
+            let content = range.start + offset + 1..range.end - 1;
+            Some((content.clone(), text[content].to_owned(), escaped))
+        }
+        "encapsed_string" => {
+            let offset = usize::from(raw.starts_with(['b', 'B']));
+            if raw.len() < offset + 2
+                || raw.as_bytes()[offset] != b'"'
+                || raw.as_bytes()[raw.len() - 1] != b'"'
+            {
+                return None;
+            }
+            let mut escaped = false;
+            let mut cursor = node.walk();
+            for ch in node.named_children(&mut cursor) {
+                match ch.kind() {
+                    "string_content" => {}
+                    "escape_sequence" => escaped = true,
+                    _ => return None,
+                }
+            }
+            let content = range.start + offset + 1..range.end - 1;
+            Some((content.clone(), text[content].to_owned(), escaped))
+        }
+        _ => None,
+    }
+}
+
+fn php_is_dir_expr(node: tree_sitter::Node<'_>, text: &str) -> bool {
+    let node = php_unwrap_parens(node);
+    if node.kind() == "name" && node_text(node, text).eq_ignore_ascii_case("__DIR__") {
+        return true;
+    }
+    if node.kind() == "function_call_expression"
+        && node
+            .child_by_field_name("function")
+            .is_some_and(|f| node_text(f, text).eq_ignore_ascii_case("dirname"))
+        && let Some(args) = node.child_by_field_name("arguments")
+        && args.named_child_count() == 1
+        && let Some(arg0) = args.named_child(0)
+    {
+        let inner = if arg0.kind() == "argument" {
+            arg0.named_child(0)
+        } else {
+            Some(arg0)
+        };
+        if let Some(inner) = inner {
+            let inner = php_unwrap_parens(inner);
+            return inner.kind() == "name"
+                && node_text(inner, text).eq_ignore_ascii_case("__FILE__");
+        }
+    }
+    false
+}
+
+fn php_use_clause_target(clause: tree_sitter::Node<'_>, text: &str) -> Option<(usize, String)> {
+    let mut cursor = clause.walk();
+    let alias = clause.child_by_field_name("alias");
+    for ch in clause.named_children(&mut cursor) {
+        if Some(ch) == alias {
+            continue;
+        }
+        if matches!(ch.kind(), "name" | "qualified_name") {
+            let raw = node_text(ch, text).trim_start_matches('\\');
+            if !raw.is_empty() {
+                return Some((line_of(text, ch.start_byte()), raw.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+fn parse_php_info(text: &str) -> Option<PhpInfo> {
+    let tree = parse_tree(Grammar::Php, text)?;
+    let mut includes = Vec::new();
+    let mut namespaces = Vec::new();
+    let mut top_types = Vec::new();
+    let mut uses = Vec::new();
+
+    walk_tree(&tree, |node| {
+        match node.kind() {
+            "comment" => return false,
+            "include_expression"
+            | "include_once_expression"
+            | "require_expression"
+            | "require_once_expression" => {
+                if let Some(arg) = node.named_child(0) {
+                    let expr = php_unwrap_parens(arg);
+                    if let Some((content, value, escaped)) = php_static_string(expr, text) {
+                        includes.push(PhpInclude::RelativeString {
+                            content,
+                            value,
+                            escaped,
+                        });
+                    } else if expr.kind() == "binary_expression"
+                        && expr
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| node_text(op, text) == ".")
+                        && expr
+                            .child_by_field_name("left")
+                            .is_some_and(|left| php_is_dir_expr(left, text))
+                        && let Some(right) = expr.child_by_field_name("right")
+                        && let Some((content, value, escaped)) =
+                            php_static_string(php_unwrap_parens(right), text)
+                        && value.starts_with('/')
+                    {
+                        includes.push(PhpInclude::DirConcat {
+                            content,
+                            value,
+                            escaped,
+                        });
+                    } else {
+                        includes.push(PhpInclude::Dynamic {
+                            start: node.start_byte(),
+                            raw: node_text(node, text).to_owned(),
+                        });
+                    }
+                }
+                return false;
+            }
+            "namespace_definition" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let ns = node_text(name, text).trim_start_matches('\\');
+                    if !ns.is_empty() {
+                        namespaces.push((line_of(text, name.start_byte()), ns.to_owned()));
+                    }
+                }
+            }
+            "class_declaration"
+            | "interface_declaration"
+            | "trait_declaration"
+            | "enum_declaration" => {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .map(|n| node_text(n, text))
+                    .filter(|s| !s.is_empty())
+                {
+                    top_types.push(name.to_owned());
+                }
+            }
+            "namespace_use_declaration" => {
+                if let Some(group) = node.child_by_field_name("body") {
+                    let mut cursor = node.walk();
+                    let prefix = node
+                        .named_children(&mut cursor)
+                        .find(|c| c.kind() == "namespace_name")
+                        .map(|n| node_text(n, text).trim_start_matches('\\').to_owned())
+                        .unwrap_or_default();
+                    let mut gcur = group.walk();
+                    for clause in group.named_children(&mut gcur) {
+                        if clause.kind() == "namespace_use_clause"
+                            && let Some((line, tail)) = php_use_clause_target(clause, text)
+                        {
+                            let fqn = if prefix.is_empty() {
+                                tail
+                            } else {
+                                format!("{prefix}\\{tail}")
+                            };
+                            uses.push(PhpUseRef { line, fqn });
+                        }
+                    }
+                } else {
+                    let mut cursor = node.walk();
+                    for clause in node.named_children(&mut cursor) {
+                        if clause.kind() == "namespace_use_clause"
+                            && let Some((line, fqn)) = php_use_clause_target(clause, text)
+                        {
+                            uses.push(PhpUseRef { line, fqn });
+                        }
+                    }
+                }
+                return false;
+            }
+            _ => {}
+        }
+        true
+    });
+
+    Some(PhpInfo {
+        includes,
+        namespaces,
+        top_types,
+        uses,
+    })
+}
+
+impl Planner<'_> {
+    /// Rewrites statically resolved PHP relative `require`/`require_once`/
+    /// `include`/`include_once` paths (including `__DIR__ . '/...'` literal
+    /// concatenations) both inbound and outbound, and lists PSR-4 `namespace`/
+    /// `use` statements and dynamic includes under `needs_manual_review`.
+    fn plan_php(&mut self) -> bool {
+        let mut parser_missing = false;
+        let old_dir = parent_dir(&self.old).to_owned();
+        let new_dir = parent_dir(&self.new).to_owned();
+        let dir_changed = old_dir != new_dir;
+
+        let mut moved_fqns: Vec<String> = Vec::new();
+        if let Some(old_source) = self.read(&self.old) {
+            if let Some(old_info) = parse_php_info(&old_source.text) {
+                for (line, ns) in &old_info.namespaces {
+                    if dir_changed {
+                        self.flag(
+                            &self.old.clone(),
+                            *line,
+                            ns,
+                            format!(
+                                "PSR-4 namespace `{ns}` is not rewritten automatically; verify namespace and composer.json mapping after moving to `{new_dir}`"
+                            ),
+                        );
+                    }
+                    for ty in &old_info.top_types {
+                        moved_fqns.push(format!("{ns}\\{ty}"));
+                    }
+                }
+            } else {
+                parser_missing = true;
+            }
+        }
+
+        for file in self.files_of(Family::Php) {
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            let Some(info) = parse_php_info(&source.text) else {
+                parser_missing = true;
+                continue;
+            };
+            let before_dir = parent_dir(&file).to_owned();
+            let after_dir = parent_dir(self.located(&file)).to_owned();
+
+            for inc in info.includes {
+                match inc {
+                    PhpInclude::RelativeString {
+                        content,
+                        value,
+                        escaped,
+                    } => {
+                        let line = line_of(&source.text, content.start);
+                        if value.starts_with('/') || value.contains("://") {
+                            if include_dir_suffix_matches(&value, &self.old) {
+                                self.flag(
+                                    &file,
+                                    line,
+                                    &value,
+                                    "non-relative PHP include path matches the moved file; not rewritten",
+                                );
+                            }
+                            continue;
+                        }
+                        if escaped {
+                            if include_dir_suffix_matches(&value, &self.old) {
+                                self.flag(
+                                    &file,
+                                    line,
+                                    &value,
+                                    "PHP include path uses escapes; not rewritten",
+                                );
+                            }
+                            continue;
+                        }
+                        let before_target = join_relative(&before_dir, &value)
+                            .filter(|path| self.before.contains(path));
+                        let after_target = join_relative(&after_dir, &value)
+                            .filter(|path| self.after.contains(path));
+                        match before_target {
+                            Some(target) => {
+                                let names_old = target == self.old;
+                                let desired = if names_old {
+                                    self.new.clone()
+                                } else {
+                                    target.clone()
+                                };
+                                if after_target.as_deref() == Some(desired.as_str()) {
+                                    continue;
+                                }
+                                if !names_old && file != self.old {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "after the move this PHP include resolves to {} instead of {target}; not rewritten",
+                                            after_target.as_deref().unwrap_or("no file")
+                                        ),
+                                    );
+                                    continue;
+                                }
+                                let rewritten = relative_preserve_dot_slash(
+                                    &after_dir,
+                                    &desired,
+                                    value.starts_with("./"),
+                                );
+                                let resolves = join_relative(&after_dir, &rewritten).as_deref()
+                                    == Some(desired.as_str());
+                                let printable = !rewritten.contains(['\'', '"', '\\', '\n', '\r']);
+                                if resolves && printable {
+                                    self.edit(&source, content, rewritten);
+                                } else {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "cannot express {desired} as a relative PHP include from {}; not rewritten",
+                                            self.located(&file)
+                                        ),
+                                    );
+                                }
+                            }
+                            None => {
+                                if after_target.as_deref() == Some(self.new.as_str()) {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "after the move this PHP include resolves to {}; check it",
+                                            self.new
+                                        ),
+                                    );
+                                } else if include_dir_suffix_matches(&value, &self.old) {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        "non-relative PHP include path may resolve via include_path; not rewritten",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    PhpInclude::DirConcat {
+                        content,
+                        value,
+                        escaped,
+                    } => {
+                        let line = line_of(&source.text, content.start);
+                        if escaped {
+                            if include_dir_suffix_matches(&value, &self.old) {
+                                self.flag(
+                                    &file,
+                                    line,
+                                    &value,
+                                    "PHP __DIR__ include path uses escapes; not rewritten",
+                                );
+                            }
+                            continue;
+                        }
+                        let Some(rel_spec) = value.strip_prefix('/') else {
+                            continue;
+                        };
+                        let before_target = join_relative(&before_dir, rel_spec)
+                            .filter(|path| self.before.contains(path));
+                        let after_target = join_relative(&after_dir, rel_spec)
+                            .filter(|path| self.after.contains(path));
+                        match before_target {
+                            Some(target) => {
+                                let names_old = target == self.old;
+                                let desired = if names_old {
+                                    self.new.clone()
+                                } else {
+                                    target.clone()
+                                };
+                                if after_target.as_deref() == Some(desired.as_str()) {
+                                    continue;
+                                }
+                                if !names_old && file != self.old {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "after the move this __DIR__ include resolves to {} instead of {target}; not rewritten",
+                                            after_target.as_deref().unwrap_or("no file")
+                                        ),
+                                    );
+                                    continue;
+                                }
+                                let rel = relative_preserve_dot_slash(&after_dir, &desired, false);
+                                let rewritten = format!("/{rel}");
+                                let resolves = rewritten
+                                    .strip_prefix('/')
+                                    .and_then(|s| join_relative(&after_dir, s))
+                                    .as_deref()
+                                    == Some(desired.as_str());
+                                let printable = !rewritten.contains(['\'', '"', '\\', '\n', '\r']);
+                                if resolves && printable {
+                                    self.edit(&source, content, rewritten);
+                                } else {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "cannot express {desired} as a __DIR__-relative PHP include from {}; not rewritten",
+                                            self.located(&file)
+                                        ),
+                                    );
+                                }
+                            }
+                            None => {
+                                if after_target.as_deref() == Some(self.new.as_str()) {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "after the move this __DIR__ include resolves to {}; check it",
+                                            self.new
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    PhpInclude::Dynamic { start, raw } => {
+                        self.flag(
+                            &file,
+                            line_of(&source.text, start),
+                            &raw,
+                            "dynamic PHP include/require expression cannot be statically resolved; check if it references the moved file",
+                        );
+                    }
+                }
+            }
+
+            if dir_changed && file != self.old && !moved_fqns.is_empty() {
+                for use_ref in info.uses {
+                    let matches = moved_fqns.iter().any(|fqn| {
+                        use_ref.fqn.eq_ignore_ascii_case(fqn)
+                            || use_ref
+                                .fqn
+                                .get(..fqn.len())
+                                .is_some_and(|pfx| pfx.eq_ignore_ascii_case(fqn))
+                                && use_ref.fqn.as_bytes().get(fqn.len()) == Some(&b'\\')
+                    });
+                    if matches {
+                        self.flag(
+                            &file,
+                            use_ref.line,
+                            &use_ref.fqn,
+                            format!(
+                                "PSR-4 `use {}` references a type declared in `{}`; update namespace/use manually",
+                                use_ref.fqn, self.old
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        if parser_missing {
+            self.notes.push(
+                "PHP grammar is not enabled in this build, so include/require paths were not rewritten"
+                    .to_owned(),
+            );
+            return false;
+        }
+        true
     }
 }
 
@@ -8449,6 +10649,657 @@ mod tests {
             fs::read_to_string(dir.path().join("crates/app/src/main.rs"))
                 .unwrap()
                 .contains("use foo::priv_mod;")
+        );
+    }
+
+    #[test]
+    fn java_move_rewrites_package_exact_and_static_imports_and_flags_wildcard_same_pkg_and_reflection()
+     {
+        let (dir, ws) = workspace(&[
+            (
+                "src/main/java/com/acme/billing/Tax.java",
+                concat!(
+                    "package com.acme.billing;\n",
+                    "\n",
+                    "public class Tax {\n",
+                    "    public static final int RATE = 5;\n",
+                    "    public static class Bracket {}\n",
+                    "    public static int withFee() { return Fee.BASE + RATE; }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/main/java/com/acme/billing/Fee.java",
+                concat!(
+                    "package com.acme.billing;\n",
+                    "\n",
+                    "public class Fee {\n",
+                    "    public static final int BASE = 2;\n",
+                    "    public int compute() { return Tax.RATE; }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/main/java/com/acme/app/App.java",
+                concat!(
+                    "package com.acme.app;\n",
+                    "\n",
+                    "// import com.acme.billing.Tax;\n",
+                    "import com.acme.billing.Tax;\n",
+                    "import com.acme.billing.Tax.Bracket;\n",
+                    "import static com.acme.billing.Tax.RATE;\n",
+                    "import static com.acme.billing.Tax.*;\n",
+                    "\n",
+                    "public class App {\n",
+                    "    String note = \"com.acme.billing.Tax\";\n",
+                    "    int run() { return RATE + Tax.withFee(); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/test/java/com/acme/app/WildcardTest.java",
+                concat!(
+                    "package com.acme.app;\n",
+                    "import com.acme.billing.*;\n",
+                    "public class WildcardTest {\n",
+                    "    Tax t;\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/main/java/com/acme/app/ReflectLoader.java",
+                concat!(
+                    "package com.acme.app;\n",
+                    "public class ReflectLoader {\n",
+                    "    Class<?> load(String pkg) throws Exception {\n",
+                    "        Class<?> a = Class.forName(\"com.acme.billing.Tax\");\n",
+                    "        Class<?> b = Class.forName(\"com.acme.billing.Tax$Bracket\");\n",
+                    "        Class<?> c = Class.forName(pkg + \".Tax\");\n",
+                    "        com.acme.billing.Tax inline = null;\n",
+                    "        return a;\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        // 1. Planning (dry-run) never mutates disk.
+        let before = snapshot(dir.path());
+        let plan = plan_move(
+            &ws,
+            "src/main/java/com/acme/billing/Tax.java",
+            "src/main/java/com/acme/pricing/Tax.java",
+            true,
+        )
+        .unwrap();
+        assert_eq!(snapshot(dir.path()), before);
+        assert!(plan.rewriting);
+        assert_eq!(plan.language, "Java");
+
+        // Manual review flags wildcard import, same-package refs (both directions),
+        // Class.forName literals/dynamic, and inline FQN.
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/test/java/com/acme/app/WildcardTest.java"
+                    && r.specifier == "com.acme.billing.*"),
+            "wildcard import must be in manual review: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review.iter().any(
+                |r| r.file == "src/main/java/com/acme/billing/Fee.java" && r.specifier == "Tax"
+            ),
+            "inbound same-package implicit ref must be in manual review: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review.iter().any(
+                |r| r.file == "src/main/java/com/acme/pricing/Tax.java" && r.specifier == "Fee"
+            ),
+            "outbound same-package implicit ref must be in manual review: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review.iter().any(
+                |r| r.file == "src/main/java/com/acme/app/ReflectLoader.java"
+                    && r.specifier == "com.acme.billing.Tax"
+                    && r.reason.contains("Class.forName")
+            ),
+            "Class.forName literal must be in manual review: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review.iter().any(
+                |r| r.file == "src/main/java/com/acme/app/ReflectLoader.java"
+                    && r.specifier == "com.acme.billing.Tax$Bracket"
+            ),
+            "Class.forName inner class must be in manual review: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review.iter().any(
+                |r| r.file == "src/main/java/com/acme/app/ReflectLoader.java"
+                    && r.reason.contains("dynamic Class.forName")
+            ),
+            "dynamic Class.forName must be in manual review: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review.iter().any(
+                |r| r.file == "src/main/java/com/acme/app/ReflectLoader.java"
+                    && r.reason.contains("fully-qualified")
+            ),
+            "inline FQN must be in manual review: {:?}",
+            plan.review
+        );
+
+        // 2. Syntax-gate rollback: a malformed edit aborts with 0 files changed.
+        let mut broken = plan.clone();
+        broken.files[0].edits[0].new = "com..broken;;;{".to_owned();
+        let gate_err = apply_move(&ws, &broken).unwrap_err().to_string();
+        assert!(gate_err.contains("0 files changed"), "{gate_err}");
+        assert_eq!(snapshot(dir.path()), before);
+
+        // 3. Apply valid plan and verify exact rewrites, preserved comments/strings.
+        apply_move(&ws, &plan).unwrap();
+        assert!(
+            !dir.path()
+                .join("src/main/java/com/acme/billing/Tax.java")
+                .exists()
+        );
+        assert!(
+            fs::read_to_string(dir.path().join("src/main/java/com/acme/pricing/Tax.java"))
+                .unwrap()
+                .starts_with("package com.acme.pricing;\n")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/main/java/com/acme/app/App.java")).unwrap(),
+            concat!(
+                "package com.acme.app;\n",
+                "\n",
+                "// import com.acme.billing.Tax;\n",
+                "import com.acme.pricing.Tax;\n",
+                "import com.acme.pricing.Tax.Bracket;\n",
+                "import static com.acme.pricing.Tax.RATE;\n",
+                "import static com.acme.pricing.Tax.*;\n",
+                "\n",
+                "public class App {\n",
+                "    String note = \"com.acme.billing.Tax\";\n",
+                "    int run() { return RATE + Tax.withFee(); }\n",
+                "}\n",
+            )
+        );
+        // Wildcard file was NOT rewritten.
+        assert!(
+            fs::read_to_string(
+                dir.path()
+                    .join("src/test/java/com/acme/app/WildcardTest.java")
+            )
+            .unwrap()
+            .contains("import com.acme.billing.*;")
+        );
+
+        // 4. Cross-language move (.java -> .kt) is refused.
+        assert!(
+            plan_move(
+                &ws,
+                "src/main/java/com/acme/pricing/Tax.java",
+                "src/main/kotlin/com/acme/pricing/Tax.kt",
+                true
+            )
+            .is_err()
+        );
+
+        // 5. Invalid package directory segment (hyphen) flags manual review without invalid edits.
+        let invalid_plan = plan_move(
+            &ws,
+            "src/main/java/com/acme/pricing/Tax.java",
+            "src/main/java/com/bad-pkg/Tax.java",
+            true,
+        )
+        .unwrap();
+        assert_eq!(invalid_plan.total_edits(), 0);
+        assert!(
+            invalid_plan
+                .review
+                .iter()
+                .any(|r| r.reason.contains("invalid identifier")),
+            "{:?}",
+            invalid_plan.review
+        );
+
+        // 6. Bare workspace package root (no `src/` prefix) also derives packages cleanly.
+        let (dir2, ws2) = workspace(&[
+            (
+                "com/demo/oldpkg/Item.java",
+                "package com.demo.oldpkg;\npublic class Item {}\n",
+            ),
+            (
+                "com/demo/app/Main.java",
+                "package com.demo.app;\nimport com.demo.oldpkg.Item;\npublic class Main { Item x; }\n",
+            ),
+        ]);
+        let bare_plan = plan_move(
+            &ws2,
+            "com/demo/oldpkg/Item.java",
+            "com/demo/newpkg/Item.java",
+            true,
+        )
+        .unwrap();
+        apply_move(&ws2, &bare_plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir2.path().join("com/demo/newpkg/Item.java")).unwrap(),
+            "package com.demo.newpkg;\npublic class Item {}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir2.path().join("com/demo/app/Main.java")).unwrap(),
+            "package com.demo.app;\nimport com.demo.newpkg.Item;\npublic class Main { Item x; }\n"
+        );
+    }
+
+    #[test]
+    fn kotlin_move_rewrites_package_exact_and_aliased_imports_and_flags_wildcard_and_same_pkg() {
+        let (dir, ws) = workspace(&[
+            (
+                "src/main/kotlin/com/acme/billing/Calc.kt",
+                concat!(
+                    "package com.acme.billing\n",
+                    "\n",
+                    "class Calc {\n",
+                    "    enum class Mode { FAST }\n",
+                    "}\n",
+                    "fun computeTax(x: Int): Int = x + Helper.BONUS\n",
+                    "val DEFAULT_RATE = 5\n",
+                ),
+            ),
+            (
+                "src/main/kotlin/com/acme/billing/Helper.kt",
+                concat!(
+                    "package com.acme.billing\n",
+                    "\n",
+                    "object Helper {\n",
+                    "    const val BONUS = 1\n",
+                    "    fun total(x: Int): Int = computeTax(x)\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/main/kotlin/com/acme/app/Runner.kt",
+                concat!(
+                    "package com.acme.app\n",
+                    "\n",
+                    "// import com.acme.billing.Calc\n",
+                    "import com.acme.billing.Calc\n",
+                    "import com.acme.billing.Calc as TaxCalc\n",
+                    "import com.acme.billing.Calc.Mode\n",
+                    "import com.acme.billing.computeTax\n",
+                    "import com.acme.billing.DEFAULT_RATE\n",
+                    "\n",
+                    "fun run(): Int = computeTax(DEFAULT_RATE)\n",
+                ),
+            ),
+            (
+                "src/test/kotlin/com/acme/app/WildTest.kts",
+                concat!(
+                    "package com.acme.app\n",
+                    "import com.acme.billing.*\n",
+                    "val v = computeTax(1)\n",
+                ),
+            ),
+            (
+                "src/main/java/com/acme/app/JavaCaller.java",
+                concat!(
+                    "package com.acme.app;\n",
+                    "import com.acme.billing.Calc;\n",
+                    "import com.acme.billing.CalcKt;\n",
+                    "public class JavaCaller { Calc c; }\n",
+                ),
+            ),
+        ]);
+
+        let before = snapshot(dir.path());
+        let plan = plan_move(
+            &ws,
+            "src/main/kotlin/com/acme/billing/Calc.kt",
+            "src/main/kotlin/com/acme/pricing/Calc.kt",
+            true,
+        )
+        .unwrap();
+        assert_eq!(snapshot(dir.path()), before);
+        assert!(plan.rewriting);
+        assert_eq!(plan.language, "Kotlin");
+
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/test/kotlin/com/acme/app/WildTest.kts"
+                    && r.specifier == "com.acme.billing.*"),
+            "wildcard import must be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/main/kotlin/com/acme/billing/Helper.kt"
+                    && r.specifier == "computeTax"),
+            "inbound same-package call must be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/main/kotlin/com/acme/pricing/Calc.kt"
+                    && r.specifier == "Helper"),
+            "outbound same-package ref must be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/main/java/com/acme/app/JavaCaller.java"
+                    && r.specifier == "com.acme.billing.CalcKt"),
+            "Java CalcKt facade import must be flagged: {:?}",
+            plan.review
+        );
+
+        // Syntax-gate rollback on broken Kotlin edit.
+        let mut broken = plan.clone();
+        broken.files[0].edits[0].new = "com..{broken".to_owned();
+        assert!(apply_move(&ws, &broken).is_err());
+        assert_eq!(snapshot(dir.path()), before);
+
+        apply_move(&ws, &plan).unwrap();
+        assert!(
+            fs::read_to_string(dir.path().join("src/main/kotlin/com/acme/pricing/Calc.kt"))
+                .unwrap()
+                .starts_with("package com.acme.pricing\n")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/main/kotlin/com/acme/app/Runner.kt")).unwrap(),
+            concat!(
+                "package com.acme.app\n",
+                "\n",
+                "// import com.acme.billing.Calc\n",
+                "import com.acme.pricing.Calc\n",
+                "import com.acme.pricing.Calc as TaxCalc\n",
+                "import com.acme.pricing.Calc.Mode\n",
+                "import com.acme.pricing.computeTax\n",
+                "import com.acme.pricing.DEFAULT_RATE\n",
+                "\n",
+                "fun run(): Int = computeTax(DEFAULT_RATE)\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(
+                dir.path()
+                    .join("src/main/java/com/acme/app/JavaCaller.java")
+            )
+            .unwrap(),
+            concat!(
+                "package com.acme.app;\n",
+                "import com.acme.pricing.Calc;\n",
+                "import com.acme.billing.CalcKt;\n",
+                "public class JavaCaller { Calc c; }\n",
+            )
+        );
+    }
+
+    #[test]
+    fn ruby_move_rewrites_inbound_and_outbound_require_relative_and_flags_dynamic_require_and_autoload()
+     {
+        let (dir, ws) = workspace(&[
+            (
+                "lib/billing/money.rb",
+                "module Money\n  def self.cents(n) = n * 100\nend\n",
+            ),
+            (
+                "lib/shared/round.rb",
+                "module Round\n  def self.up(n) = n\nend\n",
+            ),
+            (
+                "lib/billing/tax.rb",
+                concat!(
+                    "require_relative './money'\n",
+                    "require_relative '../shared/round.rb'\n",
+                    "# require_relative './money'\n",
+                    "module Tax\n",
+                    "  def self.calc(n) = Round.up(Money.cents(n))\n",
+                    "end\n",
+                ),
+            ),
+            (
+                "lib/app.rb",
+                concat!(
+                    "require_relative 'billing/tax'\n",
+                    "Kernel.require_relative('billing/tax.rb')\n",
+                    "require 'billing/tax'\n",
+                    "autoload :Tax, 'billing/tax'\n",
+                ),
+            ),
+            (
+                "lib/billing/runner.rb",
+                concat!(
+                    "require_relative './tax.rb'\n",
+                    "require_relative \"../billing/tax\"\n",
+                    "dir = 'billing'\n",
+                    "require_relative \"#{dir}/tax\"\n",
+                    "require File.expand_path('../billing/tax', __FILE__)\n",
+                ),
+            ),
+        ]);
+
+        let before = snapshot(dir.path());
+        let plan = plan_move(&ws, "lib/billing/tax.rb", "lib/pricing/core/tax.rb", true).unwrap();
+        assert_eq!(snapshot(dir.path()), before);
+        assert!(plan.rewriting);
+        assert_eq!(plan.language, "Ruby");
+
+        assert!(
+            plan.review.iter().any(|r| r.file == "lib/app.rb"
+                && r.specifier == "billing/tax"
+                && r.reason.contains("require")),
+            "static require must be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review.iter().any(|r| r.file == "lib/app.rb"
+                && r.specifier == "billing/tax"
+                && r.reason.contains("autoload")),
+            "autoload must be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "lib/billing/runner.rb" && r.reason.contains("interpolated")),
+            "interpolated require_relative must be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "lib/billing/runner.rb" && r.reason.contains("dynamic require")),
+            "dynamic require must be flagged: {:?}",
+            plan.review
+        );
+
+        // Syntax-gate rollback on broken Ruby edit.
+        let mut broken = plan.clone();
+        broken.files[0].edits[0].new = "bad' (unclosed".to_owned();
+        assert!(apply_move(&ws, &broken).is_err());
+        assert_eq!(snapshot(dir.path()), before);
+
+        apply_move(&ws, &plan).unwrap();
+        assert!(!dir.path().join("lib/billing/tax.rb").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lib/pricing/core/tax.rb")).unwrap(),
+            concat!(
+                "require_relative '../../billing/money'\n",
+                "require_relative '../../shared/round.rb'\n",
+                "# require_relative './money'\n",
+                "module Tax\n",
+                "  def self.calc(n) = Round.up(Money.cents(n))\n",
+                "end\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lib/app.rb")).unwrap(),
+            concat!(
+                "require_relative 'pricing/core/tax'\n",
+                "Kernel.require_relative('pricing/core/tax.rb')\n",
+                "require 'billing/tax'\n",
+                "autoload :Tax, 'billing/tax'\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lib/billing/runner.rb")).unwrap(),
+            concat!(
+                "require_relative '../pricing/core/tax.rb'\n",
+                "require_relative \"../pricing/core/tax\"\n",
+                "dir = 'billing'\n",
+                "require_relative \"#{dir}/tax\"\n",
+                "require File.expand_path('../billing/tax', __FILE__)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn php_move_rewrites_inbound_and_outbound_relative_and_dir_concat_includes_and_flags_psr4_and_dynamic()
+     {
+        let (dir, ws) = workspace(&[
+            (
+                "src/Billing/Money.php",
+                "<?php\nfunction money_cents(int $n): int { return $n * 100; }\n",
+            ),
+            ("src/Billing/rates.php", "<?php\n$RATE = 5;\n"),
+            (
+                "src/Billing/Tax.php",
+                concat!(
+                    "<?php\n",
+                    "namespace App\\Billing;\n",
+                    "require_once __DIR__ . '/Money.php';\n",
+                    "include './rates.php';\n",
+                    "class Tax {\n",
+                    "    public static function calc(int $n): int { return $n; }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/index.php",
+                concat!(
+                    "<?php\n",
+                    "// require 'Billing/Tax.php';\n",
+                    "require 'Billing/Tax.php';\n",
+                    "require_once __DIR__ . '/Billing/Tax.php';\n",
+                    "require_once(dirname(__FILE__) . '/Billing/Tax.php');\n",
+                    "use App\\Billing\\Tax;\n",
+                    "$dyn = 'Billing/Tax.php';\n",
+                    "require $dyn;\n",
+                ),
+            ),
+            (
+                "src/Billing/Runner.php",
+                concat!(
+                    "<?php\n",
+                    "use App\\Billing\\{Tax as BillingTax, Other};\n",
+                    "require_once('./Tax.php');\n",
+                    "include_once(__DIR__ . \"/../Billing/Tax.php\");\n",
+                    "$sub = 'Billing';\n",
+                    "include \"$sub/Tax.php\";\n",
+                ),
+            ),
+        ]);
+
+        let before = snapshot(dir.path());
+        let plan = plan_move(&ws, "src/Billing/Tax.php", "src/Pricing/Core/Tax.php", true).unwrap();
+        assert_eq!(snapshot(dir.path()), before);
+        assert!(plan.rewriting);
+        assert_eq!(plan.language, "PHP");
+
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/Pricing/Core/Tax.php"
+                    && r.specifier == "App\\Billing"
+                    && r.reason.contains("PSR-4 namespace")),
+            "PSR-4 namespace must be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review.iter().any(|r| r.file == "src/index.php"
+                && r.specifier == "App\\Billing\\Tax"
+                && r.reason.contains("PSR-4")),
+            "PSR-4 use must be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/Billing/Runner.php"
+                    && r.specifier == "App\\Billing\\Tax"
+                    && r.reason.contains("PSR-4")),
+            "grouped PSR-4 use must be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/index.php" && r.reason.contains("dynamic PHP")),
+            "dynamic variable require must be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/Billing/Runner.php" && r.reason.contains("dynamic PHP")),
+            "interpolated include must be flagged: {:?}",
+            plan.review
+        );
+
+        // Syntax-gate rollback on broken PHP edit.
+        let mut broken = plan.clone();
+        broken.files[0].edits[0].new = "bad'; {{{".to_owned();
+        assert!(apply_move(&ws, &broken).is_err());
+        assert_eq!(snapshot(dir.path()), before);
+
+        apply_move(&ws, &plan).unwrap();
+        assert!(!dir.path().join("src/Billing/Tax.php").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/Pricing/Core/Tax.php")).unwrap(),
+            concat!(
+                "<?php\n",
+                "namespace App\\Billing;\n",
+                "require_once __DIR__ . '/../../Billing/Money.php';\n",
+                "include '../../Billing/rates.php';\n",
+                "class Tax {\n",
+                "    public static function calc(int $n): int { return $n; }\n",
+                "}\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/index.php")).unwrap(),
+            concat!(
+                "<?php\n",
+                "// require 'Billing/Tax.php';\n",
+                "require 'Pricing/Core/Tax.php';\n",
+                "require_once __DIR__ . '/Pricing/Core/Tax.php';\n",
+                "require_once(dirname(__FILE__) . '/Pricing/Core/Tax.php');\n",
+                "use App\\Billing\\Tax;\n",
+                "$dyn = 'Billing/Tax.php';\n",
+                "require $dyn;\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/Billing/Runner.php")).unwrap(),
+            concat!(
+                "<?php\n",
+                "use App\\Billing\\{Tax as BillingTax, Other};\n",
+                "require_once('../Pricing/Core/Tax.php');\n",
+                "include_once(__DIR__ . \"/../Pricing/Core/Tax.php\");\n",
+                "$sub = 'Billing';\n",
+                "include \"$sub/Tax.php\";\n",
+            )
         );
     }
 }
