@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use proc_macro2::Span;
@@ -994,6 +994,13 @@ struct Extractor {
     deferred_mounts: Vec<DeferredMount>,
     /// Indices in `syntax.routes` superseded by a prefixed mount/nest/merge.
     superseded_routes: Vec<bool>,
+    /// Pre-scanned module-level `const NAME: &str = "..."` string literals for SQL calls.
+    local_const_strs: HashMap<(Vec<String>, String), Option<String>>,
+    /// Scope-tracked local bindings mapped to their immutable string literal (`None` if non-literal/mutable).
+    local_str_lits: Vec<(String, Option<String>)>,
+    local_str_lit_starts: Vec<usize>,
+    /// Start index in `local_str_lits` visible to the current item.
+    local_str_lits_floor: usize,
     /// Current nesting depth of `ReceiverRoot::CallWithArg` extraction.
     call_arg_depth: u8,
     /// Current nesting depth of `block_tail_type` extraction.
@@ -1810,6 +1817,15 @@ impl Extractor {
                         }
                     }
                 }
+                Item::Const(value) => {
+                    if let Some(sql) = expr_static_str(&value.expr) {
+                        insert_unique(
+                            &mut self.local_const_strs,
+                            (self.module.clone(), identifier(&value.ident)),
+                            sql,
+                        );
+                    }
+                }
                 Item::Impl(implementation) => {
                     let owner = type_path(&implementation.self_ty);
                     let owner_name = owner.as_ref().and_then(|p| p.last()).cloned();
@@ -2441,7 +2457,10 @@ impl Extractor {
             return None;
         }
         let method = path.segments[len - 1].ident.to_string();
-        if !matches!(method.as_str(), "new" | "with_capacity" | "default") {
+        if !matches!(
+            method.as_str(),
+            "new" | "with_capacity" | "default" | "from"
+        ) {
             return None;
         }
         let owner_seg = &path.segments[len - 2];
@@ -2459,6 +2478,136 @@ impl Extractor {
             path: type_path,
         });
         self.local_type_from_syn(&ty)
+    }
+
+    fn extract_conversion_qself_type(
+        &self,
+        qself: &syn::QSelf,
+        path: &syn::Path,
+        method_name: &str,
+    ) -> Option<LocalType> {
+        let len = path.segments.len();
+        if len < 2 {
+            return None;
+        }
+        let trait_seg = &path.segments[len - 2];
+        match method_name {
+            "from" if trait_seg.ident == "From" => self.local_type_from_syn(&qself.ty),
+            "try_from" if trait_seg.ident == "TryFrom" => self
+                .local_type_from_syn(&qself.ty)?
+                .wrap_with(Wrapper::Fallible),
+            "from_str" if trait_seg.ident == "FromStr" => self
+                .local_type_from_syn(&qself.ty)?
+                .wrap_with(Wrapper::Fallible),
+            "into" if trait_seg.ident == "Into" => {
+                let syn::PathArguments::AngleBracketed(args) = &trait_seg.arguments else {
+                    return None;
+                };
+                let target = args.args.iter().find_map(|arg| match arg {
+                    syn::GenericArgument::Type(ty) if !type_contains_infer(ty) => Some(ty),
+                    _ => None,
+                })?;
+                self.local_type_from_syn(target)
+            }
+            "try_into" if trait_seg.ident == "TryInto" => {
+                let syn::PathArguments::AngleBracketed(args) = &trait_seg.arguments else {
+                    return None;
+                };
+                let target = args.args.iter().find_map(|arg| match arg {
+                    syn::GenericArgument::Type(ty) if !type_contains_infer(ty) => Some(ty),
+                    _ => None,
+                })?;
+                self.local_type_from_syn(target)?
+                    .wrap_with(Wrapper::Fallible)
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_conversion_ctor(&self, path: &syn::Path) -> Option<LocalType> {
+        let len = path.segments.len();
+        if len < 2 {
+            return None;
+        }
+        let method = identifier(&path.segments[len - 1].ident);
+        let owner_seg = &path.segments[len - 2];
+        if (method == "into" && owner_seg.ident == "Into")
+            || (method == "try_into" && owner_seg.ident == "TryInto")
+        {
+            let syn::PathArguments::AngleBracketed(args) = &owner_seg.arguments else {
+                return None;
+            };
+            let target = args.args.iter().find_map(|arg| match arg {
+                syn::GenericArgument::Type(ty) if !type_contains_infer(ty) => Some(ty),
+                _ => None,
+            })?;
+            let base = self.local_type_from_syn(target)?;
+            return if method == "try_into" {
+                base.wrap_with(Wrapper::Fallible)
+            } else {
+                Some(base)
+            };
+        }
+        if !matches!(method.as_str(), "from" | "try_from") {
+            return None;
+        }
+        let mut owner_type_path = path.clone();
+        owner_type_path.segments.pop();
+        owner_type_path.segments.pop_punct();
+        if is_map_type_ident(&owner_seg.ident) || classify_wrapper(&owner_type_path).is_some() {
+            return None;
+        }
+        let expanded_owner = self.expand_self_path(&owner_type_path)?;
+        let owner_last = expanded_owner.last()?;
+        // Require a type name (uppercase start) and exclude bare trait calls `From::from` / `TryFrom::try_from`.
+        if !owner_last.starts_with(|c: char| c.is_ascii_uppercase())
+            || matches!(owner_last.as_str(), "From" | "TryFrom")
+        {
+            return None;
+        }
+        if let Some((def_mod, owner_name)) =
+            Self::resolve_module_and_name_from(&self.module, &expanded_owner)
+            && def_mod == self.module
+        {
+            let (def_mod, owner_name) = self.peel_local_alias_key((def_mod, owner_name));
+            if let Some(Some(ret)) =
+                self.local_returns
+                    .get(&(def_mod, Some(owner_name), method.clone()))
+            {
+                return LocalType::from_type_ref(ret.clone());
+            }
+        }
+        if expanded_owner.len() == 1 && self.is_generic(&expanded_owner[0]) {
+            let bounds = self.bounds_for_generic(&expanded_owner[0]);
+            let wrappers = if method == "try_from" {
+                vec![Wrapper::Fallible]
+            } else {
+                Vec::new()
+            };
+            return Some(LocalType::Chain {
+                root: ReceiverRoot::Type(TypeRef {
+                    path: expanded_owner,
+                    wrappers,
+                    key: None,
+                    err: None,
+                    bounds,
+                    is_async: false,
+                }),
+                steps: Vec::new(),
+            });
+        }
+        if method == "from" {
+            Some(LocalType::Direct(expanded_owner))
+        } else {
+            LocalType::from_type_ref(TypeRef {
+                path: expanded_owner,
+                wrappers: vec![Wrapper::Fallible],
+                key: None,
+                err: None,
+                bounds: Vec::new(),
+                is_async: false,
+            })
+        }
     }
 
     fn record_symbol_type(&mut self, symbol: usize, ty: &Type, is_async: bool) -> bool {
@@ -2937,14 +3086,21 @@ impl Extractor {
                     return None;
                 };
                 if let Some(qself) = &path.qself {
+                    let last = path.path.segments.last()?;
+                    let method_name = identifier(&last.ident);
+                    if call.args.len() == 1
+                        && let Some(conv) =
+                            self.extract_conversion_qself_type(qself, &path.path, &method_name)
+                    {
+                        return Some(conv);
+                    }
                     let owner =
                         self.extract_type_ref(&qself.ty, GenericMode::KeepWithBounds, false)?;
                     if !owner.wrappers.is_empty() || owner.key.is_some() {
                         return None;
                     }
-                    let last = path.path.segments.last()?;
                     let mut full = owner.path;
-                    full.push(identifier(&last.ident));
+                    full.push(method_name);
                     return Some(LocalType::Chain {
                         root: ReceiverRoot::Call(full),
                         steps: Vec::new(),
@@ -2982,29 +3138,35 @@ impl Extractor {
                     return self.expr_type(&call.args[0])?.await_once();
                 }
                 if let Some(ctor) = classify_transparent_ctor(&path.path, call.args.len()) {
-                    return match ctor {
-                        TransparentCtor::Wrap(wrapper) => {
-                            self.expr_type(&call.args[0])?.wrap_with(wrapper)
-                        }
+                    let resolved = match ctor {
+                        TransparentCtor::Wrap(wrapper) => self
+                            .expr_type(&call.args[0])
+                            .and_then(|ty| ty.wrap_with(wrapper)),
                         TransparentCtor::Wrap2(outer, inner) => self
-                            .expr_type(&call.args[0])?
-                            .wrap_with(inner)?
-                            .wrap_with(outer),
+                            .expr_type(&call.args[0])
+                            .and_then(|ty| ty.wrap_with(inner))
+                            .and_then(|ty| ty.wrap_with(outer)),
                         TransparentCtor::Identity => self.expr_type(&call.args[0]),
                         TransparentCtor::DerefUnwrap => self
-                            .expr_type(&call.args[0])?
-                            .with_step(ReceiverStep::Deref),
-                        TransparentCtor::LazyInit => {
-                            let closure = expr_closure(&call.args[0])?;
-                            if !closure.inputs.is_empty() {
-                                return None;
-                            }
-                            self.expr_type(&closure.body)?.wrap_with(Wrapper::Guard)
-                        }
+                            .expr_type(&call.args[0])
+                            .and_then(|ty| ty.with_step(ReceiverStep::Deref)),
+                        TransparentCtor::LazyInit => expr_closure(&call.args[0])
+                            .filter(|closure| closure.inputs.is_empty())
+                            .and_then(|closure| self.expr_type(&closure.body))
+                            .and_then(|ty| ty.wrap_with(Wrapper::Guard)),
                     };
+                    if resolved.is_some() {
+                        return resolved;
+                    }
+                    return self.extract_turbofish_wrapper_ctor(&path.path);
                 }
                 if let Some(turbofish_ty) = self.extract_turbofish_wrapper_ctor(&path.path) {
                     return Some(turbofish_ty);
+                }
+                if call.args.len() == 1
+                    && let Some(conv_ty) = self.extract_conversion_ctor(&path.path)
+                {
+                    return Some(conv_ty);
                 }
                 let expanded = self.expand_self_path(&path.path)?;
                 let maybe_passthrough_call = !call.args.is_empty()
@@ -3188,6 +3350,7 @@ impl Extractor {
         self.router_local_starts.push(self.router_locals.len());
         self.route_scope_local_starts
             .push(self.route_scope_locals.len());
+        self.local_str_lit_starts.push(self.local_str_lits.len());
     }
 
     fn pop_scope(&mut self) {
@@ -3197,6 +3360,8 @@ impl Extractor {
         self.router_locals.truncate(rstart);
         let sstart = self.route_scope_local_starts.pop().unwrap_or(0);
         self.route_scope_locals.truncate(sstart);
+        let lstart = self.local_str_lit_starts.pop().unwrap_or(0);
+        self.local_str_lits.truncate(lstart);
     }
 
     fn slice_elem_type(&self, ty: &LocalType) -> Option<LocalType> {
@@ -4224,6 +4389,8 @@ impl Extractor {
     fn visit_thread_local_entries(&mut self, entries: &[ThreadLocalEntry]) {
         for entry in entries {
             let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+            let prev_str_floor =
+                std::mem::replace(&mut self.local_str_lits_floor, self.local_str_lits.len());
             let prev_generics = self.push_generics_floor();
             self.with_symbol(&entry.ident, "static", entry.span, false, |this| {
                 for attr in &entry.attrs {
@@ -4233,6 +4400,7 @@ impl Extractor {
                 this.visit_expr(&entry.init);
             });
             self.pop_generics_floor(prev_generics);
+            self.local_str_lits_floor = prev_str_floor;
             self.locals_floor = prev_floor;
             if !self.scope_starts.is_empty()
                 && let Some(ty) = self.extract_type_ref(&entry.ty, GenericMode::Filter, false)
@@ -4246,6 +4414,8 @@ impl Extractor {
     fn visit_lazy_static_entries(&mut self, entries: &[LazyStaticEntry]) {
         for entry in entries {
             let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+            let prev_str_floor =
+                std::mem::replace(&mut self.local_str_lits_floor, self.local_str_lits.len());
             let prev_generics = self.push_generics_floor();
             self.with_symbol(&entry.ident, "static", entry.span, false, |this| {
                 let symbol = this.symbol.unwrap();
@@ -4257,7 +4427,193 @@ impl Extractor {
                 this.visit_expr(&entry.init);
             });
             self.pop_generics_floor(prev_generics);
+            self.local_str_lits_floor = prev_str_floor;
             self.locals_floor = prev_floor;
+        }
+    }
+
+    fn visit_proptest_fns(&mut self, entries: &[ProptestFnEntry]) {
+        for entry in entries {
+            let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+            let prev_str_floor =
+                std::mem::replace(&mut self.local_str_lits_floor, self.local_str_lits.len());
+            let prev_generics = self.push_generics_floor();
+            let test = is_test(&entry.attrs);
+            self.with_symbol(&entry.ident, "function", entry.span, test, |this| {
+                let symbol = this.symbol.unwrap();
+                this.with_generics(&entry.generics, |this| {
+                    if let syn::ReturnType::Type(_, ty) = &entry.output {
+                        this.record_symbol_type(symbol, ty, entry.is_async);
+                        this.visit_type(ty);
+                    }
+                    for attr in &entry.attrs {
+                        this.visit_attribute(attr);
+                    }
+                    for param in &entry.params {
+                        match param {
+                            ProptestParam::Strategy { strategy, .. } => {
+                                this.visit_expr(strategy);
+                            }
+                            ProptestParam::Typed { ty, .. } => {
+                                this.visit_type(ty);
+                            }
+                        }
+                    }
+                    this.push_scope();
+                    for param in &entry.params {
+                        match param {
+                            ProptestParam::Strategy { pat, .. } => {
+                                this.visit_pat(pat);
+                                this.bind(pat, None);
+                            }
+                            ProptestParam::Typed { pat, ty } => {
+                                this.visit_pat(pat);
+                                let local_ty = this.local_type_from_syn(ty);
+                                this.bind(pat, local_ty);
+                            }
+                        }
+                    }
+                    this.visit_block(&entry.body);
+                    this.pop_scope();
+                });
+            });
+            self.pop_generics_floor(prev_generics);
+            self.local_str_lits_floor = prev_str_floor;
+            self.locals_floor = prev_floor;
+        }
+    }
+
+    fn visit_proptest_closure(&mut self, entry: &ProptestClosureEntry) {
+        if let Some(cfg) = &entry.config {
+            self.visit_expr(cfg);
+        }
+        for param in &entry.params {
+            match param {
+                ProptestParam::Strategy { strategy, .. } => self.visit_expr(strategy),
+                ProptestParam::Typed { ty, .. } => self.visit_type(ty),
+            }
+        }
+        self.push_scope();
+        for param in &entry.params {
+            match param {
+                ProptestParam::Strategy { pat, .. } => {
+                    self.visit_pat(pat);
+                    self.bind(pat, None);
+                }
+                ProptestParam::Typed { pat, ty } => {
+                    self.visit_pat(pat);
+                    let local_ty = self.local_type_from_syn(ty);
+                    self.bind(pat, local_ty);
+                }
+            }
+        }
+        self.visit_block(&entry.body);
+        self.pop_scope();
+    }
+
+    fn record_data_ref(&mut self, table: String, line: usize) {
+        let normalized = normalize_sql_table_name(&table);
+        if !is_valid_sql_table_name(&normalized) {
+            return;
+        }
+        self.syntax.references.push(Reference {
+            path: vec![normalized],
+            module: self.module.clone(),
+            from: self.symbol,
+            kind: Kind::Data,
+            line,
+            inferred_receiver: false,
+        });
+    }
+
+    fn lookup_local_str(&self, name: &str) -> Option<&str> {
+        if let Some((_, val)) = self.local_str_lits[self.local_str_lits_floor..]
+            .iter()
+            .rev()
+            .find(|(local, _)| local == name)
+        {
+            return val.as_deref();
+        }
+        if self.local(name).is_some() {
+            return None;
+        }
+        self.local_const_strs
+            .get(&(self.module.clone(), name.to_owned()))?
+            .as_deref()
+    }
+
+    fn expr_sql_literal(&self, expr: &Expr) -> Option<(String, usize, bool)> {
+        match expr {
+            Expr::Lit(lit) => match &lit.lit {
+                syn::Lit::Str(s) => Some((s.value(), s.span().start().line, true)),
+                _ => None,
+            },
+            Expr::Paren(p) => self.expr_sql_literal(&p.expr),
+            Expr::Group(g) => self.expr_sql_literal(&g.expr),
+            Expr::Reference(r) => self.expr_sql_literal(&r.expr),
+            Expr::Macro(mac) => expr_static_str(expr).map(|s| (s, mac.span().start().line, false)),
+            Expr::Path(p) if p.qself.is_none() => {
+                let ident = p.path.get_ident()?;
+                let name = identifier(ident);
+                let val = self.lookup_local_str(&name)?;
+                Some((val.to_owned(), p.span().start().line, false))
+            }
+            _ => None,
+        }
+    }
+
+    fn record_sql_from_expr(&mut self, expr: &Expr) -> bool {
+        let Some((sql, base_line, use_line_offsets)) = self.expr_sql_literal(expr) else {
+            return false;
+        };
+        let refs = extract_sql_table_refs(&sql);
+        if refs.is_empty() {
+            return false;
+        }
+        for (table, line_off) in refs {
+            let line = if use_line_offsets {
+                base_line + line_off
+            } else {
+                base_line
+            };
+            self.record_data_ref(table, line);
+        }
+        true
+    }
+
+    fn record_orm_table_attrs(&mut self, attrs: &[syn::Attribute]) {
+        let mut sea_schema: Option<String> = None;
+        let mut sea_table: Option<(String, usize)> = None;
+        for attr in attrs {
+            let Some(last) = attr.path().segments.last() else {
+                continue;
+            };
+            let syn::Meta::List(list) = &attr.meta else {
+                continue;
+            };
+            if last.ident == "sea_orm" {
+                if let Ok(parsed) = parse_sea_orm_table_attr(list.tokens.clone()) {
+                    if parsed.schema.is_some() {
+                        sea_schema = parsed.schema;
+                    }
+                    if parsed.table.is_some() {
+                        sea_table = parsed.table;
+                    }
+                }
+            } else if last.ident == "diesel"
+                && let Ok(Some((table, line))) = parse_diesel_table_attr(list.tokens.clone())
+            {
+                self.record_data_ref(table, line);
+            }
+        }
+        if let Some((table, line)) = sea_table {
+            let combined = match sea_schema {
+                Some(schema) if !schema.is_empty() && !table.contains('.') => {
+                    format!("{schema}.{table}")
+                }
+                _ => table,
+            };
+            self.record_data_ref(combined, line);
         }
     }
 
@@ -4315,6 +4671,8 @@ impl Extractor {
 impl<'ast> Visit<'ast> for Extractor {
     fn visit_item(&mut self, item: &'ast Item) {
         let previous_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+        let previous_str_floor =
+            std::mem::replace(&mut self.local_str_lits_floor, self.local_str_lits.len());
         let previous_generics_floor = self.push_generics_floor();
         match item {
             Item::Fn(function) => self.with_symbol(
@@ -4394,6 +4752,7 @@ impl<'ast> Visit<'ast> for Extractor {
                 self.with_symbol(&value.ident, "struct", item.span(), false, |this| {
                     let owner = this.symbol.unwrap();
                     let name = this.syntax.symbols[owner].name.clone();
+                    this.record_orm_table_attrs(&value.attrs);
                     this.with_generics(&value.generics, |this| {
                         let prev_owner = this.owner.replace(vec![name]);
                         this.record_struct_fields(owner, &value.fields);
@@ -4406,6 +4765,7 @@ impl<'ast> Visit<'ast> for Extractor {
                 self.with_symbol(&value.ident, "enum", item.span(), false, |this| {
                     let owner = this.symbol.unwrap();
                     let name = this.syntax.symbols[owner].name.clone();
+                    this.record_orm_table_attrs(&value.attrs);
                     this.with_generics(&value.generics, |this| {
                         let prev_owner = this.owner.replace(vec![name]);
                         this.record_enum_fields(owner, &value.variants);
@@ -4512,6 +4872,7 @@ impl<'ast> Visit<'ast> for Extractor {
             _ => visit::visit_item(self, item),
         }
         self.pop_generics_floor(previous_generics_floor);
+        self.local_str_lits_floor = previous_str_floor;
         self.locals_floor = previous_floor;
     }
 
@@ -4652,6 +5013,10 @@ impl<'ast> Visit<'ast> for Extractor {
             && let Some(var_name) = pat_single_ident(&local.pat)
             && !self.scope_starts.is_empty()
         {
+            let static_str = (init.diverge.is_none() && pat_is_immutable_ident(&local.pat))
+                .then(|| expr_static_str(&init.expr))
+                .flatten();
+            self.local_str_lits.push((var_name.clone(), static_str));
             if let Some(base) = self.receiver_route_base(&init.expr) {
                 self.route_scope_locals.push((var_name.clone(), base));
             }
@@ -4667,6 +5032,10 @@ impl<'ast> Visit<'ast> for Extractor {
                     self.router_locals.push((var_name, routes, indices));
                 }
             }
+        } else if let Some(var_name) = pat_single_ident(&local.pat)
+            && !self.scope_starts.is_empty()
+        {
+            self.local_str_lits.push((var_name, None));
         }
         let inferred = local
             .init
@@ -4770,6 +5139,9 @@ impl<'ast> Visit<'ast> for Extractor {
             && path.qself.is_none()
         {
             self.reference_path(&path.path, Kind::Call, path.span(), false);
+            if !call.args.is_empty() && is_sql_query_call_path(&path.path) {
+                self.record_sql_from_expr(&call.args[0]);
+            }
         } else {
             self.visit_expr(&call.func);
         }
@@ -4801,6 +5173,10 @@ impl<'ast> Visit<'ast> for Extractor {
             | None => {
                 self.reference(vec![method.clone()], Kind::Method, call.method.span(), true);
             }
+        }
+        // `rusqlite`, `tokio_postgres`, `postgres`, and `sqlx::Executor` SQL queries.
+        if !call.args.is_empty() && is_sql_query_method(&method) {
+            self.record_sql_from_expr(&call.args[0]);
         }
         // `thread_local!` `LocalKey::{with, try_with, with_borrow, with_borrow_mut}` closure binding.
         if matches!(
@@ -5159,6 +5535,64 @@ impl<'ast> Visit<'ast> for Extractor {
             }
             return;
         }
+        if name == "proptest" {
+            if let Ok(entries) = mac.parse_body_with(parse_proptest_fns) {
+                self.visit_proptest_fns(&entries);
+            } else if let Ok(closure) = mac.parse_body_with(parse_proptest_closure) {
+                self.visit_proptest_closure(&closure);
+            }
+            return;
+        }
+        if name == "table"
+            && let Ok(diesel_table) = mac.parse_body_with(parse_diesel_table_macro)
+        {
+            self.record_data_ref(diesel_table.table_name, diesel_table.line);
+            return;
+        }
+        if matches!(name, "query_as" | "query_as_unchecked")
+            && let Ok((ty, sql_expr, args)) = mac.parse_body_with(parse_sqlx_query_as_macro)
+        {
+            let is_sqlx = mac.path.segments.iter().any(|s| s.ident == "sqlx")
+                || self.imports_from_crate("sqlx", name);
+            let has_sql = self.record_sql_from_expr(&sql_expr);
+            if is_sqlx || has_sql {
+                self.visit_type(&ty);
+                self.visit_expr(&sql_expr);
+                for arg in &args {
+                    self.visit_expr(arg);
+                }
+                return;
+            }
+        }
+        if matches!(
+            name,
+            "query" | "query_unchecked" | "query_scalar" | "query_scalar_unchecked"
+        ) && let Ok((sql_expr, args)) = mac.parse_body_with(parse_sqlx_query_macro)
+        {
+            let is_sqlx = mac.path.segments.iter().any(|s| s.ident == "sqlx")
+                || self.imports_from_crate("sqlx", name);
+            let has_sql = self.record_sql_from_expr(&sql_expr);
+            if is_sqlx || has_sql {
+                self.visit_expr(&sql_expr);
+                for arg in &args {
+                    self.visit_expr(arg);
+                }
+                return;
+            }
+        }
+        if name == "params"
+            && (mac.path.segments.iter().any(|s| s.ident == "rusqlite")
+                || self.imports_from_crate("rusqlite", "params"))
+        {
+            if let Ok(expressions) =
+                mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+            {
+                for expression in &expressions {
+                    self.visit_expr(expression);
+                }
+            }
+            return;
+        }
         if name == "json" {
             if let Ok(node) = mac.parse_body_with(parse_json_macro) {
                 self.visit_json_node(&node);
@@ -5209,6 +5643,10 @@ impl<'ast> Visit<'ast> for Extractor {
                 | "debug_assert"
                 | "debug_assert_eq"
                 | "debug_assert_ne"
+                | "prop_assert"
+                | "prop_assert_eq"
+                | "prop_assert_ne"
+                | "prop_assume"
                 | "format"
                 | "format_args"
                 | "write"
@@ -5896,8 +6334,10 @@ fn format_named_arg_start(name: &str) -> Option<usize> {
     match name {
         "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic"
         | "unreachable" | "todo" | "unimplemented" | "bail" | "anyhow" => Some(1),
-        "write" | "writeln" | "ensure" | "assert" | "debug_assert" => Some(2),
-        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Some(3),
+        "write" | "writeln" | "ensure" | "assert" | "debug_assert" | "prop_assert"
+        | "prop_assume" => Some(2),
+        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" | "prop_assert_eq"
+        | "prop_assert_ne" => Some(3),
         _ => None,
     }
 }
@@ -5913,6 +6353,16 @@ fn pat_single_ident(pat: &Pat) -> Option<String> {
         Pat::Paren(paren) => pat_single_ident(&paren.pat),
         Pat::Reference(reference) => pat_single_ident(&reference.pat),
         _ => None,
+    }
+}
+
+fn pat_is_immutable_ident(pat: &Pat) -> bool {
+    match pat {
+        Pat::Ident(binding) => binding.mutability.is_none(),
+        Pat::Type(annotated) => pat_is_immutable_ident(&annotated.pat),
+        Pat::Paren(paren) => pat_is_immutable_ident(&paren.pat),
+        Pat::Reference(reference) => pat_is_immutable_ident(&reference.pat),
+        _ => false,
     }
 }
 
@@ -6110,33 +6560,34 @@ fn classify_transparent_ctor(path: &syn::Path, arg_count: usize) -> Option<Trans
     let method = path.segments[len - 1].ident.to_string();
     let has_seg = |needle: &str| path.segments.iter().any(|s| s.ident == needle);
     match (ty.as_str(), method.as_str()) {
-        ("Mutex", "new") => Some(TransparentCtor::Wrap(if has_seg("parking_lot") {
+        ("Mutex", "new" | "from") => Some(TransparentCtor::Wrap(if has_seg("parking_lot") {
             Wrapper::DirectMutex
         } else if has_seg("tokio") {
             Wrapper::AsyncMutex
         } else {
             Wrapper::Mutex
         })),
-        ("RwLock", "new") => Some(TransparentCtor::Wrap(if has_seg("parking_lot") {
+        ("RwLock", "new" | "from") => Some(TransparentCtor::Wrap(if has_seg("parking_lot") {
             Wrapper::DirectRwLock
         } else if has_seg("tokio") {
             Wrapper::AsyncRwLock
         } else {
             Wrapper::RwLock
         })),
-        ("RefCell", "new") => Some(TransparentCtor::Wrap(Wrapper::RefCell)),
-        ("Cell" | "UnsafeCell", "new") => Some(TransparentCtor::Wrap(Wrapper::Cell)),
+        ("RefCell", "new" | "from") => Some(TransparentCtor::Wrap(Wrapper::RefCell)),
+        ("Cell" | "UnsafeCell", "new" | "from") => Some(TransparentCtor::Wrap(Wrapper::Cell)),
         ("NonNull", "from" | "new_unchecked") => Some(TransparentCtor::Wrap(Wrapper::Cell)),
         ("NonNull", "new") => Some(TransparentCtor::Wrap2(Wrapper::Fallible, Wrapper::Cell)),
         ("OnceCell" | "OnceLock", "from") => Some(TransparentCtor::Wrap(Wrapper::OnceCell)),
         ("LazyCell" | "LazyLock", "new") => Some(TransparentCtor::LazyInit),
-        ("Box", "new") => Some(TransparentCtor::Wrap(Wrapper::Box)),
+        ("Option", "from") => Some(TransparentCtor::Wrap(Wrapper::Fallible)),
+        ("Box", "new" | "from") => Some(TransparentCtor::Wrap(Wrapper::Box)),
         ("Box", "pin") => Some(TransparentCtor::Wrap2(Wrapper::Pin, Wrapper::Box)),
-        ("Arc", "new") => Some(TransparentCtor::Wrap(Wrapper::Arc)),
-        ("Rc", "new") => Some(TransparentCtor::Wrap(Wrapper::Rc)),
-        ("Pin", "new" | "new_unchecked") => Some(TransparentCtor::Wrap(Wrapper::Pin)),
+        ("Arc", "new" | "from") => Some(TransparentCtor::Wrap(Wrapper::Arc)),
+        ("Rc", "new" | "from") => Some(TransparentCtor::Wrap(Wrapper::Rc)),
+        ("Pin", "new" | "new_unchecked" | "from") => Some(TransparentCtor::Wrap(Wrapper::Pin)),
         ("ManuallyDrop", "new") => Some(TransparentCtor::Wrap(Wrapper::ManuallyDrop)),
-        ("Cow", "Borrowed" | "Owned") => Some(TransparentCtor::Wrap(Wrapper::Cow)),
+        ("Cow", "Borrowed" | "Owned" | "from") => Some(TransparentCtor::Wrap(Wrapper::Cow)),
         ("Arc" | "Rc", "clone") => Some(TransparentCtor::Identity),
         ("Box", "leak")
         | ("ManuallyDrop" | "Pin", "into_inner")
@@ -6587,12 +7038,1497 @@ fn is_common_std_trait_path(path: &[String]) -> bool {
     )
 }
 
-fn is_test(attributes: &[syn::Attribute]) -> bool {
-    attributes.iter().any(|attribute| {
-        attribute.path().segments.last().is_some_and(|segment| {
-            segment.ident == "test" || segment.ident == "rstest" || segment.ident == "test_case"
-        })
+enum ProptestParam {
+    Strategy { pat: Pat, strategy: Expr },
+    Typed { pat: Pat, ty: Type },
+}
+
+struct ProptestFnEntry {
+    attrs: Vec<syn::Attribute>,
+    ident: syn::Ident,
+    generics: syn::Generics,
+    params: Vec<ProptestParam>,
+    output: syn::ReturnType,
+    body: syn::Block,
+    is_async: bool,
+    span: Span,
+}
+
+struct ProptestClosureEntry {
+    config: Option<Expr>,
+    params: Vec<ProptestParam>,
+    body: syn::Block,
+}
+
+fn parse_proptest_params(input: syn::parse::ParseStream<'_>) -> syn::Result<Vec<ProptestParam>> {
+    let mut params = Vec::new();
+    while !input.is_empty() {
+        let _ = syn::Attribute::parse_outer(input)?;
+        let pat = Pat::parse_single(input)?;
+        if input.peek(Token![in]) {
+            let _: Token![in] = input.parse()?;
+            let strategy: Expr = input.parse()?;
+            params.push(ProptestParam::Strategy { pat, strategy });
+        } else if input.peek(Token![:]) {
+            let _: Token![:] = input.parse()?;
+            let ty: Type = input.parse()?;
+            params.push(ProptestParam::Typed { pat, ty });
+        } else {
+            return Err(input.error("expected `in` or `:` in proptest! parameter"));
+        }
+        if !input.is_empty() {
+            let _: Token![,] = input.parse()?;
+        }
+    }
+    Ok(params)
+}
+
+fn parse_proptest_fns(input: syn::parse::ParseStream<'_>) -> syn::Result<Vec<ProptestFnEntry>> {
+    let _inner_attrs = syn::Attribute::parse_inner(input)?;
+    let mut entries = Vec::new();
+    while !input.is_empty() {
+        let attrs = syn::Attribute::parse_outer(input)?;
+        let vis: syn::Visibility = input.parse()?;
+        let asyncness: Option<Token![async]> = input.parse()?;
+        let fn_kw: Token![fn] = input.parse()?;
+        let ident: syn::Ident = input.parse()?;
+        let mut generics: syn::Generics = input.parse()?;
+        let params_content;
+        syn::parenthesized!(params_content in input);
+        let params = parse_proptest_params(&params_content)?;
+        let output: syn::ReturnType = input.parse()?;
+        if input.peek(Token![where]) {
+            generics.where_clause = Some(input.parse()?);
+        }
+        let body: syn::Block = input.parse()?;
+        let start_span = attrs
+            .first()
+            .map(Spanned::span)
+            .or_else(|| (!matches!(vis, syn::Visibility::Inherited)).then(|| vis.span()))
+            .or_else(|| asyncness.map(|kw| kw.span))
+            .unwrap_or(fn_kw.span);
+        let span = start_span.join(body.span()).unwrap_or_else(|| ident.span());
+        entries.push(ProptestFnEntry {
+            attrs,
+            ident,
+            generics,
+            params,
+            output,
+            body,
+            is_async: asyncness.is_some(),
+            span,
+        });
+    }
+    Ok(entries)
+}
+
+fn parse_proptest_closure(input: syn::parse::ParseStream<'_>) -> syn::Result<ProptestClosureEntry> {
+    let config = if !input.peek(Token![|]) {
+        let cfg: Expr = input.parse()?;
+        let _: Token![,] = input.parse()?;
+        Some(cfg)
+    } else {
+        None
+    };
+    let _: Token![|] = input.parse()?;
+    let params = if input.peek(syn::token::Paren) {
+        let content;
+        syn::parenthesized!(content in input);
+        parse_proptest_params(&content)?
+    } else {
+        let mut params = Vec::new();
+        while !input.peek(Token![|]) {
+            let pat = Pat::parse_single(input)?;
+            if input.peek(Token![in]) {
+                let _: Token![in] = input.parse()?;
+                let strategy: Expr = input.parse()?;
+                params.push(ProptestParam::Strategy { pat, strategy });
+            } else if input.peek(Token![:]) {
+                let _: Token![:] = input.parse()?;
+                let ty: Type = input.parse()?;
+                params.push(ProptestParam::Typed { pat, ty });
+            } else {
+                return Err(input.error("expected `in` or `:` in proptest! closure parameter"));
+            }
+            if !input.peek(Token![|]) {
+                let _: Token![,] = input.parse()?;
+            }
+        }
+        params
+    };
+    let _: Token![|] = input.parse()?;
+    let body: syn::Block = input.parse()?;
+    let _ = input.parse::<Option<Token![,]>>()?;
+    if !input.is_empty() {
+        return Err(input.error("unexpected trailing tokens in proptest! closure"));
+    }
+    Ok(ProptestClosureEntry {
+        config,
+        params,
+        body,
     })
+}
+
+struct DieselTableRef {
+    table_name: String,
+    line: usize,
+}
+
+fn parse_diesel_table_macro(input: syn::parse::ParseStream<'_>) -> syn::Result<DieselTableRef> {
+    while input.peek(Token![use]) || (input.peek(Token![pub]) && input.peek2(Token![use])) {
+        let _: syn::ItemUse = input.parse()?;
+    }
+    let attrs = syn::Attribute::parse_outer(input)?;
+    let sql_name_attr = attrs.iter().find_map(|attr| {
+        if attr.path().is_ident("sql_name")
+            && let syn::Meta::NameValue(nv) = &attr.meta
+        {
+            expr_str_lit(&nv.value).map(|s| (s, attr.span().start().line))
+        } else {
+            None
+        }
+    });
+    let first: syn::Ident = input.parse()?;
+    let (schema, table_ident) = if input.peek(Token![.]) {
+        let _: Token![.] = input.parse()?;
+        let second: syn::Ident = input.parse()?;
+        (Some(identifier(&first)), second)
+    } else {
+        (None, first)
+    };
+    if input.peek(syn::token::Paren) {
+        let pk;
+        syn::parenthesized!(pk in input);
+        while !pk.is_empty() {
+            let _: proc_macro2::TokenTree = pk.parse()?;
+        }
+    }
+    let cols;
+    syn::braced!(cols in input);
+    let has_arrow_or_empty = cols.is_empty() || {
+        let mut saw_arrow = false;
+        while !cols.is_empty() {
+            if cols.peek(Token![->]) {
+                let _: Token![->] = cols.parse()?;
+                saw_arrow = true;
+            } else {
+                let _: proc_macro2::TokenTree = cols.parse()?;
+            }
+        }
+        saw_arrow
+    };
+    if !has_arrow_or_empty {
+        return Err(input.error("expected Diesel column `->` mappings in table!"));
+    }
+    if !input.is_empty() {
+        return Err(input.error("unexpected trailing tokens in diesel::table!"));
+    }
+    let (raw_table, line) = match sql_name_attr {
+        Some((name, line)) => (name, line),
+        None => (identifier(&table_ident), table_ident.span().start().line),
+    };
+    let table_name = match schema {
+        Some(schema) if !raw_table.contains('.') => format!("{schema}.{raw_table}"),
+        _ => raw_table,
+    };
+    Ok(DieselTableRef { table_name, line })
+}
+
+fn parse_sqlx_query_macro(input: syn::parse::ParseStream<'_>) -> syn::Result<(Expr, Vec<Expr>)> {
+    let sql: Expr = input.parse()?;
+    let mut args = Vec::new();
+    while !input.is_empty() {
+        let _: Token![,] = input.parse()?;
+        if input.is_empty() {
+            break;
+        }
+        args.push(input.parse::<Expr>()?);
+    }
+    Ok((sql, args))
+}
+
+fn parse_sqlx_query_as_macro(
+    input: syn::parse::ParseStream<'_>,
+) -> syn::Result<(Type, Expr, Vec<Expr>)> {
+    let ty: Type = input.parse()?;
+    let _: Token![,] = input.parse()?;
+    let sql: Expr = input.parse()?;
+    let mut args = Vec::new();
+    while !input.is_empty() {
+        let _: Token![,] = input.parse()?;
+        if input.is_empty() {
+            break;
+        }
+        args.push(input.parse::<Expr>()?);
+    }
+    Ok((ty, sql, args))
+}
+
+struct SeaOrmTableAttr {
+    schema: Option<String>,
+    table: Option<(String, usize)>,
+}
+
+fn parse_sea_orm_table_attr(tokens: proc_macro2::TokenStream) -> syn::Result<SeaOrmTableAttr> {
+    syn::parse::Parser::parse2(
+        |input: syn::parse::ParseStream<'_>| {
+            let mut schema: Option<String> = None;
+            let mut table: Option<(String, usize)> = None;
+            while !input.is_empty() {
+                if input.peek(Token![,]) {
+                    let _: Token![,] = input.parse()?;
+                    continue;
+                }
+                if input.peek(syn::Ident) {
+                    let key: syn::Ident = input.parse()?;
+                    if input.peek(Token![=]) {
+                        let _: Token![=] = input.parse()?;
+                        if key == "table_name"
+                            && let Ok(lit) = input.parse::<syn::LitStr>()
+                        {
+                            table = Some((lit.value(), lit.span().start().line));
+                        } else if key == "schema_name"
+                            && let Ok(lit) = input.parse::<syn::LitStr>()
+                        {
+                            schema = Some(lit.value());
+                        } else {
+                            while !input.is_empty() && !input.peek(Token![,]) {
+                                let _: proc_macro2::TokenTree = input.parse()?;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let _: proc_macro2::TokenTree = input.parse()?;
+            }
+            Ok(SeaOrmTableAttr { schema, table })
+        },
+        tokens,
+    )
+}
+
+fn parse_diesel_table_attr(
+    tokens: proc_macro2::TokenStream,
+) -> syn::Result<Option<(String, usize)>> {
+    syn::parse::Parser::parse2(
+        |input: syn::parse::ParseStream<'_>| {
+            let mut table: Option<(String, usize)> = None;
+            while !input.is_empty() {
+                if input.peek(Token![,]) {
+                    let _: Token![,] = input.parse()?;
+                    continue;
+                }
+                if input.peek(syn::Ident) {
+                    let key: syn::Ident = input.parse()?;
+                    if input.peek(Token![=]) {
+                        let _: Token![=] = input.parse()?;
+                        if key == "table_name" {
+                            if input.peek(syn::LitStr) {
+                                let lit: syn::LitStr = input.parse()?;
+                                table = Some((lit.value(), lit.span().start().line));
+                            } else if let Ok(path) = input.parse::<syn::Path>()
+                                && let Some(last) = path.segments.last()
+                            {
+                                table =
+                                    Some((identifier(&last.ident), last.ident.span().start().line));
+                            }
+                        } else {
+                            while !input.is_empty() && !input.peek(Token![,]) {
+                                let _: proc_macro2::TokenTree = input.parse()?;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let _: proc_macro2::TokenTree = input.parse()?;
+            }
+            Ok(table)
+        },
+        tokens,
+    )
+}
+
+fn expr_static_str(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Lit(lit) => match &lit.lit {
+            syn::Lit::Str(s) => Some(s.value()),
+            _ => None,
+        },
+        Expr::Paren(p) => expr_static_str(&p.expr),
+        Expr::Group(g) => expr_static_str(&g.expr),
+        Expr::Reference(r) => expr_static_str(&r.expr),
+        Expr::Macro(mac)
+            if mac
+                .mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "concat") =>
+        {
+            let args = mac
+                .mac
+                .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                .ok()?;
+            if args.is_empty() {
+                return None;
+            }
+            let mut out = String::new();
+            for arg in &args {
+                out.push_str(&expr_str_lit(arg)?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn is_sql_query_call_path(path: &syn::Path) -> bool {
+    let Some(last) = path.segments.last() else {
+        return false;
+    };
+    matches!(
+        last.ident.to_string().as_str(),
+        "query"
+            | "query_as"
+            | "query_scalar"
+            | "raw_sql"
+            | "query_with"
+            | "query_as_with"
+            | "query_scalar_with"
+    )
+}
+
+fn is_sql_query_method(method: &str) -> bool {
+    matches!(
+        method,
+        "execute"
+            | "execute_batch"
+            | "execute_raw"
+            | "batch_execute"
+            | "prepare"
+            | "prepare_cached"
+            | "prepare_typed"
+            | "query"
+            | "query_row"
+            | "query_row_and_then"
+            | "query_one"
+            | "query_opt"
+            | "query_raw"
+            | "query_typed"
+            | "simple_query"
+            | "fetch"
+            | "fetch_one"
+            | "fetch_optional"
+            | "fetch_all"
+    )
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SqlTokKind {
+    Word,
+    Quoted,
+    Dot,
+    LParen,
+    RParen,
+    Comma,
+    Semi,
+    Other,
+}
+
+struct SqlTok<'a> {
+    kind: SqlTokKind,
+    text: &'a str,
+    line_offset: usize,
+}
+
+fn skip_sql_single_quoted(bytes: &[u8], start: usize, backslash_escapes: bool) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if backslash_escapes && bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn skip_sql_quoted_ident(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == quote {
+            if bytes.get(i + 1) == Some(&quote) {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn parse_sql_dollar_tag(bytes: &[u8], start: usize) -> Option<&[u8]> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut i = start + 1;
+    if i < bytes.len() && bytes[i] == b'$' {
+        return Some(&bytes[start..=i]);
+    }
+    if i >= bytes.len() || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    (bytes.get(i) == Some(&b'$')).then(|| &bytes[start..=i])
+}
+
+fn tokenize_sql_query(sql: &str) -> Vec<SqlTok<'_>> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    let mut line_offset = 0usize;
+    let count_newlines = |slice: &[u8]| slice.iter().filter(|&&b| b == b'\n').count();
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            if b == b'\n' {
+                line_offset += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            line_offset += count_newlines(&bytes[start..i]);
+            continue;
+        }
+        if b == b'\'' {
+            let start = i;
+            let tok_line = line_offset;
+            i = skip_sql_single_quoted(bytes, i, false);
+            line_offset += count_newlines(&bytes[start..i]);
+            tokens.push(SqlTok {
+                kind: SqlTokKind::Other,
+                text: &sql[start..i],
+                line_offset: tok_line,
+            });
+            continue;
+        }
+        if matches!(b, b'e' | b'E') && bytes.get(i + 1) == Some(&b'\'') {
+            let start = i;
+            let tok_line = line_offset;
+            i = skip_sql_single_quoted(bytes, i + 1, true);
+            line_offset += count_newlines(&bytes[start..i]);
+            tokens.push(SqlTok {
+                kind: SqlTokKind::Other,
+                text: &sql[start..i],
+                line_offset: tok_line,
+            });
+            continue;
+        }
+        if b == b'$'
+            && let Some(tag_bytes) = parse_sql_dollar_tag(bytes, i)
+            && let Ok(tag) = std::str::from_utf8(tag_bytes)
+        {
+            let start = i;
+            let tok_line = line_offset;
+            let inner = i + tag.len();
+            i = sql[inner..]
+                .find(tag)
+                .map_or(len, |rel| inner + rel + tag.len());
+            line_offset += count_newlines(&bytes[start..i]);
+            tokens.push(SqlTok {
+                kind: SqlTokKind::Other,
+                text: &sql[start..i],
+                line_offset: tok_line,
+            });
+            continue;
+        }
+        if b == b'"' || b == b'`' {
+            let start = i;
+            let tok_line = line_offset;
+            i = skip_sql_quoted_ident(bytes, i, b);
+            line_offset += count_newlines(&bytes[start..i]);
+            tokens.push(SqlTok {
+                kind: SqlTokKind::Quoted,
+                text: &sql[start..i],
+                line_offset: tok_line,
+            });
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(SqlTok {
+                kind: SqlTokKind::Word,
+                text: &sql[start..i],
+                line_offset,
+            });
+            continue;
+        }
+        let step = sql[i..].chars().next().map_or(1, char::len_utf8);
+        let kind = if step == 1 {
+            match b {
+                b'.' => SqlTokKind::Dot,
+                b'(' => SqlTokKind::LParen,
+                b')' => SqlTokKind::RParen,
+                b',' => SqlTokKind::Comma,
+                b';' => SqlTokKind::Semi,
+                _ => SqlTokKind::Other,
+            }
+        } else {
+            SqlTokKind::Other
+        };
+        tokens.push(SqlTok {
+            kind,
+            text: &sql[i..i + step],
+            line_offset,
+        });
+        i += step;
+    }
+    tokens
+}
+
+fn upper_sql_word<'a>(word: &str, buf: &'a mut [u8; 20]) -> Option<&'a str> {
+    if word.len() > buf.len() || !word.is_ascii() {
+        return None;
+    }
+    for (dst, src) in buf.iter_mut().zip(word.bytes()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    std::str::from_utf8(&buf[..word.len()]).ok()
+}
+
+fn normalize_sql_table_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, part) in raw.split('.').enumerate() {
+        if idx > 0 {
+            out.push('.');
+        }
+        let cleaned = part.trim().trim_matches(['"', '`']);
+        for ch in cleaned.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn is_non_table_sql_word(word: &str) -> bool {
+    let mut buf = [0u8; 20];
+    let Some(upper) = upper_sql_word(word, &mut buf) else {
+        return false;
+    };
+    matches!(
+        upper,
+        "SELECT"
+            | "VALUES"
+            | "LATERAL"
+            | "ONLY"
+            | "UNNEST"
+            | "ROWS"
+            | "TABLE"
+            | "WHERE"
+            | "SET"
+            | "INTO"
+            | "ON"
+            | "USING"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "OUTER"
+            | "CROSS"
+            | "NATURAL"
+            | "GROUP"
+            | "ORDER"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "FETCH"
+            | "FOR"
+            | "UNION"
+            | "INTERSECT"
+            | "EXCEPT"
+            | "RETURNING"
+            | "WINDOW"
+            | "STDIN"
+            | "STDOUT"
+            | "PROGRAM"
+            | "CURRENT"
+            | "DEFAULT"
+            | "NULL"
+            | "TRUE"
+            | "FALSE"
+            | "END"
+            | "THEN"
+            | "ELSE"
+            | "LOOP"
+            | "BEGIN"
+            | "RETURN"
+            | "IF"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "AS"
+            | "BY"
+            | "IN"
+            | "IS"
+            | "LIKE"
+            | "ILIKE"
+            | "BETWEEN"
+            | "CASE"
+            | "WHEN"
+            | "CAST"
+            | "EXISTS"
+            | "DISTINCT"
+            | "ALL"
+            | "ANY"
+            | "SOME"
+            | "ASC"
+            | "DESC"
+            | "PRIMARY"
+            | "FOREIGN"
+            | "INDEX"
+            | "CONSTRAINT"
+            | "CHECK"
+            | "UNIQUE"
+            | "REFERENCES"
+            | "CASCADE"
+            | "RESTRICT"
+            | "CREATE"
+            | "ALTER"
+            | "DROP"
+            | "DELETE"
+            | "UPDATE"
+            | "INSERT"
+            | "MERGE"
+            | "REPLACE"
+            | "TRUNCATE"
+            | "WITH"
+            | "RECURSIVE"
+            | "MATERIALIZED"
+            | "TEMP"
+            | "TEMPORARY"
+            | "VIEW"
+            | "SCHEMA"
+            | "DATABASE"
+            | "FUNCTION"
+            | "PROCEDURE"
+            | "TRIGGER"
+            | "TYPE"
+            | "ENUM"
+            | "DUAL"
+            | "EXCLUDED"
+            | "THE"
+            | "THIS"
+            | "THAT"
+            | "FROM"
+            | "AN"
+            | "TO"
+            | "OF"
+            | "AT"
+            | "IT"
+            | "NO"
+            | "MY"
+            | "WE"
+            | "US"
+            | "BE"
+            | "DO"
+            | "SO"
+            | "UP"
+    )
+}
+
+fn is_sql_select_expr_keyword(word: &str) -> bool {
+    let mut buf = [0u8; 20];
+    let Some(upper) = upper_sql_word(word, &mut buf) else {
+        return false;
+    };
+    matches!(
+        upper,
+        "DISTINCT"
+            | "ALL"
+            | "AS"
+            | "CASE"
+            | "WHEN"
+            | "THEN"
+            | "ELSE"
+            | "END"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "IS"
+            | "IN"
+            | "NULL"
+            | "TRUE"
+            | "FALSE"
+            | "LIKE"
+            | "ILIKE"
+            | "SIMILAR"
+            | "TO"
+            | "BETWEEN"
+            | "CAST"
+            | "OVER"
+            | "FILTER"
+            | "EXISTS"
+            | "ANY"
+            | "SOME"
+            | "TOP"
+            | "INTERVAL"
+            | "COLLATE"
+            | "AT"
+            | "TIME"
+            | "ZONE"
+            | "EXTRACT"
+            | "TRIM"
+            | "SUBSTRING"
+            | "OVERLAY"
+            | "FROM"
+            | "FOR"
+            | "INTO"
+    )
+}
+
+fn is_sql_clause_ender(word: &str) -> bool {
+    let mut buf = [0u8; 20];
+    let Some(upper) = upper_sql_word(word, &mut buf) else {
+        return false;
+    };
+    matches!(
+        upper,
+        "WHERE"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "OUTER"
+            | "CROSS"
+            | "NATURAL"
+            | "GROUP"
+            | "ORDER"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "FETCH"
+            | "FOR"
+            | "UNION"
+            | "INTERSECT"
+            | "EXCEPT"
+            | "WINDOW"
+            | "SET"
+            | "INTO"
+            | "RETURNING"
+            | "ON"
+            | "USING"
+            | "VALUES"
+            | "END"
+            | "THEN"
+            | "ELSE"
+            | "WHEN"
+            | "QUALIFY"
+            | "LOCK"
+            | "WITH"
+            | "PREWHERE"
+            | "SETTINGS"
+            | "FORMAT"
+            | "INDEXED"
+            | "USE"
+            | "FORCE"
+            | "IGNORE"
+            | "TABLESAMPLE"
+            | "STRAIGHT_JOIN"
+            | "LATERAL"
+    )
+}
+
+fn is_valid_sql_table_name(name: &str) -> bool {
+    let mut parts = name.split('.');
+    let mut count = 0usize;
+    let mut last = "";
+    for part in &mut parts {
+        count += 1;
+        if count > 3 || part.len() < 2 {
+            return false;
+        }
+        let bytes = part.as_bytes();
+        if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return false;
+        }
+        last = part;
+    }
+    count >= 1 && !is_non_table_sql_word(last)
+}
+
+fn sql_tok_is_kw(tokens: &[SqlTok<'_>], idx: usize, kw: &str) -> bool {
+    tokens
+        .get(idx)
+        .is_some_and(|t| t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case(kw))
+}
+
+fn read_sql_object_ref(tokens: &[SqlTok<'_>], start: usize) -> Option<(String, usize, usize)> {
+    let first = tokens.get(start)?;
+    if !matches!(first.kind, SqlTokKind::Word | SqlTokKind::Quoted) {
+        return None;
+    }
+    if first.kind == SqlTokKind::Word && is_non_table_sql_word(first.text) {
+        return None;
+    }
+    let line_offset = first.line_offset;
+    let mut name = normalize_sql_table_name(first.text);
+    let mut idx = start + 1;
+    let mut parts = 1usize;
+    while tokens.get(idx).is_some_and(|t| t.kind == SqlTokKind::Dot) {
+        let Some(next) = tokens.get(idx + 1) else {
+            // Dangling period (e.g. prose sentence `"from orders."`) rejects this table ref.
+            return None;
+        };
+        if !matches!(next.kind, SqlTokKind::Word | SqlTokKind::Quoted) || parts >= 3 {
+            return None;
+        }
+        name.push('.');
+        name.push_str(&normalize_sql_table_name(next.text));
+        idx += 2;
+        parts += 1;
+    }
+    is_valid_sql_table_name(&name).then_some((name, line_offset, idx))
+}
+
+fn sql_stmt_has_depth0_kw(tokens: &[SqlTok<'_>], from: usize, kw: &str) -> bool {
+    let mut depth = 0usize;
+    for tok in &tokens[from..] {
+        match tok.kind {
+            SqlTokKind::LParen => depth += 1,
+            SqlTokKind::RParen => depth = depth.saturating_sub(1),
+            SqlTokKind::Word if depth == 0 && tok.text.eq_ignore_ascii_case(kw) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn validate_sql_statement(stmt: &[SqlTok<'_>]) -> bool {
+    let Some(first) = stmt.first() else {
+        return false;
+    };
+    if first.kind != SqlTokKind::Word {
+        return false;
+    }
+    let mut buf = [0u8; 20];
+    let Some(starter) = upper_sql_word(first.text, &mut buf) else {
+        return false;
+    };
+    match starter {
+        "SELECT" => {
+            // Require a `FROM` clause and reject English prose runs of 3+ consecutive
+            // bare non-SQL-keyword words in the SELECT projection list.
+            let mut depth = 0usize;
+            let mut bare_run = 0usize;
+            let mut saw_from = false;
+            for tok in &stmt[1..] {
+                match tok.kind {
+                    SqlTokKind::LParen => {
+                        depth += 1;
+                        bare_run = 0;
+                    }
+                    SqlTokKind::RParen => {
+                        depth = depth.saturating_sub(1);
+                        bare_run = 0;
+                    }
+                    SqlTokKind::Word if depth == 0 && tok.text.eq_ignore_ascii_case("FROM") => {
+                        saw_from = true;
+                        break;
+                    }
+                    SqlTokKind::Word if depth == 0 => {
+                        if is_sql_select_expr_keyword(tok.text) {
+                            bare_run = 0;
+                        } else {
+                            bare_run += 1;
+                            if bare_run >= 3 {
+                                return false;
+                            }
+                        }
+                    }
+                    _ if depth == 0 => bare_run = 0,
+                    _ => {}
+                }
+            }
+            saw_from
+        }
+        "WITH" => {
+            // Require at least one `WITH [RECURSIVE] <cte> [(cols)] AS ([NOT] MATERIALIZED)? (`
+            let mut j = 1usize;
+            if sql_tok_is_kw(stmt, j, "RECURSIVE") {
+                j += 1;
+            }
+            if !stmt
+                .get(j)
+                .is_some_and(|t| matches!(t.kind, SqlTokKind::Word | SqlTokKind::Quoted))
+            {
+                return false;
+            }
+            j += 1;
+            if stmt.get(j).is_some_and(|t| t.kind == SqlTokKind::LParen) {
+                let mut depth = 1usize;
+                j += 1;
+                while j < stmt.len() && depth > 0 {
+                    match stmt[j].kind {
+                        SqlTokKind::LParen => depth += 1,
+                        SqlTokKind::RParen => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            }
+            if !sql_tok_is_kw(stmt, j, "AS") {
+                return false;
+            }
+            j += 1;
+            if sql_tok_is_kw(stmt, j, "NOT") {
+                j += 1;
+            }
+            if sql_tok_is_kw(stmt, j, "MATERIALIZED") {
+                j += 1;
+            }
+            stmt.get(j).is_some_and(|t| t.kind == SqlTokKind::LParen)
+        }
+        "INSERT" | "REPLACE" => {
+            let mut cur = 1usize;
+            if sql_tok_is_kw(stmt, cur, "OR") {
+                cur += 2;
+            } else if sql_tok_is_kw(stmt, cur, "IGNORE")
+                || sql_tok_is_kw(stmt, cur, "LOW_PRIORITY")
+                || sql_tok_is_kw(stmt, cur, "DELAYED")
+                || sql_tok_is_kw(stmt, cur, "HIGH_PRIORITY")
+            {
+                cur += 1;
+            }
+            if !sql_tok_is_kw(stmt, cur, "INTO") {
+                return false;
+            }
+            cur += 1;
+            if sql_tok_is_kw(stmt, cur, "ONLY") {
+                cur += 1;
+            }
+            let Some((_, _, after)) = read_sql_object_ref(stmt, cur) else {
+                return false;
+            };
+            stmt.get(after).is_some_and(|t| {
+                t.kind == SqlTokKind::LParen
+                    || (t.kind == SqlTokKind::Word
+                        && (t.text.eq_ignore_ascii_case("VALUES")
+                            || t.text.eq_ignore_ascii_case("SELECT")
+                            || t.text.eq_ignore_ascii_case("WITH")
+                            || t.text.eq_ignore_ascii_case("DEFAULT")
+                            || t.text.eq_ignore_ascii_case("SET")
+                            || t.text.eq_ignore_ascii_case("AS")
+                            || t.text.eq_ignore_ascii_case("ON")))
+            })
+        }
+        "UPDATE" => sql_stmt_has_depth0_kw(stmt, 1, "SET"),
+        "DELETE" => {
+            if sql_tok_is_kw(stmt, 1, "FROM")
+                || (sql_tok_is_kw(stmt, 1, "ONLY") && sql_tok_is_kw(stmt, 2, "FROM"))
+            {
+                true
+            } else {
+                // `DELETE alias FROM tbl alias WHERE ...`
+                stmt.get(1).is_some_and(|t| t.kind == SqlTokKind::Word)
+                    && sql_tok_is_kw(stmt, 2, "FROM")
+                    && (sql_stmt_has_depth0_kw(stmt, 3, "WHERE")
+                        || sql_stmt_has_depth0_kw(stmt, 3, "USING")
+                        || sql_stmt_has_depth0_kw(stmt, 3, "JOIN")
+                        || sql_stmt_has_depth0_kw(stmt, 3, "RETURNING"))
+            }
+        }
+        "MERGE" => sql_tok_is_kw(stmt, 1, "INTO") && sql_stmt_has_depth0_kw(stmt, 2, "USING"),
+        "TRUNCATE" => {
+            let mut cur = 1usize;
+            if sql_tok_is_kw(stmt, cur, "TABLE") {
+                cur += 1;
+            }
+            if sql_tok_is_kw(stmt, cur, "ONLY") {
+                cur += 1;
+            }
+            let Some((_, _, after)) = read_sql_object_ref(stmt, cur) else {
+                return false;
+            };
+            match stmt.get(after) {
+                None => true,
+                Some(t) => {
+                    matches!(t.kind, SqlTokKind::Semi | SqlTokKind::Comma)
+                        || (t.kind == SqlTokKind::Word
+                            && (t.text.eq_ignore_ascii_case("RESTART")
+                                || t.text.eq_ignore_ascii_case("CONTINUE")
+                                || t.text.eq_ignore_ascii_case("CASCADE")
+                                || t.text.eq_ignore_ascii_case("RESTRICT")))
+                }
+            }
+        }
+        "ALTER" | "DROP" => {
+            sql_tok_is_kw(stmt, 1, "TABLE")
+                || sql_tok_is_kw(stmt, 1, "VIEW")
+                || (sql_tok_is_kw(stmt, 1, "MATERIALIZED") && sql_tok_is_kw(stmt, 2, "VIEW"))
+        }
+        "CREATE" => {
+            let mut cur = 1usize;
+            if sql_tok_is_kw(stmt, cur, "OR") && sql_tok_is_kw(stmt, cur + 1, "REPLACE") {
+                cur += 2;
+            }
+            while sql_tok_is_kw(stmt, cur, "TEMP")
+                || sql_tok_is_kw(stmt, cur, "TEMPORARY")
+                || sql_tok_is_kw(stmt, cur, "UNLOGGED")
+                || sql_tok_is_kw(stmt, cur, "MATERIALIZED")
+            {
+                cur += 1;
+            }
+            sql_tok_is_kw(stmt, cur, "TABLE") || sql_tok_is_kw(stmt, cur, "VIEW")
+        }
+        _ => false,
+    }
+}
+
+fn sql_after_table_alias_ok(tokens: &[SqlTok<'_>], after: usize) -> (bool, usize) {
+    let mut cur = after;
+    if sql_tok_is_kw(tokens, cur, "AS") {
+        if tokens
+            .get(cur + 1)
+            .is_some_and(|t| matches!(t.kind, SqlTokKind::Word | SqlTokKind::Quoted))
+        {
+            cur += 2;
+        } else {
+            return (false, after);
+        }
+    } else if tokens.get(cur).is_some_and(|t| {
+        matches!(t.kind, SqlTokKind::Word | SqlTokKind::Quoted)
+            && (t.kind == SqlTokKind::Quoted || !is_sql_clause_ender(t.text))
+    }) {
+        cur += 1;
+    }
+    let valid_next = match tokens.get(cur) {
+        None => true,
+        Some(t) => {
+            matches!(
+                t.kind,
+                SqlTokKind::Semi | SqlTokKind::RParen | SqlTokKind::Comma
+            ) || (t.kind == SqlTokKind::Word && is_sql_clause_ender(t.text))
+        }
+    };
+    (valid_next, cur)
+}
+
+fn extract_sql_table_refs_from_stmt(
+    tokens: &[SqlTok<'_>],
+    out: &mut Vec<(String, usize)>,
+    seen: &mut HashSet<(String, usize)>,
+) {
+    if !validate_sql_statement(tokens) {
+        return;
+    }
+    // Pre-scan CTE names (`WITH [RECURSIVE] name [(cols)] AS ([NOT] MATERIALIZED)? (`).
+    let mut ctes: HashSet<String> = HashSet::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if sql_tok_is_kw(tokens, i, "WITH") {
+            let mut j = i + 1;
+            if sql_tok_is_kw(tokens, j, "RECURSIVE") {
+                j += 1;
+            }
+            while let Some(cte) = tokens.get(j) {
+                if !matches!(cte.kind, SqlTokKind::Word | SqlTokKind::Quoted) {
+                    break;
+                }
+                let cte_name = normalize_sql_table_name(cte.text);
+                j += 1;
+                if tokens.get(j).is_some_and(|t| t.kind == SqlTokKind::LParen) {
+                    let mut depth = 1usize;
+                    j += 1;
+                    while j < tokens.len() && depth > 0 {
+                        match tokens[j].kind {
+                            SqlTokKind::LParen => depth += 1,
+                            SqlTokKind::RParen => depth -= 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                }
+                if sql_tok_is_kw(tokens, j, "AS") {
+                    j += 1;
+                    if sql_tok_is_kw(tokens, j, "NOT") {
+                        j += 1;
+                    }
+                    if sql_tok_is_kw(tokens, j, "MATERIALIZED") {
+                        j += 1;
+                    }
+                    if tokens.get(j).is_some_and(|t| t.kind == SqlTokKind::LParen) {
+                        ctes.insert(cte_name);
+                        let mut depth = 1usize;
+                        j += 1;
+                        while j < tokens.len() && depth > 0 {
+                            match tokens[j].kind {
+                                SqlTokKind::LParen => depth += 1,
+                                SqlTokKind::RParen => depth -= 1,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        if tokens.get(j).is_some_and(|t| t.kind == SqlTokKind::Comma) {
+                            j += 1;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    let mut push_table = |name: String, line_off: usize| {
+        if !ctes.contains(&name) && seen.insert((name.clone(), line_off)) {
+            out.push((name, line_off));
+        }
+    };
+
+    let mut non_table_from_depths: Vec<usize> = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        match tok.kind {
+            SqlTokKind::LParen => {
+                paren_depth += 1;
+                if idx > 0 && tokens[idx - 1].kind == SqlTokKind::Word {
+                    let prev = tokens[idx - 1].text;
+                    if prev.eq_ignore_ascii_case("EXTRACT")
+                        || prev.eq_ignore_ascii_case("TRIM")
+                        || prev.eq_ignore_ascii_case("SUBSTRING")
+                        || prev.eq_ignore_ascii_case("OVERLAY")
+                    {
+                        non_table_from_depths.push(paren_depth);
+                    }
+                }
+                idx += 1;
+                continue;
+            }
+            SqlTokKind::RParen => {
+                if non_table_from_depths.last() == Some(&paren_depth) {
+                    non_table_from_depths.pop();
+                }
+                paren_depth = paren_depth.saturating_sub(1);
+                idx += 1;
+                continue;
+            }
+            SqlTokKind::Word => {}
+            _ => {
+                idx += 1;
+                continue;
+            }
+        }
+
+        let word = tok.text;
+        let prev_word =
+            (idx > 0 && tokens[idx - 1].kind == SqlTokKind::Word).then(|| tokens[idx - 1].text);
+
+        if word.eq_ignore_ascii_case("FROM") {
+            let in_non_table_expr = non_table_from_depths.last() == Some(&paren_depth);
+            let is_distinct_from = prev_word.is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT"));
+            if !in_non_table_expr && !is_distinct_from {
+                let mut cur = idx + 1;
+                loop {
+                    while sql_tok_is_kw(tokens, cur, "ONLY")
+                        || sql_tok_is_kw(tokens, cur, "LATERAL")
+                    {
+                        cur += 1;
+                    }
+                    if let Some((name, line_off, after)) = read_sql_object_ref(tokens, cur) {
+                        let is_call = tokens
+                            .get(after)
+                            .is_some_and(|t| t.kind == SqlTokKind::LParen);
+                        let (next_ok, after_alias) = sql_after_table_alias_ok(tokens, after);
+                        if !is_call && next_ok {
+                            push_table(name, line_off);
+                        }
+                        cur = after_alias;
+                        if tokens.get(cur).is_some_and(|t| t.kind == SqlTokKind::Comma) {
+                            cur += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                idx = cur;
+                continue;
+            }
+        } else if word.eq_ignore_ascii_case("JOIN") {
+            let mut cur = idx + 1;
+            while sql_tok_is_kw(tokens, cur, "ONLY") || sql_tok_is_kw(tokens, cur, "LATERAL") {
+                cur += 1;
+            }
+            if let Some((name, line_off, after)) = read_sql_object_ref(tokens, cur) {
+                let is_call = tokens
+                    .get(after)
+                    .is_some_and(|t| t.kind == SqlTokKind::LParen);
+                let (next_ok, _) = sql_after_table_alias_ok(tokens, after);
+                if !is_call && next_ok {
+                    push_table(name, line_off);
+                }
+                idx = after;
+                continue;
+            }
+        } else if word.eq_ignore_ascii_case("USING")
+            && !tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.kind == SqlTokKind::LParen)
+        {
+            let mut cur = idx + 1;
+            loop {
+                while sql_tok_is_kw(tokens, cur, "ONLY") || sql_tok_is_kw(tokens, cur, "LATERAL") {
+                    cur += 1;
+                }
+                if let Some((name, line_off, after)) = read_sql_object_ref(tokens, cur) {
+                    let is_call = tokens
+                        .get(after)
+                        .is_some_and(|t| t.kind == SqlTokKind::LParen);
+                    let (next_ok, after_alias) = sql_after_table_alias_ok(tokens, after);
+                    if !is_call && next_ok {
+                        push_table(name, line_off);
+                    }
+                    cur = after_alias;
+                    if tokens.get(cur).is_some_and(|t| t.kind == SqlTokKind::Comma) {
+                        cur += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            idx = cur;
+            continue;
+        } else if word.eq_ignore_ascii_case("INSERT") || word.eq_ignore_ascii_case("REPLACE") {
+            let mut cur = idx + 1;
+            if sql_tok_is_kw(tokens, cur, "OR") {
+                cur += 2;
+            } else if sql_tok_is_kw(tokens, cur, "IGNORE")
+                || sql_tok_is_kw(tokens, cur, "LOW_PRIORITY")
+                || sql_tok_is_kw(tokens, cur, "DELAYED")
+                || sql_tok_is_kw(tokens, cur, "HIGH_PRIORITY")
+            {
+                cur += 1;
+            }
+            if sql_tok_is_kw(tokens, cur, "INTO") {
+                cur += 1;
+                if sql_tok_is_kw(tokens, cur, "ONLY") {
+                    cur += 1;
+                }
+                if let Some((name, line_off, after)) = read_sql_object_ref(tokens, cur) {
+                    push_table(name, line_off);
+                    idx = after;
+                    continue;
+                }
+            }
+        } else if word.eq_ignore_ascii_case("MERGE") && sql_tok_is_kw(tokens, idx + 1, "INTO") {
+            let mut cur = idx + 2;
+            if sql_tok_is_kw(tokens, cur, "ONLY") {
+                cur += 1;
+            }
+            if let Some((name, line_off, after)) = read_sql_object_ref(tokens, cur) {
+                push_table(name, line_off);
+                idx = after;
+                continue;
+            }
+        } else if word.eq_ignore_ascii_case("UPDATE")
+            && !prev_word.is_some_and(|w| {
+                ["FOR", "DO", "ON", "BEFORE", "AFTER", "OF", "OR"]
+                    .iter()
+                    .any(|k| w.eq_ignore_ascii_case(k))
+            })
+        {
+            let mut cur = idx + 1;
+            if sql_tok_is_kw(tokens, cur, "ONLY") {
+                cur += 1;
+            }
+            if let Some((name, line_off, after)) = read_sql_object_ref(tokens, cur) {
+                push_table(name, line_off);
+                idx = after;
+                continue;
+            }
+        } else if word.eq_ignore_ascii_case("TRUNCATE") {
+            let mut cur = idx + 1;
+            if sql_tok_is_kw(tokens, cur, "TABLE") {
+                cur += 1;
+            }
+            loop {
+                if sql_tok_is_kw(tokens, cur, "ONLY") {
+                    cur += 1;
+                }
+                if let Some((name, line_off, after)) = read_sql_object_ref(tokens, cur) {
+                    push_table(name, line_off);
+                    cur = after;
+                    if tokens.get(cur).is_some_and(|t| t.kind == SqlTokKind::Comma) {
+                        cur += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            idx = cur;
+            continue;
+        } else if (word.eq_ignore_ascii_case("ALTER") || word.eq_ignore_ascii_case("DROP"))
+            && (sql_tok_is_kw(tokens, idx + 1, "TABLE")
+                || sql_tok_is_kw(tokens, idx + 1, "VIEW")
+                || (sql_tok_is_kw(tokens, idx + 1, "MATERIALIZED")
+                    && sql_tok_is_kw(tokens, idx + 2, "VIEW")))
+        {
+            let mut cur = idx + 2 + usize::from(sql_tok_is_kw(tokens, idx + 1, "MATERIALIZED"));
+            if sql_tok_is_kw(tokens, cur, "IF") && sql_tok_is_kw(tokens, cur + 1, "EXISTS") {
+                cur += 2;
+            }
+            if sql_tok_is_kw(tokens, cur, "ONLY") {
+                cur += 1;
+            }
+            if let Some((name, line_off, after)) = read_sql_object_ref(tokens, cur) {
+                push_table(name, line_off);
+                idx = after;
+                continue;
+            }
+        } else if word.eq_ignore_ascii_case("CREATE") {
+            let mut cur = idx + 1;
+            if sql_tok_is_kw(tokens, cur, "OR") && sql_tok_is_kw(tokens, cur + 1, "REPLACE") {
+                cur += 2;
+            }
+            while sql_tok_is_kw(tokens, cur, "TEMP")
+                || sql_tok_is_kw(tokens, cur, "TEMPORARY")
+                || sql_tok_is_kw(tokens, cur, "UNLOGGED")
+                || sql_tok_is_kw(tokens, cur, "MATERIALIZED")
+            {
+                cur += 1;
+            }
+            if sql_tok_is_kw(tokens, cur, "TABLE") || sql_tok_is_kw(tokens, cur, "VIEW") {
+                cur += 1;
+                if sql_tok_is_kw(tokens, cur, "IF")
+                    && sql_tok_is_kw(tokens, cur + 1, "NOT")
+                    && sql_tok_is_kw(tokens, cur + 2, "EXISTS")
+                {
+                    cur += 3;
+                }
+                if let Some((name, line_off, after)) = read_sql_object_ref(tokens, cur) {
+                    push_table(name, line_off);
+                    idx = after;
+                    continue;
+                }
+            }
+        } else if word.eq_ignore_ascii_case("REFERENCES")
+            && !sql_tok_is_kw(tokens, idx + 1, "ON")
+            && let Some((name, line_off, after)) = read_sql_object_ref(tokens, idx + 1)
+        {
+            push_table(name, line_off);
+            idx = after;
+            continue;
+        }
+        idx += 1;
+    }
+}
+
+fn extract_sql_table_refs(sql: &str) -> Vec<(String, usize)> {
+    let tokens = tokenize_sql_query(sql);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stmt_start = 0usize;
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            SqlTokKind::LParen => depth += 1,
+            SqlTokKind::RParen => depth = depth.saturating_sub(1),
+            SqlTokKind::Semi if depth == 0 => {
+                if stmt_start < idx {
+                    extract_sql_table_refs_from_stmt(&tokens[stmt_start..idx], &mut out, &mut seen);
+                }
+                stmt_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if stmt_start < tokens.len() {
+        extract_sql_table_refs_from_stmt(&tokens[stmt_start..], &mut out, &mut seen);
+    }
+    out
+}
+
+fn is_test_attr_path(path: &syn::Path) -> bool {
+    path.segments.last().is_some_and(|segment| {
+        segment.ident == "test"
+            || segment.ident == "rstest"
+            || segment.ident == "test_case"
+            || segment.ident == "quickcheck"
+            || segment.ident == "wasm_bindgen_test"
+            || segment.ident == "traced_test"
+    })
+}
+
+fn is_test_meta(meta: &syn::Meta, depth: u8) -> bool {
+    if is_test_attr_path(meta.path()) {
+        return true;
+    }
+    if depth < 4
+        && meta.path().is_ident("cfg_attr")
+        && let syn::Meta::List(list) = meta
+        && let Ok(args) = list.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+    {
+        // First argument to `cfg_attr(pred, attr1, ...)` is the cfg predicate, never an applied attr.
+        return args.iter().skip(1).any(|arg| is_test_meta(arg, depth + 1));
+    }
+    false
+}
+
+fn is_test(attributes: &[syn::Attribute]) -> bool {
+    attributes
+        .iter()
+        .any(|attribute| is_test_meta(&attribute.meta, 0))
 }
 
 #[cfg(test)]
@@ -9024,6 +10960,491 @@ mod tests {
             assert!(
                 !summary.iter().any(|(_, path, _)| path == unexpected),
                 "bare unprefixed route `{unexpected}` should have been superseded: {summary:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_modern_rust_test_attributes_and_proptest_macro_bodies() {
+        let src = concat!(
+            "pub struct Order;\n",
+            "impl Order { pub fn check(&self) -> bool { true } }\n",
+            "fn gen_amount() -> i32 { 42 }\n",
+            "fn verify_total(_n: i32) -> bool { true }\n",
+            "fn decoy_param() {}\n",
+            "#[cfg(test)]\n",
+            "fn helper_only_in_cfg_test() {}\n",
+            "#[cfg_attr(test, allow(dead_code))]\n",
+            "fn helper_cfg_attr_not_a_test() {}\n",
+            "#[test]\n",
+            "fn t_std() {}\n",
+            "#[core::prelude::v1::test]\n",
+            "fn t_core_prelude() {}\n",
+            "#[tokio::test(flavor = \"multi_thread\")]\n",
+            "async fn t_tokio() {}\n",
+            "#[actix_rt::test]\n",
+            "async fn t_actix_rt() {}\n",
+            "#[actix_web::test]\n",
+            "async fn t_actix_web() {}\n",
+            "#[async_std::test]\n",
+            "async fn t_async_std() {}\n",
+            "#[smol_potat::test]\n",
+            "async fn t_smol() {}\n",
+            "#[sqlx::test(fixtures(\"orders\"))]\n",
+            "async fn t_sqlx() {}\n",
+            "#[rstest]\n",
+            "fn t_rstest() {}\n",
+            "#[rstest::rstest]\n",
+            "fn t_rstest_qual() {}\n",
+            "#[test_case(1, 2 => 3)]\n",
+            "fn t_test_case() {}\n",
+            "#[test_case::test_case(\"a\" => true)]\n",
+            "fn t_test_case_qual() {}\n",
+            "#[quickcheck]\n",
+            "fn t_quickcheck() -> bool { true }\n",
+            "#[wasm_bindgen_test]\n",
+            "fn t_wasm() {}\n",
+            "#[cfg_attr(target_arch = \"wasm32\", wasm_bindgen_test)]\n",
+            "fn t_wasm_cfg_attr() {}\n",
+            "#[traced_test]\n",
+            "fn t_traced() {}\n",
+            "#[cfg(test)]\n",
+            "mod prop_suite {\n",
+            "    use super::*;\n",
+            "    proptest::proptest! {\n",
+            "        #![proptest_config(ProptestConfig::with_cases(64))]\n",
+            "        #[test]\n",
+            "        fn prop_order_total(decoy_param in gen_amount(), order: Order) {\n",
+            "            prop_assume!(decoy_param > 0);\n",
+            "            prop_assert!(order.check());\n",
+            "            prop_assert_eq!(verify_total(decoy_param), true);\n",
+            "        }\n",
+            "    }\n",
+            "    #[test]\n",
+            "    fn inline_proptest() {\n",
+            "        proptest!(|(n in gen_amount())| {\n",
+            "            prop_assert!(verify_total(n));\n",
+            "        });\n",
+            "    }\n",
+            "}\n",
+        );
+        let syntax = parse(src).unwrap();
+
+        let is_marked_test = |name: &str| {
+            syntax
+                .symbols
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing symbol `{name}`"))
+                .test
+        };
+
+        for expected_test in [
+            "t_std",
+            "t_core_prelude",
+            "t_tokio",
+            "t_actix_rt",
+            "t_actix_web",
+            "t_async_std",
+            "t_smol",
+            "t_sqlx",
+            "t_rstest",
+            "t_rstest_qual",
+            "t_test_case",
+            "t_test_case_qual",
+            "t_quickcheck",
+            "t_wasm",
+            "t_wasm_cfg_attr",
+            "t_traced",
+            "prop_order_total",
+            "inline_proptest",
+        ] {
+            assert!(
+                is_marked_test(expected_test),
+                "`{expected_test}` must have test=true"
+            );
+        }
+
+        // Negative checks: `#[cfg(test)]` and `#[cfg_attr(test, allow(...))]` are NOT test functions.
+        assert!(!is_marked_test("helper_only_in_cfg_test"));
+        assert!(!is_marked_test("helper_cfg_attr_not_a_test"));
+
+        // `proptest!` function symbol has qualified module path, valid byte span,
+        // visits strategy + `prop_assert*!` calls, resolves typed param `Order::check`,
+        // and shadows strategy param `decoy_param` so it never links to `fn decoy_param`.
+        let prop_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.name == "prop_order_total")
+            .unwrap();
+        let prop_sym = &syntax.symbols[prop_idx];
+        assert_eq!(prop_sym.path, ["prop_suite", "prop_order_total"]);
+        assert!(src[prop_sym.bytes.clone()].starts_with("#[test]"));
+        assert!(src[prop_sym.bytes.clone()].ends_with('}'));
+
+        assert!(
+            syntax.references.iter().any(|r| r.from == Some(prop_idx)
+                && r.kind == Kind::Call
+                && r.path == ["gen_amount"])
+        );
+        assert!(syntax.references.iter().any(|r| r.from == Some(prop_idx)
+            && r.kind == Kind::Call
+            && r.path == ["verify_total"]));
+        assert!(syntax.references.iter().any(|r| r.from == Some(prop_idx)
+            && r.kind == Kind::Method
+            && !r.inferred_receiver
+            && r.path == ["Order", "check"]));
+        assert!(
+            !syntax
+                .references
+                .iter()
+                .any(|r| r.from == Some(prop_idx) && r.path == ["decoy_param"]),
+            "proptest strategy param `decoy_param` must stay shadowed"
+        );
+
+        let inline_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.name == "inline_proptest")
+            .unwrap();
+        assert!(syntax.references.iter().any(|r| r.from == Some(inline_idx)
+            && r.kind == Kind::Call
+            && r.path == ["gen_amount"]));
+        assert!(syntax.references.iter().any(|r| r.from == Some(inline_idx)
+            && r.kind == Kind::Call
+            && r.path == ["verify_total"]));
+    }
+
+    #[test]
+    fn extracts_sqlx_rusqlite_tokio_postgres_diesel_and_sea_orm_data_refs() {
+        let src = concat!(
+            "pub struct OrderRow;\n",
+            "pub struct OrderId;\n",
+            "impl OrderId { pub fn raw(&self) -> i64 { 1 } }\n",
+            "const LOAD_INVOICE_SQL: &str = \"SELECT id FROM invoices WHERE id = $1\";\n",
+            "diesel::table! {\n",
+            "    orders (id) {\n",
+            "        id -> Int4,\n",
+            "        customer_id -> Int4,\n",
+            "    }\n",
+            "}\n",
+            "diesel::table! {\n",
+            "    use diesel::sql_types::*;\n",
+            "    #[sql_name = \"purchase_orders\"]\n",
+            "    public.legacy_orders (id) {\n",
+            "        id -> Int4,\n",
+            "    }\n",
+            "}\n",
+            "#[derive(Clone, Debug)]\n",
+            "#[sea_orm(table_name = \"orders\")]\n",
+            "pub struct OrderModel { pub id: i32 }\n",
+            "#[sea_orm(schema_name = \"billing\", table_name = \"line_items\")]\n",
+            "pub struct LineItemModel { pub id: i32 }\n",
+            "#[diesel(table_name = crate::schema::shipments)]\n",
+            "pub struct NewShipment { pub id: i32 }\n",
+            "async fn run_queries(pool: &PgPool, conn: &Connection, client: &Client, oid: OrderId) {\n",
+            "    let _ = sqlx::query!(\n",
+            "        r#\"WITH recent AS (SELECT id, customer_id FROM orders WHERE active = true)\n",
+            "           SELECT r.id, c.name, EXTRACT(YEAR FROM c.created_at)\n",
+            "           FROM recent r\n",
+            "           JOIN public.customers c ON c.id = r.customer_id\n",
+            "           WHERE c.status IS DISTINCT FROM 'archived'\"#,\n",
+            "        oid.raw()\n",
+            "    );\n",
+            "    let _ = sqlx::query_as!(OrderRow, \"SELECT id FROM order_items WHERE id = $1\", oid.raw());\n",
+            "    let _ = sqlx::query_scalar!(\"SELECT count(*) FROM audit_logs\");\n",
+            "    let _ = sqlx::query(\"DELETE FROM sessions WHERE expired = true\");\n",
+            "    let _ = sqlx::query_as::<_, OrderRow>(\"INSERT INTO payments (order_id) VALUES ($1) ON CONFLICT DO UPDATE SET amt = EXCLUDED.amt\");\n",
+            "    let _ = conn.execute(\"UPDATE inventory SET qty = qty - 1 WHERE sku = ?1\", rusqlite::params![oid.raw()]);\n",
+            "    let _ = conn.prepare(\"SELECT id FROM warehouses WHERE active = 1 FOR UPDATE\");\n",
+            "    let _ = conn.query_row(\"SELECT total FROM cart_items WHERE id = ?1\", [], |r| r.get(0));\n",
+            "    let _ = client.query(LOAD_INVOICE_SQL, &[&oid.raw()]);\n",
+            "    let batch_sql = \"MERGE INTO ledger USING staging_ledger ON ledger.id = staging_ledger.id WHEN MATCHED THEN DELETE\";\n",
+            "    let _ = client.execute(batch_sql, &[]);\n",
+            "}\n",
+            "fn false_positive_guards(client: &Client) {\n",
+            "    // Prose strings, short tokens, non-SQL calls, and non-Diesel macros must produce 0 Data refs.\n",
+            "    let _ = client.execute(\"Update the user configuration\");\n",
+            "    let _ = client.query(\"Select an item from the list\");\n",
+            "    let _ = client.query(\"Select one two three from orders\");\n",
+            "    let _ = client.execute(\"Delete all cached items from memory\");\n",
+            "    let _ = client.prepare(\"Insert a value into the map\");\n",
+            "    let _ = client.query(\"With this option enabled from config\");\n",
+            "    let _ = client.query(\"SELECT * FROM a\");\n",
+            "    let _ = client.query(\"SELECT * FROM orders.\");\n",
+            "    let _ = client.query(\"SELECT * FROM dual\");\n",
+            "    let _ = client.query(\"SELECT * FROM unnest($1::int[])\");\n",
+            "    let _ = println!(\"SELECT * FROM secret_table\");\n",
+            "    let mut batch_sql = \"SELECT * FROM mutable_ignored\";\n",
+            "    let _ = client.execute(batch_sql, &[]);\n",
+            "    batch_sql = \"\";\n",
+            "    let _ = batch_sql;\n",
+            "    table! { not_diesel (id) { plain_tokens_without_arrow } }\n",
+            "}\n",
+        );
+        let syntax = parse(src).unwrap();
+
+        let data_refs_from = |owner_name: Option<&str>| -> Vec<String> {
+            let owner_idx = owner_name.map(|name| {
+                syntax
+                    .symbols
+                    .iter()
+                    .position(|s| s.name == name)
+                    .unwrap_or_else(|| panic!("missing symbol `{name}`"))
+            });
+            syntax
+                .references
+                .iter()
+                .filter(|r| r.kind == Kind::Data && r.from == owner_idx)
+                .map(|r| r.path.join("::"))
+                .collect()
+        };
+
+        // Top-level `diesel::table!` macros.
+        assert_eq!(
+            data_refs_from(None),
+            vec!["orders".to_owned(), "public.purchase_orders".to_owned()]
+        );
+
+        // SeaORM & Diesel struct attributes attach `Kind::Data` directly to the model struct.
+        assert_eq!(data_refs_from(Some("OrderModel")), vec!["orders"]);
+        assert_eq!(
+            data_refs_from(Some("LineItemModel")),
+            vec!["billing.line_items"]
+        );
+        assert_eq!(data_refs_from(Some("NewShipment")), vec!["shipments"]);
+
+        // `sqlx::query*!`, `sqlx::query*()`, `rusqlite`, and `tokio_postgres` extract exact tables
+        // while skipping CTE `recent`, `EXTRACT(... FROM ...)`, `IS DISTINCT FROM`, `DO UPDATE`, `FOR UPDATE`, `EXCLUDED`.
+        let fn_tables = data_refs_from(Some("run_queries"));
+        assert_eq!(
+            fn_tables,
+            vec![
+                "orders",
+                "public.customers",
+                "order_items",
+                "audit_logs",
+                "sessions",
+                "payments",
+                "inventory",
+                "warehouses",
+                "cart_items",
+                "invoices",
+                "ledger",
+                "staging_ledger",
+            ]
+        );
+
+        // `sqlx::query_as!` also records `OrderRow` as a type reference and visits bind expr `oid.raw()`.
+        let run_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.name == "run_queries")
+            .unwrap();
+        assert!(syntax.references.iter().any(|r| r.from == Some(run_idx)
+            && r.kind == Kind::Reference
+            && r.path == ["OrderRow"]));
+        assert!(
+            syntax
+                .references
+                .iter()
+                .filter(|r| r.from == Some(run_idx)
+                    && r.kind == Kind::Method
+                    && !r.inferred_receiver
+                    && r.path == ["OrderId", "raw"])
+                .count()
+                >= 3,
+            "expected OrderId::raw calls inside sqlx::query!, sqlx::query_as!, and rusqlite::params!"
+        );
+
+        // Soundness: ZERO false positives on prose strings, short tokens, mutable vars, `dual`, `unnest`, `println!`, or non-Diesel `table!`.
+        assert!(
+            data_refs_from(Some("false_positive_guards")).is_empty(),
+            "unexpected false Data refs: {:?}",
+            data_refs_from(Some("false_positive_guards"))
+        );
+    }
+
+    #[test]
+    fn tonic_async_trait_matches_bare_impl_and_from_try_from_infer_receivers() {
+        let bare = concat!(
+            "pub trait OrderService {\n",
+            "    async fn create_order(&self, req: CreateReq) -> Result<Order, MyErr>;\n",
+            "}\n",
+            "pub struct MyOrderServer;\n",
+            "impl OrderService for MyOrderServer {\n",
+            "    async fn create_order(&self, req: CreateReq) -> Result<Order, MyErr> {\n",
+            "        self.persist(req).await\n",
+            "    }\n",
+            "}\n",
+        );
+        let tonic_decorated = concat!(
+            "#[tonic::async_trait]\n",
+            "pub trait OrderService {\n",
+            "    async fn create_order(&self, req: CreateReq) -> Result<Order, MyErr>;\n",
+            "}\n",
+            "pub struct MyOrderServer;\n",
+            "#[tonic::async_trait]\n",
+            "impl OrderService for MyOrderServer {\n",
+            "    async fn create_order(&self, req: CreateReq) -> Result<Order, MyErr> {\n",
+            "        self.persist(req).await\n",
+            "    }\n",
+            "}\n",
+        );
+        let async_trait_decorated = concat!(
+            "#[async_trait::async_trait(?Send)]\n",
+            "pub trait OrderService {\n",
+            "    async fn create_order(&self, req: CreateReq) -> Result<Order, MyErr>;\n",
+            "}\n",
+            "pub struct MyOrderServer;\n",
+            "#[async_trait(?Send)]\n",
+            "impl OrderService for MyOrderServer {\n",
+            "    async fn create_order(&self, req: CreateReq) -> Result<Order, MyErr> {\n",
+            "        self.persist(req).await\n",
+            "    }\n",
+            "}\n",
+        );
+
+        let bare_syn = parse(bare).unwrap();
+        let tonic_syn = parse(tonic_decorated).unwrap();
+        let async_syn = parse(async_trait_decorated).unwrap();
+
+        let sym_sig = |syn: &Syntax| -> Vec<(String, Vec<String>, bool)> {
+            syn.symbols
+                .iter()
+                .map(|s| (s.kind.clone(), s.path.clone(), s.test))
+                .collect()
+        };
+        assert_eq!(sym_sig(&tonic_syn), sym_sig(&bare_syn));
+        assert_eq!(sym_sig(&async_syn), sym_sig(&bare_syn));
+        assert_eq!(tonic_syn.trait_impls, bare_syn.trait_impls);
+        assert_eq!(async_syn.trait_impls, bare_syn.trait_impls);
+        assert_eq!(tonic_syn.symbol_types, bare_syn.symbol_types);
+        assert_eq!(async_syn.symbol_types, bare_syn.symbol_types);
+        assert_eq!(tonic_syn.trait_impls.len(), 1);
+        assert_eq!(tonic_syn.trait_impls[0].trait_path, ["OrderService"]);
+        assert_eq!(tonic_syn.trait_impls[0].target_path, ["MyOrderServer"]);
+
+        // Now verify `From` / `TryFrom` / `Into` / `TryInto` receiver inference & soundness.
+        let conv_src = concat!(
+            "pub struct RawOrder;\n",
+            "pub struct Order;\n",
+            "pub struct ParseErr;\n",
+            "pub struct ValidationErr;\n",
+            "pub struct Single;\n",
+            "impl Order { pub fn validate(&self) {} }\n",
+            "impl Single { pub fn check(&self) {} }\n",
+            "impl ValidationErr { pub fn log(&self) {} }\n",
+            "impl From<RawOrder> for Order { fn from(_: RawOrder) -> Self { Order } }\n",
+            "impl TryFrom<&str> for Order {\n",
+            "    type Error = ParseErr;\n",
+            "    fn try_from(_: &str) -> Result<Self, ParseErr> { Ok(Order) }\n",
+            "}\n",
+            "impl TryFrom<RawOrder> for Order {\n",
+            "    type Error = ValidationErr;\n",
+            "    fn try_from(_: RawOrder) -> Result<Self, ValidationErr> { Ok(Order) }\n",
+            "}\n",
+            "impl TryFrom<RawOrder> for Single {\n",
+            "    type Error = ValidationErr;\n",
+            "    fn try_from(_: RawOrder) -> Result<Self, ValidationErr> { Ok(Single) }\n",
+            "}\n",
+            "mod helpers { pub fn from(_: super::RawOrder) -> super::Single { super::Single } }\n",
+            "fn exercise(raw: RawOrder) -> Result<(), ValidationErr> {\n",
+            "    let a = Order::from(raw);\n",
+            "    a.validate();\n",
+            "    let b = Order::try_from(raw)?;\n",
+            "    b.validate();\n",
+            "    let c = <Order as From<RawOrder>>::from(raw);\n",
+            "    c.validate();\n",
+            "    let d = <Order as TryFrom<RawOrder>>::try_from(raw)?;\n",
+            "    d.validate();\n",
+            "    let e = Into::<Order>::into(raw);\n",
+            "    e.validate();\n",
+            "    let f = TryInto::<Order>::try_into(raw)?;\n",
+            "    f.validate();\n",
+            "    if let Ok(g) = Order::try_from(\"raw\") {\n",
+            "        g.validate();\n",
+            "    }\n",
+            "    if let Err(err) = Single::try_from(raw) {\n",
+            "        err.log();\n",
+            "    }\n",
+            "    let boxed = Box::from(Order);\n",
+            "    boxed.validate();\n",
+            "    let h = helpers::from(raw);\n",
+            "    h.check();\n",
+            "    // Soundness: bare `From::from` / `TryFrom::try_from` / unannotated `.into()` must stay untyped.\n",
+            "    let ambig1 = From::from(raw);\n",
+            "    ambig1.validate();\n",
+            "    let ambig2 = TryFrom::try_from(raw)?;\n",
+            "    ambig2.validate();\n",
+            "    let ambig3 = raw.into();\n",
+            "    ambig3.validate();\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        let conv = parse(conv_src).unwrap();
+
+        let has_direct = |line: usize, owner: &str, method: &str| {
+            conv.references.iter().any(|r| {
+                r.line == line
+                    && r.kind == Kind::Method
+                    && !r.inferred_receiver
+                    && r.path == [owner, method]
+            })
+        };
+
+        // Lines 25, 27, 29, 31, 33, 35, 37: ALL `From`/`TryFrom`/`Into`/`TryInto` forms resolve directly to `Order::validate`!
+        for line in [25, 27, 29, 31, 33, 35, 37] {
+            assert!(
+                has_direct(line, "Order", "validate"),
+                "expected direct Order::validate on line {line}: {:?}",
+                conv.references
+                    .iter()
+                    .filter(|r| r.line == line)
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Line 40: unique same-file `Single::try_from` preserves `ValidationErr` in `Err(err)`!
+        assert!(has_direct(40, "ValidationErr", "log"));
+
+        // Line 43: `Box::from(Order)` wraps `Order` in `Wrapper::Box`.
+        let boxed_ref = conv
+            .references
+            .iter()
+            .position(|r| r.line == 43 && r.kind == Kind::Method && r.path == ["validate"])
+            .unwrap();
+        let boxed_chain = conv
+            .receivers
+            .iter()
+            .find(|rc| rc.reference == boxed_ref)
+            .unwrap();
+        assert_eq!(boxed_chain.root, ReceiverRoot::Value(vec!["Order".into()]));
+        assert_eq!(boxed_chain.steps, vec![ReceiverStep::Wrap(Wrapper::Box)]);
+
+        // Line 45: lowercase module call `helpers::from(raw)` is NOT treated as type `helpers`.
+        assert!(
+            !conv
+                .references
+                .iter()
+                .any(|r| r.line == 45 && r.path == ["helpers", "check"]),
+            "lowercase module `helpers::from` must not infer `helpers` as receiver type"
+        );
+
+        // Lines 48, 50, 52: bare `From::from`, `TryFrom::try_from`, and unannotated `.into()` must stay untyped!
+        for line in [48, 50, 52] {
+            assert!(
+                !conv
+                    .references
+                    .iter()
+                    .any(|r| r.line == line && !r.inferred_receiver),
+                "ambiguous conversion on line {line} must not emit direct receiver"
+            );
+            assert!(
+                !conv.references.iter().any(|r| r.line == line
+                    && (r.path.first().map(String::as_str) == Some("From")
+                        || r.path.first().map(String::as_str) == Some("TryFrom"))),
+                "bare trait call on line {line} must not fabricate `From`/`TryFrom` as target type"
             );
         }
     }
