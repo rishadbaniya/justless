@@ -2297,36 +2297,178 @@ fn rust_same_crate_file(
     }
 }
 
-fn rust_mod_can_access(
-    from_mod: &[String],
-    target_mod: &[String],
-    public_mods: &BTreeSet<Vec<String>>,
-    private_mods: &BTreeSet<Vec<String>>,
-    same_crate: bool,
-) -> bool {
-    public_mods.contains(target_mod)
-        || (same_crate && private_mods.contains(target_mod) && from_mod.starts_with(target_mod))
+/// Canonical module identity across a Cargo workspace (or a Cargo-less repo
+/// where `crate_name == "crate"` and `path` begins with `crate_root_mod`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RustModId {
+    crate_name: String,
+    path: Vec<String>,
 }
 
-fn resolve_rust_use_prefix(
+type RustModBindings = BTreeMap<String, Option<RustModId>>;
+
+fn collect_workspace_rust_crates(index: &Index) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let mut known_crates = BTreeSet::new();
+    let mut crate_by_prefix: BTreeMap<String, String> = BTreeMap::new();
+    for def in &index.definitions {
+        if !def.location.file.ends_with(".rs") {
+            continue;
+        }
+        let Some(crate_name) = def.qualified.split("::").next() else {
+            continue;
+        };
+        if crate_name.is_empty() || crate_name == "crate" {
+            continue;
+        }
+        known_crates.insert(crate_name.to_owned());
+        let norm = def.location.file.replace('\\', "/");
+        if norm.starts_with("src/") || norm.contains("/src/") {
+            let prefix = rust_crate_root_prefix(&def.location.file).to_owned();
+            let is_bin = crate_name.ends_with("_bin")
+                || norm == "src/main.rs"
+                || norm.ends_with("/src/main.rs")
+                || norm.starts_with("src/bin/")
+                || norm.contains("/src/bin/");
+            match crate_by_prefix.get(&prefix) {
+                None => {
+                    crate_by_prefix.insert(prefix, crate_name.to_owned());
+                }
+                Some(existing) if !is_bin && existing.ends_with("_bin") => {
+                    crate_by_prefix.insert(prefix, crate_name.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+    (known_crates, crate_by_prefix)
+}
+
+fn rust_file_crate_info(
+    index: &Index,
+    ast: Option<&syn::File>,
+    file: &str,
+    default_crate: &str,
+    default_crate_root_mod: &[String],
+    crate_by_prefix: &BTreeMap<String, String>,
+) -> (String, String, Vec<String>, Vec<String>) {
+    let file_crate_prefix = rust_crate_root_prefix(file).to_owned();
+    if let Some(ast) = ast {
+        let top_names: BTreeSet<String> = ast
+            .items
+            .iter()
+            .filter_map(|item| {
+                let (id, kind) = RustRenameVisitor::item_name_and_kind(item)?;
+                (kind != "macro").then(|| RustRenameVisitor::clean_ident(id))
+            })
+            .collect();
+        let best = index
+            .definitions
+            .iter()
+            .filter(|d| d.location.file == file)
+            .filter_map(|d| {
+                let (short, _) = symbol_short_and_scope(&d.qualified);
+                if matches!(
+                    d.kind.as_str(),
+                    "method" | "associated constant" | "associated type" | "field" | "variant"
+                ) || !top_names.contains(short)
+                {
+                    return None;
+                }
+                let parts: Vec<&str> = d.qualified.split("::").collect();
+                (parts.len() >= 2).then_some(parts)
+            })
+            .min_by_key(Vec::len);
+        if let Some(parts) = best {
+            let file_crate = parts[0].to_owned();
+            let raw_mod: Vec<String> = parts[1..parts.len() - 1]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            let file_crate_root = rust_crate_root_mod(file, &file_crate);
+            let file_mod = rust_normalize_index_mod(file, &file_crate, &raw_mod);
+            return (file_crate, file_crate_prefix, file_crate_root, file_mod);
+        }
+    }
+    if let Some(parts) = index
+        .definitions
+        .iter()
+        .filter(|d| d.location.file == file)
+        .filter_map(|d| {
+            let parts: Vec<&str> = d.qualified.split("::").collect();
+            (parts.len() >= 2).then_some(parts)
+        })
+        .min_by_key(Vec::len)
+    {
+        let file_crate = parts[0].to_owned();
+        let file_crate_root = rust_crate_root_mod(file, &file_crate);
+        let file_mod = rust_file_mod_in_crate(file, &file_crate);
+        return (file_crate, file_crate_prefix, file_crate_root, file_mod);
+    }
+    if default_crate == "crate" {
+        let crm = rust_crate_root_mod(file, "crate");
+        if crm == default_crate_root_mod {
+            let file_mod = rust_file_mod_in_crate(file, "crate");
+            return ("crate".to_owned(), file_crate_prefix, crm, file_mod);
+        }
+    }
+    let norm = file.replace('\\', "/");
+    if (norm.starts_with("src/") || norm.contains("/src/"))
+        && let Some(cn) = crate_by_prefix.get(&file_crate_prefix)
+    {
+        let file_mod = rust_file_mod_in_crate(file, cn);
+        return (cn.clone(), file_crate_prefix, Vec::new(), file_mod);
+    }
+    (String::new(), file_crate_prefix, Vec::new(), Vec::new())
+}
+
+fn rust_mod_can_access(
+    from: &RustModId,
+    target: &RustModId,
+    public_mods: &BTreeSet<RustModId>,
+    private_mods: &BTreeSet<RustModId>,
+) -> bool {
+    public_mods.contains(target)
+        || (!from.crate_name.is_empty()
+            && from.crate_name == target.crate_name
+            && private_mods.contains(target)
+            && from.path.starts_with(&target.path))
+}
+
+fn resolve_rust_use_mod(
+    file_crate: &str,
     current_mod: &[String],
-    crate_name: &str,
     crate_root_mod: &[String],
+    known_crates: &BTreeSet<String>,
     prefix: &[String],
-) -> Option<Vec<String>> {
+) -> Option<RustModId> {
     let (first, rest) = prefix.split_first()?;
     match first.as_str() {
         "crate" => {
+            if file_crate.is_empty() {
+                return None;
+            }
             let mut out = crate_root_mod.to_vec();
             out.extend_from_slice(rest);
-            Some(out)
+            Some(RustModId {
+                crate_name: file_crate.to_owned(),
+                path: out,
+            })
         }
         "self" => {
+            if file_crate.is_empty() {
+                return None;
+            }
             let mut out = current_mod.to_vec();
             out.extend_from_slice(rest);
-            Some(out)
+            Some(RustModId {
+                crate_name: file_crate.to_owned(),
+                path: out,
+            })
         }
         "super" => {
+            if file_crate.is_empty() {
+                return None;
+            }
             let mut out = current_mod.to_vec();
             if out.len() <= crate_root_mod.len() {
                 return None;
@@ -2342,13 +2484,26 @@ fn resolve_rust_use_prefix(
                     out.push(seg.clone());
                 }
             }
-            Some(out)
+            Some(RustModId {
+                crate_name: file_crate.to_owned(),
+                path: out,
+            })
         }
-        name if name == crate_name && crate_name != "crate" => Some(rest.to_vec()),
+        name if known_crates.contains(name) => Some(RustModId {
+            crate_name: name.to_owned(),
+            path: rest.to_vec(),
+        }),
+        "std" | "core" | "alloc" => None,
         _ => {
+            if file_crate.is_empty() {
+                return None;
+            }
             let mut out = current_mod.to_vec();
             out.extend_from_slice(prefix);
-            Some(out)
+            Some(RustModId {
+                crate_name: file_crate.to_owned(),
+                path: out,
+            })
         }
     }
 }
@@ -2451,25 +2606,101 @@ fn collect_rust_uses_in_items(
 #[allow(clippy::too_many_arguments)]
 fn rust_file_has_qualified_reexport_path(
     ast: &syn::File,
+    file_crate: &str,
     file_mod: &[String],
-    crate_name: &str,
     crate_root_mod: &[String],
+    known_crates: &BTreeSet<String>,
     old_name: &str,
-    public_mods: &BTreeSet<Vec<String>>,
-    private_mods: &BTreeSet<Vec<String>>,
-    same_crate: bool,
+    public_mods: &BTreeSet<RustModId>,
+    private_mods: &BTreeSet<RustModId>,
 ) -> bool {
+    fn collect_glob_mods(
+        items: &[syn::Item],
+        file_crate: &str,
+        current_mod: &[String],
+        crate_root_mod: &[String],
+        known_crates: &BTreeSet<String>,
+        parent_globs: &[RustModId],
+    ) -> Vec<RustModId> {
+        fn walk_glob(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+            match tree {
+                syn::UseTree::Path(part) => {
+                    let s = part.ident.to_string();
+                    prefix.push(s.strip_prefix("r#").unwrap_or(&s).to_owned());
+                    walk_glob(&part.tree, prefix, out);
+                    prefix.pop();
+                }
+                syn::UseTree::Group(group) => {
+                    for item in &group.items {
+                        walk_glob(item, prefix, out);
+                    }
+                }
+                syn::UseTree::Glob(_) => {
+                    out.push(prefix.clone());
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for item in items {
+            let syn::Item::Use(u) = item else { continue };
+            let mut prefix = Vec::new();
+            let mut raw = Vec::new();
+            walk_glob(&u.tree, &mut prefix, &mut raw);
+            for pfx in raw {
+                if let Some(m) = resolve_rust_use_mod(
+                    file_crate,
+                    current_mod,
+                    crate_root_mod,
+                    known_crates,
+                    &pfx,
+                ) {
+                    if !out.contains(&m) {
+                        out.push(m);
+                    }
+                    if pfx.first().map(String::as_str) == Some("super") {
+                        for pg in parent_globs {
+                            if !out.contains(pg) {
+                                out.push(pg.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     struct PathFinder<'a> {
+        file_crate: &'a str,
         current_mod: Vec<String>,
-        crate_name: &'a str,
+        glob_mods_stack: Vec<Vec<RustModId>>,
         crate_root_mod: &'a [String],
+        known_crates: &'a BTreeSet<String>,
         old_name: &'a str,
-        public_mods: &'a BTreeSet<Vec<String>>,
-        private_mods: &'a BTreeSet<Vec<String>>,
-        same_crate: bool,
+        public_mods: &'a BTreeSet<RustModId>,
+        private_mods: &'a BTreeSet<RustModId>,
         found: bool,
     }
     impl<'ast> Visit<'ast> for PathFinder<'_> {
+        fn visit_file(&mut self, node: &'ast syn::File) {
+            let globs = collect_glob_mods(
+                &node.items,
+                self.file_crate,
+                &self.current_mod,
+                self.crate_root_mod,
+                self.known_crates,
+                &[],
+            );
+            self.glob_mods_stack.push(globs);
+            for item in &node.items {
+                if self.found {
+                    break;
+                }
+                self.visit_item(item);
+            }
+            self.glob_mods_stack.pop();
+        }
         fn visit_attribute(&mut self, _node: &'ast syn::Attribute) {}
         fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
             if self.found {
@@ -2479,11 +2710,67 @@ fn rust_file_has_qualified_reexport_path(
                 let s = node.ident.to_string();
                 self.current_mod
                     .push(s.strip_prefix("r#").unwrap_or(&s).to_owned());
+                let parent_globs = self
+                    .glob_mods_stack
+                    .last()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let globs = collect_glob_mods(
+                    items,
+                    self.file_crate,
+                    &self.current_mod,
+                    self.crate_root_mod,
+                    self.known_crates,
+                    parent_globs,
+                );
+                self.glob_mods_stack.push(globs);
                 for item in items {
                     self.visit_item(item);
                 }
+                self.glob_mods_stack.pop();
                 self.current_mod.pop();
             }
+        }
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            if self.found {
+                return;
+            }
+            if opaque_mention(&node.tokens, self.old_name, false).is_some() {
+                fn has_path_or_use(tokens: &proc_macro2::TokenStream) -> bool {
+                    let trees: Vec<proc_macro2::TokenTree> = tokens.clone().into_iter().collect();
+                    for (i, tree) in trees.iter().enumerate() {
+                        match tree {
+                            proc_macro2::TokenTree::Punct(p)
+                                if p.as_char() == ':'
+                                    && p.spacing() == proc_macro2::Spacing::Joint
+                                    && matches!(
+                                        trees.get(i + 1),
+                                        Some(proc_macro2::TokenTree::Punct(q)) if q.as_char() == ':'
+                                    ) =>
+                            {
+                                return true;
+                            }
+                            proc_macro2::TokenTree::Ident(id) if id == "use" => return true,
+                            proc_macro2::TokenTree::Group(g) if has_path_or_use(&g.stream()) => {
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    false
+                }
+                let from = RustModId {
+                    crate_name: self.file_crate.to_owned(),
+                    path: self.current_mod.clone(),
+                };
+                if has_path_or_use(&node.tokens)
+                    || rust_mod_can_access(&from, &from, self.public_mods, self.private_mods)
+                {
+                    self.found = true;
+                    return;
+                }
+            }
+            visit::visit_macro(self, node);
         }
         fn visit_path(&mut self, path: &'ast syn::Path) {
             if self.found {
@@ -2502,20 +2789,46 @@ fn rust_file_has_qualified_reexport_path(
                             s.strip_prefix("r#").unwrap_or(&s).to_owned()
                         })
                         .collect();
-                    if let Some(resolved) = resolve_rust_use_prefix(
+                    let from = RustModId {
+                        crate_name: self.file_crate.to_owned(),
+                        path: self.current_mod.clone(),
+                    };
+                    if let Some(resolved) = resolve_rust_use_mod(
+                        self.file_crate,
                         &self.current_mod,
-                        self.crate_name,
                         self.crate_root_mod,
+                        self.known_crates,
                         &prefix,
                     ) && rust_mod_can_access(
-                        &self.current_mod,
+                        &from,
                         &resolved,
                         self.public_mods,
                         self.private_mods,
-                        self.same_crate,
                     ) {
                         self.found = true;
                         return;
+                    }
+                    if path.leading_colon.is_none()
+                        && !matches!(
+                            prefix[0].as_str(),
+                            "crate" | "self" | "super" | "std" | "core" | "alloc"
+                        )
+                        && !self.known_crates.contains(&prefix[0])
+                        && let Some(globs) = self.glob_mods_stack.last()
+                    {
+                        for gmod in globs {
+                            let mut cand = gmod.clone();
+                            cand.path.extend_from_slice(&prefix);
+                            if rust_mod_can_access(
+                                &from,
+                                &cand,
+                                self.public_mods,
+                                self.private_mods,
+                            ) {
+                                self.found = true;
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -2523,13 +2836,14 @@ fn rust_file_has_qualified_reexport_path(
         }
     }
     let mut finder = PathFinder {
+        file_crate,
         current_mod: file_mod.to_vec(),
-        crate_name,
+        glob_mods_stack: Vec::new(),
         crate_root_mod,
+        known_crates,
         old_name,
         public_mods,
         private_mods,
-        same_crate,
         found: false,
     };
     finder.visit_file(ast);
@@ -2547,7 +2861,7 @@ fn discover_rust_reexport_files(
     old_name: &str,
     candidates: &mut BTreeSet<String>,
     importing_target: &mut BTreeSet<String>,
-) -> (BTreeSet<Vec<String>>, BTreeSet<Vec<String>>) {
+) -> (BTreeSet<RustModId>, BTreeSet<RustModId>) {
     let def = &index.definitions[target_id];
     let qualified_parts: Vec<&str> = def.qualified.split("::").collect();
     let Some(&crate_name) = qualified_parts.first() else {
@@ -2562,16 +2876,28 @@ fn discover_rust_reexport_files(
     } else {
         Vec::new()
     };
-    let def_mod = rust_normalize_index_mod(&def.location.file, crate_name, &raw_def_mod);
+    let def_mod = RustModId {
+        crate_name: crate_name.to_owned(),
+        path: rust_normalize_index_mod(&def.location.file, crate_name, &raw_def_mod),
+    };
     let def_crate_prefix = rust_crate_root_prefix(&def.location.file);
+    let (mut known_crates, crate_by_prefix) = collect_workspace_rust_crates(index);
+    if crate_name != "crate" {
+        known_crates.insert(crate_name.to_owned());
+    }
 
-    let mut available_mods: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut available_mods: BTreeSet<RustModId> = BTreeSet::new();
     available_mods.insert(def_mod);
-    let mut reexported_mods: BTreeSet<Vec<String>> = BTreeSet::new();
-    let mut private_use_mods: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut private_use_mods: BTreeSet<RustModId> = BTreeSet::new();
 
     // Parse candidate Rust files lazily (cached per path) for `use` / `pub use` analysis.
-    type ParsedRustFile = (Vec<String>, syn::File, Vec<RustUseEntry>);
+    type ParsedRustFile = (
+        String,
+        Vec<String>,
+        Vec<String>,
+        syn::File,
+        Vec<RustUseEntry>,
+    );
     type ParsedRustCache = BTreeMap<String, Option<ParsedRustFile>>;
     let mut parsed_cache: ParsedRustCache = BTreeMap::new();
     let load_rust = |path: &str, cache: &mut ParsedRustCache| -> bool {
@@ -2581,11 +2907,18 @@ fn discover_rust_reexport_files(
                     return None;
                 }
                 let ast = justless_syntax::rust_syntax::parse_file(&snap.text).ok()?;
-                let base_mod = rust_file_mod_in_crate(path, crate_name);
+                let (file_crate, _, file_crate_root, base_mod) = rust_file_crate_info(
+                    index,
+                    Some(&ast),
+                    path,
+                    crate_name,
+                    &crate_root_mod,
+                    &crate_by_prefix,
+                );
                 let mut fmod = base_mod.clone();
                 let mut uses = Vec::new();
                 collect_rust_uses_in_items(&ast.items, &mut fmod, &mut uses);
-                Some((base_mod, ast, uses))
+                Some((file_crate, file_crate_root, base_mod, ast, uses))
             });
             cache.insert(path.to_owned(), entry);
         }
@@ -2600,8 +2933,9 @@ fn discover_rust_reexport_files(
         .cloned()
         .collect();
 
-    // Pass 1: Fixed-point discovery of `pub use` re-exporters and same-crate
-    // private parent `use` bindings (visible to child modules via `super::`).
+    // Pass 1: Fixed-point discovery of `pub use` re-exporters (including across
+    // workspace crates) and same-crate private parent `use` bindings (visible to
+    // child modules via `super::`).
     loop {
         let mut grew = false;
         for rs_file in &rs_files {
@@ -2611,37 +2945,37 @@ fn discover_rust_reexport_files(
                 let Ok(snap) = Snapshot::open(workspace, rs_file) else {
                     continue;
                 };
-                if !snap.text.contains("use ") || !snap.text.contains(old_name) {
+                if !snap.text.contains("use ")
+                    || (!snap.text.contains(old_name) && !snap.text.contains("::*"))
+                {
                     continue;
                 }
             }
             if !load_rust(rs_file, &mut parsed_cache) {
                 continue;
             }
-            let Some((_, _, uses)) = parsed_cache.get(rs_file).and_then(Option::as_ref) else {
+            let Some((file_crate, file_crate_root, _, _, uses)) =
+                parsed_cache.get(rs_file).and_then(Option::as_ref)
+            else {
                 continue;
             };
             let mut file_uses_named = false;
             let mut file_uses_unrenamed = false;
             for entry in uses {
-                if !entry.is_pub && !same_crate {
-                    continue;
-                }
+                let entry_mod = RustModId {
+                    crate_name: file_crate.clone(),
+                    path: entry.current_mod.clone(),
+                };
                 let matches_target = entry.leaf.as_deref().is_none_or(|leaf| leaf == old_name)
-                    && resolve_rust_use_prefix(
+                    && resolve_rust_use_mod(
+                        file_crate,
                         &entry.current_mod,
-                        crate_name,
-                        &crate_root_mod,
+                        file_crate_root,
+                        &known_crates,
                         &entry.prefix,
                     )
                     .is_some_and(|m| {
-                        rust_mod_can_access(
-                            &entry.current_mod,
-                            &m,
-                            &available_mods,
-                            &private_use_mods,
-                            same_crate,
-                        )
+                        rust_mod_can_access(&entry_mod, &m, &available_mods, &private_use_mods)
                     });
                 if matches_target {
                     if entry.leaf.is_some() {
@@ -2652,13 +2986,10 @@ fn discover_rust_reexport_files(
                     }
                     if !entry.is_renamed {
                         if entry.is_pub {
-                            if available_mods.insert(entry.current_mod.clone()) {
+                            if available_mods.insert(entry_mod) {
                                 grew = true;
                             }
-                            if reexported_mods.insert(entry.current_mod.clone()) {
-                                grew = true;
-                            }
-                        } else if private_use_mods.insert(entry.current_mod.clone()) {
+                        } else if !file_crate.is_empty() && private_use_mods.insert(entry_mod) {
                             grew = true;
                         }
                     }
@@ -2676,18 +3007,10 @@ fn discover_rust_reexport_files(
         }
     }
 
-    let check_qualified_mods = if crate_name == "crate" {
-        &available_mods
-    } else {
-        &reexported_mods
-    };
-    if check_qualified_mods.is_empty() && private_use_mods.is_empty() && def.kind != "enum" {
-        return (available_mods, private_use_mods);
-    }
-
     // Pass 2: Find every Rust file importing or referencing `old_name` through
-    // any discovered re-exporting or parent-private module (and, for enums,
-    // files importing variants via `use ...::Enum::{...}` / `use ...::Enum::*`).
+    // any discovered module (including re-exports, parent-private `use`s,
+    // module imports like `use crate::history;`, qualified paths inside opaque
+    // macros, and enum variant imports via `use ...::Enum::{...}` / `::*`).
     for rs_file in &rs_files {
         if candidates.contains(rs_file) {
             continue;
@@ -2701,30 +3024,28 @@ fn discover_rust_reexport_files(
         if !load_rust(rs_file, &mut parsed_cache) {
             continue;
         }
-        let Some((file_mod, ast, uses)) = parsed_cache.get(rs_file).and_then(Option::as_ref) else {
+        let Some((file_crate, file_crate_root, file_mod, ast, uses)) =
+            parsed_cache.get(rs_file).and_then(Option::as_ref)
+        else {
             continue;
         };
-        let same_crate =
-            rust_same_crate_file(rs_file, crate_name, def_crate_prefix, &crate_root_mod);
         let mut imports_via_reexport = false;
         let mut imports_unrenamed = false;
         let mut uses_reexport_glob = false;
+        let mut imports_target_mod = false;
         let mut uses_enum_variants = false;
         for entry in uses {
-            if (!check_qualified_mods.is_empty() || !private_use_mods.is_empty())
-                && let Some(resolved) = resolve_rust_use_prefix(
-                    &entry.current_mod,
-                    crate_name,
-                    &crate_root_mod,
-                    &entry.prefix,
-                )
-                && rust_mod_can_access(
-                    &entry.current_mod,
-                    &resolved,
-                    check_qualified_mods,
-                    &private_use_mods,
-                    same_crate,
-                )
+            let entry_mod = RustModId {
+                crate_name: file_crate.clone(),
+                path: entry.current_mod.clone(),
+            };
+            if let Some(resolved) = resolve_rust_use_mod(
+                file_crate,
+                &entry.current_mod,
+                file_crate_root,
+                &known_crates,
+                &entry.prefix,
+            ) && rust_mod_can_access(&entry_mod, &resolved, &available_mods, &private_use_mods)
             {
                 match &entry.leaf {
                     Some(leaf) if leaf == old_name => {
@@ -2737,31 +3058,41 @@ fn discover_rust_reexport_files(
                     _ => {}
                 }
             }
+            if let Some(leaf) = &entry.leaf {
+                let mut full = entry.prefix.clone();
+                full.push(leaf.clone());
+                if let Some(imported_mod) = resolve_rust_use_mod(
+                    file_crate,
+                    &entry.current_mod,
+                    file_crate_root,
+                    &known_crates,
+                    &full,
+                ) && (rust_mod_can_access(
+                    &entry_mod,
+                    &imported_mod,
+                    &available_mods,
+                    &private_use_mods,
+                ) || available_mods.iter().any(|m| {
+                    m.crate_name == imported_mod.crate_name
+                        && m.path.starts_with(&imported_mod.path)
+                })) {
+                    imports_target_mod = true;
+                }
+            }
             if def.kind == "enum" && entry.prefix.last().is_some_and(|last| last == old_name) {
                 let parent_prefix = &entry.prefix[..entry.prefix.len() - 1];
                 let parent_matches = if parent_prefix.is_empty() {
-                    rust_mod_can_access(
-                        &entry.current_mod,
-                        &entry.current_mod,
-                        &available_mods,
-                        &private_use_mods,
-                        same_crate,
-                    )
+                    rust_mod_can_access(&entry_mod, &entry_mod, &available_mods, &private_use_mods)
                 } else {
-                    resolve_rust_use_prefix(
+                    resolve_rust_use_mod(
+                        file_crate,
                         &entry.current_mod,
-                        crate_name,
-                        &crate_root_mod,
+                        file_crate_root,
+                        &known_crates,
                         parent_prefix,
                     )
                     .is_some_and(|m| {
-                        rust_mod_can_access(
-                            &entry.current_mod,
-                            &m,
-                            &available_mods,
-                            &private_use_mods,
-                            same_crate,
-                        )
+                        rust_mod_can_access(&entry_mod, &m, &available_mods, &private_use_mods)
                     })
                 };
                 if parent_matches {
@@ -2771,18 +3102,18 @@ fn discover_rust_reexport_files(
         }
         if imports_via_reexport
             || uses_reexport_glob
+            || imports_target_mod
             || uses_enum_variants
-            || ((!check_qualified_mods.is_empty() || !private_use_mods.is_empty())
-                && rust_file_has_qualified_reexport_path(
-                    ast,
-                    file_mod,
-                    crate_name,
-                    &crate_root_mod,
-                    old_name,
-                    check_qualified_mods,
-                    &private_use_mods,
-                    same_crate,
-                ))
+            || rust_file_has_qualified_reexport_path(
+                ast,
+                file_crate,
+                file_mod,
+                file_crate_root,
+                &known_crates,
+                old_name,
+                &available_mods,
+                &private_use_mods,
+            )
         {
             candidates.insert(rs_file.clone());
             if imports_unrenamed {
@@ -2796,8 +3127,8 @@ fn discover_rust_reexport_files(
 struct RenameDiscovery {
     candidates: BTreeSet<String>,
     importing_target: BTreeSet<String>,
-    rust_available_mods: BTreeSet<Vec<String>>,
-    rust_private_use_mods: BTreeSet<Vec<String>>,
+    rust_available_mods: BTreeSet<RustModId>,
+    rust_private_use_mods: BTreeSet<RustModId>,
     polyglot_sources: BTreeSet<String>,
     polyglot_bare_allowed: BTreeSet<String>,
     go_import_path: Option<String>,
@@ -3592,8 +3923,12 @@ fn collect_rust_trait_impl_items(
     );
     let competing_here = skip_trait_impls
         || assoc_scope.is_some_and(|scope| {
-            scope.competing_mods.contains(cur_mod)
-                || (defines_owner_trait && *cur_mod != scope.def_mod)
+            let cur_id = RustModId {
+                crate_name: scope.crate_name.clone(),
+                path: cur_mod.clone(),
+            };
+            scope.competing_mods.contains(&cur_id)
+                || (defines_owner_trait && cur_id != scope.def_mod)
         });
     let bare_imports_competing = !competing_here
         && assoc_scope.is_some_and(|scope| {
@@ -3607,10 +3942,11 @@ fn collect_rust_trait_impl_items(
                 u.current_mod == *cur_mod
                     && !u.is_renamed
                     && u.leaf.as_deref() == Some(owner)
-                    && resolve_rust_use_prefix(
-                        &u.current_mod,
+                    && resolve_rust_use_mod(
                         &scope.crate_name,
+                        &u.current_mod,
                         &scope.crate_root_mod,
+                        &scope.known_crates,
                         &u.prefix,
                     )
                     .is_some_and(|resolved| scope.competing_mods.contains(&resolved))
@@ -3637,10 +3973,11 @@ fn collect_rust_trait_impl_items(
                                     .take(trait_path.segments.len() - 1)
                                     .map(|seg| RustRenameVisitor::clean_ident(&seg.ident))
                                     .collect();
-                                resolve_rust_use_prefix(
-                                    cur_mod,
+                                resolve_rust_use_mod(
                                     &scope.crate_name,
+                                    cur_mod,
                                     &scope.crate_root_mod,
+                                    &scope.known_crates,
                                     &prefix,
                                 )
                                 .is_some_and(|resolved| scope.competing_mods.contains(&resolved))
@@ -3794,13 +4131,14 @@ struct RustTargetScope {
     item_name: String,
     item_kind: String,
     crate_name: String,
-    def_file: String,
     def_crate_prefix: String,
     crate_root_mod: Vec<String>,
-    def_mod: Vec<String>,
-    available_mods: BTreeSet<Vec<String>>,
-    private_use_mods: BTreeSet<Vec<String>>,
-    competing_mods: BTreeSet<Vec<String>>,
+    def_mod: RustModId,
+    available_mods: BTreeSet<RustModId>,
+    private_use_mods: BTreeSet<RustModId>,
+    competing_mods: BTreeSet<RustModId>,
+    known_crates: BTreeSet<String>,
+    crate_by_prefix: BTreeMap<String, String>,
     competing_summary: Option<String>,
 }
 
@@ -3814,8 +4152,8 @@ fn build_rust_target_scope(
     index: &Index,
     target_id: usize,
     old_name: &str,
-    mut available_mods: BTreeSet<Vec<String>>,
-    private_use_mods: BTreeSet<Vec<String>>,
+    mut available_mods: BTreeSet<RustModId>,
+    private_use_mods: BTreeSet<RustModId>,
 ) -> Option<RustTargetScope> {
     let def = &index.definitions[target_id];
     if matches!(
@@ -3836,8 +4174,15 @@ fn build_rust_target_scope(
     } else {
         Vec::new()
     };
-    let def_mod = rust_normalize_index_mod(&def.location.file, &crate_name, &raw_def_mod);
+    let def_mod = RustModId {
+        crate_name: crate_name.clone(),
+        path: rust_normalize_index_mod(&def.location.file, &crate_name, &raw_def_mod),
+    };
     available_mods.insert(def_mod.clone());
+    let (mut known_crates, crate_by_prefix) = collect_workspace_rust_crates(index);
+    if crate_name != "crate" {
+        known_crates.insert(crate_name.clone());
+    }
 
     let mut competing_mods = BTreeSet::new();
     let mut competing_labels = Vec::new();
@@ -3858,16 +4203,17 @@ fn build_rust_target_scope(
             continue;
         }
         let other_parts: Vec<&str> = other.qualified.split("::").collect();
-        if other_parts.first().copied() == Some(crate_name.as_str()) && other_parts.len() >= 2 {
+        if let Some(&other_crate) = other_parts.first()
+            && other_parts.len() >= 2
+        {
             let raw_other: Vec<String> = other_parts[1..other_parts.len() - 1]
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect();
-            competing_mods.insert(rust_normalize_index_mod(
-                &other.location.file,
-                &crate_name,
-                &raw_other,
-            ));
+            competing_mods.insert(RustModId {
+                crate_name: other_crate.to_owned(),
+                path: rust_normalize_index_mod(&other.location.file, other_crate, &raw_other),
+            });
         }
         if competing_labels.len() < 4 {
             competing_labels.push(format!(
@@ -3881,13 +4227,14 @@ fn build_rust_target_scope(
         item_name: old_name.to_owned(),
         item_kind: def.kind.clone(),
         crate_name,
-        def_file: def.location.file.clone(),
         def_crate_prefix: rust_crate_root_prefix(&def.location.file).to_owned(),
         crate_root_mod,
         def_mod,
         available_mods,
         private_use_mods,
         competing_mods,
+        known_crates,
+        crate_by_prefix,
         competing_summary,
     })
 }
@@ -3925,13 +4272,17 @@ fn build_rust_assoc_scope(
     let crate_name = parts[0].to_owned();
     let crate_root_mod = rust_crate_root_mod(&def.location.file, &crate_name);
     let def_crate_prefix = rust_crate_root_prefix(&def.location.file).to_owned();
+    let (mut known_crates, crate_by_prefix) = collect_workspace_rust_crates(index);
+    if crate_name != "crate" {
+        known_crates.insert(crate_name.clone());
+    }
     let raw_owner_mod =
         rust_normalize_rel_mod(&parts[1..parts.len() - 2], &def.location.file, &crate_name);
     let owner_kind_matches = |k: &str| match assoc_kind {
         RustAssocKind::Trait => matches!(k, "trait" | "trait alias"),
         RustAssocKind::Inherent => matches!(k, "struct" | "enum" | "union" | "type"),
     };
-    let find_owner_def = |target_mod: &[String]| -> Option<usize> {
+    let find_owner_def = |target_mod: &RustModId| -> Option<usize> {
         index.definitions.iter().enumerate().find_map(|(id, d)| {
             if !d.location.file.ends_with(".rs") || !owner_kind_matches(&d.kind) {
                 return None;
@@ -3941,15 +4292,22 @@ fn build_rust_assoc_scope(
                 return None;
             }
             let dp: Vec<&str> = d.qualified.split("::").collect();
-            if dp.first().copied() != Some(crate_name.as_str()) || dp.len() < 2 {
+            if dp.first().copied() != Some(target_mod.crate_name.as_str()) || dp.len() < 2 {
                 return None;
             }
-            let dmod = rust_normalize_rel_mod(&dp[1..dp.len() - 1], &d.location.file, &crate_name);
-            (dmod == target_mod).then_some(id)
+            let dmod = rust_normalize_rel_mod(
+                &dp[1..dp.len() - 1],
+                &d.location.file,
+                &target_mod.crate_name,
+            );
+            (dmod == target_mod.path).then_some(id)
         })
     };
 
-    let mut owner_mod = raw_owner_mod.clone();
+    let mut owner_mod = RustModId {
+        crate_name: crate_name.clone(),
+        path: raw_owner_mod.clone(),
+    };
     let mut owner_def_id = find_owner_def(&owner_mod);
     if owner_def_id.is_none()
         && let Ok(snap) = Snapshot::open(workspace, &def.location.file)
@@ -3962,10 +4320,11 @@ fn build_rust_assoc_scope(
             if entry.current_mod == raw_owner_mod
                 && !entry.is_renamed
                 && entry.leaf.as_deref() == Some(owner_name)
-                && let Some(resolved) = resolve_rust_use_prefix(
-                    &entry.current_mod,
+                && let Some(resolved) = resolve_rust_use_mod(
                     &crate_name,
+                    &entry.current_mod,
                     &crate_root_mod,
+                    &known_crates,
                     &entry.prefix,
                 )
             {
@@ -3996,7 +4355,10 @@ fn build_rust_assoc_scope(
             continue;
         }
         let op: Vec<&str> = other.qualified.split("::").collect();
-        if op.first().copied() != Some(crate_name.as_str()) {
+        let Some(&other_crate) = op.first() else {
+            continue;
+        };
+        if other_crate != crate_name.as_str() {
             continue;
         }
         let (other_short, _) = symbol_short_and_scope(&other.qualified);
@@ -4008,22 +4370,28 @@ fn build_rust_assoc_scope(
             )
             && op.len() >= 2
         {
-            Some(rust_normalize_rel_mod(
-                &op[1..op.len() - 1],
-                &other.location.file,
-                &crate_name,
-            ))
+            Some(RustModId {
+                crate_name: other_crate.to_owned(),
+                path: rust_normalize_rel_mod(
+                    &op[1..op.len() - 1],
+                    &other.location.file,
+                    other_crate,
+                ),
+            })
         } else if other_id != target_id
             && other_short == old_name
             && other.kind == def.kind
             && op.len() >= 3
             && op[op.len() - 2] == owner_name
         {
-            Some(rust_normalize_rel_mod(
-                &op[1..op.len() - 2],
-                &other.location.file,
-                &crate_name,
-            ))
+            Some(RustModId {
+                crate_name: other_crate.to_owned(),
+                path: rust_normalize_rel_mod(
+                    &op[1..op.len() - 2],
+                    &other.location.file,
+                    other_crate,
+                ),
+            })
         } else {
             None
         };
@@ -4044,77 +4412,17 @@ fn build_rust_assoc_scope(
     Some(RustTargetScope {
         item_name: owner_name.to_owned(),
         item_kind: scope_kind.to_owned(),
-        crate_name,
-        def_file: owner_def_id.map_or_else(
-            || def.location.file.clone(),
-            |id| index.definitions[id].location.file.clone(),
-        ),
+        crate_name: owner_mod.crate_name.clone(),
         def_crate_prefix,
         crate_root_mod,
         def_mod: owner_mod,
         available_mods,
         private_use_mods,
         competing_mods,
+        known_crates,
+        crate_by_prefix,
         competing_summary,
     })
-}
-
-fn rust_file_crate_and_mod(
-    index: &Index,
-    ast: &syn::File,
-    file: &str,
-    scope: &RustTargetScope,
-) -> (bool, Vec<String>) {
-    let top_names: BTreeSet<String> = ast
-        .items
-        .iter()
-        .filter_map(|item| {
-            let (id, kind) = RustRenameVisitor::item_name_and_kind(item)?;
-            (kind != "macro").then(|| RustRenameVisitor::clean_ident(id))
-        })
-        .collect();
-    let best = index
-        .definitions
-        .iter()
-        .filter(|d| d.location.file == file)
-        .filter_map(|d| {
-            let (short, _) = symbol_short_and_scope(&d.qualified);
-            if matches!(
-                d.kind.as_str(),
-                "method" | "associated constant" | "associated type" | "field" | "variant"
-            ) || !top_names.contains(short)
-            {
-                return None;
-            }
-            let parts: Vec<&str> = d.qualified.split("::").collect();
-            (parts.len() >= 2).then_some(parts)
-        })
-        .min_by_key(Vec::len);
-    if let Some(parts) = best {
-        let file_crate = parts[0];
-        let raw_mod: Vec<String> = parts[1..parts.len() - 1]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
-        let file_mod = rust_normalize_index_mod(file, file_crate, &raw_mod);
-        let same_crate = file_crate == scope.crate_name
-            && rust_same_crate_file(
-                file,
-                &scope.crate_name,
-                &scope.def_crate_prefix,
-                &scope.crate_root_mod,
-            );
-        return (same_crate, file_mod);
-    }
-    let norm = file.replace('\\', "/");
-    let under_src = norm.starts_with("src/") || norm.contains("/src/");
-    let same_crate = if scope.crate_name == "crate" {
-        rust_crate_root_mod(file, &scope.crate_name) == scope.crate_root_mod
-    } else {
-        file == scope.def_file
-            || (under_src && rust_crate_root_prefix(file) == scope.def_crate_prefix)
-    };
-    (same_crate, rust_file_mod_in_crate(file, &scope.crate_name))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4134,8 +4442,16 @@ enum RustBareBinding {
 
 #[derive(Clone)]
 struct RustScopeFrame {
-    mod_path: Option<Vec<String>>,
-    mod_bindings: BTreeMap<String, Option<Vec<String>>>,
+    mod_path: Option<RustModId>,
+    /// Explicit (non-glob) `mod` and `use` module bindings in this scope.
+    mod_bindings: BTreeMap<String, Option<RustModId>>,
+    /// Module bindings inherited through glob imports (e.g. `use super::*;`);
+    /// shadowed by any explicit entry in `mod_bindings`.
+    glob_mod_bindings: BTreeMap<String, Option<RustModId>>,
+    /// Resolved module paths glob-imported into this scope (including transitive
+    /// parent globs from inline `use super::*;`), used to resolve submodules of
+    /// glob-imported modules across file boundaries.
+    glob_mods: Vec<RustModId>,
     bare_binding: RustBareBinding,
     has_unknown_glob: bool,
 }
@@ -4152,7 +4468,9 @@ struct RustRenameVisitor<'a> {
     has_competing_method: bool,
     target_scope: Option<&'a RustTargetScope>,
     assoc_scope: Option<&'a RustTargetScope>,
-    same_crate: bool,
+    file_crate: String,
+    file_crate_prefix: String,
+    file_crate_root_mod: Vec<String>,
     current_mod: Vec<String>,
     scope_frames: Vec<RustScopeFrame>,
     require_raw: bool,
@@ -4324,17 +4642,27 @@ impl<'a> RustRenameVisitor<'a> {
             .map(|seg| Self::clean_ident(&seg.ident))
             .collect();
         let empty = BTreeMap::new();
-        let (bindings, has_unknown_glob) = self
+        let (bindings, glob_bindings, glob_mods, has_unknown_glob) = self
             .scope_frames
             .last()
-            .map_or((&empty, false), |f| (&f.mod_bindings, f.has_unknown_glob));
+            .map_or((&empty, &empty, &[][..], false), |f| {
+                (
+                    &f.mod_bindings,
+                    &f.glob_mod_bindings,
+                    f.glob_mods.as_slice(),
+                    f.has_unknown_glob,
+                )
+            });
         matches!(
             self.classify_prefix_with_bindings_in(
                 scope,
                 leading_colon,
                 &prefix,
                 bindings,
+                glob_bindings,
+                glob_mods,
                 has_unknown_glob,
+                None,
             ),
             RustModMatch::Target
         )
@@ -4656,10 +4984,30 @@ impl<'a> RustRenameVisitor<'a> {
         }
     }
 
+    fn current_mod_id(&self) -> RustModId {
+        RustModId {
+            crate_name: self.file_crate.clone(),
+            path: self.current_mod.clone(),
+        }
+    }
+
+    fn in_scope_crate(&self, scope: &RustTargetScope) -> bool {
+        self.file_crate == scope.crate_name
+            && if scope.crate_name == "crate" {
+                self.file_crate_root_mod == scope.crate_root_mod
+            } else {
+                self.file_crate_prefix == scope.def_crate_prefix
+            }
+    }
+
     fn in_target_def_mod(&self) -> bool {
         match self.target_scope {
             None => true,
-            Some(scope) => !self.in_block && self.same_crate && self.current_mod == scope.def_mod,
+            Some(scope) => {
+                !self.in_block
+                    && self.in_scope_crate(scope)
+                    && self.current_mod == scope.def_mod.path
+            }
         }
     }
 
@@ -4682,76 +5030,150 @@ impl<'a> RustRenameVisitor<'a> {
         ));
     }
 
-    fn ancestor_mod_binding(&self, target: &[String]) -> Option<RustBareBinding> {
+    fn ancestor_mod_frame(&self, target: &RustModId) -> Option<&RustScopeFrame> {
         self.scope_frames
             .iter()
             .rev()
-            .find(|frame| frame.mod_path.as_deref() == Some(target))
+            .find(|frame| frame.mod_path.as_ref() == Some(target))
+    }
+
+    fn ancestor_mod_binding(&self, target: &RustModId) -> Option<RustBareBinding> {
+        self.ancestor_mod_frame(target)
             .map(|frame| frame.bare_binding)
     }
 
-    fn resolve_prefix_path(
+    fn lookup_binding_in<'b>(
+        mod_bindings: &'b RustModBindings,
+        glob_mod_bindings: &'b RustModBindings,
+        name: &str,
+    ) -> Option<&'b Option<RustModId>> {
+        mod_bindings
+            .get(name)
+            .or_else(|| glob_mod_bindings.get(name))
+    }
+
+    fn resolve_from_mod(
+        &self,
+        base_mod: RustModId,
+        tail: &[String],
+        current_mod_bindings: Option<(&RustModBindings, &RustModBindings)>,
+    ) -> Option<RustModId> {
+        let Some((first, rest)) = tail.split_first() else {
+            return Some(base_mod);
+        };
+        let bound = if base_mod.crate_name == self.file_crate
+            && base_mod.path == self.current_mod
+            && let Some((mb, gmb)) = current_mod_bindings
+        {
+            Self::lookup_binding_in(mb, gmb, first)
+        } else {
+            self.ancestor_mod_frame(&base_mod).and_then(|frame| {
+                Self::lookup_binding_in(&frame.mod_bindings, &frame.glob_mod_bindings, first)
+            })
+        };
+        if let Some(resolved) = bound {
+            return resolved.as_ref().map(|base| {
+                let mut out = base.clone();
+                out.path.extend_from_slice(rest);
+                out
+            });
+        }
+        let mut out = base_mod;
+        out.path.extend_from_slice(tail);
+        Some(out)
+    }
+
+    fn resolve_prefix_path_with(
         &self,
         leading_colon: bool,
         prefix: &[String],
-        mod_bindings: &BTreeMap<String, Option<Vec<String>>>,
+        mod_bindings: &RustModBindings,
+        glob_mod_bindings: &RustModBindings,
         scope: &RustTargetScope,
-    ) -> Option<Vec<String>> {
+        current_mod_bindings: Option<(&RustModBindings, &RustModBindings)>,
+    ) -> Option<RustModId> {
         let (first, rest) = prefix.split_first()?;
         if leading_colon {
-            return (scope.crate_name != "crate" && first == &scope.crate_name)
-                .then(|| rest.to_vec());
+            return scope.known_crates.contains(first).then(|| RustModId {
+                crate_name: first.clone(),
+                path: rest.to_vec(),
+            });
         }
         match first.as_str() {
-            "crate" => self.same_crate.then(|| {
-                let mut out = scope.crate_root_mod.clone();
-                out.extend_from_slice(rest);
-                out
-            }),
-            "self" => self.same_crate.then(|| {
-                let mut out = self.current_mod.clone();
-                out.extend_from_slice(rest);
-                out
-            }),
+            "crate" => {
+                if self.file_crate.is_empty() {
+                    return None;
+                }
+                let base = RustModId {
+                    crate_name: self.file_crate.clone(),
+                    path: self.file_crate_root_mod.clone(),
+                };
+                self.resolve_from_mod(base, rest, current_mod_bindings)
+            }
+            "self" => {
+                if self.file_crate.is_empty() {
+                    return None;
+                }
+                let mut idx = 0;
+                while rest.get(idx).map(String::as_str) == Some("self") {
+                    idx += 1;
+                }
+                self.resolve_from_mod(self.current_mod_id(), &rest[idx..], current_mod_bindings)
+            }
             "super" => {
-                if !self.same_crate {
+                if self.file_crate.is_empty() {
                     return None;
                 }
                 let mut out = self.current_mod.clone();
-                if out.len() <= scope.crate_root_mod.len() {
+                if out.len() <= self.file_crate_root_mod.len() {
                     return None;
                 }
                 out.pop()?;
-                for seg in rest {
+                let mut idx = 0;
+                while let Some(seg) = rest.get(idx) {
                     if seg == "super" {
-                        if out.len() <= scope.crate_root_mod.len() {
+                        if out.len() <= self.file_crate_root_mod.len() {
                             return None;
                         }
                         out.pop()?;
-                    } else if seg != "self" {
-                        out.push(seg.clone());
+                        idx += 1;
+                    } else if seg == "self" {
+                        idx += 1;
+                    } else {
+                        break;
                     }
                 }
-                Some(out)
+                let base = RustModId {
+                    crate_name: self.file_crate.clone(),
+                    path: out,
+                };
+                self.resolve_from_mod(base, &rest[idx..], current_mod_bindings)
             }
             _ => {
-                if let Some(bound) = mod_bindings.get(first) {
+                if let Some(bound) = Self::lookup_binding_in(mod_bindings, glob_mod_bindings, first)
+                {
                     return bound.as_ref().map(|base| {
                         let mut out = base.clone();
-                        out.extend_from_slice(rest);
+                        out.path.extend_from_slice(rest);
                         out
                     });
                 }
-                if scope.crate_name != "crate" && first == &scope.crate_name {
-                    return Some(rest.to_vec());
+                if scope.known_crates.contains(first) {
+                    return Some(RustModId {
+                        crate_name: first.clone(),
+                        path: rest.to_vec(),
+                    });
                 }
                 if matches!(first.as_str(), "std" | "core" | "alloc") {
                     return None;
                 }
-                self.same_crate.then(|| {
+                (!self.file_crate.is_empty()).then(|| {
                     let mut out = self.current_mod.clone();
                     out.extend_from_slice(prefix);
-                    out
+                    RustModId {
+                        crate_name: self.file_crate.clone(),
+                        path: out,
+                    }
                 })
             }
         }
@@ -4785,13 +5207,17 @@ impl<'a> RustRenameVisitor<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn classify_prefix_with_bindings_in(
         &self,
         scope: &RustTargetScope,
         leading_colon: bool,
         prefix: &[String],
-        bindings: &BTreeMap<String, Option<Vec<String>>>,
+        bindings: &RustModBindings,
+        glob_bindings: &RustModBindings,
+        glob_mods: &[RustModId],
         has_unknown_glob: bool,
+        current_mod_bindings: Option<(&RustModBindings, &RustModBindings)>,
     ) -> RustModMatch {
         if prefix.is_empty() {
             return if leading_colon {
@@ -4800,14 +5226,16 @@ impl<'a> RustRenameVisitor<'a> {
                 RustModMatch::Target
             };
         }
-        if let Some(m) = self.resolve_prefix_path(leading_colon, prefix, bindings, scope) {
-            if rust_mod_can_access(
-                &self.current_mod,
-                &m,
-                &scope.available_mods,
-                &scope.private_use_mods,
-                self.same_crate,
-            ) {
+        let from = self.current_mod_id();
+        if let Some(m) = self.resolve_prefix_path_with(
+            leading_colon,
+            prefix,
+            bindings,
+            glob_bindings,
+            scope,
+            current_mod_bindings,
+        ) {
+            if rust_mod_can_access(&from, &m, &scope.available_mods, &scope.private_use_mods) {
                 return RustModMatch::Target;
             }
             if let Some(anc) = self.ancestor_mod_binding(&m) {
@@ -4824,15 +5252,34 @@ impl<'a> RustRenameVisitor<'a> {
         if Self::prefix_is_type_like(prefix) {
             return RustModMatch::Other;
         }
-        let glob_ambig = has_unknown_glob
-            && scope.has_competing()
-            && !leading_colon
+        let relative_unbound = !leading_colon
             && !matches!(
                 prefix[0].as_str(),
                 "crate" | "self" | "super" | "std" | "core" | "alloc"
             )
-            && prefix[0] != scope.crate_name
-            && !bindings.contains_key(&prefix[0]);
+            && !scope.known_crates.contains(&prefix[0])
+            && Self::lookup_binding_in(bindings, glob_bindings, &prefix[0]).is_none();
+        if relative_unbound && !glob_mods.is_empty() {
+            let mut hit_target = false;
+            let mut hit_other = false;
+            for gmod in glob_mods {
+                let mut cand = gmod.clone();
+                cand.path.extend_from_slice(prefix);
+                if rust_mod_can_access(&from, &cand, &scope.available_mods, &scope.private_use_mods)
+                {
+                    hit_target = true;
+                } else if scope.competing_mods.contains(&cand) {
+                    hit_other = true;
+                }
+            }
+            match (hit_target, hit_other) {
+                (true, true) => return RustModMatch::Ambiguous,
+                (true, false) => return RustModMatch::Target,
+                (false, true) => return RustModMatch::Other,
+                (false, false) => {}
+            }
+        }
+        let glob_ambig = has_unknown_glob && scope.has_competing() && relative_unbound;
         if glob_ambig {
             RustModMatch::Ambiguous
         } else {
@@ -4853,16 +5300,26 @@ impl<'a> RustRenameVisitor<'a> {
             return true;
         };
         let empty = BTreeMap::new();
-        let (bindings, has_unknown_glob) = self
+        let (bindings, glob_bindings, glob_mods, has_unknown_glob) = self
             .scope_frames
             .last()
-            .map_or((&empty, false), |f| (&f.mod_bindings, f.has_unknown_glob));
+            .map_or((&empty, &empty, &[][..], false), |f| {
+                (
+                    &f.mod_bindings,
+                    &f.glob_mod_bindings,
+                    f.glob_mods.as_slice(),
+                    f.has_unknown_glob,
+                )
+            });
         match self.classify_prefix_with_bindings_in(
             scope,
             leading_colon,
             prefix,
             bindings,
+            glob_bindings,
+            glob_mods,
             has_unknown_glob,
+            None,
         ) {
             RustModMatch::Target => true,
             RustModMatch::Other => false,
@@ -4939,6 +5396,25 @@ impl<'a> RustRenameVisitor<'a> {
         }
     }
 
+    fn item_has_cfg_attr(item: &syn::Item) -> bool {
+        let attrs = match item {
+            syn::Item::Use(n) => &n.attrs,
+            syn::Item::Fn(n) => &n.attrs,
+            syn::Item::Const(n) => &n.attrs,
+            syn::Item::Static(n) => &n.attrs,
+            syn::Item::Struct(n) => &n.attrs,
+            syn::Item::Enum(n) => &n.attrs,
+            syn::Item::Union(n) => &n.attrs,
+            syn::Item::Trait(n) => &n.attrs,
+            syn::Item::TraitAlias(n) => &n.attrs,
+            syn::Item::Type(n) => &n.attrs,
+            syn::Item::Mod(n) => &n.attrs,
+            syn::Item::Macro(n) => &n.attrs,
+            _ => return false,
+        };
+        attrs.iter().any(|attr| attr.path().is_ident("cfg"))
+    }
+
     fn push_scope_frame(&mut self, items: &[&syn::Item], is_block: bool) {
         let Some(scope) = self.active_scope() else {
             return;
@@ -4953,114 +5429,236 @@ impl<'a> RustRenameVisitor<'a> {
         let mut mod_bindings = parent
             .as_ref()
             .map_or_else(BTreeMap::new, |p| p.mod_bindings.clone());
+        let mut glob_mod_bindings = parent
+            .as_ref()
+            .map_or_else(BTreeMap::new, |p| p.glob_mod_bindings.clone());
+        let mut glob_mods = parent
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.glob_mods.clone());
         let mut has_unknown_glob = parent.as_ref().is_some_and(|p| p.has_unknown_glob);
-        let mut saw_target = false;
-        let mut saw_other = false;
+        let mut seen_glob_ancestors: BTreeSet<RustModId> = BTreeSet::new();
+        let mut glob_mod_conflicts: BTreeSet<String> = BTreeSet::new();
 
         if !is_block {
             for item in items {
                 if let syn::Item::Mod(m) = item {
                     let clean = Self::clean_ident(&m.ident);
                     direct_mods.insert(clean.clone());
-                    if self.same_crate {
+                    if !self.file_crate.is_empty() {
                         let mut path = self.current_mod.clone();
                         path.push(clean.clone());
-                        mod_bindings.insert(clean, Some(path));
+                        mod_bindings.insert(
+                            clean,
+                            Some(RustModId {
+                                crate_name: self.file_crate.clone(),
+                                path,
+                            }),
+                        );
                     }
                 }
             }
         }
-        let passes = if is_block { 1 } else { 2 };
-        for _ in 0..passes {
+        // Two passes handle order-independent `use` declarations within a scope,
+        // including `use compact::Target; use super::*;`.
+        for _ in 0..2 {
             for item in items {
                 let syn::Item::Use(u) = item else { continue };
                 let leading_colon = u.leading_colon.is_some();
                 let mut prefix = Vec::new();
-                Self::visit_use_leaves(&u.tree, &mut prefix, &mut |pfx, leaf| match leaf {
-                    syn::UseTree::Name(name) => {
-                        let clean = Self::clean_ident(&name.ident);
-                        if clean != "self"
-                            && !(!tracked_is_mod
-                                && clean == tracked_name
-                                && direct_mods.contains(&clean))
-                        {
-                            let resolved = if pfx.is_empty() {
-                                (!leading_colon && self.same_crate).then(|| {
+                Self::visit_use_leaves(&u.tree, &mut prefix, &mut |pfx, leaf| {
+                    let cur_bindings = (!is_block).then_some((&mod_bindings, &glob_mod_bindings));
+                    match leaf {
+                        syn::UseTree::Name(name) => {
+                            let clean = Self::clean_ident(&name.ident);
+                            if clean != "self"
+                                && !(!tracked_is_mod
+                                    && clean == tracked_name
+                                    && direct_mods.contains(&clean))
+                            {
+                                let resolved = if pfx.is_empty() {
+                                    (!leading_colon && !self.file_crate.is_empty()).then(|| {
+                                        let mut out = self.current_mod.clone();
+                                        out.push(clean.clone());
+                                        RustModId {
+                                            crate_name: self.file_crate.clone(),
+                                            path: out,
+                                        }
+                                    })
+                                } else {
+                                    let mut full = pfx.to_vec();
+                                    full.push(clean.clone());
+                                    self.resolve_prefix_path_with(
+                                        leading_colon,
+                                        &full,
+                                        &mod_bindings,
+                                        &glob_mod_bindings,
+                                        scope,
+                                        cur_bindings,
+                                    )
+                                };
+                                mod_bindings.insert(clean, resolved);
+                            }
+                        }
+                        syn::UseTree::Rename(rename) => {
+                            let orig = Self::clean_ident(&rename.ident);
+                            let alias = Self::clean_ident(&rename.rename);
+                            let resolved = if orig == "self" {
+                                self.resolve_prefix_path_with(
+                                    leading_colon,
+                                    pfx,
+                                    &mod_bindings,
+                                    &glob_mod_bindings,
+                                    scope,
+                                    cur_bindings,
+                                )
+                            } else if pfx.is_empty() {
+                                (!leading_colon && !self.file_crate.is_empty()).then(|| {
                                     let mut out = self.current_mod.clone();
-                                    out.push(clean.clone());
-                                    out
+                                    out.push(orig);
+                                    RustModId {
+                                        crate_name: self.file_crate.clone(),
+                                        path: out,
+                                    }
                                 })
                             } else {
-                                self.resolve_prefix_path(leading_colon, pfx, &mod_bindings, scope)
-                                    .map(|mut base| {
-                                        base.push(clean.clone());
-                                        base
-                                    })
+                                let mut full = pfx.to_vec();
+                                full.push(orig);
+                                self.resolve_prefix_path_with(
+                                    leading_colon,
+                                    &full,
+                                    &mod_bindings,
+                                    &glob_mod_bindings,
+                                    scope,
+                                    cur_bindings,
+                                )
                             };
-                            mod_bindings.insert(clean, resolved);
+                            mod_bindings.insert(alias, resolved);
                         }
+                        syn::UseTree::Glob(_) => {
+                            if let Some(m) = self.resolve_prefix_path_with(
+                                leading_colon,
+                                pfx,
+                                &mod_bindings,
+                                &glob_mod_bindings,
+                                scope,
+                                cur_bindings,
+                            ) {
+                                if !glob_mods.contains(&m) {
+                                    glob_mods.push(m.clone());
+                                }
+                                if seen_glob_ancestors.insert(m.clone())
+                                    && let Some(anc) = self.ancestor_mod_frame(&m)
+                                {
+                                    let mut effective = anc.glob_mod_bindings.clone();
+                                    for (k, v) in &anc.mod_bindings {
+                                        effective.insert(k.clone(), v.clone());
+                                    }
+                                    for (k, v) in effective {
+                                        if glob_mod_conflicts.contains(&k) {
+                                            continue;
+                                        }
+                                        if let Some(existing) = glob_mod_bindings.get(&k) {
+                                            if existing != &v {
+                                                glob_mod_bindings.remove(&k);
+                                                glob_mod_conflicts.insert(k);
+                                                has_unknown_glob = true;
+                                            }
+                                        } else {
+                                            glob_mod_bindings.insert(k, v);
+                                        }
+                                    }
+                                    for gm in &anc.glob_mods {
+                                        if !glob_mods.contains(gm) {
+                                            glob_mods.push(gm.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    syn::UseTree::Rename(rename) => {
-                        let orig = Self::clean_ident(&rename.ident);
-                        let alias = Self::clean_ident(&rename.rename);
-                        let resolved = if orig == "self" {
-                            self.resolve_prefix_path(leading_colon, pfx, &mod_bindings, scope)
-                        } else if pfx.is_empty() {
-                            (!leading_colon && self.same_crate).then(|| {
-                                let mut out = self.current_mod.clone();
-                                out.push(orig);
-                                out
-                            })
-                        } else {
-                            self.resolve_prefix_path(leading_colon, pfx, &mod_bindings, scope)
-                                .map(|mut base| {
-                                    base.push(orig);
-                                    base
-                                })
-                        };
-                        mod_bindings.insert(alias, resolved);
-                    }
-                    _ => {}
                 });
             }
         }
-        fn record_match(m: RustModMatch, saw_target: &mut bool, saw_other: &mut bool) {
+
+        let mut explicit_uncond_target = false;
+        let mut explicit_uncond_other = false;
+        let mut explicit_cfg_target = false;
+        let mut explicit_cfg_other = false;
+        let mut glob_target = false;
+        let mut glob_other = false;
+
+        fn record_explicit(
+            m: RustModMatch,
+            is_cfg: bool,
+            uncond_t: &mut bool,
+            uncond_o: &mut bool,
+            cfg_t: &mut bool,
+            cfg_o: &mut bool,
+        ) {
+            let (t, o) = if is_cfg {
+                (cfg_t, cfg_o)
+            } else {
+                (uncond_t, uncond_o)
+            };
             match m {
-                RustModMatch::Target => *saw_target = true,
-                RustModMatch::Other => *saw_other = true,
+                RustModMatch::Target => *t = true,
+                RustModMatch::Other => *o = true,
                 RustModMatch::Ambiguous => {
-                    *saw_target = true;
-                    *saw_other = true;
+                    *t = true;
+                    *o = true;
                 }
             }
         }
+
+        let from = self.current_mod_id();
+        let cur_bindings = (!is_block).then_some((&mod_bindings, &glob_mod_bindings));
         for item in items {
+            let is_cfg = Self::item_has_cfg_attr(item);
             if let syn::Item::Use(u) = item {
                 let leading_colon = u.leading_colon.is_some();
                 let mut prefix = Vec::new();
                 Self::visit_use_leaves(&u.tree, &mut prefix, &mut |pfx, leaf| match leaf {
                     syn::UseTree::Glob(_) => {
-                        match self.resolve_prefix_path(leading_colon, pfx, &mod_bindings, scope) {
+                        match self.resolve_prefix_path_with(
+                            leading_colon,
+                            pfx,
+                            &mod_bindings,
+                            &glob_mod_bindings,
+                            scope,
+                            cur_bindings,
+                        ) {
                             Some(m)
                                 if rust_mod_can_access(
-                                    &self.current_mod,
+                                    &from,
                                     &m,
                                     &scope.available_mods,
                                     &scope.private_use_mods,
-                                    self.same_crate,
                                 ) =>
                             {
-                                saw_target = true;
-                            }
-                            Some(m) => match self.ancestor_mod_binding(&m) {
-                                Some(RustBareBinding::Target) => saw_target = true,
-                                Some(RustBareBinding::Other) => saw_other = true,
-                                Some(RustBareBinding::Ambiguous) => {
-                                    saw_target = true;
-                                    saw_other = true;
+                                glob_target = true;
+                                if let Some(anc) = self.ancestor_mod_frame(&m)
+                                    && anc.has_unknown_glob
+                                {
+                                    has_unknown_glob = true;
                                 }
-                                Some(RustBareBinding::Unknown) => has_unknown_glob = true,
-                                None if scope.competing_mods.contains(&m) => saw_other = true,
+                            }
+                            Some(m) => match self.ancestor_mod_frame(&m) {
+                                Some(anc) => {
+                                    if anc.has_unknown_glob {
+                                        has_unknown_glob = true;
+                                    }
+                                    match anc.bare_binding {
+                                        RustBareBinding::Target => glob_target = true,
+                                        RustBareBinding::Other => glob_other = true,
+                                        RustBareBinding::Ambiguous => {
+                                            glob_target = true;
+                                            glob_other = true;
+                                        }
+                                        RustBareBinding::Unknown => {}
+                                    }
+                                }
+                                None if scope.competing_mods.contains(&m) => glob_other = true,
                                 None => has_unknown_glob = true,
                             },
                             None => has_unknown_glob = true,
@@ -5069,16 +5667,22 @@ impl<'a> RustRenameVisitor<'a> {
                     syn::UseTree::Name(name) => {
                         let clean = Self::clean_ident(&name.ident);
                         if clean != "self" && clean == tracked_name {
-                            record_match(
+                            record_explicit(
                                 self.classify_prefix_with_bindings_in(
                                     scope,
                                     leading_colon,
                                     pfx,
                                     &mod_bindings,
+                                    &glob_mod_bindings,
+                                    &glob_mods,
                                     false,
+                                    cur_bindings,
                                 ),
-                                &mut saw_target,
-                                &mut saw_other,
+                                is_cfg,
+                                &mut explicit_uncond_target,
+                                &mut explicit_uncond_other,
+                                &mut explicit_cfg_target,
+                                &mut explicit_cfg_other,
                             );
                         }
                     }
@@ -5087,34 +5691,50 @@ impl<'a> RustRenameVisitor<'a> {
                         if Self::clean_ident(&rename.rename) == tracked_name {
                             if orig == "self" {
                                 if pfx.last().map(String::as_str) == Some(tracked_name) {
-                                    record_match(
+                                    record_explicit(
                                         self.classify_prefix_with_bindings_in(
                                             scope,
                                             leading_colon,
                                             &pfx[..pfx.len() - 1],
                                             &mod_bindings,
+                                            &glob_mod_bindings,
+                                            &glob_mods,
                                             false,
+                                            cur_bindings,
                                         ),
-                                        &mut saw_target,
-                                        &mut saw_other,
+                                        is_cfg,
+                                        &mut explicit_uncond_target,
+                                        &mut explicit_uncond_other,
+                                        &mut explicit_cfg_target,
+                                        &mut explicit_cfg_other,
                                     );
+                                } else if is_cfg {
+                                    explicit_cfg_other = true;
                                 } else {
-                                    saw_other = true;
+                                    explicit_uncond_other = true;
                                 }
                             } else if orig == tracked_name {
-                                record_match(
+                                record_explicit(
                                     self.classify_prefix_with_bindings_in(
                                         scope,
                                         leading_colon,
                                         pfx,
                                         &mod_bindings,
+                                        &glob_mod_bindings,
+                                        &glob_mods,
                                         false,
+                                        cur_bindings,
                                     ),
-                                    &mut saw_target,
-                                    &mut saw_other,
+                                    is_cfg,
+                                    &mut explicit_uncond_target,
+                                    &mut explicit_uncond_other,
+                                    &mut explicit_cfg_target,
+                                    &mut explicit_cfg_other,
                                 );
+                            } else if is_cfg {
+                                explicit_cfg_other = true;
                             } else {
-                                saw_other = true;
+                                explicit_uncond_other = true;
                             }
                         }
                     }
@@ -5124,30 +5744,73 @@ impl<'a> RustRenameVisitor<'a> {
                 && Self::clean_ident(ident) == tracked_name
                 && rust_kinds_compete(tracked_kind, item_kind)
             {
-                if !is_block && self.same_crate && self.current_mod == scope.def_mod {
-                    saw_target = true;
-                } else {
-                    saw_other = true;
+                let is_target_def = !is_block
+                    && self.in_scope_crate(scope)
+                    && self.current_mod == scope.def_mod.path;
+                match (is_target_def, is_cfg) {
+                    (true, false) => explicit_uncond_target = true,
+                    (true, true) => explicit_cfg_target = true,
+                    (false, false) => explicit_uncond_other = true,
+                    (false, true) => explicit_cfg_other = true,
                 }
             }
         }
-        let bare_binding = match (saw_target, saw_other) {
-            (true, true) => RustBareBinding::Ambiguous,
-            (true, false) => RustBareBinding::Target,
-            (false, true) => RustBareBinding::Other,
-            (false, false) => {
-                if let Some(p) = parent {
-                    p.bare_binding
-                } else if self.same_crate && scope.available_mods.contains(&self.current_mod) {
-                    RustBareBinding::Target
-                } else {
-                    RustBareBinding::Unknown
+
+        let any_explicit_target = explicit_uncond_target || explicit_cfg_target;
+        let any_explicit_other = explicit_uncond_other || explicit_cfg_other;
+        let bare_binding = if any_explicit_target && any_explicit_other {
+            RustBareBinding::Ambiguous
+        } else if explicit_uncond_target {
+            RustBareBinding::Target
+        } else if explicit_uncond_other {
+            RustBareBinding::Other
+        } else if explicit_cfg_target {
+            if glob_other
+                || parent.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.bare_binding,
+                        RustBareBinding::Other | RustBareBinding::Ambiguous
+                    )
+                })
+            {
+                RustBareBinding::Ambiguous
+            } else {
+                RustBareBinding::Target
+            }
+        } else if explicit_cfg_other {
+            if glob_target
+                || parent.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.bare_binding,
+                        RustBareBinding::Target | RustBareBinding::Ambiguous
+                    )
+                })
+            {
+                RustBareBinding::Ambiguous
+            } else {
+                RustBareBinding::Other
+            }
+        } else {
+            match (glob_target, glob_other) {
+                (true, true) => RustBareBinding::Ambiguous,
+                (true, false) => RustBareBinding::Target,
+                (false, true) => RustBareBinding::Other,
+                (false, false) => {
+                    if let Some(p) = parent {
+                        p.bare_binding
+                    } else if !self.file_crate.is_empty() && scope.available_mods.contains(&from) {
+                        RustBareBinding::Target
+                    } else {
+                        RustBareBinding::Unknown
+                    }
                 }
             }
         };
         self.scope_frames.push(RustScopeFrame {
-            mod_path: (!is_block).then(|| self.current_mod.clone()),
+            mod_path: (!is_block).then_some(from),
             mod_bindings,
+            glob_mod_bindings,
+            glob_mods,
             bare_binding,
             has_unknown_glob,
         });
@@ -5552,7 +6215,9 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
                 self.owner_name
                     .is_some_and(|owner| Self::clean_ident(&node.ident) == owner)
                     && self.assoc_scope.is_none_or(|scope| {
-                        !self.in_block && self.same_crate && self.current_mod == scope.def_mod
+                        !self.in_block
+                            && self.in_scope_crate(scope)
+                            && self.current_mod == scope.def_mod.path
                     })
             }
             None => self
@@ -6304,7 +6969,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
                 }
                 self.pop_scope();
             } else {
-                self.refuse_opaque_tokens(&mac.tokens, &opaque);
+                self.refuse_opaque_invocation_tokens(&mac.tokens, &opaque);
             }
             return;
         }
@@ -6323,7 +6988,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
         );
         let standard = format_at.is_some() || logging || matches!(mac_name.as_str(), "dbg" | "vec");
         if !standard {
-            self.refuse_opaque_tokens(&mac.tokens, &opaque);
+            self.refuse_opaque_invocation_tokens(&mac.tokens, &opaque);
             return;
         }
         if let Ok(expressions) = mac.parse_body_with(
@@ -6363,7 +7028,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
                 if !named {
                     self.visit_format_captures(lit);
                 } else if logging {
-                    self.refuse_opaque_tokens(&mac.tokens, &opaque);
+                    self.refuse_opaque_invocation_tokens(&mac.tokens, &opaque);
                 }
             }
         } else if mac_name == "vec"
@@ -6382,7 +7047,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             self.visit_expr(&elem);
             self.visit_expr(&count);
         } else {
-            self.refuse_opaque_tokens(&mac.tokens, &opaque);
+            self.refuse_opaque_invocation_tokens(&mac.tokens, &opaque);
         }
     }
 }
@@ -6433,13 +7098,346 @@ impl RustRenameVisitor<'_> {
         }
     }
 
-    /// Fails the rename when `tokens`, which it does not parse, name the target.
+    /// Fails the rename when `tokens` in a `macro_rules!` definition body name
+    /// the target (since a macro body expands in arbitrary call-site scopes).
     fn refuse_opaque_tokens(&mut self, tokens: &proc_macro2::TokenStream, what: &str) {
         if self.error.is_none()
             && let Some(span) = opaque_mention(tokens, self.old_name, self.require_raw)
         {
             self.refuse_at(span.byte_range().start + self.offset, what);
         }
+    }
+
+    /// Fails the rename when a macro invocation's opaque token stream contains a
+    /// token that could plausibly resolve to the target symbol in the current
+    /// lexical and module scope.
+    fn refuse_opaque_invocation_tokens(&mut self, tokens: &proc_macro2::TokenStream, what: &str) {
+        if self.error.is_none()
+            && let Some(span) = self.opaque_invocation_mention(tokens)
+        {
+            self.refuse_at(span.byte_range().start + self.offset, what);
+        }
+    }
+
+    fn macro_bare_could_match(&self, macro_has_use: bool) -> bool {
+        if self.def_kind == "macro" {
+            return true;
+        }
+        if self.target_scope.is_none() {
+            return true;
+        }
+        // A local variable / parameter / closure arg shadows value-namespace items
+        // (functions, constants, statics) without shadowing types or modules.
+        if matches!(self.def_kind, "function" | "constant" | "static") && self.is_value_shadowed() {
+            return false;
+        }
+        let Some(frame) = self.scope_frames.last() else {
+            return true;
+        };
+        match frame.bare_binding {
+            RustBareBinding::Target | RustBareBinding::Ambiguous => true,
+            RustBareBinding::Other => false,
+            RustBareBinding::Unknown => frame.has_unknown_glob || macro_has_use,
+        }
+    }
+
+    fn macro_qualified_could_match(
+        &self,
+        leading_colon: bool,
+        prefix: &[String],
+        macro_has_use: bool,
+    ) -> bool {
+        let Some(scope) = self.target_scope else {
+            return true;
+        };
+        if prefix.is_empty() {
+            return leading_colon && self.is_module();
+        }
+        let empty = BTreeMap::new();
+        let (bindings, glob_bindings, glob_mods, has_unknown_glob) = self
+            .scope_frames
+            .last()
+            .map_or((&empty, &empty, &[][..], false), |f| {
+                (
+                    &f.mod_bindings,
+                    &f.glob_mod_bindings,
+                    f.glob_mods.as_slice(),
+                    f.has_unknown_glob,
+                )
+            });
+        match self.classify_prefix_with_bindings_in(
+            scope,
+            leading_colon,
+            prefix,
+            bindings,
+            glob_bindings,
+            glob_mods,
+            has_unknown_glob,
+            None,
+        ) {
+            RustModMatch::Target | RustModMatch::Ambiguous => true,
+            RustModMatch::Other => {
+                // If an unknown glob or a `use` inside the macro itself could have
+                // imported the leading module segment, fail closed conservatively.
+                (has_unknown_glob || macro_has_use)
+                    && !leading_colon
+                    && !Self::prefix_is_type_like(prefix)
+                    && !matches!(
+                        prefix[0].as_str(),
+                        "crate" | "self" | "super" | "std" | "core" | "alloc"
+                    )
+                    && !scope.known_crates.contains(&prefix[0])
+                    && Self::lookup_binding_in(bindings, glob_bindings, &prefix[0]).is_none()
+            }
+        }
+    }
+
+    fn opaque_invocation_mention(
+        &self,
+        tokens: &proc_macro2::TokenStream,
+    ) -> Option<proc_macro2::Span> {
+        #[derive(Clone)]
+        enum InheritedPrefix {
+            Exact(bool, Vec<String>),
+            Opaque,
+        }
+
+        fn is_punct(trees: &[proc_macro2::TokenTree], idx: usize, ch: char) -> bool {
+            matches!(
+                trees.get(idx),
+                Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ch
+            )
+        }
+
+        fn is_joint_punct(trees: &[proc_macro2::TokenTree], idx: usize, ch: char) -> bool {
+            matches!(
+                trees.get(idx),
+                Some(proc_macro2::TokenTree::Punct(p))
+                    if p.as_char() == ch && p.spacing() == proc_macro2::Spacing::Joint
+            )
+        }
+
+        fn has_double_colon_before(trees: &[proc_macro2::TokenTree], idx: usize) -> bool {
+            idx >= 2 && is_joint_punct(trees, idx - 2, ':') && is_punct(trees, idx - 1, ':')
+        }
+
+        fn has_single_dot_before(trees: &[proc_macro2::TokenTree], idx: usize) -> bool {
+            idx >= 1
+                && is_punct(trees, idx - 1, '.')
+                && !(idx >= 2 && is_joint_punct(trees, idx - 2, '.'))
+        }
+
+        fn extract_prefix(
+            trees: &[proc_macro2::TokenTree],
+            colon_start: usize,
+            inherited: Option<&InheritedPrefix>,
+        ) -> InheritedPrefix {
+            let mut rev_segs: Vec<String> = Vec::new();
+            let mut pos = colon_start;
+            let mut leading_colon = false;
+            loop {
+                if pos == 0 {
+                    leading_colon = true;
+                    break;
+                }
+                match &trees[pos - 1] {
+                    proc_macro2::TokenTree::Ident(seg) => {
+                        let raw = seg.to_string();
+                        if !raw.starts_with("r#")
+                            && is_language_keyword(&raw, true, None)
+                            && !matches!(raw.as_str(), "crate" | "self" | "super" | "Self")
+                        {
+                            leading_colon = true;
+                            break;
+                        }
+                        if pos >= 2
+                            && (is_punct(trees, pos - 2, '$') || is_punct(trees, pos - 2, '.'))
+                        {
+                            return InheritedPrefix::Opaque;
+                        }
+                        rev_segs.push(RustRenameVisitor::clean_ident(seg));
+                        pos -= 1;
+                        if pos >= 2
+                            && is_joint_punct(trees, pos - 2, ':')
+                            && is_punct(trees, pos - 1, ':')
+                        {
+                            pos -= 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    proc_macro2::TokenTree::Punct(p)
+                        if matches!(
+                            p.as_char(),
+                            ',' | ';'
+                                | '='
+                                | '+'
+                                | '-'
+                                | '*'
+                                | '/'
+                                | '%'
+                                | '&'
+                                | '|'
+                                | '^'
+                                | '!'
+                                | '<'
+                                | ':'
+                                | '?'
+                        ) || (p.as_char() == '>'
+                            && pos >= 2
+                            && (is_joint_punct(trees, pos - 2, '=')
+                                || is_joint_punct(trees, pos - 2, '-')))
+                            || (p.as_char() == '.'
+                                && pos >= 2
+                                && is_joint_punct(trees, pos - 2, '.')) =>
+                    {
+                        leading_colon = true;
+                        break;
+                    }
+                    _ => return InheritedPrefix::Opaque,
+                }
+            }
+            rev_segs.reverse();
+            if !leading_colon && let Some(inh) = inherited {
+                return match inh {
+                    InheritedPrefix::Opaque => InheritedPrefix::Opaque,
+                    InheritedPrefix::Exact(inh_lc, inh_segs) => {
+                        let mut combined = inh_segs.clone();
+                        combined.extend(rev_segs);
+                        InheritedPrefix::Exact(*inh_lc, combined)
+                    }
+                };
+            }
+            InheritedPrefix::Exact(leading_colon, rev_segs)
+        }
+
+        fn tokens_contain_use_kw(tokens: &proc_macro2::TokenStream) -> bool {
+            let trees: Vec<proc_macro2::TokenTree> = tokens.clone().into_iter().collect();
+            for (i, tree) in trees.iter().enumerate() {
+                match tree {
+                    proc_macro2::TokenTree::Ident(ident)
+                        if ident == "use"
+                            && !(i >= 1
+                                && (is_punct(&trees, i - 1, '$')
+                                    || is_punct(&trees, i - 1, '.')))
+                            && !has_double_colon_before(&trees, i) =>
+                    {
+                        return true;
+                    }
+                    proc_macro2::TokenTree::Group(group) => {
+                        if tokens_contain_use_kw(&group.stream()) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+
+        fn scan(
+            visitor: &RustRenameVisitor<'_>,
+            tokens: &proc_macro2::TokenStream,
+            inherited: Option<&InheritedPrefix>,
+            macro_has_use: bool,
+        ) -> Option<proc_macro2::Span> {
+            let trees: Vec<proc_macro2::TokenTree> = tokens.clone().into_iter().collect();
+            for (i, tree) in trees.iter().enumerate() {
+                match tree {
+                    proc_macro2::TokenTree::Group(group) => {
+                        let child_prefix = if group.delimiter() == proc_macro2::Delimiter::Brace
+                            && has_double_colon_before(&trees, i)
+                        {
+                            Some(extract_prefix(&trees, i - 2, inherited))
+                        } else {
+                            None
+                        };
+                        if let Some(span) = scan(
+                            visitor,
+                            &group.stream(),
+                            child_prefix.as_ref(),
+                            macro_has_use,
+                        ) {
+                            return Some(span);
+                        }
+                    }
+                    proc_macro2::TokenTree::Ident(ident) => {
+                        let text = ident.to_string();
+                        let clean = text.strip_prefix("r#").unwrap_or(&text);
+                        if clean != visitor.old_name
+                            || (visitor.require_raw && !text.starts_with("r#"))
+                        {
+                            continue;
+                        }
+                        if i >= 1
+                            && (is_punct(&trees, i - 1, '$') || is_joint_punct(&trees, i - 1, '\''))
+                        {
+                            continue;
+                        }
+                        if has_single_dot_before(&trees, i) {
+                            if visitor.is_method() || visitor.is_field() {
+                                return Some(ident.span());
+                            }
+                            continue;
+                        }
+                        if has_double_colon_before(&trees, i) {
+                            match extract_prefix(&trees, i - 2, inherited) {
+                                InheritedPrefix::Opaque => return Some(ident.span()),
+                                InheritedPrefix::Exact(lc, prefix) => {
+                                    if visitor.macro_qualified_could_match(
+                                        lc,
+                                        &prefix,
+                                        macro_has_use,
+                                    ) {
+                                        return Some(ident.span());
+                                    }
+                                }
+                            }
+                        } else if let Some(inh) = inherited {
+                            match inh {
+                                InheritedPrefix::Opaque => return Some(ident.span()),
+                                InheritedPrefix::Exact(lc, prefix) => {
+                                    if visitor.macro_qualified_could_match(
+                                        *lc,
+                                        prefix,
+                                        macro_has_use,
+                                    ) {
+                                        return Some(ident.span());
+                                    }
+                                }
+                            }
+                        } else if visitor.macro_bare_could_match(macro_has_use) {
+                            return Some(ident.span());
+                        }
+                    }
+                    proc_macro2::TokenTree::Literal(literal) if !visitor.require_raw => {
+                        let text = literal.to_string();
+                        if let Some((from, to, escapes)) = string_literal_content(&text)
+                            && format_captures(&text[from..to], escapes)
+                                .into_iter()
+                                .any(|range| &text[from..to][range] == visitor.old_name)
+                        {
+                            let value_kind = matches!(
+                                visitor.def_kind,
+                                "function" | "constant" | "static" | "struct" | "type" | "variant"
+                            );
+                            if value_kind
+                                && !visitor.is_value_shadowed()
+                                && (visitor.def_kind == "variant"
+                                    || visitor.macro_bare_could_match(macro_has_use))
+                            {
+                                return Some(literal.span());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        let macro_has_use = tokens_contain_use_kw(tokens);
+        scan(self, tokens, None, macro_has_use)
     }
 
     fn refuse_at(&mut self, at: usize, what: &str) {
@@ -6639,10 +7637,20 @@ fn find_rust_identifier_spans(
         .map_err(|err| anyhow::anyhow!("failed to parse Rust AST in {file_path}: {err}"))?;
     let offset = usize::from(text.starts_with('\u{feff}')) * '\u{feff}'.len_utf8()
         + file.shebang.as_ref().map_or(0, String::len);
-    let (same_crate, file_mod) = target_scope.or(assoc_scope).map_or_else(
-        || (true, Vec::new()),
-        |scope| rust_file_crate_and_mod(index, &file, file_path, scope),
-    );
+    let (file_crate, file_crate_prefix, file_crate_root_mod, file_mod) =
+        target_scope.or(assoc_scope).map_or_else(
+            || (String::new(), String::new(), Vec::new(), Vec::new()),
+            |scope| {
+                rust_file_crate_info(
+                    index,
+                    Some(&file),
+                    file_path,
+                    &scope.crate_name,
+                    &scope.crate_root_mod,
+                    &scope.crate_by_prefix,
+                )
+            },
+        );
     let mut visitor = RustRenameVisitor {
         file: file_path,
         text,
@@ -6655,7 +7663,9 @@ fn find_rust_identifier_spans(
         has_competing_method,
         target_scope,
         assoc_scope,
-        same_crate,
+        file_crate,
+        file_crate_prefix,
+        file_crate_root_mod,
         current_mod: file_mod,
         scope_frames: Vec::with_capacity(8),
         require_raw: is_language_keyword(old_name, true, None),
@@ -15137,5 +16147,560 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("x.save"), "{err}");
+    }
+
+    #[test]
+    fn rename_rust_super_glob_submodules_inherit_parent_mod_and_use_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src/proxy")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/lib.rs"), "pub mod proxy;\n").unwrap();
+        fs::write(
+            root.join("src/proxy/child.rs"),
+            concat!(
+                "#[derive(Default)]\n",
+                "pub struct Target;\n",
+                "pub fn helper() -> i32 { 1 }\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/proxy.rs"),
+            concat!(
+                "mod child;\n",
+                "use child as alias_child;\n",
+                "pub fn outer() -> (child::Target, i32) {\n",
+                "    (child::Target::default(), alias_child::helper())\n",
+                "}\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    use super::*;\n",
+                "    #[test]\n",
+                "    fn uses_parent_mod_and_use_alias() {\n",
+                "        let _a = child::Target::default();\n",
+                "        let _b: child::Target = alias_child::Target::default();\n",
+                "        let _c = child::helper() + alias_child::helper();\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+        let struct_plan = plan_symbol_rename(
+            &ws,
+            &idx,
+            "demo::proxy::child::Target",
+            "Renamed",
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(struct_plan.files.len(), 2, "{:?}", struct_plan.files);
+        assert_eq!(struct_plan.total_replacements(), 6);
+        apply_symbol_rename(&ws, &struct_plan).unwrap();
+
+        let idx = Index::open(&ws).unwrap();
+        let fn_plan = plan_symbol_rename(
+            &ws,
+            &idx,
+            "demo::proxy::child::helper",
+            "assist",
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fn_plan.files.len(), 2, "{:?}", fn_plan.files);
+        assert_eq!(fn_plan.total_replacements(), 4);
+        apply_symbol_rename(&ws, &fn_plan).unwrap();
+
+        let proxy_after = fs::read_to_string(root.join("src/proxy.rs")).unwrap();
+        let child_after = fs::read_to_string(root.join("src/proxy/child.rs")).unwrap();
+        assert!(
+            justless_syntax::rust_syntax::parse_file(&proxy_after).is_ok(),
+            "renamed proxy.rs must parse cleanly:\n{proxy_after}"
+        );
+        assert!(
+            justless_syntax::rust_syntax::parse_file(&child_after).is_ok(),
+            "renamed child.rs must parse cleanly:\n{child_after}"
+        );
+        assert!(
+            proxy_after.contains("pub fn outer() -> (child::Renamed, i32)"),
+            "{proxy_after}"
+        );
+        assert!(
+            proxy_after.contains("(child::Renamed::default(), alias_child::assist())"),
+            "{proxy_after}"
+        );
+        assert!(
+            proxy_after.contains("let _a = child::Renamed::default();"),
+            "{proxy_after}"
+        );
+        assert!(
+            proxy_after.contains("let _b: child::Renamed = alias_child::Renamed::default();"),
+            "{proxy_after}"
+        );
+        assert!(
+            proxy_after.contains("let _c = child::assist() + alias_child::assist();"),
+            "{proxy_after}"
+        );
+    }
+
+    #[test]
+    fn rename_rust_super_paths_nested_globs_and_submodule_shadowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            concat!(
+                "pub struct Target;\n",
+                "pub mod child {\n",
+                "    pub struct ChildTarget;\n",
+                "}\n",
+                "use child as c_alias;\n",
+                "mod a {\n",
+                "    use super::*;\n",
+                "    pub mod b {\n",
+                "        use super::*;\n",
+                "        pub fn nested() -> (Target, child::ChildTarget, c_alias::ChildTarget) {\n",
+                "            (super::super::Target, super::super::child::ChildTarget, super::super::c_alias::ChildTarget)\n",
+                "        }\n",
+                "    }\n",
+                "    pub fn direct() -> (super::Target, super::child::ChildTarget) {\n",
+                "        (super::Target, super::child::ChildTarget)\n",
+                "    }\n",
+                "}\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    use super::*;\n",
+                "    struct Target;\n",
+                "    #[test]\n",
+                "    fn shadows_struct_and_local_while_keeping_super() {\n",
+                "        let _shadow_ty: Target = Target;\n",
+                "        let _outer: super::Target = super::Target;\n",
+                "        let _child: super::child::ChildTarget = child::ChildTarget;\n",
+                "    }\n",
+                "    mod local_shadow {\n",
+                "        use super::super::*;\n",
+                "        #[allow(non_snake_case)]\n",
+                "        pub fn run() {\n",
+                "            let Target = 42;\n",
+                "            let _v = Target;\n",
+                "            let _t: Target = super::super::Target;\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+        let p1 = plan_symbol_rename(&ws, &idx, "demo::Target", "Renamed", None, true).unwrap();
+        apply_symbol_rename(&ws, &p1).unwrap();
+
+        let idx = Index::open(&ws).unwrap();
+        let p2 = plan_symbol_rename(
+            &ws,
+            &idx,
+            "demo::child::ChildTarget",
+            "RenamedChild",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws, &p2).unwrap();
+
+        let after = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        assert!(
+            justless_syntax::rust_syntax::parse_file(&after).is_ok(),
+            "renamed lib.rs must parse cleanly:\n{after}"
+        );
+        // Outer and nested `use super::*;` / `super::super::...` all updated:
+        assert!(after.contains("pub struct Renamed;\n"), "{after}");
+        assert!(
+            after.contains(
+                "pub fn nested() -> (Renamed, child::RenamedChild, c_alias::RenamedChild)"
+            ),
+            "{after}"
+        );
+        assert!(
+            after.contains("(super::super::Renamed, super::super::child::RenamedChild, super::super::c_alias::RenamedChild)"),
+            "{after}"
+        );
+        assert!(
+            after.contains("pub fn direct() -> (super::Renamed, super::child::RenamedChild)"),
+            "{after}"
+        );
+        // Shadowing `struct Target;` inside `mod tests` is untouched, while `super::Target` & `child::ChildTarget` update:
+        assert!(after.contains("    struct Target;\n"), "{after}");
+        assert!(
+            after.contains("let _shadow_ty: Target = Target;"),
+            "{after}"
+        );
+        assert!(
+            after.contains("let _outer: super::Renamed = super::Renamed;"),
+            "{after}"
+        );
+        assert!(
+            after.contains("let _child: super::child::RenamedChild = child::RenamedChild;"),
+            "{after}"
+        );
+        // `let Target = 42;` shadows value namespace (`_v = Target`), while type (`_t: Renamed`) & qualified `super::super::Renamed` update:
+        assert!(
+            after.contains("let Target = 42;\n            let _v = Target;"),
+            "{after}"
+        );
+        assert!(
+            after.contains("let _t: Renamed = super::super::Renamed;"),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn rename_rust_macro_invocation_skips_shadowed_or_unimported_bare_but_refuses_real_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod label;\npub mod history;\npub mod discover;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/label.rs"),
+            concat!(
+                "pub fn label(words: &[&str]) -> String {\n",
+                "    words.join(\" \")\n",
+                "}\n",
+                "pub fn shadowed_in_def_mod(entries: Vec<(&str, usize)>) -> Vec<usize> {\n",
+                "    entries.into_iter().map(|(label, e)| {\n",
+                "        let _ = opaque_json!({ \"label\": label });\n",
+                "        e\n",
+                "    }).collect()\n",
+                "}\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    use super::*;\n",
+                "    #[test]\n",
+                "    fn checks_assert_eq() {\n",
+                "        assert_eq!(label(&[\"git\"]), \"git\");\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/history.rs"),
+            "pub use crate::label::label;\n",
+        )
+        .unwrap();
+        let discover_ok = concat!(
+            "pub fn run(words: &[&str], entries: Vec<(&str, usize)>) -> String {\n",
+            "    let _ = opaque_json!({\n",
+            "        \"plan\": entries.into_iter().map(|(label, e)| opaque_json!({\n",
+            "            \"label\": label,\n",
+            "            \"count\": e,\n",
+            "        })).collect::<Vec<_>>(),\n",
+            "    });\n",
+            "    assert_eq!(crate::history::label(words), \"git\");\n",
+            "    crate::history::label(words)\n",
+            "}\n",
+        );
+        fs::write(root.join("src/discover.rs"), discover_ok).unwrap();
+
+        let ws = test_workspace(&root);
+        // 1. Benign case: shadowed closure param in def mod + unimported bare `label` inside
+        //    nested `opaque_json!` in `discover.rs` MUST succeed without false abort, AND
+        //    `assert_eq!(label(...))` / `assert_eq!(crate::history::label(...))` are renamed!
+        let idx = Index::open(&ws).unwrap();
+        let plan =
+            plan_symbol_rename(&ws, &idx, "demo::label::label", "cmd_label", None, true).unwrap();
+        assert_eq!(plan.files.len(), 3, "{:?}", plan.files);
+        apply_symbol_rename(&ws, &plan).unwrap();
+
+        let label_after = fs::read_to_string(root.join("src/label.rs")).unwrap();
+        let history_after = fs::read_to_string(root.join("src/history.rs")).unwrap();
+        let discover_after = fs::read_to_string(root.join("src/discover.rs")).unwrap();
+        assert!(
+            label_after.contains("pub fn cmd_label(words: &[&str])"),
+            "{label_after}"
+        );
+        assert!(
+            label_after.contains("assert_eq!(cmd_label(&[\"git\"]), \"git\");"),
+            "{label_after}"
+        );
+        assert!(
+            label_after.contains("opaque_json!({ \"label\": label })"),
+            "{label_after}"
+        );
+        assert!(
+            history_after.contains("pub use crate::label::cmd_label;"),
+            "{history_after}"
+        );
+        assert!(
+            discover_after.contains("assert_eq!(crate::history::cmd_label(words), \"git\");"),
+            "{discover_after}"
+        );
+        assert!(
+            discover_after.contains("crate::history::cmd_label(words)"),
+            "{discover_after}"
+        );
+        assert!(
+            discover_after.contains("\"label\": label,"),
+            "{discover_after}"
+        );
+
+        // 2. Soundness check A: unshadowed in-scope bare call inside opaque macro MUST refuse.
+        fs::write(
+            root.join("src/label.rs"),
+            format!(
+                "{label_after}\npub fn real_bare_macro() {{ let _ = opaque_json!({{ \"x\": cmd_label(&[]) }}); }}\n"
+            ),
+        )
+        .unwrap();
+        let idx = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(
+            &ws,
+            &idx,
+            "demo::label::cmd_label",
+            "cmd_label_v2",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("opaque_json!"), "{err}");
+        fs::write(root.join("src/label.rs"), &label_after).unwrap();
+
+        // 3. Soundness check B: qualified path via re-export inside opaque macro MUST refuse
+        //    even in a file that never imported bare `cmd_label` AND even with a local shadow!
+        fs::write(
+            root.join("src/discover.rs"),
+            concat!(
+                "use crate::history;\n",
+                "pub fn real_qual_macro(cmd_label: &str) {\n",
+                "    let _ = cmd_label;\n",
+                "    let _ = opaque_json!({ \"x\": history::cmd_label(&[\"git\"]) });\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let idx = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(
+            &ws,
+            &idx,
+            "demo::label::cmd_label",
+            "cmd_label_v2",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("opaque_json!"), "{err}");
+        assert!(err.contains("src/discover.rs:4"), "{err}");
+
+        // 4. Soundness check C: leading-colon path after a keyword (`return ::demo::history::cmd_label`)
+        //    inside an opaque macro MUST also refuse.
+        fs::write(
+            root.join("src/discover.rs"),
+            concat!(
+                "pub fn real_global_macro() -> String {\n",
+                "    opaque_block!(return ::demo::history::cmd_label(&[\"git\"]))\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let idx = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(
+            &ws,
+            &idx,
+            "demo::label::cmd_label",
+            "cmd_label_v2",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("opaque_block!"), "{err}");
+    }
+
+    #[test]
+    fn rename_rust_macro_dot_access_skips_free_fn_but_refuses_method() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            concat!(
+                "pub struct Entry { pub target: i32 }\n",
+                "pub fn target() -> i32 { 1 }\n",
+                "pub fn use_dot_in_macro(entry: &Entry) -> i32 {\n",
+                "    let _ = opaque_json!({ \"val\": entry.target });\n",
+                "    target()\n",
+                "}\n",
+                "pub struct Svc;\n",
+                "impl Svc {\n",
+                "    pub fn compute(&self) -> i32 { 2 }\n",
+                "}\n",
+                "pub fn call_method_in_macro(svc: &Svc) {\n",
+                "    let _ = opaque_json!({ \"val\": svc.compute() });\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        // 1. Free function `target`: `entry.target` inside `opaque_json!` is field access,
+        //    NOT a call to free fn `target`, so rename succeeds cleanly!
+        let idx = Index::open(&ws).unwrap();
+        let fn_plan =
+            plan_symbol_rename(&ws, &idx, "demo::target", "target_fn", None, true).unwrap();
+        apply_symbol_rename(&ws, &fn_plan).unwrap();
+        let after = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        assert!(after.contains("pub fn target_fn() -> i32 { 1 }"), "{after}");
+        assert!(
+            after.contains("opaque_json!({ \"val\": entry.target })"),
+            "{after}"
+        );
+        assert!(after.contains("    target_fn()\n"), "{after}");
+
+        // 2. Method `Svc::compute`: `svc.compute()` inside `opaque_json!` COULD call `Svc::compute`,
+        //    so rename MUST soundly refuse!
+        let idx = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(&ws, &idx, "demo::Svc::compute", "run_compute", None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("opaque_json!"), "{err}");
+        assert!(err.contains("src/lib.rs:12"), "{err}");
+    }
+
+    #[test]
+    fn rename_rust_cross_crate_reexport_chain_updates_downstream_and_super_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("crates/core_pkg/src")).unwrap();
+        fs::create_dir_all(root.join("crates/mid_pkg/src/source")).unwrap();
+        fs::create_dir_all(root.join("crates/app_pkg/src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/core_pkg\", \"crates/mid_pkg\", \"crates/app_pkg\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/core_pkg/Cargo.toml"),
+            "[package]\nname = \"core_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("crates/core_pkg/src/lib.rs"), "pub mod text;\n").unwrap();
+        fs::write(
+            root.join("crates/core_pkg/src/text.rs"),
+            "pub fn fmt_size(n: u64) -> String { n.to_string() }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mid_pkg/Cargo.toml"),
+            "[package]\nname = \"mid_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("crates/mid_pkg/src/lib.rs"), "pub mod source;\n").unwrap();
+        fs::write(
+            root.join("crates/mid_pkg/src/source/mod.rs"),
+            "pub mod sub;\npub use core_pkg::text::fmt_size;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mid_pkg/src/source/sub.rs"),
+            "use super::fmt_size;\npub fn render(n: u64) -> String { fmt_size(n) }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/app_pkg/Cargo.toml"),
+            "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/app_pkg/src/lib.rs"),
+            concat!(
+                "use mid_pkg::source::fmt_size;\n",
+                "pub fn show(n: u64) -> String { fmt_size(n) }\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    use super::*;\n",
+                "    #[test]\n",
+                "    fn works() { assert_eq!(fmt_size(7), \"7\"); }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+        let plan = plan_symbol_rename(
+            &ws,
+            &idx,
+            "core_pkg::text::fmt_size",
+            "human_size",
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.files.len(), 4, "{:?}", plan.files);
+        apply_symbol_rename(&ws, &plan).unwrap();
+
+        let core_after = fs::read_to_string(root.join("crates/core_pkg/src/text.rs")).unwrap();
+        let mid_mod_after =
+            fs::read_to_string(root.join("crates/mid_pkg/src/source/mod.rs")).unwrap();
+        let mid_sub_after =
+            fs::read_to_string(root.join("crates/mid_pkg/src/source/sub.rs")).unwrap();
+        let app_after = fs::read_to_string(root.join("crates/app_pkg/src/lib.rs")).unwrap();
+        assert!(
+            core_after.contains("pub fn human_size(n: u64)"),
+            "{core_after}"
+        );
+        assert!(
+            mid_mod_after.contains("pub use core_pkg::text::human_size;"),
+            "{mid_mod_after}"
+        );
+        assert!(
+            mid_sub_after.contains(
+                "use super::human_size;\npub fn render(n: u64) -> String { human_size(n) }"
+            ),
+            "{mid_sub_after}"
+        );
+        assert!(
+            app_after.contains("use mid_pkg::source::human_size;"),
+            "{app_after}"
+        );
+        assert!(
+            app_after.contains("pub fn show(n: u64) -> String { human_size(n) }"),
+            "{app_after}"
+        );
+        assert!(
+            app_after.contains("assert_eq!(human_size(7), \"7\");"),
+            "{app_after}"
+        );
     }
 }
