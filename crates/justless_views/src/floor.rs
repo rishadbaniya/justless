@@ -524,6 +524,7 @@ impl Floor {
             }
             self.ts_repeats += 1;
             self.ts_bytes += shown.len() + newline.len();
+            self.last_repeat_had_nl = !newline.is_empty();
             if self.ts_bytes <= 96 {
                 let mut entry = String::with_capacity(shown.len() + newline.len());
                 entry.push_str(&shown);
@@ -555,8 +556,11 @@ impl Floor {
             return;
         };
         if ts_repeats > 0 {
+            let trailing_nl = self.last_repeat_had_nl;
+            self.last_repeat_had_nl = false;
+            let nl = if trailing_nl { "\n" } else { "" };
             let marker = format!(
-                "[similar line repeated {ts_repeats} more time(s) with different timestamps]\n"
+                "[similar line repeated {ts_repeats} more time(s) with different timestamps]{nl}"
             );
             if marker.len() < ts_bytes {
                 out.push((marker, true));
@@ -725,5 +729,72 @@ mod tests {
         floor.flush(&mut out);
         let joined: String = out.into_iter().map(|(s, _)| s).collect();
         assert_eq!(joined, "ok\nok");
+
+        // 3. Timestamp-repeated lines without trailing `\n` must not gain a synthetic `\n`.
+        let mut ts_floor = Floor::default();
+        let mut ts_out = Vec::new();
+        for sec in 0..8 {
+            let nl = if sec == 7 { "" } else { "\n" };
+            ts_floor.push(
+                &format!("2026-12-27T10:00:{sec:02}Z polling queue worker-1{nl}"),
+                false,
+                &mut ts_out,
+            );
+        }
+        ts_floor.flush(&mut ts_out);
+        let ts_joined: String = ts_out.into_iter().map(|(s, _)| s).collect();
+        assert!(
+            ts_joined.contains("[similar line repeated 7 more time(s) with different timestamps]"),
+            "{ts_joined}"
+        );
+        assert!(
+            !ts_joined.ends_with('\n'),
+            "must not add synthetic trailing newline:\n{ts_joined:?}"
+        );
+
+        // 4. UTF-8 BOM + Rust anyhow cause chain through `compact_with` keeps every cause item
+        //    and folds repetitive std/tokio backtrace frames.
+        let anyhow_err = concat!(
+            "\u{feff}Error: failed to load billing config\r\n\r\n",
+            "Caused by:\r\n",
+            "    0: std::io::Error: permission denied\r\n",
+            "    1: tokio::time::error::Elapsed: deadline elapsed\r\n",
+            "    2: core::num::ParseIntError: invalid digit\r\n\r\n",
+            "Stack backtrace:\r\n",
+            "   0: anyhow::error::<impl anyhow::Error>::msg\r\n",
+            "             at /home/dev/.cargo/registry/src/idx/anyhow-1.0.86/src/backtrace.rs:27:14\r\n",
+            "   1: std::backtrace::Backtrace::capture\r\n",
+            "             at /rustc/abc/library/std/src/backtrace.rs:296:9\r\n",
+            "   2: core::ops::function::FnOnce::call_once\r\n",
+            "             at /rustc/abc/library/core/src/ops/function.rs:250:5\r\n",
+            "   3: std::rt::lang_start_internal\r\n",
+            "             at /rustc/abc/library/std/src/rt.rs:141:20\r\n",
+            "   4: billing::config::load\r\n",
+            "             at src/config.rs:42:9\r\n",
+        );
+        let compacted = compact_with(anyhow_err, None, Some("stderr"), |s| {
+            vec![false; s.split_inclusive('\n').count()]
+        })
+        .expect("anyhow backtrace should compact through floor");
+        assert!(
+            compacted.contains("0: std::io::Error: permission denied"),
+            "{compacted}"
+        );
+        assert!(
+            compacted.contains("1: tokio::time::error::Elapsed"),
+            "{compacted}"
+        );
+        assert!(
+            compacted.contains("2: core::num::ParseIntError"),
+            "{compacted}"
+        );
+        assert!(
+            compacted.contains("4: billing::config::load"),
+            "{compacted}"
+        );
+        assert!(
+            compacted.contains("runtime/dependency frames"),
+            "{compacted}"
+        );
     }
 }

@@ -383,10 +383,12 @@ fn parse_rfc4180_records<'a>(
                     if bytes[i] == b'"' {
                         return None;
                     }
-                    if bytes[i] == b'\r'
-                        && (i + 1 == bytes.len() || bytes.get(i + 1) == Some(&b'\n'))
-                    {
-                        break;
+                    if bytes[i] == b'\r' {
+                        if i + 1 == bytes.len() || bytes.get(i + 1) == Some(&b'\n') {
+                            break;
+                        }
+                        // Bare CR inside an unquoted field violates RFC 4180; fail closed.
+                        return None;
                     }
                     i += 1;
                     if i - rec_start > MAX_LINE_BYTES {
@@ -2759,5 +2761,73 @@ Because the client retries, the request eventually succeeds
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn adversarial_bom_crlf_quoted_trailing_blanks_ragged_rows_and_malformed_quoting() {
+        // 1. UTF-8 BOM before BOTH unquoted and quoted first header column, CRLF record
+        //    terminators, embedded CRLF inside quoted fields, doubled quotes `""`, and
+        //    trailing blank lines.
+        let mut bom_crlf = String::from("\u{feff}\"id\",\"service\",\"note\",\"status\"\r\n");
+        for i in 1..=14 {
+            let note = match i {
+                3 => "\"line1\r\nline2\r\n\"\"quoted\"\"\"",
+                7 => "\"\"\"\"",
+                11 => "\"comma, semi; tab\there\"",
+                _ => "\"ok note\"",
+            };
+            let _ = write!(bom_crlf, "{i},\"billing-api\",{note},\"ok\"\r\n");
+        }
+        bom_crlf.push_str("\r\n   \r\n\r\n");
+
+        let parsed = parse_csv(&bom_crlf).expect("BOM + CRLF quoted CSV should parse");
+        assert_eq!(parsed.headers[0], "id");
+        assert_eq!(parsed.rows.len(), 14);
+        assert_eq!(parsed.rows[2].cells[2], "line1\r\nline2\r\n\"quoted\"");
+        assert_eq!(parsed.rows[6].cells[2], "\"");
+        // Row 3 spans physical lines 4..=6 (header line 1, row 1 line 2, row 2 line 3, row 3 lines 4..=6).
+        assert_eq!(parsed.rows[2].line_no, 4);
+        assert_eq!(parsed.row_end_lines[2], 6);
+
+        let t1 = format(&bom_crlf, 8192).expect("BOM + CRLF CSV Tier 1 should compact");
+        assert!(t1.contains("cols: id\tservice=billing-api\t"), "{t1}");
+        assert!(verify_round_trip(&parsed, &t1), "round-trip failed:\n{t1}");
+
+        // Unquoted BOM header `\u{feff}id,...` also strips cleanly.
+        let mut bom_unquoted = String::from("\u{feff}id,service,env,status\r\n");
+        for i in 1..=12 {
+            let _ = write!(bom_unquoted, "{i},payments-worker,production,ok\r\n");
+        }
+        let u_parsed = parse_csv(&bom_unquoted).expect("unquoted BOM header should parse");
+        assert_eq!(u_parsed.headers[0], "id");
+        let u_view = format(&bom_unquoted, 8192).expect("unquoted BOM CSV should compact");
+        assert!(verify_round_trip(&u_parsed, &u_view), "{u_view}");
+
+        // 2. Ragged rows (extra column, missing column, extra trailing comma, extra final row col)
+        //    must ALWAYS fail closed cleanly.
+        let build_csv = |bad_row_idx: usize, bad_row: &str| -> String {
+            let mut s = String::from("id,service,region,status\n");
+            for i in 1..=12 {
+                if i == bad_row_idx {
+                    s.push_str(bad_row);
+                    s.push('\n');
+                } else {
+                    let _ = writeln!(s, "{i},orders-api,us-east-1,ok");
+                }
+            }
+            s
+        };
+        assert!(format(&build_csv(5, "5,orders-api,us-east-1,ok,EXTRA"), 8192).is_none());
+        assert!(format(&build_csv(5, "5,orders-api,us-east-1"), 8192).is_none());
+        assert!(format(&build_csv(5, "5,orders-api,us-east-1,ok,"), 8192).is_none());
+        assert!(format(&build_csv(12, "12,orders-api,us-east-1,ok,EXTRA"), 8192).is_none());
+
+        // 3. Adversarial / malformed quoting & bare CR inside unquoted fields fail closed.
+        assert!(format(&build_csv(4, "4,\"unclosed,us-east-1,ok"), 8192).is_none());
+        assert!(format(&build_csv(4, "4,bad\"quote,us-east-1,ok"), 8192).is_none());
+        assert!(format(&build_csv(4, "4,\"quoted\"trailing,us-east-1,ok"), 8192).is_none());
+        assert!(format(&build_csv(4, "4, \"leading-space\",us-east-1,ok"), 8192).is_none());
+        assert!(format(&build_csv(4, "4,\"\"\",us-east-1,ok"), 8192).is_none());
+        assert!(format(&build_csv(4, "4,orders\rapi,us-east-1,ok"), 8192).is_none());
     }
 }

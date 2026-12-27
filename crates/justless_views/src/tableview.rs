@@ -136,11 +136,14 @@ pub fn format(stdout: &str, budget: usize) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 fn parse_table(stdout: &str) -> Option<ParsedTable<'_>> {
-    if has_disallowed_control_bytes(stdout) {
+    // Strip a leading UTF-8 BOM (common on Windows / BI / DuckDB exports) so
+    // borders and column 0 headers never corrupt or fail closed.
+    let input = stdout.strip_prefix('\u{feff}').unwrap_or(stdout);
+    if has_disallowed_control_bytes(input) {
         return None;
     }
 
-    let raw = stdout.strip_suffix('\n').unwrap_or(stdout);
+    let raw = input.strip_suffix('\n').unwrap_or(input);
     let line_count = raw.bytes().filter(|&b| b == b'\n').count() + 1;
     if line_count < MIN_ROWS + 2 {
         return None;
@@ -274,7 +277,7 @@ fn is_valid_title_line(line: &str, allow_md_heading: bool) -> bool {
 /// Validate an optional trailing footer line after a table (row counts, timing).
 fn is_valid_footer_line(line: &str) -> bool {
     let t = line.trim();
-    if t.is_empty() || t.len() > 160 {
+    if t.is_empty() || t.len() > 240 {
         return false;
     }
     // Reject code/diff/pipe markers.
@@ -395,8 +398,10 @@ fn is_column_type(raw: &str) -> bool {
         "any"
             | "array"
             | "bigint"
+            | "bignum"
             | "binary"
             | "bit"
+            | "bitstring"
             | "blob"
             | "bool"
             | "boolean"
@@ -408,18 +413,31 @@ fn is_column_type(raw: &str) -> bool {
             | "character"
             | "character varying"
             | "date"
+            | "date32"
             | "datetime"
+            | "datetime32"
+            | "datetime64"
             | "dec"
             | "decimal"
+            | "decimal32"
+            | "decimal64"
+            | "decimal128"
+            | "decimal256"
             | "double"
             | "double precision"
             | "duration"
             | "enum"
+            | "enum8"
+            | "enum16"
             | "f32"
             | "f64"
+            | "fixedstring"
             | "float"
             | "float4"
             | "float8"
+            | "float32"
+            | "float64"
+            | "geometry"
             | "hugeint"
             | "i8"
             | "i16"
@@ -435,16 +453,26 @@ fn is_column_type(raw: &str) -> bool {
             | "int32"
             | "int64"
             | "int128"
+            | "int256"
             | "integer"
             | "interval"
+            | "ipv4"
+            | "ipv6"
             | "json"
             | "jsonb"
             | "list"
+            | "lowcardinality"
             | "map"
+            | "multipolygon"
+            | "nested"
             | "null"
+            | "nullable"
             | "numeric"
             | "object"
+            | "point"
+            | "polygon"
             | "real"
+            | "ring"
             | "smallint"
             | "sql_null"
             | "str"
@@ -460,9 +488,12 @@ fn is_column_type(raw: &str) -> bool {
             | "timestamp_ms"
             | "timestamp_ns"
             | "timestamp_s"
+            | "timestamp_tz"
+            | "timestamp_us"
             | "timestamptz"
             | "timetz"
             | "tinyint"
+            | "tuple"
             | "u8"
             | "u16"
             | "u32"
@@ -476,6 +507,7 @@ fn is_column_type(raw: &str) -> bool {
             | "uint32"
             | "uint64"
             | "uint128"
+            | "uint256"
             | "uinteger"
             | "union"
             | "usmallint"
@@ -483,45 +515,128 @@ fn is_column_type(raw: &str) -> bool {
             | "uuid"
             | "varbinary"
             | "varchar"
+            | "varint"
     )
 }
 
 /// Approximate terminal display width for a scalar char (0 for combining marks,
-/// 2 for East Asian Wide/Fullwidth & common emojis, 1 otherwise). Used only as
-/// a fallback when a row contains both wide UTF-8 characters and a literal cell
-/// delimiter (`|` / `│`).
+/// invisible format chars, variation selectors, and skin-tone modifiers; 2 for
+/// East Asian Wide/Fullwidth & wide emoji symbols; 1 otherwise).
 fn char_display_width(c: char) -> usize {
     let cp = c as u32;
+    if cp < 0x80 {
+        return 1;
+    }
     if matches!(
         cp,
         0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x0900..=0x0902
+            | 0x093A
+            | 0x093C
+            | 0x0941..=0x0948
+            | 0x094D
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
             | 0x1AB0..=0x1AFF
             | 0x1DC0..=0x1DFF
-            | 0x200B..=0x200D
+            | 0x200B..=0x200F
+            | 0x2060..=0x206F
             | 0x20D0..=0x20FF
             | 0xFE00..=0xFE0F
             | 0xFE20..=0xFE2F
+            | 0xFEFF
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0100..=0xE01EF
     ) {
         return 0;
     }
     if matches!(
         cp,
         0x1100..=0x115F
+            | 0x231A..=0x231B
             | 0x2329..=0x232A
+            | 0x23E9..=0x23EC
+            | 0x23F0
+            | 0x23F3
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
             | 0x2E80..=0x303E
             | 0x3040..=0xA4CF
+            | 0xA960..=0xA97C
             | 0xAC00..=0xD7A3
             | 0xF900..=0xFAFF
             | 0xFE10..=0xFE19
             | 0xFE30..=0xFE6F
             | 0xFF01..=0xFF60
             | 0xFFE0..=0xFFE6
+            | 0x1F004
+            | 0x1F0CF
+            | 0x1F18E
+            | 0x1F191..=0x1F19A
+            | 0x1F1E6..=0x1F1FF
+            | 0x1F200..=0x1F2FF
             | 0x1F300..=0x1FAFF
             | 0x20000..=0x3FFFD
     ) {
         return 2;
     }
     1
+}
+
+/// Advance display width for one char while treating the emoji immediately
+/// following a ZWJ (`\u{200D}`) as width 0 so ZWJ emoji clusters (`👨‍👩‍👧`)
+/// align at 2 cells instead of 6.
+#[inline]
+fn display_width_step(c: char, after_zwj: &mut bool) -> usize {
+    if c == '\u{200D}' {
+        *after_zwj = true;
+        return 0;
+    }
+    let w = char_display_width(c);
+    if *after_zwj {
+        *after_zwj = false;
+        if w > 0 && !c.is_ascii() {
+            return 0;
+        }
+    }
+    w
 }
 
 fn slice_by_offset_mode<'a>(
@@ -534,9 +649,10 @@ fn slice_by_offset_mode<'a>(
     let mut joint_bytes = Vec::with_capacity(joints.len());
     let mut col = 0usize;
     let mut j_idx = 0usize;
+    let mut after_zwj = false;
     for (byte_idx, c) in line.char_indices() {
         let w = if use_display_width {
-            char_display_width(c)
+            display_width_step(c, &mut after_zwj)
         } else {
             1
         };
@@ -1025,6 +1141,92 @@ fn strip_unicode_vbar_outer(s: &str) -> Option<(char, &str)> {
     }
 }
 
+/// Parse a ClickHouse `PrettyCompact` top border with inline column names
+/// embedded directly into the top border (`┌─id─┬─name──┬─status─┐` or
+/// `┏━id━┳━name━━┳━status━┓`), returning the border joints and extracted headers.
+fn parse_unicode_inline_header_border<'a>(
+    s: &'a str,
+) -> Option<(UnicodeBorder, Vec<Cow<'a, str>>)> {
+    let mut chars = s.char_indices();
+    let (_, first) = chars.next()?;
+    if !is_top_left(first) {
+        return None;
+    }
+    let (last_byte, last) = chars.next_back()?;
+    if !is_top_right(last) {
+        return None;
+    }
+    let mut joints = vec![0usize];
+    let mut headers = Vec::new();
+    let mut seg_start = first.len_utf8();
+    let mut col = 1usize;
+    let mut after_zwj = false;
+    let mut push_segment = |seg: &'a str| -> Option<()> {
+        if seg.is_empty() {
+            return None;
+        }
+        // Require leading and trailing horizontal box bars (`─`/`━`/`═`) so prose
+        // or malformed borders never match.
+        let inner = seg.trim_matches(is_h_bar);
+        if inner.len() == seg.len() {
+            return None;
+        }
+        let name = inner.trim();
+        if name.is_empty()
+            || name.len() > 80
+            || name.contains(['|', '│', '{', '}', '\t', '\n', '\r'])
+        {
+            return None;
+        }
+        headers.push(Cow::Borrowed(name));
+        Some(())
+    };
+    for (byte_idx, c) in chars {
+        if is_top_joint(c) {
+            push_segment(&s[seg_start..byte_idx])?;
+            joints.push(col);
+            seg_start = byte_idx + c.len_utf8();
+            col += 1;
+            after_zwj = false;
+        } else {
+            col += display_width_step(c, &mut after_zwj);
+        }
+    }
+    push_segment(&s[seg_start..last_byte])?;
+    joints.push(col);
+    if headers.len() < MIN_COLS {
+        return None;
+    }
+    Some((
+        UnicodeBorder {
+            joints,
+            char_width: col + 1,
+        },
+        headers,
+    ))
+}
+
+fn collapse_boxed_footer(raw: &str) -> Cow<'_, str> {
+    let t = raw.trim();
+    if !t.contains("   ") {
+        return Cow::Borrowed(t);
+    }
+    let mut out = String::with_capacity(t.len().min(96));
+    let mut spaces = 0usize;
+    for c in t.chars() {
+        if c == ' ' {
+            spaces += 1;
+            if spaces <= 2 {
+                out.push(' ');
+            }
+        } else {
+            spaces = 0;
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn slice_unicode_boxed_by_joints<'a>(
     line: &'a str,
     outer_bar: char,
@@ -1036,9 +1238,10 @@ fn slice_unicode_boxed_by_joints<'a>(
     let mut col = 0usize;
     let mut j_idx = 0usize;
     let last_j = joints.len().saturating_sub(1);
+    let mut after_zwj = false;
     for (byte_idx, c) in line.char_indices() {
         let w = if use_display_width {
-            char_display_width(c)
+            display_width_step(c, &mut after_zwj)
         } else {
             1
         };
@@ -1168,6 +1371,10 @@ fn parse_unicode_box<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
             return None;
         }
 
+        if parse_unicode_inline_header_border(body).is_some() {
+            break;
+        }
+
         if titles.len() >= MAX_META_LINES || !is_valid_title_line(raw, false) {
             return None;
         }
@@ -1181,62 +1388,86 @@ fn parse_unicode_box<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
     let top_trimmed = trim_horizontal_end(lines[idx].text);
     let indent = leading_spaces(top_trimmed);
     let top_body = &top_trimmed[indent..];
-    let top = parse_unicode_border(top_body, is_top_left, is_top_joint, is_top_right)
-        .or_else(|| parse_unicode_border(top_body, is_mid_left, is_top_joint, is_mid_right))?;
+
+    let (top, headers, col_types, hdr_outer, hdr_inner) =
+        if let Some((inline_top, inline_headers)) = parse_unicode_inline_header_border(top_body) {
+            // ClickHouse `PrettyCompact` style: column headers live inside the top border
+            // (`┌─id─┬─name─┐`), followed immediately by boxed data rows (`│ ... │`).
+            idx += 1;
+            let first_body = trim_horizontal_end(lines.get(idx)?.text);
+            if leading_spaces(first_body) != indent {
+                return None;
+            }
+            let (bar_out, bar_in, _) = detect_unicode_row_bars(
+                &first_body[indent..],
+                &inline_top.joints,
+                inline_top.ncols(),
+            )?;
+            (inline_top, inline_headers, None, bar_out, bar_in)
+        } else {
+            let top = parse_unicode_border(top_body, is_top_left, is_top_joint, is_top_right)
+                .or_else(|| {
+                    parse_unicode_border(top_body, is_mid_left, is_top_joint, is_mid_right)
+                })?;
+            let ncols = top.ncols();
+            if ncols < MIN_COLS {
+                return None;
+            }
+            idx += 1;
+
+            // Header row 1 (supports uniform `│`/`┃`/`║` as well as mixed `║..│..║` / `┃..│..┃`)
+            let h1_trimmed = trim_horizontal_end(lines.get(idx)?.text);
+            if leading_spaces(h1_trimmed) != indent {
+                return None;
+            }
+            let (hdr_outer, hdr_inner, headers) =
+                detect_unicode_row_bars(&h1_trimmed[indent..], &top.joints, ncols)?;
+            if headers.iter().all(|h| h.is_empty()) {
+                return None;
+            }
+            idx += 1;
+
+            // Optional DuckDB column type row before `├─┼─┤` header divider
+            let mut col_types = None;
+            let next_trimmed = trim_horizontal_end(lines.get(idx)?.text);
+            if leading_spaces(next_trimmed) != indent {
+                return None;
+            }
+            let next_body = &next_trimmed[indent..];
+            if let Some(div) =
+                parse_unicode_border(next_body, is_mid_left, is_mid_joint, is_mid_right)
+            {
+                if div.joints != top.joints {
+                    return None;
+                }
+                idx += 1;
+            } else {
+                let maybe_types =
+                    split_unicode_boxed_row(next_body, hdr_outer, hdr_inner, &top.joints, ncols)?;
+                if !maybe_types.iter().all(|c| is_column_type(c)) {
+                    return None;
+                }
+                col_types = Some(maybe_types);
+                idx += 1;
+
+                let div_trimmed = trim_horizontal_end(lines.get(idx)?.text);
+                if leading_spaces(div_trimmed) != indent {
+                    return None;
+                }
+                let div = parse_unicode_border(
+                    &div_trimmed[indent..],
+                    is_mid_left,
+                    is_mid_joint,
+                    is_mid_right,
+                )?;
+                if div.joints != top.joints {
+                    return None;
+                }
+                idx += 1;
+            }
+            (top, headers, col_types, hdr_outer, hdr_inner)
+        };
     let ncols = top.ncols();
-    if ncols < MIN_COLS {
-        return None;
-    }
-    idx += 1;
-
-    // Header row 1 (supports uniform `│`/`┃`/`║` as well as mixed `║..│..║` / `┃..│..┃`)
-    let h1_trimmed = trim_horizontal_end(lines.get(idx)?.text);
-    if leading_spaces(h1_trimmed) != indent {
-        return None;
-    }
-    let (hdr_outer, hdr_inner, headers) =
-        detect_unicode_row_bars(&h1_trimmed[indent..], &top.joints, ncols)?;
-    if headers.iter().all(|h| h.is_empty()) {
-        return None;
-    }
-    idx += 1;
-
-    // Optional DuckDB column type row before `├─┼─┤` header divider
-    let mut col_types = None;
-    let next_trimmed = trim_horizontal_end(lines.get(idx)?.text);
-    if leading_spaces(next_trimmed) != indent {
-        return None;
-    }
-    let next_body = &next_trimmed[indent..];
-    if let Some(div) = parse_unicode_border(next_body, is_mid_left, is_mid_joint, is_mid_right) {
-        if div.joints != top.joints {
-            return None;
-        }
-        idx += 1;
-    } else {
-        let maybe_types =
-            split_unicode_boxed_row(next_body, hdr_outer, hdr_inner, &top.joints, ncols)?;
-        if !maybe_types.iter().all(|c| is_column_type(c)) {
-            return None;
-        }
-        col_types = Some(maybe_types);
-        idx += 1;
-
-        let div_trimmed = trim_horizontal_end(lines.get(idx)?.text);
-        if leading_spaces(div_trimmed) != indent {
-            return None;
-        }
-        let div = parse_unicode_border(
-            &div_trimmed[indent..],
-            is_mid_left,
-            is_mid_joint,
-            is_mid_right,
-        )?;
-        if div.joints != top.joints {
-            return None;
-        }
-        idx += 1;
-    }
 
     // Data rows + optional per-row dividers + bottom border (or DuckDB merged footer band).
     // Supports `HEAVY_HEAD`/`DOUBLE_HEAD` where header uses `┃`/`║` and body consistently uses `│`.
@@ -1296,11 +1527,11 @@ fn parse_unicode_box<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
                 if bar != expected_foot_bar || box_footers.len() >= MAX_META_LINES {
                     return None;
                 }
-                let text = inner.trim();
-                if !is_valid_footer_line(text) {
+                let text = collapse_boxed_footer(inner);
+                if !is_valid_footer_line(&text) {
                     return None;
                 }
-                box_footers.push(Cow::Borrowed(text));
+                box_footers.push(text);
                 idx += 1;
             }
             if !inner_closed || box_footers.is_empty() {
@@ -1775,11 +2006,25 @@ fn parse_underline_spans(s: &str) -> Option<Vec<(usize, usize)>> {
     (spans.len() >= MIN_COLS).then_some(spans)
 }
 
-/// Char at display-column offset `col` (or `' '` if past line end).
-fn char_at_col(s: &str, target_col: usize) -> Option<char> {
+/// Char at column offset `col` (or `' '` if past line end), using either
+/// terminal display width or raw character count, with an O(1) ASCII fast path.
+fn char_at_col(s: &str, target_col: usize, use_display_width: bool) -> Option<char> {
+    if s.is_ascii() {
+        return Some(
+            s.as_bytes()
+                .get(target_col)
+                .copied()
+                .map_or(' ', char::from),
+        );
+    }
     let mut col = 0usize;
+    let mut after_zwj = false;
     for c in s.chars() {
-        let w = char_display_width(c);
+        let w = if use_display_width {
+            display_width_step(c, &mut after_zwj)
+        } else {
+            1
+        };
         if col == target_col && w > 0 {
             return Some(c);
         }
@@ -1791,13 +2036,37 @@ fn char_at_col(s: &str, target_col: usize) -> Option<char> {
     Some(' ')
 }
 
-/// Slice a line at exact display-column `cuts` (every `cut` must be `' '` or past EOL).
-fn slice_by_gutter_cuts<'a>(line: &'a str, cuts: &[usize]) -> Option<Vec<Cow<'a, str>>> {
+/// Slice a line at exact column `cuts` (every `cut` must be `' '` or past EOL).
+fn slice_by_gutter_cuts<'a>(
+    line: &'a str,
+    cuts: &[usize],
+    use_display_width: bool,
+) -> Option<Vec<Cow<'a, str>>> {
+    if line.is_ascii() {
+        let bytes = line.as_bytes();
+        let mut cells = Vec::with_capacity(cuts.len() + 1);
+        let mut start = 0usize;
+        for &cut in cuts {
+            let end = cut.min(bytes.len());
+            if cut < bytes.len() && bytes[cut] != b' ' {
+                return None;
+            }
+            cells.push(Cow::Borrowed(line[start..end].trim_matches(' ')));
+            start = end;
+        }
+        cells.push(Cow::Borrowed(line[start..].trim_matches(' ')));
+        return Some(cells);
+    }
     let mut cut_bytes = Vec::with_capacity(cuts.len());
     let mut col = 0usize;
     let mut c_idx = 0usize;
+    let mut after_zwj = false;
     for (byte_idx, ch) in line.char_indices() {
-        let w = char_display_width(ch);
+        let w = if use_display_width {
+            display_width_step(ch, &mut after_zwj)
+        } else {
+            1
+        };
         while c_idx < cuts.len() && col == cuts[c_idx] && w > 0 {
             if ch != ' ' {
                 return None;
@@ -1825,7 +2094,11 @@ fn slice_by_gutter_cuts<'a>(line: &'a str, cuts: &[usize]) -> Option<Vec<Cow<'a,
     Some(cells)
 }
 
-fn find_gutter_cuts(lines: &[&str], spans: &[(usize, usize)]) -> Option<Vec<usize>> {
+fn find_gutter_cuts_mode(
+    lines: &[&str],
+    spans: &[(usize, usize)],
+    use_display_width: bool,
+) -> Option<Vec<usize>> {
     let mut cuts = Vec::with_capacity(spans.len().saturating_sub(1));
     for pair in spans.windows(2) {
         let lo = pair[0].1;
@@ -1836,7 +2109,10 @@ fn find_gutter_cuts(lines: &[&str], spans: &[(usize, usize)]) -> Option<Vec<usiz
         // Prefer the column right before the next column starts (keeps trailing spaces cleanly out).
         let mut chosen = None;
         for col in (lo..hi).rev() {
-            if lines.iter().all(|l| char_at_col(l, col) == Some(' ')) {
+            if lines
+                .iter()
+                .all(|l| char_at_col(l, col, use_display_width) == Some(' '))
+            {
                 chosen = Some(col);
                 break;
             }
@@ -1844,6 +2120,21 @@ fn find_gutter_cuts(lines: &[&str], spans: &[(usize, usize)]) -> Option<Vec<usiz
         cuts.push(chosen?);
     }
     Some(cuts)
+}
+
+/// Find gutter cuts trying display-width alignment first (wcwidth-padded CJK/emoji
+/// tables), falling back to char-count alignment (e.g. `sqlite3 -column` / naive
+/// string formatters) if display-width fails.
+fn find_gutter_cuts(lines: &[&str], spans: &[(usize, usize)]) -> Option<(Vec<usize>, bool)> {
+    if let Some(cuts) = find_gutter_cuts_mode(lines, spans, true) {
+        return Some((cuts, true));
+    }
+    if lines.iter().any(|l| !l.is_ascii())
+        && let Some(cuts) = find_gutter_cuts_mode(lines, spans, false)
+    {
+        return Some((cuts, false));
+    }
+    None
 }
 
 fn parse_simple_underlined<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
@@ -1915,15 +2206,15 @@ fn parse_simple_underlined<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'
     let mut all_lines: Vec<&str> = Vec::with_capacity(body_slices.len() + 1);
     all_lines.push(header_body);
     all_lines.extend(body_slices.iter().map(|(_, s)| *s));
-    let cuts = find_gutter_cuts(&all_lines, &spans)?;
-    let headers = slice_by_gutter_cuts(header_body, &cuts)?;
+    let (cuts, use_display_width) = find_gutter_cuts(&all_lines, &spans)?;
+    let headers = slice_by_gutter_cuts(header_body, &cuts, use_display_width)?;
     if headers.iter().any(|h| h.is_empty()) {
         return None;
     }
 
     let mut rows = Vec::with_capacity(body_slices.len());
     for (line_no, body) in body_slices {
-        let cells = slice_by_gutter_cuts(body, &cuts)?;
+        let cells = slice_by_gutter_cuts(body, &cuts, use_display_width)?;
         if cells.iter().all(|c| c.is_empty()) {
             return None;
         }
@@ -2008,7 +2299,7 @@ fn parse_caps_header_spans(line: &str) -> Option<Vec<(usize, usize)>> {
         }
         spans.push((start, bytes.len()));
     }
-    (3..=32).contains(&spans.len()).then_some(spans)
+    (3..=64).contains(&spans.len()).then_some(spans)
 }
 
 fn parse_whitespace_aligned<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
@@ -2059,15 +2350,15 @@ fn parse_whitespace_aligned<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<
     let mut all_lines: Vec<&str> = Vec::with_capacity(body_slices.len() + 1);
     all_lines.push(header_body);
     all_lines.extend(body_slices.iter().map(|(_, s)| *s));
-    let cuts = find_gutter_cuts(&all_lines, &spans)?;
-    let headers = slice_by_gutter_cuts(header_body, &cuts)?;
+    let (cuts, use_display_width) = find_gutter_cuts(&all_lines, &spans)?;
+    let headers = slice_by_gutter_cuts(header_body, &cuts, use_display_width)?;
     if headers.len() != ncols || headers.iter().any(|h| h.is_empty()) {
         return None;
     }
 
     let mut rows = Vec::with_capacity(body_slices.len());
     for (line_no, body) in body_slices {
-        let cells = slice_by_gutter_cuts(body, &cuts)?;
+        let cells = slice_by_gutter_cuts(body, &cuts, use_display_width)?;
         if cells.len() != ncols
             || cells[0].is_empty()
             || cells.iter().filter(|c| !c.is_empty()).count() < 2
@@ -3918,5 +4209,196 @@ worker-1 | 2026-11-25T10:00:06Z INFO job 42 done
             decode_table("[table: 4 rows, TSV]\ncols: a\tb^=abc\n1\t2\n3\t4\n5\t6\n7\t8\n")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn adversarial_bom_wide_cjk_emoji_duckdb_rounded_clickhouse_and_28_cols() {
+        // 1. UTF-8 BOM + DuckDB rounded box (`╭─┬─╮` / `╰─┴─╯`) with type-annotation row
+        //    (`int64`, `varchar`, `timestamp`, `timestamp_tz`, `decimal(10, 2)`) and merged footer.
+        let duckdb_rounded = concat!(
+            "\u{feff}╭───────┬──────────────────┬─────────────────────┬────────────────────────┬────────────────╮\n",
+            "│  id   │       name       │     created_at      │       updated_at       │     amount     │\n",
+            "│ int64 │     varchar      │      timestamp      │      timestamp_tz      │ decimal(10, 2) │\n",
+            "├───────┼──────────────────┼─────────────────────┼────────────────────────┼────────────────┤\n",
+            "│     1 │ 東京タワー       │ 2026-01-01 00:00:00 │ 2026-01-01 00:00:00+00 │          19.99 │\n",
+            "│     2 │ ✅ active        │ 2026-01-02 00:00:00 │ 2026-01-02 00:00:00+00 │          29.99 │\n",
+            "│     3 │ ❌ failed        │ 2026-01-03 00:00:00 │ 2026-01-03 00:00:00+00 │          39.99 │\n",
+            "│     4 │ 👨‍👩‍👧 family        │ 2026-01-04 00:00:00 │ 2026-01-04 00:00:00+00 │          49.99 │\n",
+            "│     5 │ café\u{0301} ok       │ 2026-01-05 00:00:00 │ 2026-01-05 00:00:00+00 │          59.99 │\n",
+            "│     6 │ ＡＢＣ full      │ 2026-01-06 00:00:00 │ 2026-01-06 00:00:00+00 │          69.99 │\n",
+            "├───────┴──────────────────┴─────────────────────┴────────────────────────┴────────────────┤\n",
+            "│ 6 rows                                                                         5 columns │\n",
+            "╰──────────────────────────────────────────────────────────────────────────────────────────╯\n",
+        );
+        let d_view = format(duckdb_rounded, 8192).expect("BOM DuckDB rounded box should compact");
+        assert!(d_view.contains("cols: id\tname\t"), "{d_view}");
+        assert!(
+            d_view.contains("types: int64\tvarchar\ttimestamp\ttimestamp_tz\tdecimal(10, 2)\n"),
+            "{d_view}"
+        );
+        assert!(d_view.contains("東京タワー"), "{d_view}");
+        assert!(d_view.contains("✅ active"), "{d_view}");
+        assert!(d_view.contains("👨‍👩‍👧 family"), "{d_view}");
+        assert!(d_view.contains("6 rows  5 columns\n"), "{d_view}");
+        assert_bijective(duckdb_rounded, &d_view);
+
+        // 2. Wide CJK / emoji (`✅`, `❌`, `👨‍👩‍👧`, `東京`) WITH literal `|` inside cells:
+        //    display-width joint slicing must align cleanly on exact column boundaries!
+        let cjk_pipe_box = concat!(
+            "+----+------------------+--------+--------+\n",
+            "| id | label            | status | env    |\n",
+            "+----+------------------+--------+--------+\n",
+            "| 1  | 東京 | a         | ✅ ok  | prod   |\n",
+            "| 2  | ❌ err | b       | ❌ bad | prod   |\n",
+            "| 3  | 👨‍👩‍👧 team | c      | ✅ ok  | prod   |\n",
+            "| 4  | cafe\u{0301} | d         | ✅ ok  | prod   |\n",
+            "| 5  | ＡＢ | e         | ✅ ok  | prod   |\n",
+            "+----+------------------+--------+--------+\n",
+        );
+        let cjk_view =
+            format(cjk_pipe_box, 8192).expect("wide CJK/emoji + literal | should compact");
+        assert!(cjk_view.contains("東京 | a"), "{cjk_view}");
+        assert!(cjk_view.contains("❌ err | b"), "{cjk_view}");
+        assert!(cjk_view.contains("👨‍👩‍👧 team | c"), "{cjk_view}");
+        assert!(cjk_view.contains("ＡＢ | e"), "{cjk_view}");
+        assert_bijective(cjk_pipe_box, &cjk_view);
+
+        // 3. Char-count-padded (e.g. `sqlite3 -column`) CJK underlined table falls back cleanly.
+        let sqlite_cjk = concat!(
+            "id    city        status  region   \n",
+            "----  ----------  ------  ---------\n",
+            "1     東京タワー       ok      ap-east-1\n",
+            "2     大阪城         ok      ap-east-1\n",
+            "3     京都駅         ok      ap-east-1\n",
+            "4     札幌時計台       ok      ap-east-1\n",
+            "5     名古屋城        ok      ap-east-1\n",
+            "6     福岡タワー       ok      ap-east-1\n",
+        );
+        let sq_view =
+            format(sqlite_cjk, 8192).expect("char-count-padded CJK sqlite table should compact");
+        assert!(sq_view.contains("region=ap-east-1"), "{sq_view}");
+        assert!(sq_view.contains("東京タワー"), "{sq_view}");
+        assert_bijective(sqlite_cjk, &sq_view);
+
+        // 4. ClickHouse `PrettyCompact` (`┌─id─┬─name─┐`) with inline header in top border
+        //    and verbose ClickHouse elapsed/processed footer.
+        let ch_pretty_compact = concat!(
+            "┌─id─┬─service─────┬─env──┬─status─┬─latency_ms─┐\n",
+            "│  1 │ orders-api  │ prod │ ok     │         12 │\n",
+            "│  2 │ orders-api  │ prod │ ok     │         15 │\n",
+            "│  3 │ orders-api  │ prod │ ok     │         11 │\n",
+            "│  4 │ orders-api  │ prod │ error  │        420 │\n",
+            "│  5 │ orders-api  │ prod │ ok     │         14 │\n",
+            "│  6 │ orders-api  │ prod │ ok     │         13 │\n",
+            "└────┴─────────────┴──────┴────────┴────────────┘\n",
+            "6 rows in set. Elapsed: 0.004 sec. Processed 12.40 thousand rows, 1.85 MB (3.10 million rows/s., 462.50 MB/s.)\n",
+        );
+        let ch_view =
+            format(ch_pretty_compact, 8192).expect("ClickHouse PrettyCompact should compact");
+        assert!(ch_view.contains("service=orders-api"), "{ch_view}");
+        assert!(ch_view.contains("env=prod"), "{ch_view}");
+        assert!(ch_view.contains("status?=ok"), "{ch_view}");
+        assert!(ch_view.contains("6 rows in set. Elapsed:"), "{ch_view}");
+        assert_bijective(ch_pretty_compact, &ch_view);
+
+        // 5. Wide 28-column DuckDB table with wide padded merged footer band (width > 300 cols)
+        //    and Tier 2 tight-budget preview preserving exact `[stdout:A-B]` pointers and anomalies!
+        let ncols = 28usize;
+        let col_w = 10usize;
+        let seg = "─".repeat(col_w);
+        let top = format!(
+            "┌{}┐\n",
+            std::iter::repeat_n(seg.as_str(), ncols)
+                .collect::<Vec<_>>()
+                .join("┬")
+        );
+        let mid = format!(
+            "├{}┤\n",
+            std::iter::repeat_n(seg.as_str(), ncols)
+                .collect::<Vec<_>>()
+                .join("┼")
+        );
+        let fdiv = format!(
+            "├{}┤\n",
+            std::iter::repeat_n(seg.as_str(), ncols)
+                .collect::<Vec<_>>()
+                .join("┴")
+        );
+        let inner_w = ncols * col_w + (ncols - 1);
+        let bot = format!("└{}┘\n", "─".repeat(inner_w));
+        let hdr_row = format!(
+            "│{}│\n",
+            (0..ncols)
+                .map(|c| {
+                    let name = if c == 0 {
+                        "id".to_owned()
+                    } else if c == 1 {
+                        "status".to_owned()
+                    } else {
+                        format!("col_{c:02}")
+                    };
+                    format!(" {:<8} ", name)
+                })
+                .collect::<Vec<_>>()
+                .join("│")
+        );
+        let type_row = format!(
+            "│{}│\n",
+            (0..ncols)
+                .map(|c| {
+                    let ty = match c % 4 {
+                        0 => "int64",
+                        1 => "varchar",
+                        2 => "float64",
+                        _ => "timestamp",
+                    };
+                    format!(" {:<8} ", ty)
+                })
+                .collect::<Vec<_>>()
+                .join("│")
+        );
+        let mut wide_duck = String::new();
+        wide_duck.push_str(&top);
+        wide_duck.push_str(&hdr_row);
+        wide_duck.push_str(&type_row);
+        wide_duck.push_str(&mid);
+        for r in 1..=40 {
+            let status = if r == 22 { "FAILED" } else { "ok" };
+            let row = (0..ncols)
+                .map(|c| {
+                    let v = if c == 0 {
+                        format!("{r}")
+                    } else if c == 1 {
+                        status.to_owned()
+                    } else if c % 3 == 0 {
+                        "prod".to_owned()
+                    } else {
+                        format!("v{r}_{c}")
+                    };
+                    format!(" {:<8} ", v)
+                })
+                .collect::<Vec<_>>()
+                .join("│");
+            let _ = writeln!(wide_duck, "│{row}│");
+        }
+        wide_duck.push_str(&fdiv);
+        let left_f = " 40 rows";
+        let right_f = "28 columns ";
+        let pad = inner_w - left_f.len() - right_f.len();
+        let _ = writeln!(wide_duck, "│{left_f}{}{right_f}│", " ".repeat(pad));
+        wide_duck.push_str(&bot);
+
+        let w_t1 = format(&wide_duck, 32_768).expect("28-col DuckDB Tier 1 should compact");
+        assert!(w_t1.contains("40 rows  28 columns\n"), "{w_t1}");
+        assert!(w_t1.contains("status?=ok"), "{w_t1}");
+        assert_bijective(&wide_duck, &w_t1);
+
+        let w_t2 = format(&wide_duck, 2400).expect("28-col DuckDB Tier 2 should compact");
+        assert!(w_t2.len() <= 2400, "len={}", w_t2.len());
+        assert!(
+            w_t2.contains("FAILED"),
+            "buried anomaly must be pinned:\n{w_t2}"
+        );
+        assert!(w_t2.contains("[stdout:"), "{w_t2}");
     }
 }

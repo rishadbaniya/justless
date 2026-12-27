@@ -74,12 +74,13 @@ pub fn format(tool: &str, args: &[String], stdout: &str, budget: usize) -> Optio
     if budget == 0 || stdout.is_empty() {
         return None;
     }
+    let raw_len = stdout.len();
+    let stdout = stdout.strip_prefix('\u{feff}').unwrap_or(stdout);
     let trimmed = stdout.trim();
     if trimmed.is_empty() || looks_like_json(trimmed) {
         return None;
     }
     let kind = detect_tool(tool, args)?;
-    let raw_len = stdout.len();
 
     let report = match kind {
         ToolKind::GoModGraph => {
@@ -945,8 +946,26 @@ struct TreeBuilder {
 }
 
 impl TreeBuilder {
+    /// Pop one frame from `self.stack`, propagating its finalized `subtree_last_line`
+    /// to its immediate parent in O(1) so tree construction stays strict O(N) even at
+    /// depth 1,000+.
+    #[inline]
+    fn pop_one(&mut self) {
+        if let Some((_, popped_idx)) = self.stack.pop() {
+            self.active_sections.remove(&popped_idx);
+            let child_last = self.nodes[popped_idx].subtree_last_line;
+            if let Some(&(_, parent_idx)) = self.stack.last()
+                && child_last > self.nodes[parent_idx].subtree_last_line
+            {
+                self.nodes[parent_idx].subtree_last_line = child_last;
+            }
+        }
+    }
+
     fn clear_stack(&mut self) {
-        self.stack.clear();
+        while !self.stack.is_empty() {
+            self.pop_one();
+        }
         self.active_sections.clear();
     }
 
@@ -958,10 +977,9 @@ impl TreeBuilder {
     }
 
     fn pop_to(&mut self, col: isize) {
-        while let Some(&(top_col, top_idx)) = self.stack.last() {
+        while let Some(&(top_col, _)) = self.stack.last() {
             if top_col >= col {
-                self.stack.pop();
-                self.active_sections.remove(&top_idx);
+                self.pop_one();
             } else {
                 break;
             }
@@ -978,10 +996,8 @@ impl TreeBuilder {
         } else {
             self.active_sections.remove(&parent_idx);
         }
-        for &(_, anc) in &self.stack {
-            if line_no > self.nodes[anc].subtree_last_line {
-                self.nodes[anc].subtree_last_line = line_no;
-            }
+        if line_no > self.nodes[parent_idx].subtree_last_line {
+            self.nodes[parent_idx].subtree_last_line = line_no;
         }
         self.tree_lines += 1;
         true
@@ -997,10 +1013,8 @@ impl TreeBuilder {
             let line = node.line;
             self.nodes.push(node);
             self.nodes[parent_idx].children.push(idx);
-            for &(_, anc) in &self.stack {
-                if line > self.nodes[anc].subtree_last_line {
-                    self.nodes[anc].subtree_last_line = line;
-                }
+            if line > self.nodes[parent_idx].subtree_last_line {
+                self.nodes[parent_idx].subtree_last_line = line;
             }
         } else {
             self.nodes.push(node);
@@ -1012,7 +1026,7 @@ impl TreeBuilder {
     }
 
     fn into_tree(
-        self,
+        mut self,
         tool_label: impl Into<String>,
         style: DisplayStyle,
         config_roots: bool,
@@ -1020,6 +1034,7 @@ impl TreeBuilder {
         project_title: Option<String>,
         empty_configs: usize,
     ) -> ParsedTree {
+        self.clear_stack();
         ParsedTree {
             tool_label: tool_label.into(),
             style,
@@ -1065,8 +1080,13 @@ fn detect_inline_problem_annotation(raw: &str) -> Option<&'static str> {
         return Some("vulnerable");
     }
 
-    // 3. Circular / conflict / diverged annotations.
+    // 3. Circular / cyclic / conflict / diverged annotations.
     if lower.contains("(circular dependency")
+        || lower.contains("cyclic dependency")
+        || lower.contains("(cyclic")
+        || lower.contains("[cyclic")
+        || lower.contains("(cycle")
+        || lower.contains("[cycle")
         || lower.contains("omitted for conflict")
         || lower.contains("omitted for cycle")
         || lower.contains("(conflict")
@@ -1261,7 +1281,13 @@ fn parse_cargo_tree(stdout: &str, inverted: bool, duplicates_mode: bool) -> Opti
                 b.set_section(depth as isize, sec, line_no);
                 continue;
             }
-            if let Some(parsed) = parse_cargo_node(rest) {
+            let rest_trimmed = rest.trim();
+            let inline_prob = detect_inline_problem_annotation(rest_trimmed);
+            let (clean_rest, _) = strip_trailing_problem_annotations(rest_trimmed);
+            if let Some(parsed) = parse_cargo_node(clean_rest) {
+                if inline_prob.is_some() {
+                    b.problem(rest_trimmed, line_no);
+                }
                 let col = if depth == 0 {
                     b.clear_stack();
                     -1
@@ -1272,7 +1298,11 @@ fn parse_cargo_tree(stdout: &str, inverted: bool, duplicates_mode: bool) -> Opti
                     }
                     depth as isize
                 };
-                b.push(col, parsed.into_tree_node(line_no));
+                let mut node = parsed.into_tree_node(line_no);
+                if let Some(tag) = inline_prob {
+                    node.status_tag = Some(tag.to_owned());
+                }
+                b.push(col, node);
                 b.tree_lines += 1;
                 if depth > 0 {
                     b.connector_lines += 1;
@@ -4486,7 +4516,18 @@ fn is_wildcard_constraint(spec: &str) -> bool {
     matches!(spec, "*" | "Any" | "any" | ">=0" | ">=0.0.0" | ">= 0.0.0")
 }
 
+fn build_root_mask(tree: &ParsedTree) -> Vec<bool> {
+    let mut mask = vec![false; tree.nodes.len()];
+    for &r in &tree.roots {
+        if r < mask.len() {
+            mask[r] = true;
+        }
+    }
+    mask
+}
+
 fn collect_tree_duplicates(tree: &ParsedTree) -> Vec<DuplicateEntry> {
+    let is_root = tree.config_roots.then(|| build_root_mask(tree));
     if matches!(
         tree.style,
         DisplayStyle::Poetry | DisplayStyle::Composer | DisplayStyle::Mix
@@ -4498,7 +4539,7 @@ fn collect_tree_duplicates(tree: &ParsedTree) -> Vec<DuplicateEntry> {
         type SpecBuckets<'a> = (&'a str, BTreeMap<&'a str, usize>, BTreeMap<&'a str, usize>);
         let mut by_pkg: BTreeMap<Cow<'_, str>, SpecBuckets<'_>> = BTreeMap::new();
         for (idx, node) in tree.nodes.iter().enumerate() {
-            if tree.config_roots && tree.roots.contains(&idx) {
+            if is_root.as_ref().is_some_and(|m| m[idx]) {
                 continue;
             }
             if node.version.is_empty() || node.constraint || is_wildcard_constraint(&node.version) {
@@ -4553,7 +4594,7 @@ fn collect_tree_duplicates(tree: &ParsedTree) -> Vec<DuplicateEntry> {
     // Key by normalized package name (PEP 503 for pip/uv, exact otherwise).
     let mut by_pkg: BTreeMap<Cow<'_, str>, (&str, BTreeMap<&str, usize>)> = BTreeMap::new();
     for (idx, node) in tree.nodes.iter().enumerate() {
-        if tree.config_roots && tree.roots.contains(&idx) {
+        if is_root.as_ref().is_some_and(|m| m[idx]) {
             continue;
         }
         if node.version.is_empty() || node.constraint {
@@ -4749,9 +4790,10 @@ fn count_unique_transitive(tree: &ParsedTree, node_idx: usize) -> usize {
 }
 
 fn collect_unique_packages(tree: &ParsedTree) -> usize {
+    let is_root = tree.config_roots.then(|| build_root_mask(tree));
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for (idx, n) in tree.nodes.iter().enumerate() {
-        if tree.config_roots && tree.roots.contains(&idx) {
+        if is_root.as_ref().is_some_and(|m| m[idx]) {
             continue;
         }
         if n.status_tag.as_deref() == Some("problem") || n.name.is_empty() {
@@ -4768,9 +4810,10 @@ fn count_deduped_nodes(tree: &ParsedTree) -> usize {
 
 /// Collect heavily repeated packages (occurring >= 3 times across the tree).
 fn collect_shared_hubs(tree: &ParsedTree) -> Vec<(String, usize)> {
+    let is_root = tree.config_roots.then(|| build_root_mask(tree));
     let mut counts: HashMap<(&str, &str), usize> = HashMap::new();
     for (idx, n) in tree.nodes.iter().enumerate() {
-        if tree.config_roots && tree.roots.contains(&idx) {
+        if is_root.as_ref().is_some_and(|m| m[idx]) {
             continue;
         }
         if n.status_tag.as_deref() == Some("problem") || n.name.is_empty() {
@@ -4797,12 +4840,10 @@ fn collect_pub_repeated_subtrees(tree: &ParsedTree) -> Vec<(String, usize, usize
         first_line: usize,
         last_line: usize,
     }
+    let is_root = build_root_mask(tree);
     let mut stats: HashMap<(&str, &str), SubtreeStat> = HashMap::new();
     for (idx, n) in tree.nodes.iter().enumerate() {
-        if tree.roots.contains(&idx)
-            || n.status_tag.as_deref() == Some("problem")
-            || n.name.is_empty()
-        {
+        if is_root[idx] || n.status_tag.as_deref() == Some("problem") || n.name.is_empty() {
             continue;
         }
         let has_children = !n.children.is_empty();
@@ -5286,14 +5327,16 @@ fn fit_truncated_entries(
     }
     let mut out = fixed.to_owned();
     let mut shown_idx = 0;
+    let mut remaining_items = entries.iter().filter(|e| !e.is_header).count();
     for (i, entry) in entries.iter().enumerate() {
-        let rest_entries = &entries[i..];
-        let rest_items = rest_entries.iter().filter(|e| !e.is_header).count();
-        let footer_reserve = if rest_items > 0 { 64 } else { 0 };
+        let footer_reserve = if remaining_items > 0 { 64 } else { 0 };
         if out.len() + entry.text.len() + footer_reserve > limit {
             break;
         }
         out.push_str(&entry.text);
+        if !entry.is_header {
+            remaining_items -= 1;
+        }
         shown_idx = i + 1;
     }
 
@@ -5368,6 +5411,24 @@ enum GroupedChain {
     },
 }
 
+fn format_hop_chain(hops: &[ReverseHop], max_hops: usize) -> String {
+    if hops.len() <= max_hops || max_hops < 8 {
+        return hops
+            .iter()
+            .map(ReverseHop::display)
+            .collect::<Vec<_>>()
+            .join(" -> ");
+    }
+    let head = 6usize;
+    let tail = 4usize;
+    let omitted = hops.len() - head - tail;
+    let mut parts: Vec<String> = Vec::with_capacity(head + tail + 1);
+    parts.extend(hops[..head].iter().map(ReverseHop::display));
+    parts.push(format!("… (+{omitted} hops)"));
+    parts.extend(hops[hops.len() - tail..].iter().map(ReverseHop::display));
+    parts.join(" -> ")
+}
+
 impl GroupedChain {
     fn first_line(&self) -> usize {
         match self {
@@ -5386,6 +5447,7 @@ impl GroupedChain {
     }
 
     fn render(&self, max_brace_items: Option<usize>) -> String {
+        const MAX_INLINE_HOPS: usize = 32;
         match self {
             Self::Single {
                 hops,
@@ -5393,11 +5455,7 @@ impl GroupedChain {
                 first_line,
                 last_line,
             } => {
-                let path = hops
-                    .iter()
-                    .map(ReverseHop::display)
-                    .collect::<Vec<_>>()
-                    .join(" -> ");
+                let path = format_hop_chain(hops, MAX_INLINE_HOPS);
                 let mult = if *count > 1 {
                     format!(" (×{count})")
                 } else {
@@ -5412,11 +5470,7 @@ impl GroupedChain {
                 first_line,
                 last_line,
             } => {
-                let pref = prefix
-                    .iter()
-                    .map(ReverseHop::display)
-                    .collect::<Vec<_>>()
-                    .join(" -> ");
+                let pref = format_hop_chain(prefix, MAX_INLINE_HOPS);
                 let leaf_strs: Vec<String> = leaves.iter().map(ReverseHop::display).collect();
                 let group = format_brace_list(&leaf_strs, max_brace_items, *total_paths);
                 format!(
@@ -5437,11 +5491,7 @@ impl GroupedChain {
                     None => String::new(),
                 };
                 let group = format_brace_list(firsts, max_brace_items, *total_paths);
-                let suf = suffix
-                    .iter()
-                    .map(ReverseHop::display)
-                    .collect::<Vec<_>>()
-                    .join(" -> ");
+                let suf = format_hop_chain(suffix, MAX_INLINE_HOPS);
                 format!(
                     "  {sec_prefix}{group} -> {suf} {}\n",
                     stdout_tag(*first_line, *last_line)
@@ -5595,52 +5645,63 @@ fn build_inverted_entries(
     entries
 }
 
+/// Iteratively collect every root-to-leaf reverse dependency chain without
+/// recursion so deeply nested 1,000+ level trees never risk stack overflow.
 fn collect_reverse_chains(tree: &ParsedTree, root_idx: usize, out: &mut Vec<ReverseChain>) {
+    enum Step {
+        Enter(usize),
+        Exit,
+    }
     let mut path_hops: Vec<ReverseHop> = Vec::new();
     let mut path_lines: Vec<usize> = Vec::new();
-    for &child in &tree.nodes[root_idx].children {
-        dfs_reverse_chains(tree, child, &mut path_hops, &mut path_lines, out);
-    }
-}
+    let mut work: Vec<Step> = tree.nodes[root_idx]
+        .children
+        .iter()
+        .rev()
+        .map(|&c| Step::Enter(c))
+        .collect();
 
-fn dfs_reverse_chains(
-    tree: &ParsedTree,
-    node_idx: usize,
-    path_hops: &mut Vec<ReverseHop>,
-    path_lines: &mut Vec<usize>,
-    out: &mut Vec<ReverseChain>,
-) {
-    let node = &tree.nodes[node_idx];
-    let mut label = format_pkg_ver(&node.name, &node.version, tree.style);
-    if node.deduped {
-        label.push_str(" (*)");
-    }
-    path_hops.push(ReverseHop {
-        section: node.section.clone(),
-        label,
-    });
-    path_lines.push(node.line);
+    while let Some(step) = work.pop() {
+        match step {
+            Step::Exit => {
+                path_hops.pop();
+                path_lines.pop();
+            }
+            Step::Enter(node_idx) => {
+                let node = &tree.nodes[node_idx];
+                let mut label = format_pkg_ver(&node.name, &node.version, tree.style);
+                if node.deduped {
+                    label.push_str(" (*)");
+                }
+                path_hops.push(ReverseHop {
+                    section: node.section.clone(),
+                    label,
+                });
+                path_lines.push(node.line);
 
-    if node.children.is_empty() {
-        let first_line = *path_lines.iter().min().unwrap_or(&node.line);
-        let last_line = *path_lines.iter().max().unwrap_or(&node.line);
-        out.push(ReverseChain {
-            hops: path_hops.clone(),
-            first_line,
-            last_line,
-            count: 1,
-        });
-    } else {
-        for &child in &node.children {
-            dfs_reverse_chains(tree, child, path_hops, path_lines, out);
+                if node.children.is_empty() {
+                    let first_line = *path_lines.iter().min().unwrap_or(&node.line);
+                    let last_line = *path_lines.iter().max().unwrap_or(&node.line);
+                    out.push(ReverseChain {
+                        hops: path_hops.clone(),
+                        first_line,
+                        last_line,
+                        count: 1,
+                    });
+                    path_hops.pop();
+                    path_lines.pop();
+                } else {
+                    work.push(Step::Exit);
+                    for &child in node.children.iter().rev() {
+                        work.push(Step::Enter(child));
+                    }
+                }
+            }
         }
     }
-
-    path_hops.pop();
-    path_lines.pop();
 }
 
-/// Deduplicate reverse chains in three semantic-preserving passes:
+/// Deduplicate reverse chains in three O(N) semantic-preserving passes:
 /// 1. Exact duplicate chains -> `×count` with merged `[stdout:first-last]`.
 /// 2. Chains sharing identical prefix `hops[..len-1]` -> `prefix -> {leaf1, leaf2, ...}`.
 /// 3. Remaining chains sharing identical `(first.section, hops[1..])` -> `{first1, first2, ...} -> suffix`.
@@ -5659,93 +5720,88 @@ fn group_reverse_chains(raw: Vec<ReverseChain>) -> Vec<GroupedChain> {
         }
     }
 
-    // Pass 2: group chains with identical prefix `hops[..len-1]` (when len >= 2 and >= 2 chains).
-    let mut prefix_counts: HashMap<&[ReverseHop], usize> = HashMap::new();
-    for ch in &deduped {
+    // Pass 2: bucket chains by prefix `hops[..len-1]` in a single O(N) pass.
+    let mut prefix_buckets: HashMap<&[ReverseHop], Vec<usize>> = HashMap::new();
+    for (idx, ch) in deduped.iter().enumerate() {
         if ch.hops.len() >= 2 {
-            *prefix_counts
+            prefix_buckets
                 .entry(&ch.hops[..ch.hops.len() - 1])
-                .or_default() += 1;
+                .or_default()
+                .push(idx);
         }
     }
-    let mut prefix_emitted: HashSet<Vec<ReverseHop>> = HashSet::new();
+    let mut prefix_emitted: HashSet<&[ReverseHop]> = HashSet::new();
     let mut after_prefix: Vec<GroupedChain> = Vec::new();
     let mut ungrouped_indices: Vec<usize> = Vec::new();
 
     for (idx, ch) in deduped.iter().enumerate() {
-        if ch.hops.len() >= 2
-            && prefix_counts
-                .get(&ch.hops[..ch.hops.len() - 1])
-                .copied()
-                .unwrap_or(0)
-                >= 2
-        {
-            let key = ch.hops[..ch.hops.len() - 1].to_vec();
-            if prefix_emitted.insert(key.clone()) {
-                let mut leaves = Vec::new();
-                let mut total_paths = 0usize;
-                let mut first_line = usize::MAX;
-                let mut last_line = 0usize;
-                for other in &deduped {
-                    if other.hops.len() >= 2 && other.hops[..other.hops.len() - 1] == key[..] {
+        if ch.hops.len() >= 2 {
+            let key = &ch.hops[..ch.hops.len() - 1];
+            if let Some(members) = prefix_buckets.get(key)
+                && members.len() >= 2
+            {
+                if prefix_emitted.insert(key) {
+                    let mut leaves = Vec::with_capacity(members.len());
+                    let mut total_paths = 0usize;
+                    let mut first_line = usize::MAX;
+                    let mut last_line = 0usize;
+                    for &midx in members {
+                        let other = &deduped[midx];
                         leaves.push(other.hops[other.hops.len() - 1].clone());
                         total_paths += other.count;
                         first_line = first_line.min(other.first_line);
                         last_line = last_line.max(other.last_line);
                     }
+                    after_prefix.push(GroupedChain::SharedPrefix {
+                        prefix: key.to_vec(),
+                        leaves,
+                        total_paths,
+                        first_line,
+                        last_line,
+                    });
                 }
-                after_prefix.push(GroupedChain::SharedPrefix {
-                    prefix: key,
-                    leaves,
-                    total_paths,
-                    first_line,
-                    last_line,
-                });
+                continue;
             }
-        } else {
-            ungrouped_indices.push(idx);
         }
+        ungrouped_indices.push(idx);
     }
 
-    // Pass 3: among remaining chains of len >= 2, group by identical `(first.section, hops[1..])`.
-    type SuffixKey = (Option<String>, Vec<ReverseHop>);
-    let mut suffix_counts: HashMap<SuffixKey, usize> = HashMap::new();
+    // Pass 3: bucket remaining chains by `(first.section, hops[1..])` in a single O(N) pass.
+    type SuffixKey<'a> = (Option<&'a str>, &'a [ReverseHop]);
+    let mut suffix_buckets: HashMap<SuffixKey<'_>, Vec<usize>> = HashMap::new();
     for &idx in &ungrouped_indices {
         let ch = &deduped[idx];
         if ch.hops.len() >= 2 {
-            let key = (ch.hops[0].section.clone(), ch.hops[1..].to_vec());
-            *suffix_counts.entry(key).or_default() += 1;
+            let key = (ch.hops[0].section.as_deref(), &ch.hops[1..]);
+            suffix_buckets.entry(key).or_default().push(idx);
         }
     }
-    let mut suffix_emitted: HashSet<SuffixKey> = HashSet::new();
+    let mut suffix_emitted: HashSet<SuffixKey<'_>> = HashSet::new();
     let mut result = after_prefix;
 
     for &idx in &ungrouped_indices {
         let ch = &deduped[idx];
         if ch.hops.len() >= 2 {
-            let key = (ch.hops[0].section.clone(), ch.hops[1..].to_vec());
-            if suffix_counts.get(&key).copied().unwrap_or(0) >= 2 {
-                if suffix_emitted.insert(key.clone()) {
-                    let mut firsts = Vec::new();
+            let key = (ch.hops[0].section.as_deref(), &ch.hops[1..]);
+            if let Some(members) = suffix_buckets.get(&key)
+                && members.len() >= 2
+            {
+                if suffix_emitted.insert(key) {
+                    let mut firsts = Vec::with_capacity(members.len());
                     let mut total_paths = 0usize;
                     let mut first_line = usize::MAX;
                     let mut last_line = 0usize;
-                    for &oidx in &ungrouped_indices {
-                        let other = &deduped[oidx];
-                        if other.hops.len() >= 2
-                            && other.hops[0].section == key.0
-                            && other.hops[1..] == key.1[..]
-                        {
-                            firsts.push(other.hops[0].label.clone());
-                            total_paths += other.count;
-                            first_line = first_line.min(other.first_line);
-                            last_line = last_line.max(other.last_line);
-                        }
+                    for &midx in members {
+                        let other = &deduped[midx];
+                        firsts.push(other.hops[0].label.clone());
+                        total_paths += other.count;
+                        first_line = first_line.min(other.first_line);
+                        last_line = last_line.max(other.last_line);
                     }
                     result.push(GroupedChain::SharedSuffix {
-                        section: key.0,
+                        section: key.0.map(str::to_owned),
                         firsts,
-                        suffix: key.1,
+                        suffix: key.1.to_vec(),
                         total_paths,
                         first_line,
                         last_line,
@@ -9130,6 +9186,148 @@ Project 'Worker' has the following updates to its packages
         assert!(
             dotnet_out.contains("NU1605:") && dotnet_out.contains("[stdout:2]"),
             "{dotnet_out}"
+        );
+    }
+
+    #[test]
+    fn deep_1000_node_monorepo_forward_and_inverted_linear_time_no_stack_overflow() {
+        // 1. 1,000-node deeply nested monorepo forward tree (UTF-8 BOM + 20 workspace roots
+        //    + a depth-500 linear dependency chain + duplicate versions + inline conflict).
+        let mut forward = String::from("\u{feff}ws-root-00 v1.0.0 (/work/crates/ws-root-00)\n");
+        let mut line_no = 1usize;
+        // Deep depth-500 chain under ws-root-00's first direct dep (tests O(N) TreeBuilder pop!).
+        for depth in 0..500usize {
+            let gutter = "    ".repeat(depth);
+            let tag = if depth == 499 {
+                " (circular dependency)"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                forward,
+                "{gutter}└── chain-pkg-{depth:03} v1.0.{}{tag}",
+                depth % 3
+            );
+            line_no += 1;
+        }
+        let conflict_line = line_no;
+        // Plus 19 additional workspace roots with 26 deps each (~500 more nodes) + a duplicate crate.
+        for r in 1..20usize {
+            let _ = writeln!(
+                forward,
+                "\nws-root-{r:02} v1.0.0 (/work/crates/ws-root-{r:02})"
+            );
+            line_no += 2;
+            for d in 0..25usize {
+                let ver = if d == 0 && r == 10 {
+                    "v2.1.0"
+                } else {
+                    "v1.0.0"
+                };
+                let name = if d == 0 {
+                    "shared-core".to_owned()
+                } else {
+                    format!("mod-{r:02}-dep-{d:02}")
+                };
+                let _ = writeln!(forward, "├── {name} {ver}");
+                line_no += 1;
+            }
+            let _ = writeln!(forward, "└── leaf-{r:02} v0.1.0");
+            line_no += 1;
+        }
+        assert!(line_no >= 1_000, "line_no={line_no}");
+
+        let t0 = std::time::Instant::now();
+        let fwd_out = format_words(&["cargo", "tree", "--workspace"], &forward, 8192)
+            .expect("1,000-node monorepo forward tree should compact");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(3),
+            "forward 1,000-node tree took {:?}",
+            t0.elapsed()
+        );
+        assert!(fwd_out.len() <= 8192, "len={}", fwd_out.len());
+        assert!(
+            fwd_out.contains(&format!("[stdout:{conflict_line}]")),
+            "deep cycle/conflict at depth 500 must be pinned:\n{fwd_out}"
+        );
+        assert!(
+            fwd_out.contains("shared-core (v1.0.0") && fwd_out.contains("v2.1.0"),
+            "multi-version duplicate must be surfaced:\n{fwd_out}"
+        );
+        // Subtree line range on ws-root-00's deep chain must reach exact `conflict_line`!
+        assert!(
+            fwd_out.contains(&format!("[stdout:2-{conflict_line}]")),
+            "exact O(N)-propagated subtree span required:\n{fwd_out}"
+        );
+
+        // 2. 1,000-node deeply nested inverted `cargo tree -i` chain — previously recursive
+        //    `dfs_reverse_chains` would risk stack overflow on small stacks; iterative DFS
+        //    handles depth 1,000+ effortlessly in linear time!
+        let mut inverted = String::from("target-crate v1.2.3\n");
+        for depth in 0..1_000usize {
+            let gutter = "    ".repeat(depth);
+            let _ = writeln!(inverted, "{gutter}└── caller-{depth:04} v0.1.0");
+        }
+        // Add a second shallow branch with 120 sibling leaves sharing prefix (tests O(N) grouping!).
+        let _ = writeln!(inverted, "\ntarget-crate v1.2.3");
+        let _ = writeln!(inverted, "└── shared-mid v1.0.0");
+        for leaf in 0..120usize {
+            let _ = writeln!(inverted, "    ├── service-{leaf:03} v1.0.0");
+        }
+
+        let t1 = std::time::Instant::now();
+        let inv_out = format_words(&["cargo", "tree", "-i", "target-crate"], &inverted, 8192)
+            .expect("1,000-deep inverted tree should compact without stack overflow");
+        assert!(
+            t1.elapsed() < std::time::Duration::from_secs(3),
+            "inverted 1,000-deep tree took {:?}",
+            t1.elapsed()
+        );
+        assert!(inv_out.len() <= 8192, "len={}", inv_out.len());
+        assert!(inv_out.contains("target-crate v1.2.3"), "{inv_out}");
+        assert!(inv_out.contains("121 reverse paths"), "{inv_out}");
+        assert!(
+            inv_out.contains("caller-0000 v0.1.0")
+                && inv_out.contains("caller-0999 v0.1.0")
+                && inv_out.contains("(+990 hops)"),
+            "{inv_out}"
+        );
+        assert!(inv_out.contains("shared-mid v1.0.0 -> {"), "{inv_out}");
+
+        // 3. Cycle & conflict preservation across npm, Maven, pipdeptree, and cargo `--prefix depth`.
+        let mut npm_cyc = String::from("monorepo@1.0.0 /work\n");
+        for i in 0..14 {
+            let _ = writeln!(npm_cyc, "├── pkg-{i:02}@1.0.0");
+            let _ = writeln!(npm_cyc, "│   ├── sub-{i:02}-a@1.0.0");
+            let _ = writeln!(npm_cyc, "│   ├── sub-{i:02}-b@1.0.0");
+            let _ = writeln!(npm_cyc, "│   └── sub-{i:02}-c@1.0.0");
+        }
+        npm_cyc.push_str("├── UNMET PEER DEPENDENCY react@^19.0.0\n");
+        npm_cyc.push_str("└── cycle-a@1.0.0 (circular dependency)\n");
+        let npm_out = format_words(&["npm", "ls"], &npm_cyc, 4096)
+            .expect("npm ls with unmet peer & cycle should compact");
+        assert!(
+            npm_out.contains("UNMET PEER DEPENDENCY react@^19.0.0"),
+            "{npm_out}"
+        );
+        assert!(
+            npm_out.contains("cycle-a@1.0.0 (circular dependency)"),
+            "{npm_out}"
+        );
+
+        let mut cargo_depth = String::from("0my-app v0.1.0\n");
+        for i in 0..16 {
+            let _ = writeln!(cargo_depth, "1dep-{i:02} v1.0.0");
+            let _ = writeln!(cargo_depth, "2sub-{i:02}-a v0.1.0");
+            let _ = writeln!(cargo_depth, "2sub-{i:02}-b v0.1.0");
+            let _ = writeln!(cargo_depth, "2sub-{i:02}-c v0.1.0");
+        }
+        cargo_depth.push_str("1bad-loop v0.2.0 (cyclic)\n");
+        let depth_out = format_words(&["cargo", "tree", "--prefix", "depth"], &cargo_depth, 4096)
+            .expect("cargo tree --prefix depth with cyclic annotation should compact");
+        assert!(
+            depth_out.contains("bad-loop v0.2.0 (cyclic)"),
+            "{depth_out}"
         );
     }
 }

@@ -391,7 +391,15 @@ struct Json<'a> {
 
 impl<'a> Json<'a> {
     fn read(text: &'a str) -> Option<Self> {
-        let first = text.trim_start().as_bytes().first().copied()?;
+        // Strip an optional leading UTF-8 BOM (RFC 8259 §8.1 interop) before checking
+        // RFC 8259 ASCII whitespace (` `, `\t`, `\r`, `\n`), so BOM-prefixed JSON and
+        // JSONL parse cleanly while trailing non-ASCII whitespace still fails closed.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let first = text
+            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .as_bytes()
+            .first()
+            .copied()?;
         if first != b'[' && first != b'{' {
             return None;
         }
@@ -405,7 +413,10 @@ impl<'a> Json<'a> {
             Some(node @ Node::Object(_)) => (Root::Object, node),
             Some(Node::Raw(_)) => return None,
             None => {
-                let trimmed = text.trim_end();
+                let trimmed = text.trim_end_matches([' ', '\t', '\r', '\n']);
+                if trimmed.is_empty() {
+                    return None;
+                }
                 let line_count = trimmed.bytes().filter(|&b| b == b'\n').count() + 1;
                 let mut records = Vec::with_capacity(line_count);
                 for line in trimmed.split('\n') {
@@ -781,6 +792,20 @@ fn columns_from_refs<'n, 'a>(
     let (mut widest, mut present) = (0usize, 0usize);
     for &(_, freq, _, _, idx) in &ranked {
         let members = member_slices[idx];
+        // Fast path: identical key order avoids per-row `Vec` allocation in `try_merge_keys`.
+        if !keys.is_empty()
+            && members.len() == keys.len()
+            && keys
+                .iter()
+                .zip(members.iter())
+                .all(|(&k, (mk, _))| k == *mk)
+        {
+            is_conforming[idx] = true;
+            conforming += 1;
+            widest = members.len().max(widest);
+            present += members.len();
+            continue;
+        }
         if let Some(merged) = try_merge_keys(&keys, members) {
             let next_widest = members.len().max(widest);
             // Skip singleton ultra-sparse outliers once a core schema is established
@@ -873,15 +898,52 @@ fn format_trimmed_tuple(cells: &[Option<String>]) -> String {
     out
 }
 
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..4] {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        val = (val << 4) | u16::from(d);
+    }
+    Some(val)
+}
+
+fn is_grapheme_extender(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200C..=0x200D
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0100..=0xE01EF
+    )
+}
+
 /// Longest common prefix of two raw JSON string inner slices (without outer
-/// quotes), guaranteed to end on both a UTF-8 char boundary and a JSON escape
-/// token boundary (`\\`, `\"`, `\uXXXX`, etc.) so splitting and recombining
-/// reproduces the exact original raw JSON string bytes.
+/// quotes), guaranteed to end on a UTF-8 char boundary, a JSON escape token
+/// boundary (`\\`, `\"`, `\uXXXX`, keeping UTF-16 surrogate pairs `\uD800..` +
+/// `\uDC00..` intact), and outside combining/ZWJ grapheme clusters so splitting
+/// and recombining reproduces the exact original raw JSON string bytes without
+/// slicing surrogate pairs or grapheme clusters in half.
 fn json_string_lcp(a: &str, b: &str) -> usize {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     let limit = ab.len().min(bb.len());
     let mut i = 0usize;
+    let mut last_safe = 0usize;
+    let mut after_zwj = false;
     while i < limit {
         if ab[i] == b'\\' {
             if bb[i] != b'\\' || i + 1 >= limit {
@@ -891,17 +953,63 @@ fn json_string_lcp(a: &str, b: &str) -> usize {
             if i + esc_len > limit || ab[i..i + esc_len] != bb[i..i + esc_len] {
                 break;
             }
+            // Keep UTF-16 surrogate pairs (`\uD800`..`\uDBFF` followed by `\uDC00`..`\uDFFF`)
+            // atomic so a hoisted prefix never ends in an unpaired high surrogate.
+            if esc_len == 6
+                && let Some(code_unit) = parse_hex4(&ab[i + 2..i + 6])
+                && (0xD800..=0xDBFF).contains(&code_unit)
+            {
+                let a_has_low = i + 12 <= ab.len()
+                    && ab[i + 6] == b'\\'
+                    && ab[i + 7] == b'u'
+                    && parse_hex4(&ab[i + 8..i + 12])
+                        .is_some_and(|lo| (0xDC00..=0xDFFF).contains(&lo));
+                let b_has_low = i + 12 <= bb.len()
+                    && bb[i + 6] == b'\\'
+                    && bb[i + 7] == b'u'
+                    && parse_hex4(&bb[i + 8..i + 12])
+                        .is_some_and(|lo| (0xDC00..=0xDFFF).contains(&lo));
+                if a_has_low || b_has_low {
+                    if i + 12 <= limit && ab[i + 6..i + 12] == bb[i + 6..i + 12] {
+                        if !after_zwj {
+                            last_safe = i;
+                        }
+                        i += 12;
+                        after_zwj = false;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if !after_zwj {
+                last_safe = i;
+            }
             i += esc_len;
+            after_zwj = false;
         } else {
             let ca = a[i..].chars().next().unwrap();
             let cb = b[i..].chars().next().unwrap();
             if ca != cb {
-                break;
+                if !after_zwj && !is_grapheme_extender(ca) && !is_grapheme_extender(cb) {
+                    return i;
+                }
+                return last_safe;
+            }
+            if !after_zwj && !is_grapheme_extender(ca) {
+                last_safe = i;
             }
             i += ca.len_utf8();
+            after_zwj = ca == '\u{200D}';
         }
     }
-    i
+    if !after_zwj {
+        let next_a_ext = a[i..].chars().next().is_some_and(is_grapheme_extender);
+        let next_b_ext = b[i..].chars().next().is_some_and(is_grapheme_extender);
+        if !next_a_ext && !next_b_ext {
+            last_safe = i;
+        }
+    }
+    last_safe
 }
 
 /// Find the byte-optimal shared JSON string prefix (length >= `MIN_PREFIX_LEN`)
@@ -1856,7 +1964,7 @@ fn decode(view: &str) -> Option<String> {
     let mut out = String::with_capacity(view.len());
     match root {
         Root::Object => {
-            members(&mut lines, 0, &mut out)?;
+            members(&mut lines, 0, 0, &mut out)?;
         }
         Root::Array => {
             let header = lines.next()?;
@@ -1878,7 +1986,10 @@ fn indent_of(line: &str) -> usize {
     line.len() - line.trim_start_matches(' ').len()
 }
 
-fn members<'v>(lines: &mut Lines<'v>, indent: usize, out: &mut String) -> Option<()> {
+fn members<'v>(lines: &mut Lines<'v>, indent: usize, depth: usize, out: &mut String) -> Option<()> {
+    if depth > EXPAND_DEPTH + 1 {
+        return None;
+    }
     out.push('{');
     let mut first = true;
     while let Some(line) = lines.peek() {
@@ -1895,7 +2006,7 @@ fn members<'v>(lines: &mut Lines<'v>, indent: usize, out: &mut String) -> Option
         out.push_str(&key);
         out.push(':');
         if rest.is_empty() {
-            members(lines, indent + 2, out)?;
+            members(lines, indent + 2, depth + 1, out)?;
         } else {
             let rest = rest.strip_prefix(' ')?;
             if table_header(rest).is_some() {
@@ -3459,5 +3570,372 @@ mod tests {
         assert!(mid_view.contains("!{\"id\":11,"), "{mid_view}");
         assert!(mid_view.contains("!{\"id\":17,"), "{mid_view}");
         assert!(mid_view.contains("k=\"v\""), "{mid_view}");
+    }
+
+    #[test]
+    fn adversarial_bom_unicode_prefixes_escapes_numbers_depth_and_special_keys() {
+        // 1. UTF-8 BOM on JSON array, object, and JSONL round-trips cleanly while
+        //    trailing non-ASCII whitespace (\u{00A0}) and mid-token BOM fail closed.
+        let mut arr_rows = Vec::new();
+        for i in 0..14 {
+            arr_rows.push(format!(
+                r#"{{"id":{i},"service":"billing-api","url":"https://api.example.com/v2/invoices/{i:04}"}}"#
+            ));
+        }
+        let bom_arr = format!("\u{feff}[{}]", arr_rows.join(","));
+        let v_arr = assert_lossless(&bom_arr, false);
+        assert!(v_arr.contains("service=\"billing-api\""), "{v_arr}");
+        assert!(
+            views(&bom_arr, true)
+                .iter()
+                .all(|v| decode(v).as_deref()
+                    == Some(Json::read(&bom_arr).unwrap().original.as_str()))
+        );
+
+        let bom_obj = format!("\u{feff}{{\"ok\":true,\"items\":[{}]}}", arr_rows.join(","));
+        let _ = assert_lossless(&bom_obj, true);
+
+        let bom_jsonl = format!("\u{feff}{}\r\n", arr_rows.join("\r\n"));
+        let _ = assert_lossless(&bom_jsonl, false);
+
+        // Trailing non-ASCII NBSP on JSONL and mid-document BOM fail closed.
+        let bad_nbsp = format!("{}\u{00a0}", arr_rows.join("\n"));
+        assert!(views(&bad_nbsp, false).is_empty());
+        let bad_mid_bom = format!("[\u{feff}{}]", arr_rows.join(","));
+        assert!(views(&bad_mid_bom, false).is_empty());
+
+        // 2. CJK, emoji, ZWJ clusters, combining marks, and UTF-16 surrogate pairs
+        //    inside prefix-hoisted strings stay bijective without splitting pairs/clusters.
+        let mut unicode_rows = Vec::new();
+        for i in 0..16 {
+            let comb = if i % 2 == 0 {
+                format!("prefix_cafe\u{0301}_{i:02}")
+            } else {
+                format!("prefix_cafe\u{0302}_{i:02}")
+            };
+            let zwj = if i % 2 == 0 {
+                format!("prefix_team_👨\u{200D}👩\u{200D}👧_{i:02}")
+            } else {
+                format!("prefix_team_👨\u{200D}👩\u{200D}👦_{i:02}")
+            };
+            let surrogate = format!(r#"prefix_emoji_\uD83D\uDE{:02X}"#, i);
+            let cjk = format!("東京サーバー/第1クラスタ/ノード_{i:02}");
+            unicode_rows.push(format!(
+                r#"{{"id":{i},"comb":"{comb}","zwj":"{zwj}","sur":"{surrogate}","cjk":"{cjk}","env":"prod"}}"#
+            ));
+        }
+        let unicode_json = format!("[{}]", unicode_rows.join(","));
+        let uv = assert_lossless(&unicode_json, false);
+        let _ = assert_lossless(&unicode_json, true);
+        // Must NEVER leave an unpaired high surrogate `\uD83D"` in the hoisted prefix!
+        assert!(!uv.contains(r#"\uD83D""#), "split surrogate pair:\n{uv}");
+        assert!(uv.contains(r#"sur^"prefix_emoji_""#), "{uv}");
+        // Must NEVER split combining mark from its base `e` (`cafe"` followed by `"\u{0301}`):
+        assert!(!uv.contains("prefix_cafe\""), "split combining mark:\n{uv}");
+
+        // 3. Adversarial strings containing grammar metacharacters, control escapes
+        //    (\u0000..\u001f), \", \\, \/, numeric edge cases, and special/empty keys.
+        let mut special_rows = Vec::new();
+        for i in 0..16 {
+            let num = match i {
+                0 => "-0",
+                1 => "0",
+                2 => "-0.0",
+                3 => "1e308",
+                4 => "-1e-308",
+                5 => "0.0000001",
+                6 => "1E+0",
+                7 => "9999999999999999999999999999999999999999",
+                8 => "\"-0\"",
+                _ => "42",
+            };
+            let sym_val = match i {
+                0 => r#"^=?@!~,|:"#,
+                1 => r#"\"\\\/\b\f\n\r\t"#,
+                2 => r#"\u0000\u0001\u0008\u000b\u001f"#,
+                3 => r#"~=!@?^,|:()[]{}"#,
+                4 => r#"=\"literal\""#,
+                5 => r#"~\""#,
+                _ => r#"https://svc.local/a=b?c=1&d=~!@^|:,/item"#,
+            };
+            let mut fields = vec![
+                format!(r#""":{i}"#),
+                format!(r#""a,b":{num}"#),
+                format!(r#""a[0]":"{sym_val}""#),
+                format!(r#""line\nkey":"const_val""#),
+                format!(r#""^=?@!~|:":"shared""#),
+            ];
+            if i % 3 != 0 {
+                fields.push(format!(r#""\"\\\/":"opt_{i}""#));
+            }
+            if i % 4 == 0 {
+                fields.push(format!(r#""\u0000":{{"k":"v{i}","fixed":"ok"}}"#));
+            }
+            special_rows.push(format!("{{{}}}", fields.join(",")));
+        }
+        let special_json = format!("[{}]", special_rows.join(","));
+        let sv = assert_lossless(&special_json, false);
+        let _ = assert_lossless(&special_json, true);
+        assert!(sv.contains("\"\""), "empty key must be preserved:\n{sv}");
+        assert!(sv.contains("-0"), "{sv}");
+        assert!(sv.contains("1e308"), "{sv}");
+        assert!(sv.contains("0.0000001"), "{sv}");
+        assert!(
+            sv.contains("9999999999999999999999999999999999999999"),
+            "{sv}"
+        );
+        assert!(sv.contains(r#"\u0000\u0001\u0008\u000b\u001f"#), "{sv}");
+
+        // 4. Deep nesting near and beyond DEPTH limit (zero stack overflow!).
+        let make_nested = |depth: usize| -> String {
+            let mut s = String::with_capacity(depth * 2 + 256);
+            for _ in 0..depth {
+                s.push('[');
+            }
+            s.push('1');
+            for _ in 0..depth {
+                s.push(']');
+            }
+            s.push_str(&" ".repeat(MIN_BYTES));
+            s
+        };
+        let at_limit = make_nested(DEPTH);
+        let at_views = views(&at_limit, false);
+        assert!(!at_views.is_empty(), "depth == DEPTH should parse cleanly");
+        assert_eq!(
+            decode(&at_views[0]).as_deref(),
+            Some(Json::read(&at_limit).unwrap().original.as_str())
+        );
+
+        let over_limit = make_nested(DEPTH + 1);
+        assert!(views(&over_limit, false).is_empty());
+        let huge_nested = make_nested(2_000);
+        assert!(views(&huge_nested, false).is_empty());
+
+        // Deeply indented fake object view in `decode()` must fail closed without overflowing stack.
+        let mut fake_deep = Root::Object.legend(LegendFlags::default());
+        for d in 0..200 {
+            fake_deep.push_str(&"  ".repeat(d));
+            fake_deep.push_str("a:\n");
+        }
+        fake_deep.push_str(&"  ".repeat(200));
+        fake_deep.push_str("leaf: 1\n");
+        assert!(decode(&fake_deep).is_none());
+    }
+
+    #[test]
+    fn deterministic_adversarial_fuzz_corpus_128_shapes_bijective_round_trip() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn range(&mut self, max: usize) -> usize {
+                (self.next() as usize) % max
+            }
+        }
+
+        let keys_pool = [
+            "\"id\"",
+            "\"\"",
+            "\"a,b\"",
+            "\"a?b\"",
+            "\"a=b\"",
+            "\"a^b\"",
+            "\"@at\"",
+            "\"!bang\"",
+            "\"~tilde\"",
+            "\"a[0]\"",
+            "\"a{x}\"",
+            "\"a:b|c\"",
+            "\"k\\n1\"",
+            "\"k\\\"\\\\\\/\"",
+            "\"\\u0000\"",
+            "\"日本語\"",
+            "\"status\"",
+            "\"url\"",
+            "\"meta\"",
+            "\"tags\"",
+        ];
+        let adversarial_strs = [
+            "\"\"",
+            "\"~\"",
+            "\"!{}\"",
+            "\"@ x\"",
+            "\"=\\\"raw\\\"\"",
+            "\"^=?@!~,|:\"",
+            "\"(1,2)\"",
+            "\"[1,2]\"",
+            "\"a,\\\"b\\\",\\\\c\\/d\\u0000\\u001f\"",
+            "\"caf\\u00e9_\\uD83D\\uDE00\"",
+            "\"caf\\u00e9_\\uD83D\\uDE01\"",
+            "\"https://svc.internal/api/v1/東京/👨\u{200D}👩/item_001\"",
+            "\"https://svc.internal/api/v1/東京/👨\u{200D}👦/item_002\"",
+            "\"https://svc.internal/api/v1/cafe\u{0301}/item_003\"",
+            "\"https://svc.internal/api/v1/cafe\u{0302}/item_004\"",
+            "\"ok\"",
+        ];
+        let adversarial_nums = [
+            "0",
+            "-0",
+            "-0.0",
+            "1",
+            "1.0",
+            "1e0",
+            "1e308",
+            "0.0000001",
+            "999999999999999999999999999999",
+            "true",
+            "false",
+            "null",
+        ];
+
+        let mut rng = Rng(0x5eed_cafe_1234_5678);
+        let mut verified_views = 0usize;
+        let mut verified_tables = 0usize;
+
+        for case in 0..128 {
+            let nrows = 8 + rng.range(16);
+            let ncols = 3 + rng.range(6);
+            let mut chosen_keys: Vec<&str> = Vec::with_capacity(ncols);
+            while chosen_keys.len() < ncols {
+                let k = keys_pool[rng.range(keys_pool.len())];
+                if !chosen_keys.contains(&k) {
+                    chosen_keys.push(k);
+                }
+            }
+            let prefix_col = rng.range(ncols);
+            let default_col = (prefix_col + 1) % ncols;
+            let const_col = (prefix_col + 2) % ncols;
+            let nested_col = if ncols >= 4 { Some(3) } else { None };
+            let subtable_col = if ncols >= 5 { Some(4) } else { None };
+            let add_outlier = case % 3 == 0 && nrows >= 10;
+
+            let mut rows = Vec::with_capacity(nrows);
+            for r in 0..nrows {
+                // Inject 1 outlier row (reordered keys or duplicate key) on ~1/3 of cases.
+                if add_outlier && r == nrows / 2 {
+                    if case % 6 == 0 {
+                        rows.push(format!("{{{}:{},\"dup\":1,\"dup\":2}}", chosen_keys[0], r));
+                    } else {
+                        rows.push(format!(
+                            "{{{}:1,{}:2}}",
+                            chosen_keys[ncols - 1],
+                            chosen_keys[0]
+                        ));
+                    }
+                    continue;
+                }
+
+                let mut members = Vec::with_capacity(ncols);
+                for (c, &key) in chosen_keys.iter().enumerate() {
+                    // Sparse absence on non-constant columns.
+                    if c != const_col && rng.range(7) == 0 {
+                        continue;
+                    }
+                    let val: String = if c == const_col {
+                        adversarial_strs[case % adversarial_strs.len()].to_owned()
+                    } else if c == default_col && rng.range(10) < 7 {
+                        adversarial_strs[(case + 3) % adversarial_strs.len()].to_owned()
+                    } else if c == prefix_col {
+                        match rng.range(5) {
+                            0 => format!(
+                                "\"https://example.com/v1/日本語/caf\u{00e9}_item_{:03}\"",
+                                r
+                            ),
+                            1 => format!(
+                                "\"https://example.com/v1/日本語/\\uD83D\\uDE{:02X}\"",
+                                r % 16
+                            ),
+                            2 => format!("\"https://example.com/v1/日本語/cafe\u{0301}_{r}\""),
+                            3 => format!("\"https://example.com/v1/日本語/cafe\u{0302}_{r}\""),
+                            _ => adversarial_strs[rng.range(adversarial_strs.len())].to_owned(),
+                        }
+                    } else if nested_col == Some(c) {
+                        match rng.range(5) {
+                            0 => "null".to_owned(),
+                            1 => "{}".to_owned(),
+                            2 => format!(r#"{{"x":"v{r}","y":"fixed","z":{}}}"#, r % 2),
+                            3 => r#"{"x":"~","y":"fixed"}"#.to_owned(),
+                            _ => format!(
+                                r#"{{"x":{},"y":"fixed","z":0}}"#,
+                                adversarial_strs[rng.range(adversarial_strs.len())]
+                            ),
+                        }
+                    } else if subtable_col == Some(c) {
+                        match rng.range(4) {
+                            0 => "[]".to_owned(),
+                            1 => "null".to_owned(),
+                            2 => format!(r#"[{{"k":"a","v":{r}}},{{"k":"b","v":"~"}}]"#),
+                            _ => format!(
+                                r#"[{{"k":"a","v":{}}}]"#,
+                                adversarial_nums[rng.range(adversarial_nums.len())]
+                            ),
+                        }
+                    } else if rng.range(2) == 0 {
+                        adversarial_strs[rng.range(adversarial_strs.len())].to_owned()
+                    } else {
+                        adversarial_nums[rng.range(adversarial_nums.len())].to_owned()
+                    };
+                    members.push(format!("{key}:{val}"));
+                }
+                rows.push(format!("{{{}}}", members.join(",")));
+            }
+
+            let raw_body = match case % 3 {
+                0 => format!("[\n  {}\n]", rows.join(",\n  ")),
+                1 => format!("{}\n", rows.join("\n")),
+                _ => format!(
+                    "{{\n  \"meta\": {{\"case\": {case}}},\n  \"\": [\n    {}\n  ]\n}}",
+                    rows.join(",\n    ")
+                ),
+            };
+            let raw = if case % 4 == 0 {
+                format!("\u{feff}{raw_body}")
+            } else if case % 4 == 1 {
+                raw_body.replace('\n', "\r\n")
+            } else {
+                raw_body
+            };
+            // Ensure length >= MIN_BYTES so `views` exercises table & compact generation.
+            let raw = if raw.len() < MIN_BYTES {
+                format!("{raw}{}", " ".repeat(MIN_BYTES - raw.len()))
+            } else {
+                raw
+            };
+
+            let parsed =
+                Json::read(&raw).unwrap_or_else(|| panic!("case {case} failed to parse:\n{raw}"));
+            for group in [false, true] {
+                let all_views = views(&raw, group);
+                for v in &all_views {
+                    assert!(
+                        v.len() < raw.len(),
+                        "case {case} group={group} did not shrink"
+                    );
+                    assert_eq!(
+                        decode(v).as_deref(),
+                        Some(parsed.original.as_str()),
+                        "case {case} group={group} decode mismatch!\nRAW:\n{raw}\nVIEW:\n{v}"
+                    );
+                    verified_views += 1;
+                }
+                if let Some(t) = tables(&raw, group) {
+                    assert_eq!(
+                        decode(&t).as_deref(),
+                        Some(parsed.original.as_str()),
+                        "case {case} group={group} table decode mismatch!\nRAW:\n{raw}\nVIEW:\n{t}"
+                    );
+                    verified_tables += 1;
+                }
+            }
+        }
+        assert!(verified_views >= 200, "verified_views={verified_views}");
+        assert!(verified_tables >= 100, "verified_tables={verified_tables}");
     }
 }

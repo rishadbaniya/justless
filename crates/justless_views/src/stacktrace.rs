@@ -168,12 +168,13 @@ pub fn is_go_location_line(line: &str) -> bool {
 }
 
 /// Whether `line` (ANSI-stripped, no newline) could be the function-call line
-/// preceding a Go stack frame location line.
+/// preceding a Go stack frame location line (supports both runtime `pkg.Func(...)`
+/// and Go `zap`/`pkg/errors`/`controller-runtime` bare `pkg.Func` / `pkg.(*T).Method`).
 pub fn is_go_func_line(line: &str) -> bool {
     if line.is_empty() || line.starts_with('\t') {
         return false;
     }
-    let trimmed = line.trim_start();
+    let trimmed = line.trim();
     if trimmed.is_empty()
         || trimmed.starts_with("goroutine ")
         || trimmed.starts_with("panic:")
@@ -187,13 +188,32 @@ pub fn is_go_func_line(line: &str) -> bool {
     if trimmed.starts_with("created by ") {
         return true;
     }
-    // Go function lines contain `pkg.Func(...)` or `main.main()` with `(` and a `.` before `(`.
-    let Some((before_paren, _)) = trimmed.split_once('(') else {
-        return false;
-    };
-    !before_paren.is_empty()
+    // Form A: standard Go runtime trace `pkg.Func(0x...)` or `main.main()`.
+    if let Some((before_paren, _)) = trimmed.split_once('(')
+        && !before_paren.is_empty()
         && !before_paren.contains(' ')
         && (before_paren.contains('.') || before_paren.contains('/'))
+    {
+        return true;
+    }
+    // Form B: Go `zap` / `pkg/errors` / `controller-runtime` bare qualified symbol
+    // without argument list, e.g. `runtime.goexit`, `github.com/acme/pkg.Fetch`,
+    // `sigs.k8s.io/controller-runtime/pkg/internal/controller.(*Controller[...]).reconcileHandler`.
+    // Only forms a frame when immediately followed by a `\t/path/file.go:line` line.
+    !trimmed.contains([' ', '\t', '"', '\'', ';', ','])
+        && !trimmed.ends_with([':', '.'])
+        && trimmed.contains('.')
+        && trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'/' | b'_' | b'-' | b'*' | b'(' | b')' | b'[' | b']'
+                )
+        })
 }
 
 /// Whether `line` (ANSI-stripped, no newline) starts a Rust backtrace frame.
@@ -797,6 +817,11 @@ pub struct StreamCollapser {
     stream: Option<String>,
     in_hunk: bool,
     saw_rust_header: bool,
+    /// True while inside a Rust `anyhow` / `eyre` / `color-eyre` numbered error
+    /// cause chain (`Caused by:\n    0: ...` or `Error:\n   0: ...` or `Location:`),
+    /// pinning every cause item verbatim so numbered causes mentioning `std::` /
+    /// `tokio::` are never misparsed or collapsed as Rust backtrace frames.
+    in_rust_cause_chain: bool,
     last_rust_index: Option<usize>,
     pending: Option<Pending>,
     run_runtime: Option<Runtime>,
@@ -814,6 +839,7 @@ impl StreamCollapser {
             stream: stream.map(str::to_owned),
             in_hunk: false,
             saw_rust_header: false,
+            in_rust_cause_chain: false,
             last_rust_index: None,
             pending: None,
             run_runtime: None,
@@ -976,22 +1002,44 @@ impl StreamCollapser {
         if self.in_hunk {
             self.flush_run(out, true);
             self.saw_rust_header = false;
+            self.in_rust_cause_chain = false;
             self.last_rust_index = None;
             push_raw_line(out, raw.to_owned(), line_no, marked);
             return;
         }
 
-        let trimmed = plain.trim_start();
-        if trimmed.eq_ignore_ascii_case("stack backtrace:")
-            || trimmed.eq_ignore_ascii_case("backtrace:")
-            || trimmed.starts_with("stack backtrace:")
-            || trimmed.starts_with("Stack backtrace:")
-        {
+        let trimmed = plain.trim();
+        if is_rust_backtrace_header(trimmed) {
             self.flush_run(out, true);
             self.saw_rust_header = true;
+            self.in_rust_cause_chain = false;
             self.last_rust_index = None;
             push_raw_line(out, raw.to_owned(), line_no, marked);
             return;
+        }
+
+        // Preserve `color-eyre` hidden-frame separators (`⋮ N frames hidden ⋮`)
+        // verbatim while keeping `saw_rust_header` active for the frames that follow.
+        if self.saw_rust_header && is_eyre_frames_hidden_line(trimmed) {
+            self.flush_run(out, true);
+            self.last_rust_index = None;
+            push_raw_line(out, raw.to_owned(), line_no, marked);
+            return;
+        }
+
+        // Enter/maintain Rust `anyhow` / `eyre` / `color-eyre` cause-chain state so
+        // `Caused by:\n    0: ...` and `Error:\n   0: ...` items are 100% pinned
+        // verbatim and never mistaken for Rust backtrace frames.
+        if is_rust_cause_chain_header(plain, trimmed) {
+            self.flush_run(out, true);
+            self.saw_rust_header = false;
+            self.in_rust_cause_chain = true;
+            self.last_rust_index = None;
+            push_raw_line(out, raw.to_owned(), line_no, marked);
+            return;
+        }
+        if self.in_rust_cause_chain && !trimmed.is_empty() && !plain.starts_with([' ', '\t']) {
+            self.in_rust_cause_chain = false;
         }
 
         // 1. Python frame header (`  File "path", line N...`)
@@ -1079,8 +1127,12 @@ impl StreamCollapser {
             return;
         }
 
-        // 9. Rust backtrace frame candidate (`   0: symbol`)
-        if let Some((indent_str, index, symbol)) = parse_rust_frame(plain) {
+        // 9. Rust backtrace frame candidate (`   0: symbol`) — skipped while inside an
+        // `anyhow`/`eyre` cause chain (`Caused by:\n    0: ...`) so numbered causes
+        // mentioning `std::`/`tokio::` are always pinned verbatim.
+        if !self.in_rust_cause_chain
+            && let Some((indent_str, index, symbol)) = parse_rust_frame(plain)
+        {
             if self.run_runtime.is_some_and(|rt| rt != Runtime::Rust) {
                 self.flush_run(out, true);
             }
@@ -1099,7 +1151,7 @@ impl StreamCollapser {
         }
 
         // 10. Go frame candidate (`pkg.fn(...)` or `created by ...`)
-        if is_go_func_line(plain) {
+        if !self.in_rust_cause_chain && is_go_func_line(plain) {
             self.saw_rust_header = false;
             self.last_rust_index = None;
             if self.run_runtime.is_some_and(|rt| rt != Runtime::Go) {
@@ -1186,6 +1238,7 @@ impl StreamCollapser {
         }
         self.flush_run(out, true);
         self.saw_rust_header = false;
+        self.in_rust_cause_chain = false;
         self.last_rust_index = None;
     }
 
@@ -2635,9 +2688,33 @@ fn go_pkg_label(func: &str) -> String {
     pkg.trim().to_owned()
 }
 
+fn is_rust_backtrace_header(trimmed: &str) -> bool {
+    if trimmed.eq_ignore_ascii_case("stack backtrace:")
+        || trimmed.eq_ignore_ascii_case("backtrace:")
+        || trimmed.starts_with("stack backtrace:")
+        || trimmed.starts_with("Stack backtrace:")
+    {
+        return true;
+    }
+    // `color-eyre` banner: `━━━ BACKTRACE ━━━` (or ASCII `--- BACKTRACE ---`).
+    trimmed.contains("BACKTRACE")
+        && trimmed.chars().any(|c| matches!(c, '━' | '─' | '-' | '='))
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '━' | '─' | '-' | '=' | ' ') || c.is_ascii_uppercase())
+}
+
+fn is_eyre_frames_hidden_line(trimmed: &str) -> bool {
+    (trimmed.starts_with('⋮') && trimmed.ends_with('⋮'))
+        || (trimmed.contains("frames hidden") && trimmed.starts_with(['⋮', '.', ' ']))
+}
+
+fn is_rust_cause_chain_header(plain: &str, trimmed: &str) -> bool {
+    !plain.starts_with([' ', '\t']) && matches!(trimmed, "Caused by:" | "Error:" | "Location:")
+}
+
 fn looks_like_rust_symbol(symbol: &str) -> bool {
-    symbol.contains("::")
-        || symbol == "<unknown>"
+    if symbol == "<unknown>"
         || symbol.starts_with("__rust")
         || symbol.starts_with("rust_")
         || symbol.starts_with("__libc")
@@ -2653,6 +2730,28 @@ fn looks_like_rust_symbol(symbol: &str) -> bool {
                 | "BaseThreadInitThunk"
                 | "RtlUserThreadStart"
         )
+    {
+        return true;
+    }
+    if !symbol.contains("::") {
+        return false;
+    }
+    // Real Rust backtrace symbols only contain spaces inside `<...>` generics/trait
+    // impls (`<T as core::ops::Drop>::drop`, `<impl anyhow::Error>`) or `(...)`,
+    // never prose sentences such as `failed to open file: std::io::Error`.
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    for b in symbol.bytes() {
+        match b {
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b' ' | b'\t' if angle == 0 && paren == 0 => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 fn is_rust_external_path(norm: &str) -> bool {
@@ -2808,6 +2907,13 @@ fn is_rust_external_symbol(symbol: &str) -> bool {
         "clap::",
         "clap_builder::",
         "anyhow::",
+        "eyre::",
+        "color_eyre::",
+        "color_spantrace::",
+        "tracing_error::",
+        "miette::",
+        "thiserror::",
+        "rustc_demangle::",
     ];
     PREFIXES.iter().any(|p| sym.starts_with(p))
 }
@@ -4852,5 +4958,135 @@ mod tests {
         );
         assert!(dn_out.contains("in stderr:5-7]\n"), "{dn_out}");
         assert!(dn_out.contains("in stderr:10-12]\n"), "{dn_out}");
+    }
+
+    #[test]
+    fn rust_anyhow_and_eyre_error_chains_pin_causes_and_fold_runtime_backtraces() {
+        // 1. Full Rust `anyhow` error chain where `Caused by:` items explicitly mention
+        //    `std::`, `tokio::`, `core::`, and `sqlx::` error types — EVERY cause item
+        //    and EVERY user crate frame must stay 100% pinned while std/core/tokio/anyhow
+        //    backtrace runs fold with exact `[stderr:A-B]` pointers.
+        let anyhow_trace = concat!(
+            "Error: failed to initialize billing worker\n",
+            "\n",
+            "Caused by:\n",
+            "    0: failed to load database connection pool\n",
+            "    1: sqlx::Error: pool timed out while waiting for an open connection\n",
+            "    2: tokio::time::error::Elapsed: deadline has elapsed\n",
+            "    3: std::io::Error: connection refused (os error 111)\n",
+            "    4: core::num::ParseIntError: invalid digit found in string\n",
+            "\n",
+            "Stack backtrace:\n",
+            "   0: anyhow::error::<impl anyhow::Error>::msg\n",
+            "             at /home/ci/.cargo/registry/src/index.crates.io-6f17d22bba15001f/anyhow-1.0.86/src/backtrace.rs:27:14\n",
+            "   1: std::backtrace_rs::backtrace::libunwind::trace\n",
+            "             at /rustc/129f3b99/library/std/src/../../backtrace/src/backtrace/libunwind.rs:116:5\n",
+            "   2: std::backtrace::Backtrace::create\n",
+            "             at /rustc/129f3b99/library/std/src/backtrace.rs:331:13\n",
+            "   3: std::backtrace::Backtrace::capture\n",
+            "             at /rustc/129f3b99/library/std/src/backtrace.rs:296:9\n",
+            "   4: billing_worker::db::connect_pool\n",
+            "             at /work/crates/billing/src/db.rs:64:18\n",
+            "   5: billing_worker::startup::init\n",
+            "             at src/startup.rs:29:9\n",
+            "   6: tokio::runtime::park::CachedParkThread::block_on\n",
+            "             at /home/ci/.cargo/registry/src/index.crates.io-6f17d22bba15001f/tokio-1.40.0/src/runtime/park.rs:281:31\n",
+            "   7: tokio::runtime::runtime::Runtime::block_on\n",
+            "             at /home/ci/.cargo/registry/src/index.crates.io-6f17d22bba15001f/tokio-1.40.0/src/runtime/runtime.rs:349:13\n",
+            "   8: core::ops::function::FnOnce::call_once\n",
+            "             at /rustc/129f3b99/library/core/src/ops/function.rs:250:5\n",
+            "   9: std::rt::lang_start_internal\n",
+            "             at /rustc/129f3b99/library/std/src/rt.rs:141:20\n",
+            "  10: main\n",
+        );
+        let out = collapse(anyhow_trace, Some(Path::new("/work")), Some("stderr"))
+            .expect("anyhow backtrace should fold runtime frames");
+        assert!(out.len() < anyhow_trace.len(), "{out}");
+        for cause in [
+            "Error: failed to initialize billing worker\n",
+            "Caused by:\n",
+            "    0: failed to load database connection pool\n",
+            "    1: sqlx::Error: pool timed out while waiting for an open connection\n",
+            "    2: tokio::time::error::Elapsed: deadline has elapsed\n",
+            "    3: std::io::Error: connection refused (os error 111)\n",
+            "    4: core::num::ParseIntError: invalid digit found in string\n",
+        ] {
+            assert!(
+                out.contains(cause),
+                "missing pinned cause {cause:?}:\n{out}"
+            );
+        }
+        assert!(
+            out.contains("   4: billing_worker::db::connect_pool\n             at /work/crates/billing/src/db.rs:64:18\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "   5: billing_worker::startup::init\n             at src/startup.rs:29:9\n"
+            ),
+            "{out}"
+        );
+        // Backtrace frames 1..=3 (lines 13-18) and frames 6..=10 (lines 23-31) fold cleanly.
+        assert!(out.contains("in stderr:13-18]\n"), "{out}");
+        assert!(out.contains("in stderr:23-31]\n"), "{out}");
+
+        // 2. Standalone `anyhow` cause chain WITHOUT any backtrace must never collapse!
+        let cause_only = concat!(
+            "Error: failed to sync\n",
+            "\n",
+            "Caused by:\n",
+            "    0: std::io::Error: broken pipe\n",
+            "    1: tokio::time::error::Elapsed: timed out\n",
+            "    2: core::fmt::Error: formatting failed\n",
+            "    3: serde_json::Error: EOF while parsing\n",
+        );
+        assert_eq!(
+            collapse(cause_only, Some(Path::new("/work")), Some("stderr")),
+            None
+        );
+
+        // 3. `eyre` / `color-eyre` error chain with `Error:\n   0: ...`, `Location:`,
+        //    `━━━ BACKTRACE ━━━` banner, and `⋮ N frames hidden ⋮` divider.
+        let eyre_trace = concat!(
+            "Error:\n",
+            "   0: failed to settle payment order 901\n",
+            "   1: reqwest::Error: connection reset by peer\n",
+            "   2: std::io::Error: unexpected end of file\n",
+            "   3: tokio::io::Error: transport closed\n",
+            "\n",
+            "Location:\n",
+            "   src/handlers/payments.rs:112\n",
+            "\n",
+            "  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ BACKTRACE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n",
+            "                                ⋮ 4 frames hidden ⋮                               \n",
+            "   5: my_app::handlers::payments::settle\n",
+            "      at /work/src/handlers/payments.rs:112\n",
+            "   6: eyre::context::wrap_err\n",
+            "      at /home/ci/.cargo/registry/src/idx/eyre-0.6.12/src/context.rs:42\n",
+            "   7: tokio::runtime::park::CachedParkThread::block_on\n",
+            "      at /home/ci/.cargo/registry/src/idx/tokio-1.40.0/src/runtime/park.rs:281\n",
+            "   8: std::rt::lang_start_internal\n",
+            "      at /rustc/129f3b99/library/std/src/rt.rs:141\n",
+            "   9: std::rt::lang_start\n",
+            "      at /rustc/129f3b99/library/std/src/rt.rs:158\n",
+        );
+        let eyre_out = collapse(eyre_trace, Some(Path::new("/work")), Some("stderr"))
+            .expect("color-eyre backtrace should fold runtime frames");
+        assert!(eyre_out.len() < eyre_trace.len(), "{eyre_out}");
+        for pinned in [
+            "   0: failed to settle payment order 901\n",
+            "   1: reqwest::Error: connection reset by peer\n",
+            "   2: std::io::Error: unexpected end of file\n",
+            "   3: tokio::io::Error: transport closed\n",
+            "   src/handlers/payments.rs:112\n",
+            "   5: my_app::handlers::payments::settle\n      at /work/src/handlers/payments.rs:112\n",
+        ] {
+            assert!(eyre_out.contains(pinned), "missing {pinned:?}:\n{eyre_out}");
+        }
+        assert!(
+            eyre_out.contains("4 runtime/dependency frames"),
+            "{eyre_out}"
+        );
+        assert!(eyre_out.contains("in stderr:14-21]\n"), "{eyre_out}");
     }
 }

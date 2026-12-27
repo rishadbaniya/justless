@@ -547,6 +547,7 @@ struct TailLine {
 struct Collector {
     services: Vec<String>,
     service_ids: HashMap<String, usize>,
+    stream_names: Vec<String>,
     errors: Vec<ErrorEntry>,
     error_index: HashMap<ErrorKey, usize>,
     patterns: Vec<PatternEntry>,
@@ -555,8 +556,12 @@ struct Collector {
     /// `&str` lookups on already-seen templates.
     pattern_buckets: Vec<HashMap<String, usize>>,
     overflow_patterns: usize,
-    /// Active error/warning blocks awaiting stack-trace continuations (typically 0..4).
-    open_blocks: Vec<OpenBlock>,
+    /// Active error/warning blocks awaiting stack-trace continuations, keyed by
+    /// `(stream_id, service_bucket)` for strict O(1) lookup/push/flush even when
+    /// thousands of distinct services emit errors.
+    open_blocks: HashMap<(usize, usize), OpenBlock>,
+    /// Active inferred-service open block bucket per `stream_id` (at most 1 per stream).
+    inferred_open: HashMap<usize, usize>,
     /// Reusable buffer for building normalized routine templates without per-line allocs.
     scratch: String,
     next_order: usize,
@@ -572,16 +577,38 @@ impl Collector {
         Self {
             services: Vec::with_capacity(8),
             service_ids: HashMap::with_capacity(8),
+            stream_names: Vec::with_capacity(2),
             errors: Vec::with_capacity(16),
             error_index: HashMap::with_capacity(16),
             patterns: Vec::with_capacity(pat_cap),
             pattern_buckets,
             overflow_patterns: 0,
-            open_blocks: Vec::new(),
+            open_blocks: HashMap::new(),
+            inferred_open: HashMap::new(),
             scratch: String::with_capacity(256),
             next_order: 0,
             non_empty_lines: 0,
             total_lines: expected_lines,
+        }
+    }
+
+    fn find_stream_id(&self, stream: &str) -> Option<usize> {
+        self.stream_names.iter().position(|s| s == stream)
+    }
+
+    fn stream_id(&mut self, stream: &str) -> usize {
+        if let Some(id) = self.find_stream_id(stream) {
+            return id;
+        }
+        let id = self.stream_names.len();
+        self.stream_names.push(stream.to_owned());
+        id
+    }
+
+    fn find_service_bucket(&self, service: Option<&str>) -> Option<usize> {
+        match service {
+            None | Some("") => Some(0),
+            Some(svc) => self.service_ids.get(svc).map(|&id| id + 1),
         }
     }
 
@@ -619,49 +646,82 @@ impl Collector {
         if self.open_blocks.is_empty() {
             return;
         }
-        if let Some(pos) = self
-            .open_blocks
-            .iter()
-            .position(|b| b.stream == stream && b.service.as_deref() == service)
-        {
-            let block = self.open_blocks.swap_remove(pos);
+        let Some(sid) = self.find_stream_id(stream) else {
+            return;
+        };
+        let Some(bkt) = self.find_service_bucket(service) else {
+            return;
+        };
+        if let Some(block) = self.open_blocks.remove(&(sid, bkt)) {
+            if block.inferred_service && self.inferred_open.get(&sid) == Some(&bkt) {
+                self.inferred_open.remove(&sid);
+            }
             let (key, entry) = block.into_parts();
             self.add_error_entry(key, entry);
         }
     }
 
     fn flush_inferred_open(&mut self, stream: &str) {
-        let mut idx = 0;
-        while idx < self.open_blocks.len() {
-            if self.open_blocks[idx].stream == stream && self.open_blocks[idx].inferred_service {
-                let block = self.open_blocks.swap_remove(idx);
-                let (key, entry) = block.into_parts();
-                self.add_error_entry(key, entry);
-            } else {
-                idx += 1;
-            }
+        if self.inferred_open.is_empty() {
+            return;
+        }
+        let Some(sid) = self.find_stream_id(stream) else {
+            return;
+        };
+        if let Some(bkt) = self.inferred_open.remove(&sid)
+            && let Some(block) = self.open_blocks.remove(&(sid, bkt))
+        {
+            let (key, entry) = block.into_parts();
+            self.add_error_entry(key, entry);
         }
     }
 
     fn push_open_block(&mut self, block: OpenBlock) {
-        if !self.open_blocks.is_empty()
-            && let Some(pos) = self
-                .open_blocks
-                .iter()
-                .position(|b| b.stream == block.stream && b.service == block.service)
-        {
-            let prev = self.open_blocks.swap_remove(pos);
+        let sid = self.stream_id(&block.stream);
+        let bkt = self.note_service(block.service.as_deref());
+        let inferred = block.inferred_service;
+        if let Some(prev) = self.open_blocks.insert((sid, bkt), block) {
             let (key, entry) = prev.into_parts();
             self.add_error_entry(key, entry);
         }
-        self.open_blocks.push(block);
+        if inferred {
+            if let Some(old_bkt) = self.inferred_open.insert(sid, bkt)
+                && old_bkt != bkt
+                && let Some(prev) = self.open_blocks.remove(&(sid, old_bkt))
+            {
+                let (key, entry) = prev.into_parts();
+                self.add_error_entry(key, entry);
+            }
+        } else if self.inferred_open.get(&sid) == Some(&bkt) {
+            self.inferred_open.remove(&sid);
+        }
+    }
+
+    fn open_block_key(&self, stream: &str, service: Option<&str>) -> Option<(usize, usize)> {
+        if self.open_blocks.is_empty() {
+            return None;
+        }
+        let sid = self.find_stream_id(stream)?;
+        if let Some(bkt) = self.find_service_bucket(service)
+            && self.open_blocks.contains_key(&(sid, bkt))
+        {
+            return Some((sid, bkt));
+        }
+        if service.is_none()
+            && let Some(&inf_bkt) = self.inferred_open.get(&sid)
+            && self.open_blocks.contains_key(&(sid, inf_bkt))
+        {
+            return Some((sid, inf_bkt));
+        }
+        None
     }
 
     fn flush_all_open(&mut self) {
         if self.open_blocks.is_empty() {
             return;
         }
-        let mut pending = std::mem::take(&mut self.open_blocks);
+        self.inferred_open.clear();
+        let mut pending: Vec<OpenBlock> = self.open_blocks.drain().map(|(_, b)| b).collect();
         pending.sort_by_key(|b| b.order);
         for block in pending {
             let (key, entry) = block.into_parts();
@@ -826,30 +886,42 @@ fn format_streams(streams: &[(&str, &str)], max_bytes: usize) -> Option<String> 
 }
 
 fn keep_open_across_blank(collector: &Collector, stream: &str, remaining: &str) -> bool {
-    let Some(open) = collector
-        .open_blocks
-        .iter()
-        .find(|b| b.stream == stream && (b.service.is_none() || b.inferred_service))
-    else {
+    let Some(key) = collector.open_block_key(stream, None) else {
         return false;
     };
-    if !(open.has_python_traceback || open.saw_python_exception || open.expect_chained_traceback) {
+    let Some(open) = collector.open_blocks.get(&key) else {
         return false;
-    }
+    };
+    // Bound lookahead to at most 3 lines so long runs of blank lines stay O(1) per line.
     let Some(next_line) = remaining
         .lines()
-        .map(|l| strip_ansi_cow(l))
+        .take(3)
+        .map(strip_ansi_cow)
         .find(|l| !l.trim().is_empty())
     else {
         return false;
     };
     let trimmed = next_line.trim();
-    if trimmed.starts_with("During handling of the above exception")
-        || trimmed.starts_with("The above exception was the direct cause")
-    {
-        return true;
+    if open.has_python_traceback || open.saw_python_exception || open.expect_chained_traceback {
+        if trimmed.starts_with("During handling of the above exception")
+            || trimmed.starts_with("The above exception was the direct cause")
+        {
+            return true;
+        }
+        if open.expect_chained_traceback
+            && trimmed.starts_with("Traceback (most recent call last):")
+        {
+            return true;
+        }
     }
-    open.expect_chained_traceback && trimmed.starts_with("Traceback (most recent call last):")
+    // Keep Rust `anyhow` / `eyre` / `color-eyre` error blocks attached across the
+    // blank line separating `Error: ...`, `Caused by:`, `Location:`, and `Stack backtrace:`.
+    open.severity == Severity::Error
+        && (trimmed == "Caused by:"
+            || trimmed == "Location:"
+            || trimmed.starts_with("Stack backtrace:")
+            || trimmed.starts_with("stack backtrace:")
+            || (trimmed.contains("BACKTRACE") && trimmed.contains('━')))
 }
 
 fn detect_compose_stream(text: &str) -> bool {
@@ -1027,29 +1099,23 @@ fn observe_line(
     // Check if this line continues an open error/warning block on the same (stream, service).
     // Checking AFTER timestamp and syslog unit extraction lets stack traces stay attached even
     // under `docker logs -t`, `kubectl logs --prefix --timestamps`, and `journalctl`.
-    if !collector.open_blocks.is_empty() {
-        let open_pos = collector
+    if let Some(key) = collector.open_block_key(stream, service) {
+        let continues = collector
             .open_blocks
-            .iter()
-            .position(|b| b.stream == stream && b.service.as_deref() == service)
-            .or_else(|| {
-                if service.is_none() {
-                    collector
-                        .open_blocks
-                        .iter()
-                        .rposition(|b| b.stream == stream && b.inferred_service)
-                } else {
-                    None
-                }
-            });
-        if let Some(pos) = open_pos {
-            if is_continuation_line(effective_body, had_ts, &collector.open_blocks[pos]) {
-                collector.open_blocks[pos].push_frame(effective_body, line_no);
-                return;
+            .get(&key)
+            .is_some_and(|open| is_continuation_line(effective_body, had_ts, open));
+        if continues {
+            if let Some(open) = collector.open_blocks.get_mut(&key) {
+                open.push_frame(effective_body, line_no);
             }
-            let block = collector.open_blocks.swap_remove(pos);
-            let (key, entry) = block.into_parts();
-            collector.add_error_entry(key, entry);
+            return;
+        }
+        if let Some(block) = collector.open_blocks.remove(&key) {
+            if block.inferred_service && collector.inferred_open.get(&key.0) == Some(&key.1) {
+                collector.inferred_open.remove(&key.0);
+            }
+            let (err_key, entry) = block.into_parts();
+            collector.add_error_entry(err_key, entry);
         }
     }
 
@@ -1657,6 +1723,9 @@ fn extract_json_string<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option
 }
 
 fn extract_json_service(map: &Map<String, Value>) -> Option<&str> {
+    // Check explicit service/logger/controller keys BEFORE `name`, because
+    // Kubernetes `controller-runtime` sets `"controller"` to the controller
+    // and `"name"` to the per-reconcile Kubernetes object name (`ord-42`, ...).
     if let Some(svc) = extract_json_string(
         map,
         &[
@@ -1664,14 +1733,22 @@ fn extract_json_service(map: &Map<String, Value>) -> Option<&str> {
             "service.name",
             "SourceContext",
             "logger",
+            "controller",
             "component",
             "module",
             "target",
             "app",
-            "name",
             "subsystem",
         ],
     ) {
+        return Some(svc);
+    }
+    // Avoid promoting K8s resource instance `"name"` when `"controllerKind"` /
+    // `"namespace"` / `"reconcileID"` indicate a Kubernetes object context.
+    let is_k8s_object_ctx = map.contains_key("reconcileID")
+        || map.contains_key("controllerKind")
+        || map.contains_key("controllerGroup");
+    if !is_k8s_object_ctx && let Some(svc) = extract_json_string(map, &["name"]) {
         return Some(svc);
     }
     // OpenTelemetry `Resource` / `resource` (`{"service.name": "..."}` or OTLP attributes array).
@@ -1771,12 +1848,15 @@ fn handle_json_log(
     let has_err_field = [
         "err",
         "error",
+        "errorVerbose",
         "exception",
         "Exception",
         "@x",
         "exc_info",
         "stack",
         "stacktrace",
+        "stack_trace",
+        "stackTrace",
         "traceback",
         "panic",
     ]
@@ -1867,7 +1947,7 @@ fn handle_json_log(
         let entry = ErrorEntry {
             severity,
             service: service_owned,
-            header: truncate_utf8_cow(&header, MAX_ERROR_LINE_BYTES).into_owned(),
+            header: truncate_preserving_redaction(&header, MAX_ERROR_LINE_BYTES).into_owned(),
             frames,
             middle_causes: Vec::new(),
             omitted_frames: omitted,
@@ -1924,38 +2004,53 @@ fn format_json_error(
         append_normalized_template(m, &mut sig);
     }
 
-    // Collect embedded stack traces (top-level, Serilog `@x`/`Exception`,
-    // structlog multi-line `exception`, OTel `Attributes.exception.stacktrace`,
-    // or nested inside `err`/`error`).
-    let mut stack_text: Option<&str> = None;
+    // Collect embedded stack traces (top-level Zap/slog/zerolog/Pino/Serilog/structlog,
+    // Zap `errorVerbose`, OTel `Attributes.exception.stacktrace`, nested inside `err`/`error`,
+    // or Go zerolog structured array `"stack": [{"func":...,"source":...,"line":...}]`).
+    let mut stack_text: Option<Cow<'_, str>> = None;
     for key in [
         "stack",
         "stacktrace",
+        "stack_trace",
+        "stackTrace",
         "traceback",
         "exc_info",
         "@x",
         "Exception",
     ] {
-        if let Some(Value::String(s)) = map.get(key)
-            && !s.trim().is_empty()
-        {
-            stack_text = Some(s.as_str());
-            break;
+        if let Some(val) = map.get(key) {
+            match val {
+                Value::String(s) if !s.trim().is_empty() => {
+                    stack_text = Some(Cow::Borrowed(s.as_str()));
+                    break;
+                }
+                Value::Array(arr) if !arr.is_empty() => {
+                    if let Some(rendered) = format_zerolog_stack_array(arr) {
+                        stack_text = Some(Cow::Owned(rendered));
+                        break;
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    if stack_text.is_none()
-        && let Some(Value::String(s)) = map.get("exception")
-        && s.contains('\n')
-        && !s.trim().is_empty()
-    {
-        stack_text = Some(s.as_str());
+    if stack_text.is_none() {
+        for key in ["errorVerbose", "exception"] {
+            if let Some(Value::String(s)) = map.get(key)
+                && s.contains('\n')
+                && !s.trim().is_empty()
+            {
+                stack_text = Some(Cow::Borrowed(s.as_str()));
+                break;
+            }
+        }
     }
     if stack_text.is_none()
         && let Some(attrs) = otel_attributes(map)
         && let Some(Value::String(s)) = attrs.get("exception.stacktrace")
         && !s.trim().is_empty()
     {
-        stack_text = Some(s.as_str());
+        stack_text = Some(Cow::Borrowed(s.as_str()));
     }
     if stack_text.is_none() {
         for key in ["err", "error"] {
@@ -1963,11 +2058,13 @@ fn format_json_error(
                 && let Some(Value::String(s)) = inner
                     .get("stack")
                     .or_else(|| inner.get("stacktrace"))
+                    .or_else(|| inner.get("stack_trace"))
+                    .or_else(|| inner.get("stackTrace"))
                     .or_else(|| inner.get("traceback"))
                     .or_else(|| inner.get("exc_info"))
                 && !s.trim().is_empty()
             {
-                stack_text = Some(s.as_str());
+                stack_text = Some(Cow::Borrowed(s.as_str()));
                 break;
             }
         }
@@ -2037,6 +2134,7 @@ fn format_json_error(
         "Resource",
         "resource",
         "logger",
+        "controller",
         "component",
         "module",
         "target",
@@ -2045,10 +2143,14 @@ fn format_json_error(
         "subsystem",
         "stack",
         "stacktrace",
+        "stack_trace",
+        "stackTrace",
+        "errorVerbose",
         "traceback",
         "exc_info",
         "@x",
         "Exception",
+        "source",
         "pid",
         "hostname",
         "v",
@@ -2101,6 +2203,14 @@ fn format_json_error(
         }
     }
 
+    // Concisely format Go `log/slog` `source` object (`{"function":...,"file":...,"line":N}`).
+    if let Some(Value::Object(src)) = map.get("source")
+        && let Some(loc) = format_slog_source(src)
+    {
+        details.push(format!("source={loc}"));
+        sig_details.push(format!("source={}", normalize_template(&loc)));
+    }
+
     // Add remaining concise non-metadata fields so no useful error context is dropped.
     let mut extra_budget = 4usize;
     for (key, val) in map {
@@ -2121,6 +2231,8 @@ fn format_json_error(
                 "trace_id"
                     | "span_id"
                     | "correlation_id"
+                    | "reconcileID"
+                    | "reconcile_id"
                     | "rid"
                     | "cid"
                     | "id"
@@ -2148,13 +2260,22 @@ fn format_json_error(
 
     let (frames, omitted) = match stack_text {
         Some(raw_stack) => {
-            let lines: Vec<String> = raw_stack
+            // Collapse external/runtime frames in long embedded multi-line stack traces
+            // (Go zap/controller-runtime/slog, Node, Python, Java, Rust) before head/tail
+            // clipping so user frames in the middle of deep stacks stay pinned.
+            let collapsed = crate::stacktrace::collapse(&raw_stack, None, None);
+            let stack_src = collapsed.as_deref().unwrap_or(raw_stack.as_ref());
+            let lines: Vec<String> = stack_src
                 .lines()
                 .map(|l| l.trim_end())
                 .filter(|l| !l.trim().is_empty())
                 .map(|l| {
-                    truncate_utf8_cow(&format!("  {}", l.trim_start()), MAX_FRAME_LINE_BYTES)
-                        .into_owned()
+                    let formatted = if l.starts_with('\t') {
+                        format!("    {}", l.trim_start())
+                    } else {
+                        format!("  {}", l.trim_start())
+                    };
+                    truncate_preserving_redaction(&formatted, MAX_FRAME_LINE_BYTES).into_owned()
                 })
                 .collect();
             if lines.len() > MAX_FRAMES_HEAD + MAX_FRAMES_TAIL {
@@ -2174,8 +2295,67 @@ fn format_json_error(
         sig.push('\n');
         append_normalized_template(first_frame.trim(), &mut sig);
     }
+    if frames.len() > 1
+        && let Some(last_frame) = frames.last()
+    {
+        sig.push('\n');
+        append_normalized_template(last_frame.trim(), &mut sig);
+    }
 
     (header, frames, omitted, sig)
+}
+
+fn format_zerolog_stack_array(arr: &[Value]) -> Option<String> {
+    let mut out = String::new();
+    for item in arr {
+        let Value::Object(obj) = item else {
+            return None;
+        };
+        let func = obj.get("func").and_then(Value::as_str).unwrap_or("");
+        let source = obj.get("source").and_then(Value::as_str).unwrap_or("");
+        let line = obj.get("line").map(|v| match v {
+            Value::String(s) => s.as_str().to_owned(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        });
+        if func.is_empty() && source.is_empty() {
+            continue;
+        }
+        if !func.is_empty() {
+            out.push_str(func);
+            out.push('\n');
+        }
+        if !source.is_empty() {
+            out.push('\t');
+            out.push_str(source);
+            if let Some(l) = line
+                && !l.is_empty()
+            {
+                out.push(':');
+                out.push_str(&l);
+            }
+            out.push('\n');
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn format_slog_source(src: &Map<String, Value>) -> Option<String> {
+    let file = src.get("file").and_then(Value::as_str).unwrap_or("").trim();
+    let func = src
+        .get("function")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let line = src.get("line").and_then(Value::as_u64);
+    let short_file = file.rsplit_once('/').map_or(file, |(_, tail)| tail);
+    match (short_file.is_empty(), func.is_empty(), line) {
+        (false, _, Some(l)) => Some(format!("{short_file}:{l}")),
+        (false, _, None) => Some(short_file.to_owned()),
+        (true, false, Some(l)) => Some(format!("{func}:{l}")),
+        (true, false, None) => Some(func.to_owned()),
+        _ => None,
+    }
 }
 
 fn format_json_field_value(val: &Value, strip_nested_stack: bool) -> String {
@@ -6653,5 +6833,204 @@ mod tests {
             out.contains("×35 [otel-ingest] INFO synced span batch <num>"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn k8s_controller_runtime_go_zap_zerolog_slog_embedded_stacks_and_anyhow_chains() {
+        let mut stdout = String::new();
+        let mut line_no = 0usize;
+        let mut push = |line: &str| -> usize {
+            stdout.push_str(line);
+            stdout.push('\n');
+            line_no += 1;
+            line_no
+        };
+
+        // 1. Kubernetes `controller-runtime` (Zap JSON) routine reconciles across 40 distinct
+        //    object `"name"` values (`ord-001`..`ord-040`) MUST group under `"controller": "order"`,
+        //    never creating 40 separate services!
+        for i in 1..=40 {
+            push(&format!(
+                r#"{{"level":"info","ts":"2026-12-27T10:00:{:02}Z","msg":"Successfully reconciled resource","controller":"order","controllerGroup":"app.example.io","controllerKind":"Order","namespace":"prod","name":"ord-{i:03}","reconcileID":"11111111-2222-3333-4444-{i:012}"}}"#,
+                i % 60
+            ));
+        }
+
+        // Two controller-runtime errors with different `reconcileID`s and a deep multi-line
+        // `\n\t`-embedded Go `stacktrace` where the user's `OrderReconciler.Reconcile` frame
+        // sits behind 5 controller-runtime / client-go frames and above 4 runtime frames.
+        let cr_stack = concat!(
+            r#"sigs.k8s.io/controller-runtime/pkg/internal/controller.(*Controller[...]).reconcileHandler\n\t/go/pkg/mod/sigs.k8s.io/controller-runtime@v0.19.0/pkg/internal/controller/controller.go:316\n"#,
+            r#"sigs.k8s.io/controller-runtime/pkg/internal/controller.(*Controller[...]).processNextWorkItem\n\t/go/pkg/mod/sigs.k8s.io/controller-runtime@v0.19.0/pkg/internal/controller/controller.go:263\n"#,
+            r#"sigs.k8s.io/controller-runtime/pkg/internal/controller.(*Controller[...]).Start.func2.2\n\t/go/pkg/mod/sigs.k8s.io/controller-runtime@v0.19.0/pkg/internal/controller/controller.go:224\n"#,
+            r#"k8s.io/apimachinery/pkg/util/wait.BackoffUntil.func1\n\t/go/pkg/mod/k8s.io/apimachinery@v0.31.0/pkg/util/wait/backoff.go:226\n"#,
+            r#"github.com/acme/operator/internal/controller.(*OrderReconciler).Reconcile\n\t/workspace/internal/controller/order_controller.go:88\n"#,
+            r#"net/http.HandlerFunc.ServeHTTP\n\t/usr/local/go/src/net/http/server.go:2220\n"#,
+            r#"runtime.doInit1\n\t/usr/local/go/src/runtime/proc.go:7290\n"#,
+            r#"runtime.main\n\t/usr/local/go/src/runtime/proc.go:272\n"#,
+            r#"runtime.goexit\n\t/usr/local/go/src/runtime/asm_amd64.s:1695"#
+        );
+        let cr_err1 = push(&format!(
+            r#"{{"level":"error","ts":"2026-12-27T10:01:01Z","msg":"Reconciler error","controller":"order","controllerGroup":"app.example.io","controllerKind":"Order","namespace":"prod","name":"ord-041","reconcileID":"req-alpha-1","error":"failed to sync pod: connection refused","stacktrace":"{cr_stack}"}}"#
+        ));
+        let cr_err2 = push(&format!(
+            r#"{{"level":"error","ts":"2026-12-27T10:01:02Z","msg":"Reconciler error","controller":"order","controllerGroup":"app.example.io","controllerKind":"Order","namespace":"prod","name":"ord-042","reconcileID":"req-beta-2","error":"failed to sync pod: connection refused","stacktrace":"{cr_stack}"}}"#
+        ));
+
+        // 2. Go `zap` error with `errorVerbose` multi-line stack + float epoch `ts`.
+        let zap_err = push(
+            r#"{"level":"dpanic","ts":1735293665.123,"logger":"payments","caller":"pay/charge.go:77","msg":"ledger invariant broken","error":"negative balance","errorVerbose":"negative balance\ngithub.com/acme/pay.Charge\n\t/workspace/pay/charge.go:77"}"#,
+        );
+
+        // 3. Go `zerolog` JSON with structured array `"stack": [{"func":...,"source":...,"line":...}]`.
+        let zerolog_err = push(
+            r#"{"level":"error","service":"ledger","time":"2026-12-27T10:01:06Z","error":"pq: deadlock detected","stack":[{"func":"github.com/acme/ledger.Commit","source":"/workspace/ledger/tx.go","line":"142"},{"func":"runtime.goexit","source":"/usr/local/go/src/runtime/asm_amd64.s","line":"1695"}],"message":"transaction aborted"}"#,
+        );
+
+        // 4. Go `slog` JSON with `"source": {"function":...,"file":...,"line":...}` + multi-line `"stack"`.
+        let slog_err = push(
+            r#"{"time":"2026-12-27T10:01:07.500Z","level":"ERROR","service":"ingest","source":{"function":"main.handleBatch","file":"/workspace/cmd/ingest/main.go","line":93},"msg":"batch ingest failed","err":"context deadline exceeded","stack":"main.handleBatch\n\t/workspace/cmd/ingest/main.go:93"}"#,
+        );
+
+        let out = format(&stdout, "", 8192).expect("Go/K8s JSON log stream should fold");
+        // Routine controller-runtime reconciles must fold into 1 pattern under `[order]`, NOT 40 services!
+        assert!(
+            out.contains("×40 [order] INFO Successfully reconciled resource"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("ord-001") && !out.contains("40 services"),
+            "object names must not explode services:\n{out}"
+        );
+        // Identical controller-runtime reconciler errors dedup across reconcileID (`×2`) while
+        // pinning the user's `OrderReconciler.Reconcile` frame and folding controller-runtime/runtime!
+        assert!(
+            out.contains(&format!("[stdout:{cr_err1}]"))
+                && out.contains(&format!("last stdout:{cr_err2}")),
+            "{out}"
+        );
+        assert!(
+            out.contains("OrderReconciler).Reconcile") && out.contains("order_controller.go:88"),
+            "user controller frame must be pinned:\n{out}"
+        );
+        assert!(
+            out.contains("runtime/dependency frames"),
+            "external Go runtime/controller-runtime frames should fold:\n{out}"
+        );
+        // Zap `errorVerbose`, zerolog array `stack`, and slog `source` + `stack` all preserved!
+        assert!(
+            out.contains(&format!("[stdout:{zap_err}]"))
+                && out.contains("[payments] DPANIC ledger invariant broken")
+                && out.contains("pay/charge.go:77"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("[stdout:{zerolog_err}]"))
+                && out.contains("[ledger] ERROR transaction aborted")
+                && out.contains("github.com/acme/ledger.Commit")
+                && out.contains("/workspace/ledger/tx.go:142"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("[stdout:{slog_err}]"))
+                && out.contains("[ingest] ERROR batch ingest failed")
+                && out.contains("source=main.go:93")
+                && out.contains("main.handleBatch"),
+            "{out}"
+        );
+
+        // 5. Plain-text Rust `anyhow` error with blank lines before `Caused by:` and
+        //    `Stack backtrace:` stays unified inside ONE error block!
+        let mut anyhow_log = String::new();
+        for i in 1..=20 {
+            let _ = writeln!(
+                anyhow_log,
+                "2026-12-27T10:00:{:02}Z INFO worker processed job {i}",
+                i % 60
+            );
+        }
+        anyhow_log.push_str(concat!(
+            "Error: failed to run migration\n",
+            "\n",
+            "Caused by:\n",
+            "    0: migration 20261227_init failed\n",
+            "    1: relation \"orders\" already exists\n",
+            "\n",
+            "Stack backtrace:\n",
+            "   0: migrate::run\n",
+            "             at src/migrate.rs:31:12\n",
+        ));
+        let a_out = format(&anyhow_log, "", 4096).expect("anyhow log should fold");
+        assert!(a_out.contains("Error: failed to run migration"), "{a_out}");
+        assert!(a_out.contains("Caused by:"), "{a_out}");
+        assert!(
+            a_out.contains("1: relation \"orders\" already exists"),
+            "{a_out}"
+        );
+        assert!(a_out.contains("[stdout:21-29]"), "{a_out}");
+    }
+
+    #[test]
+    fn scale_10000_line_linear_time_with_multi_service_errors_and_blank_runs() {
+        // Build a 10,000+ line adversarial log combining:
+        // - 8,500 routine JSON/text lines across 5 services
+        // - 500 distinct services emitting open ERROR lines (tests O(1) open_blocks map!)
+        // - 1,000 consecutive blank lines immediately after an open Python traceback
+        //   (tests O(1) bounded `keep_open_across_blank` lookahead!)
+        let mut stdout = String::with_capacity(900_000);
+        let mut line_no = 0usize;
+        for i in 0..8_500 {
+            let svc = match i % 5 {
+                0 => "api",
+                1 => "worker",
+                2 => "auth",
+                3 => "billing",
+                _ => "search",
+            };
+            let _ = writeln!(
+                stdout,
+                r#"{{"ts":"2026-12-27T10:{:02}:{:02}Z","level":"info","service":"{svc}","msg":"handled request req-{i:06} in {}ms"}}"#,
+                (i / 60) % 60,
+                i % 60,
+                5 + (i % 40)
+            );
+            line_no += 1;
+        }
+        for s in 0..500 {
+            let _ = writeln!(
+                stdout,
+                "svc-{s:03} | 2026-12-27T11:00:00Z ERROR upstream timeout on shard {s}"
+            );
+            line_no += 1;
+        }
+        let py_start = line_no + 1;
+        stdout.push_str("Traceback (most recent call last):\n");
+        stdout.push_str("  File \"/app/worker.py\", line 42, in run\n");
+        stdout.push_str("    raise RuntimeError(\"boom\")\n");
+        stdout.push_str("RuntimeError: boom\n");
+        line_no += 4;
+        for _ in 0..1_000 {
+            stdout.push('\n');
+            line_no += 1;
+        }
+        assert!(line_no >= 10_000);
+
+        let started = std::time::Instant::now();
+        let out = format(&stdout, "", 8192).expect("10,000-line log should fold");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "10,000-line log folding took {:?} (expected linear time)",
+            elapsed
+        );
+        assert!(out.len() <= 8192, "len={}", out.len());
+        assert!(out.contains("10004 log lines"), "{out}");
+        assert!(
+            out.contains("[stdout:1-") || out.contains("×1700 [api]"),
+            "{out}"
+        );
+        assert!(py_start > 8500);
+        // Errors are prioritized first in report and bounded cleanly within max_bytes.
+        assert!(out.contains("Errors & warnings:\n"), "{out}");
     }
 }
