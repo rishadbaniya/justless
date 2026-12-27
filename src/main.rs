@@ -1,7 +1,7 @@
 mod doctor;
 
 use justless_affected::testrun;
-use justless_analytics::{discover, learn, stats};
+use justless_analytics::{discover, filters_cli, learn, stats};
 use justless_core::{cli_args, redact, text, workspace};
 use justless_graph::{context, find, impact, index, lookup, map, pack, review};
 use justless_hooks::{agents, global, mcp, rewrite, shellread, uninstall};
@@ -377,6 +377,7 @@ fn cli() -> Command<'static> {
         .subcommand(mcp::command())
         .subcommand(doctor::command())
         .subcommand(rewrite::command())
+        .subcommand(filters_cli::command())
         .subcommand(
             Command::new("rename")
                 .about("Rename a symbol across the workspace using AST-verified spans")
@@ -685,6 +686,7 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
         ("doctor", sub) => return doctor::run(&workspace, sub, matches.is_present("root")),
         ("exec", sub) => return exec::run(&workspace, sub),
         ("rewrite", sub) => rewrite::run(&workspace, sub)?,
+        ("filters", sub) => filters_cli::run(&workspace, sub)?,
         ("map", sub) => map::run(&workspace, sub)?,
         ("affected", sub) => impact::run(&workspace, sub)?,
         ("review", sub) => review::run(&workspace, sub)?,

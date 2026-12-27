@@ -6268,8 +6268,8 @@ fn doctor_accepts_every_agent_that_init_sets_up() {
     let expected = [
         "✓ Hooks: .claude/settings.json has all 8 Justless hooks (session-start, after-compact, before-command, after-read, after-search, after-bash, after-edit, before-compact)",
         "✓ Hooks: .codex/hooks.json has all 3 ",
-        "✓ Hooks: .cursor/hooks.json has both ",
-        "✓ Hooks: .gemini/settings.json has both ",
+        "✓ Hooks: .cursor/hooks.json has all 4 ",
+        "✓ Hooks: .gemini/settings.json has all 4 ",
         "✓ Hooks: .github/hooks/justless.json has both ",
         "✓ Hooks: .agents/hooks.json has all 7 ",
         "✓ Plugin: .opencode/plugins/justless.js is current",
@@ -6423,7 +6423,7 @@ fn doctor_names_stale_setup_and_its_fixes_clear_it() {
     fs::write(&cursor, config.to_string()).unwrap();
     let (status, text) = doctor_text(root, tools.path());
     assert_eq!(status, Some(0), "{text}");
-    assert!(text.contains("✓ Hooks: .cursor/hooks.json has both Justless hooks"));
+    assert!(text.contains("✓ Hooks: .cursor/hooks.json has all 4 Justless hooks"));
 }
 
 #[cfg(unix)]
@@ -7021,7 +7021,7 @@ fn init_remove_restores_every_file_byte_for_byte() {
         "\n  GEMINI.md: remove the Justless section and delete the file, which held nothing else\n",
         "\n  .claude/settings.json: remove 8 hooks\n",
         "\n  .codex/config.toml: remove the justless MCP server\n",
-        "\n  .gemini/settings.json: remove 2 hooks and the justless MCP server\n",
+        "\n  .gemini/settings.json: remove 4 hooks and the justless MCP server\n",
         "\n  .opencode/plugins/justless.js: delete the Justless plugin\n",
         "\n  .github/hooks/justless.json: remove 2 hooks and delete the file, which held nothing else\n",
         "\n  .github/hooks/: remove the empty directory\n",
@@ -7178,7 +7178,7 @@ fn init_remove_refuses_malformed_config_and_keeps_shared_instructions() {
 
     // Codex still reads AGENTS.md, so removing Cursor keeps the section.
     let output = success(&root, &["init", "--remove", "--agent", "cursor"]);
-    assert!(output.contains("\n  .cursor/hooks.json: removed 2 hooks and deleted the file"));
+    assert!(output.contains("\n  .cursor/hooks.json: removed 4 hooks and deleted the file"));
     assert!(output.contains("\nKept the Justless section in AGENTS.md, which codex also reads.\n"));
     assert!(!output.contains("--purge"));
     assert!(!root.join(".cursor").exists());
@@ -7339,7 +7339,7 @@ fn init_remove_reports_what_it_did_before_a_failure_and_a_rerun_finishes() {
         assert!(stderr(&output).contains(failed), "{}", stderr(&output));
         let rerun = success(&root, &["init", "--remove"]);
         assert!(
-            rerun.contains("\n  .cursor/hooks.json: removed 2 hooks and deleted the file"),
+            rerun.contains("\n  .cursor/hooks.json: removed 4 hooks and deleted the file"),
             "{rerun}"
         );
         assert!(rerun.contains("\n  .cursor/: removed the empty directory\n"));
