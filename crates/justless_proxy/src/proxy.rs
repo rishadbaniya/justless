@@ -1024,7 +1024,11 @@ impl Shared {
                 // Why the boundary stayed where it is, when more could clear.
                 planned.reason = decision.held;
             }
-            None => planned.reason = Some("unparsed"),
+            None => {
+                self.rollback_boundary(planned, now);
+                planned.movement = None;
+                planned.reason = Some("unparsed");
+            }
         }
     }
 
@@ -1357,6 +1361,8 @@ fn handle(
         if let Some((key, fingerprint)) = planned.pending_prefix.take() {
             record.prefix_drift = lock(&shared.prefixes).observe(key, fingerprint);
         }
+    } else {
+        shared.rollback_boundary(&mut planned, now);
     }
     let observe = candidate && endpoint.is_anthropic();
     let mut observer = if observe {
@@ -1537,20 +1543,15 @@ fn relay(
     let mut chunked = false;
     for (name, value) in headers {
         match name.as_str() {
-            "content-length" => {
-                match std::str::from_utf8(value.as_bytes())
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                {
-                    Some(n) if !bad_length && length.is_none_or(|prev| prev == n) => {
-                        length = Some(n);
-                    }
-                    _ => {
-                        length = None;
-                        bad_length = true;
-                    }
+            "content-length" => match http::parse_content_length(value.as_bytes()) {
+                Some(n) if !bad_length && length.is_none_or(|prev| prev == n) => {
+                    length = Some(n);
                 }
-            }
+                _ => {
+                    length = None;
+                    bad_length = true;
+                }
+            },
             "transfer-encoding" => chunked = true,
             name if http::hop_by_hop(name) || is_extra_hop_by_hop(name, &nominated) => {}
             name => out.push((name.to_owned(), value.as_bytes().to_vec())),
@@ -1888,6 +1889,73 @@ mod tests {
             line.starts_with("200 chat_completions gpt-4oFAKELOG - · compact · 0.2s")
                 || line.starts_with("200 chat_completions gpt-4oFAKELOG - · compact · 0.3s"),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn decide_rolls_back_boundary_when_splice_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (jobs, _rx) = mpsc::channel();
+        let shared = Shared {
+            ws: Workspace {
+                root: dir.path().to_owned(),
+                cwd: dir.path().to_owned(),
+                state: dir.path().join(".justless"),
+                origin: dir.path().to_owned(),
+            },
+            options: plan::Options {
+                floor: 1000,
+                clear_at_least: 100,
+                payback: 1000,
+                cold_after: Some(0),
+                keep: 2,
+                clear: true,
+                ..plan::Options::default()
+            },
+            archive: false,
+            verbose: false,
+            upstream: Upstream::new("http://127.0.0.1:9").unwrap(),
+            store: Mutex::new(state::Store::load(dir.path().join("conversations.json"))),
+            refused: Mutex::new(HashSet::new()),
+            prefixes: Mutex::new(plan::PrefixTracker::default()),
+            sticky: Mutex::new(compact::StickyCache::default()),
+            jobs,
+            totals: Arc::new(Mutex::new(Totals::default())),
+            log: Log::open(dir.path().join("proxy.log")),
+            stopping: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+        };
+        let mut messages = vec![json!({"role":"user","content":"go"})];
+        for i in 0..6 {
+            let id = format!("toolu_{i:02}");
+            messages.push(json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":"Read","input":{"file_path":format!("src/f{i}.rs")}}]}));
+            messages.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"x".repeat(2000)}]}));
+        }
+        let raw =
+            serde_json::to_vec(&json!({"model":"claude-opus-5-5","messages":messages})).unwrap();
+        let parsed = Body::parse(&raw).unwrap();
+        let req = Request::read(&parsed).unwrap();
+        let head = test_head(&[]);
+        let mut planned = Planned::default();
+        // Invalid JSON in `live_body` forces `Body::parse` / `plan::splice` to return None.
+        shared.decide(
+            &head,
+            &parsed,
+            Some(b"{invalid-json"),
+            &req,
+            Endpoint::Messages,
+            1_000,
+            &mut planned,
+        );
+        assert_eq!(planned.reason, Some("unparsed"));
+        assert!(planned.movement.is_none());
+        assert!(planned.moved_boundary.is_none());
+        let store = lock(&shared.store);
+        assert!(
+            store
+                .get("toolu_00")
+                .is_none_or(|conv| conv.boundaries.is_empty()),
+            "unapplied boundary must be rolled back when splice returns None"
         );
     }
 }

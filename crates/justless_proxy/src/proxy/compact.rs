@@ -55,7 +55,7 @@ use super::diff;
 use super::html;
 use super::ledger::LiveCompacted;
 use super::plan::{self, Body, Options};
-use super::tool_views;
+use super::tool_views::{self, is_secret_path};
 use justless_core::workspace::Workspace;
 use justless_state::history::human_bytes;
 use justless_syntax::polyglot::Grammar;
@@ -73,6 +73,10 @@ const MAX_STICKY_ENTRIES: usize = 2048;
 const MAX_STICKY_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum recursive depth when unwrapping nested JSON tool-output envelopes.
 const MAX_ENVELOPE_DEPTH: usize = 3;
+/// Maximum recursive depth walked inside JSON payloads when screening for
+/// secret file paths (`FILE_PATH_KEYS`), Kubernetes Secret objects, and nested
+/// YAML/JSON Secret manifests.
+const MAX_SECRET_JSON_DEPTH: usize = 6;
 
 static LOG_ISO_TS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -134,19 +138,48 @@ pub enum StickyEndpoint {
 pub enum StickyLocator {
     /// Keyed by provider call ID (`tool_use_id`, `tool_call_id`, `call_id`, or
     /// Gemini `functionResponse.id`). `field_key` distinguishes named fields in
-    /// Gemini `functionResponse.response`.
+    /// Gemini `functionResponse.response`, and `block_idx` distinguishes parts
+    /// within an array-valued content/output field so a later uncached block
+    /// can never replay onto an earlier protected block with identical text.
     CallId {
         call_id: String,
         field_key: Option<String>,
+        block_idx: Option<usize>,
     },
     /// Unkeyed Gemini `functionResponse` (absent `id`): keyed by
-    /// `(fn_name, field_key, part_idx)` so a skipped earlier sibling in the
-    /// same turn with identical text can never collide on StickyCache replay.
+    /// `(fn_name, field_key, part_idx, block_idx)` so a skipped earlier sibling
+    /// in the same turn with identical text can never collide on StickyCache replay.
     GeminiUnkeyed {
         fn_name: String,
         field_key: String,
         part_idx: usize,
+        block_idx: Option<usize>,
     },
+}
+
+impl StickyLocator {
+    fn with_block_idx(&self, idx: usize) -> Self {
+        match self {
+            Self::CallId {
+                call_id, field_key, ..
+            } => Self::CallId {
+                call_id: call_id.clone(),
+                field_key: field_key.clone(),
+                block_idx: Some(idx),
+            },
+            Self::GeminiUnkeyed {
+                fn_name,
+                field_key,
+                part_idx,
+                ..
+            } => Self::GeminiUnkeyed {
+                fn_name: fn_name.clone(),
+                field_key: field_key.clone(),
+                part_idx: *part_idx,
+                block_idx: Some(idx),
+            },
+        }
+    }
 }
 
 /// Exact lookup key for replaying a previously compacted tool result on later turns.
@@ -277,12 +310,12 @@ impl StickyCache {
 
 fn sticky_weight(key: &StickyKey, entry: &StickyEntry) -> usize {
     let locator_bytes = match &key.locator {
-        StickyLocator::CallId { call_id, field_key } => {
-            call_id.len() + field_key.as_ref().map_or(0, String::len)
-        }
+        StickyLocator::CallId {
+            call_id, field_key, ..
+        } => call_id.len() + field_key.as_ref().map_or(0, String::len) + 8,
         StickyLocator::GeminiUnkeyed {
             fn_name, field_key, ..
-        } => fn_name.len() + field_key.len() + 8,
+        } => fn_name.len() + field_key.len() + 16,
     };
     entry.encoded_json.len() + locator_bytes + 96
 }
@@ -446,6 +479,7 @@ pub fn compact_live_zone(
             let locator = call_id.map(|call_id| StickyLocator::CallId {
                 call_id,
                 field_key: None,
+                block_idx: None,
             });
             compact_field_raw(
                 ws,
@@ -494,6 +528,7 @@ fn replay_anthropic_blocks(
         let locator = StickyLocator::CallId {
             call_id,
             field_key: None,
+            block_idx: None,
         };
         replay_field_raw(
             body,
@@ -579,6 +614,7 @@ pub fn compact_openai_chat_live_zone(
             let locator = StickyLocator::CallId {
                 call_id,
                 field_key: None,
+                block_idx: None,
             };
             replay_field_raw(
                 body,
@@ -622,6 +658,7 @@ pub fn compact_openai_chat_live_zone(
             let locator = call_id.map(|call_id| StickyLocator::CallId {
                 call_id,
                 field_key: None,
+                block_idx: None,
             });
             compact_field_raw(
                 ws,
@@ -741,6 +778,7 @@ pub fn compact_openai_responses_live_zone(
             let locator = StickyLocator::CallId {
                 call_id,
                 field_key: None,
+                block_idx: None,
             };
             replay_field_raw(
                 body,
@@ -784,6 +822,7 @@ pub fn compact_openai_responses_live_zone(
             let locator = call_id.map(|call_id| StickyLocator::CallId {
                 call_id,
                 field_key: None,
+                block_idx: None,
             });
             compact_field_raw(
                 ws,
@@ -954,16 +993,15 @@ pub fn compact_gemini_live_zone(
             let Some(resp_members) = plan::parse_members(resp_raw.get()) else {
                 continue;
             };
+            let matched_file_hint = matched.as_ref().and_then(|m| m.file_path.as_deref());
             if has_non_null_member(&resp_members, "cache_control")
                 || raw_has_k8s_secret_object(resp_raw.get())
+                || json_str_has_secret_guard(resp_raw.get(), matched_file_hint)
             {
                 continue;
             }
             let resp_path_hint = envelope_file_hint(&resp_members);
-            let file_hint = merge_envelope_file_hint(
-                matched.as_ref().and_then(|m| m.file_path.as_deref()),
-                resp_path_hint.as_deref(),
-            );
+            let file_hint = merge_envelope_file_hint(matched_file_hint, resp_path_hint.as_deref());
             let cmd_hint = matched.as_ref().and_then(|m| m.command.as_deref());
             let has_binary_mime = member_str(&resp_members, "mimeType")
                 .or_else(|| member_str(&resp_members, "mime_type"))
@@ -996,11 +1034,13 @@ pub fn compact_gemini_live_zone(
                     Some(id) => Some(StickyLocator::CallId {
                         call_id: id.clone(),
                         field_key: Some(key.clone()),
+                        block_idx: None,
                     }),
                     None if !fn_name.is_empty() => Some(StickyLocator::GeminiUnkeyed {
                         fn_name: fn_name.clone(),
                         field_key: key.clone(),
                         part_idx,
+                        block_idx: None,
                     }),
                     None => None,
                 };
@@ -1038,11 +1078,13 @@ pub fn compact_gemini_live_zone(
                     Some(id) => Some(StickyLocator::CallId {
                         call_id: id.clone(),
                         field_key: None,
+                        block_idx: None,
                     }),
                     None if !fn_name.is_empty() => Some(StickyLocator::GeminiUnkeyed {
                         fn_name: fn_name.clone(),
                         field_key: String::new(),
                         part_idx,
+                        block_idx: None,
                     }),
                     None => None,
                 };
@@ -1111,6 +1153,7 @@ fn replay_gemini_parts(
                 StickyLocator::CallId {
                     call_id: id.clone(),
                     field_key: None,
+                    block_idx: None,
                 },
                 false,
             )),
@@ -1119,6 +1162,7 @@ fn replay_gemini_parts(
                     fn_name: fn_name.clone(),
                     field_key: String::new(),
                     part_idx,
+                    block_idx: None,
                 },
                 true,
             )),
@@ -1168,6 +1212,7 @@ fn replay_gemini_parts(
                     StickyLocator::CallId {
                         call_id: id.clone(),
                         field_key: Some(key.clone()),
+                        block_idx: None,
                     },
                     false,
                 ),
@@ -1176,6 +1221,7 @@ fn replay_gemini_parts(
                         fn_name: fn_name.clone(),
                         field_key: key.clone(),
                         part_idx,
+                        block_idx: None,
                     },
                     true,
                 ),
@@ -2039,7 +2085,7 @@ fn replay_field_raw(
         let Ok(inner_blocks) = serde_json::from_str::<Vec<&RawValue>>(field_raw.get()) else {
             return;
         };
-        for inner in inner_blocks {
+        for (idx, inner) in inner_blocks.into_iter().enumerate() {
             let Some(inner_members) = plan::parse_members(inner.get()) else {
                 continue;
             };
@@ -2055,12 +2101,13 @@ fn replay_field_raw(
             if !text_raw.get().trim_start().starts_with('"') {
                 continue;
             }
+            let block_locator = locator.with_block_idx(idx);
             let sub_track = track_unkeyed.as_mut().map(|(min, set)| (*min, &mut **set));
             replay_string_raw(
                 body,
                 text_raw,
                 endpoint,
-                locator,
+                &block_locator,
                 turn_idx,
                 sticky,
                 min_before,
@@ -2162,10 +2209,17 @@ fn compact_field_raw(
         let Ok(inner_blocks) = serde_json::from_str::<Vec<&RawValue>>(field_raw.get()) else {
             return;
         };
-        // Only compact plain text parts strictly after any nested `cache_control`;
-        // images, documents, files, thinking blocks, and other block types stay
-        // byte-for-byte untouched.
-        for inner in after_last_cache_control(&inner_blocks) {
+        // Only compact plain text parts strictly after any nested `cache_control`
+        // (or Anthropic signed `thinking` block); images, documents, files,
+        // thinking blocks, and other block types stay byte-for-byte untouched.
+        let eligible = if endpoint == StickyEndpoint::Anthropic {
+            after_last_anthropic_protected_block(&inner_blocks)
+        } else {
+            after_last_cache_control(&inner_blocks)
+        };
+        let split = inner_blocks.len() - eligible.len();
+        for (offset, inner) in eligible.iter().enumerate() {
+            let block_idx = split + offset;
             let Some(inner_members) = plan::parse_members(inner.get()) else {
                 continue;
             };
@@ -2184,13 +2238,14 @@ fn compact_field_raw(
             if !text_raw.get().trim_start().starts_with('"') {
                 continue;
             }
+            let block_locator = locator.map(|loc| loc.with_block_idx(block_idx));
             if let Some(rep) = compact_string_raw(
                 ws,
                 body,
                 text_raw,
                 options,
                 endpoint,
-                locator,
+                block_locator.as_ref(),
                 file_hint,
                 cmd_hint,
                 turn_idx,
@@ -2317,9 +2372,8 @@ fn compact_string_raw(
     if already_justless_payload(&raw_text) || raw_text.contains('\0') {
         return None;
     }
-    if envelope_has_secret_path(&raw_text)
-        || contains_k8s_secret_manifest(&raw_text, file_hint)
-        || envelope_has_k8s_secret(&raw_text, file_hint)
+    if contains_k8s_secret_manifest(&raw_text, file_hint)
+        || json_str_has_secret_guard(&raw_text, file_hint)
     {
         return None;
     }
@@ -2380,7 +2434,14 @@ fn compact_string_raw(
         }
 
         let compacted = compact_payload(safe.as_ref(), body_budget, &ws.root, file_hint, cmd_hint)?;
-        let compacted_body = compacted.body.trim_end_matches('\n');
+        let raw_compacted = compacted.body.trim_end_matches('\n');
+        // Defense-in-depth: re-redact after compaction in case a structured
+        // decoder (such as `jsonview`) decoded JSON `\uXXXX` / `\/` escapes.
+        let redacted_compacted: Cow<'_, str> = match active_redactor {
+            Some(r) => r.text(raw_compacted),
+            None => Cow::Borrowed(raw_compacted),
+        };
+        let compacted_body = redacted_compacted.as_ref();
         if compacted_body.is_empty() {
             return None;
         }
@@ -2477,7 +2538,14 @@ fn compact_gemini_structured_response_raw(
         return None;
     }
     let orig_val: Value = serde_json::from_str(raw_obj).ok()?;
-    if !orig_val.is_object() || json_value_is_k8s_secret(&orig_val) {
+    if !orig_val.is_object()
+        || json_value_is_k8s_secret(&orig_val)
+        || json_value_has_secret_guard(
+            &orig_val,
+            file_hint.filter(|p| is_explicit_manifest_path(p)),
+            0,
+        )
+    {
         return None;
     }
 
@@ -2503,9 +2571,22 @@ fn compact_gemini_structured_response_raw(
     }
 
     let active_redactor = *redactor.get_or_insert_with(|| justless_core::redact::for_workspace(ws));
+    // Decode JSON `\uXXXX` / `\/` escapes before redaction so secrets obfuscated
+    // with unicode escapes (e.g. `\u0067hp_...`) are redacted before `jsonview`
+    // decodes and compacts the structured response.
+    let decoded_obj: Option<String> = if raw_obj.contains("\\u") || raw_obj.contains("\\/") {
+        if raw_obj.contains('\n') {
+            serde_json::to_string_pretty(&orig_val).ok()
+        } else {
+            serde_json::to_string(&orig_val).ok()
+        }
+    } else {
+        None
+    };
+    let redact_input = decoded_obj.as_deref().unwrap_or(raw_obj);
     let safe: Cow<'_, str> = match active_redactor {
-        Some(r) => r.text(raw_obj),
-        None => Cow::Borrowed(raw_obj),
+        Some(r) => r.text(redact_input),
+        None => Cow::Borrowed(redact_input),
     };
 
     let max_for_30pct = before.saturating_mul(100 - MIN_SAVED_PERCENT) / 100;
@@ -2526,7 +2607,12 @@ fn compact_gemini_structured_response_raw(
         else {
             break;
         };
-        let compacted_body = compacted.body.trim_end_matches('\n');
+        let raw_compacted = compacted.body.trim_end_matches('\n');
+        let redacted_compacted: Cow<'_, str> = match active_redactor {
+            Some(r) => r.text(raw_compacted),
+            None => Cow::Borrowed(raw_compacted),
+        };
+        let compacted_body = redacted_compacted.as_ref();
         if compacted_body.is_empty() {
             break;
         }
@@ -2791,6 +2877,9 @@ fn compact_json_envelope_for_live(
     let env = find_json_envelope(safe)?;
     let env_path = envelope_file_hint(&env.members);
     let inner_file_hint = merge_envelope_file_hint(file_hint, env_path.as_deref());
+    if inner_file_hint.is_some_and(is_secret_path) {
+        return None;
+    }
     // Re-redact the decoded string so secrets obfuscated by JSON escapes
     // (such as `\u0067hp_...` or `\/`) are always redacted before compaction.
     let safe_inner: Cow<'_, str> = match active_redactor {
@@ -2822,7 +2911,12 @@ fn compact_json_envelope_for_live(
         ) else {
             break;
         };
-        let compacted_inner = compacted.body.trim_end_matches('\n');
+        let raw_compacted = compacted.body.trim_end_matches('\n');
+        let redacted_compacted: Cow<'_, str> = match active_redactor {
+            Some(r) => r.text(raw_compacted),
+            None => Cow::Borrowed(raw_compacted),
+        };
+        let compacted_inner = redacted_compacted.as_ref();
         if compacted_inner.is_empty() {
             break;
         }
@@ -2896,9 +2990,20 @@ fn try_compact_json_envelope_inner(
     if depth >= MAX_ENVELOPE_DEPTH {
         return None;
     }
+    if file_hint.is_some_and(is_secret_path)
+        || cmd_hint.is_some_and(tool_views::cmd_hint_rejects_live_compaction)
+        || json_str_has_secret_guard(text, file_hint)
+    {
+        return None;
+    }
     let env = find_json_envelope(text)?;
     let env_path = envelope_file_hint(&env.members);
     let inner_file_hint = merge_envelope_file_hint(file_hint, env_path.as_deref());
+    if inner_file_hint.is_some_and(is_secret_path)
+        || contains_k8s_secret_manifest(&env.inner, inner_file_hint)
+    {
+        return None;
+    }
     let empty_envelope = encode_json_envelope(&env.members, env.dominant_idx, "")?;
     let json_content_budget = budget.saturating_sub(empty_envelope.len());
     if json_content_budget < 128 {
@@ -3040,66 +3145,93 @@ fn strip_line_number_gutter(text: &str) -> (String, usize) {
     (clean, start_line)
 }
 
-/// Whether `path` names a credential, dotenv, or Terraform variable/state file
-/// (`.env`, `.env.*`, `.env-*`, `.env_*`, `*.env`, `.tfvars`, `*.tfvars`,
-/// `*.auto.tfvars`, `*.tfvars.json`, `terraform.tfstate*`, `*.tfstate*`,
-/// `.ssh/`, `.aws/`, `.kube/`, `.docker/`, `.gnupg/`, `.git/`, `*.pem`, `*.key`,
-/// `.npmrc`, `.netrc`, etc.) that must NEVER be outlined, compacted, or
-/// value-cached in `StickyCache` (parity with `integrations/opencode.js`).
-fn is_secret_path(path: &str) -> bool {
-    let trimmed = path.trim();
-    let cleaned = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        &trimmed[7..]
-    } else {
-        trimmed
-    };
-    if justless_core::text::secret_path(Path::new(cleaned)) {
-        return true;
-    }
-    let parts: Vec<String> = cleaned
-        .split(['/', '\\'])
-        .filter(|seg| !seg.is_empty() && *seg != ".")
-        .map(str::to_ascii_lowercase)
-        .collect();
-    let Some(name) = parts.last() else {
+/// Bounded recursive JSON walker (up to [`MAX_SECRET_JSON_DEPTH`], including
+/// stringified JSON objects/arrays in string leaves) that rejects any object
+/// carrying a secret path under `FILE_PATH_KEYS`, any Kubernetes Secret JSON
+/// object, or any string leaf matching `contains_k8s_secret_manifest`.
+fn json_value_has_secret_guard(val: &Value, outer_file_hint: Option<&str>, depth: usize) -> bool {
+    if depth > MAX_SECRET_JSON_DEPTH {
         return false;
-    };
-    parts.iter().any(|part| part == "terraform.tfstate.d")
-        || name == ".tfvars"
-        || name.ends_with(".tfvars")
-        || name.ends_with(".tfvars.json")
-        || name == "terraform.tfstate"
-        || name.starts_with("terraform.tfstate.")
-        || name.ends_with(".tfstate")
-        || name.ends_with(".tfstate.backup")
+    }
+    match val {
+        Value::Object(map) => {
+            let has_secret_kind = map.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("kind")
+                    && v.as_str()
+                        .is_some_and(|s| classify_k8s_kind(s) != K8sKindMatch::None)
+            });
+            if has_secret_kind && map.keys().any(|k| is_k8s_context_key(k)) {
+                return true;
+            }
+            let mut manifest_hint: Option<&str> =
+                outer_file_hint.filter(|p| is_explicit_manifest_path(p));
+            for (k, v) in map {
+                if FILE_PATH_KEYS.iter().any(|key| k.eq_ignore_ascii_case(key))
+                    && let Some(path_str) = v.as_str()
+                {
+                    if is_secret_path(path_str) {
+                        return true;
+                    }
+                    if manifest_hint.is_none() && is_explicit_manifest_path(path_str) {
+                        manifest_hint = Some(path_str);
+                    }
+                }
+            }
+            map.values()
+                .any(|v| json_value_has_secret_guard(v, manifest_hint, depth + 1))
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|v| json_value_has_secret_guard(v, outer_file_hint, depth + 1)),
+        Value::String(s) => {
+            if contains_k8s_secret_manifest(s, outer_file_hint) {
+                return true;
+            }
+            let trimmed = s.trim();
+            if depth < MAX_SECRET_JSON_DEPTH
+                && trimmed.len() <= MAX_STRUCTURED_BYTES
+                && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                    || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+                && let Ok(nested) = serde_json::from_str::<Value>(trimmed)
+            {
+                return json_value_has_secret_guard(&nested, outer_file_hint, depth + 1);
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
-/// Whether `raw_text` is a JSON tool-output envelope carrying a secret path in
-/// one of its path metadata fields (`file_path`, `path`, `TargetFile`, etc.).
-fn envelope_has_secret_path(raw_text: &str) -> bool {
+/// Whether `raw_text` is a JSON object/array (recursively up to
+/// [`MAX_SECRET_JSON_DEPTH`], including stringified JSON objects/arrays in
+/// string leaves) carrying a secret path under `FILE_PATH_KEYS`, a Kubernetes
+/// Secret JSON object, or a string leaf matching `contains_k8s_secret_manifest`.
+fn json_str_has_secret_guard(raw_text: &str, outer_file_hint: Option<&str>) -> bool {
     let trimmed = raw_text.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+    let is_json_container = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    if !is_json_container {
         return false;
     }
-    let Some(env) = find_json_envelope_raw(trimmed, 1) else {
-        return false;
-    };
-    envelope_file_hint(&env.members).is_some_and(|p| is_secret_path(&p))
-}
-
-/// Whether `raw_text` is a JSON tool-output envelope whose unwrapped dominant
-/// string payload contains a Kubernetes Secret manifest.
-fn envelope_has_k8s_secret(raw_text: &str, outer_file_hint: Option<&str>) -> bool {
-    let trimmed = raw_text.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+    let manifest_hint = outer_file_hint.filter(|p| is_explicit_manifest_path(p));
+    if trimmed.len() <= MAX_STRUCTURED_BYTES {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            return json_value_has_secret_guard(&val, manifest_hint, 0);
+        }
         return false;
     }
-    let Some(env) = find_json_envelope_raw(trimmed, 1) else {
-        return false;
-    };
-    let env_path = envelope_file_hint(&env.members);
-    let hint = merge_envelope_file_hint(outer_file_hint, env_path.as_deref());
-    contains_k8s_secret_manifest(&env.inner, hint)
+    // Fallback for oversized (> MAX_STRUCTURED_BYTES) JSON envelopes.
+    if let Some(env) = find_json_envelope_raw(trimmed, 1) {
+        let env_path = envelope_file_hint(&env.members);
+        if env_path.as_deref().is_some_and(is_secret_path) {
+            return true;
+        }
+        let hint = merge_envelope_file_hint(manifest_hint, env_path.as_deref());
+        if contains_k8s_secret_manifest(&env.inner, hint) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_non_manifest_source_path(path: &str) -> bool {
@@ -5820,6 +5952,7 @@ mod tests {
                     locator: StickyLocator::CallId {
                         call_id: id.into(),
                         field_key: None,
+                        block_idx: None,
                     },
                     raw_sha256: sha256_str(id),
                 },
@@ -10857,6 +10990,370 @@ spec:
                 .as_str()
                 .unwrap(),
             machine_json
+        );
+    }
+
+    #[test]
+    fn p0_secret_guards_recursive_json_non_dominant_cmd_hint_and_gemini_escape_redaction() {
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+        let big_pad =
+            "INFO 2026-12-27T12:00:00Z worker=01 status=ok padding_payload_line\n".repeat(160);
+        assert!(big_pad.len() > 9_000);
+
+        // 1. Depth-2 nested secret envelope (`{"result": {"file_path": ..., "content": ...}}`).
+        let depth2_secret = serde_json::to_string(&json!({
+            "ok": true,
+            "result": {
+                "file_path": "infra/prod.tfstate.1700000000.backup",
+                "content": big_pad
+            }
+        }))
+        .unwrap();
+
+        // 2. Stringified JSON inside JSON string carrying a secret path.
+        let stringified_secret = serde_json::to_string(&json!({
+            "status": "ok",
+            "payload": serde_json::to_string(&json!({
+                "file_path": "infra/secrets.tfvars.bak",
+                "content": big_pad
+            })).unwrap()
+        }))
+        .unwrap();
+
+        // 3. Non-dominant JSON secret (neither string field is >= 70%, so depth-1
+        //    dominant-field check previously missed it).
+        let non_dominant_path = serde_json::to_string(&json!({
+            "file_path": "config/client_secret.json",
+            "part_a": big_pad,
+            "part_b": big_pad
+        }))
+        .unwrap();
+
+        // 4. Non-dominant JSON string leaf containing a YAML K8s Secret manifest.
+        let k8s_yaml = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\nstringData:\n  DB_PASS: super_secret_val\n";
+        let non_dominant_k8s = serde_json::to_string(&json!({
+            "manifest": k8s_yaml,
+            "part_a": big_pad,
+            "part_b": big_pad
+        }))
+        .unwrap();
+
+        // 5. Direct `try_compact_json_envelope_inner` must also reject nested secret paths/K8s secrets.
+        assert!(
+            try_compact_json_envelope_inner(&depth2_secret, 2048, &ws.root, 0, None, None)
+                .is_none()
+        );
+        assert!(
+            try_compact_json_envelope_inner(&stringified_secret, 2048, &ws.root, 0, None, None)
+                .is_none()
+        );
+
+        // 6. Anthropic live-zone request combining all nested/non-dominant secrets
+        //    AND shell `cmd_hint`s (`cat .env`, `cat prod.tfvars`, `cat terraform.tfstate`,
+        //    `cat .justless/runs/r1/stdout`, `head -n 100 kubeconfig`).
+        let anth = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_d2", "name": "mcp_tool", "input": {"op": "get"}},
+                    {"type": "tool_use", "id": "tu_str", "name": "mcp_tool", "input": {"op": "get"}},
+                    {"type": "tool_use", "id": "tu_ndp", "name": "mcp_tool", "input": {"op": "get"}},
+                    {"type": "tool_use", "id": "tu_ndk", "name": "mcp_tool", "input": {"op": "get"}},
+                    {"type": "tool_use", "id": "tu_env", "name": "Bash", "input": {"command": "cat .env"}},
+                    {"type": "tool_use", "id": "tu_tfv", "name": "Bash", "input": {"command": "cat prod.tfvars"}},
+                    {"type": "tool_use", "id": "tu_tfs", "name": "Bash", "input": {"command": "cat terraform.tfstate"}},
+                    {"type": "tool_use", "id": "tu_jl", "name": "Bash", "input": {"command": "cat .justless/runs/r1/stdout"}},
+                    {"type": "tool_use", "id": "tu_kc", "name": "Bash", "input": {"command": "head -n 100 kubeconfig"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_d2", "content": depth2_secret},
+                    {"type": "tool_result", "tool_use_id": "tu_str", "content": stringified_secret},
+                    {"type": "tool_result", "tool_use_id": "tu_ndp", "content": non_dominant_path},
+                    {"type": "tool_result", "tool_use_id": "tu_ndk", "content": non_dominant_k8s},
+                    {"type": "tool_result", "tool_use_id": "tu_env", "content": big_pad},
+                    {"type": "tool_result", "tool_use_id": "tu_tfv", "content": big_pad},
+                    {"type": "tool_result", "tool_use_id": "tu_tfs", "content": big_pad},
+                    {"type": "tool_result", "tool_use_id": "tu_jl", "content": big_pad},
+                    {"type": "tool_result", "tool_use_id": "tu_kc", "content": big_pad}
+                ]}
+            ]
+        });
+        assert!(
+            compact_live_zone(
+                &ws,
+                &Body::parse(&serde_json::to_vec(&anth).unwrap()).unwrap(),
+                &live_options(),
+                Some(&sticky),
+            )
+            .is_none(),
+            "ALL nested/non-dominant secrets and secret cmd_hints must pass through untouched"
+        );
+        assert!(
+            !ws.state.join("observations").exists(),
+            "rejected secret payloads must never write observations"
+        );
+
+        // 7. Gemini structured response containing nested K8s Secret YAML or nested
+        //    secret path must pass through untouched, while a non-secret structured
+        //    response containing `\u0067hp_...` escape MUST compact with redaction!
+        let fake_gh_tail = "Q9mK2wP7xR4vL8nT3yJ6cF5bH0dZ1gS8qW2e";
+        let raw_ghp_literal = format!("{}{}{fake_gh_tail}", "gh", "p_");
+        let escaped_ghp_prefix = format!("{}{}", "\\u0067h", "p_");
+        let mut items_json = String::from("{\"items\":[");
+        for i in 0..160 {
+            if i > 0 {
+                items_json.push(',');
+            }
+            if i == 0 {
+                items_json.push_str(&format!(
+                    "{{\"id\":{i},\"service\":\"billing\",\"val\":\"{escaped_ghp_prefix}{fake_gh_tail}\"}}"
+                ));
+            } else {
+                items_json.push_str(&format!(
+                    "{{\"id\":{i},\"service\":\"billing\",\"val\":\"public_ref_{i:03}\"}}"
+                ));
+            }
+        }
+        items_json.push_str("]}");
+        assert!(items_json.len() > 8_192);
+
+        let gem_nested_secret_str = serde_json::to_string(&json!({
+            "meta": {"file_path": "infra/staging.tfstate.bak"},
+            "items": (0..180).map(|i| json!({"id": i, "v": "data_item_padding"})).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let gem_nested_k8s_yaml_str = serde_json::to_string(&json!({
+            "wrapper": {"manifest": k8s_yaml},
+            "items": (0..180).map(|i| json!({"id": i, "v": "data_item_padding"})).collect::<Vec<_>>()
+        }))
+        .unwrap();
+
+        let gem_raw = format!(
+            "{{\"contents\":[\
+                {{\"role\":\"model\",\"parts\":[\
+                    {{\"functionCall\":{{\"id\":\"g_sec_path\",\"name\":\"fetch\",\"args\":{{}}}}}},\
+                    {{\"functionCall\":{{\"id\":\"g_sec_k8s\",\"name\":\"fetch\",\"args\":{{}}}}}},\
+                    {{\"functionCall\":{{\"id\":\"g_esc\",\"name\":\"fetch\",\"args\":{{}}}}}}\
+                ]}},\
+                {{\"role\":\"user\",\"parts\":[\
+                    {{\"functionResponse\":{{\"id\":\"g_sec_path\",\"name\":\"fetch\",\"response\":{gem_nested_secret_str}}}}},\
+                    {{\"functionResponse\":{{\"id\":\"g_sec_k8s\",\"name\":\"fetch\",\"response\":{gem_nested_k8s_yaml_str}}}}},\
+                    {{\"functionResponse\":{{\"id\":\"g_esc\",\"name\":\"fetch\",\"response\":{items_json}}}}}\
+                ]}}\
+            ]}}"
+        );
+        let gem_res = compact_gemini_live_zone(
+            &ws,
+            &Body::parse(gem_raw.as_bytes()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("non-secret Gemini structured response must compact while secrets pass through");
+        assert_eq!(gem_res.stats.results, 1);
+        let gem_out: Value = serde_json::from_slice(&gem_res.body).unwrap();
+        // Both secret Gemini structured objects stayed byte-for-byte untouched!
+        assert_eq!(
+            gem_out["contents"][1]["parts"][0]["functionResponse"]["response"],
+            serde_json::from_str::<Value>(&gem_nested_secret_str).unwrap()
+        );
+        assert_eq!(
+            gem_out["contents"][1]["parts"][1]["functionResponse"]["response"],
+            serde_json::from_str::<Value>(&gem_nested_k8s_yaml_str).unwrap()
+        );
+        // Escaped `\u0067hp_...` was decoded and redacted — NEVER leaked in compacted wire output!
+        let compacted_esc =
+            gem_out["contents"][1]["parts"][2]["functionResponse"]["response"]["output"]
+                .as_str()
+                .expect("compacted structured Gemini output");
+        assert!(
+            !compacted_esc.contains(&raw_ghp_literal),
+            "decoded ghp_ token leaked into Gemini compacted output:\n{compacted_esc}"
+        );
+        assert!(
+            compacted_esc.contains("[redacted:github-token]")
+                || compacted_esc.contains("[redacted:github-token:"),
+            "expected redacted github-token marker:\n{compacted_esc}"
+        );
+    }
+
+    #[test]
+    fn p0_sticky_cache_isolates_multi_block_tool_result_by_block_idx() {
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+        let repeated_big: String = (0..220)
+            .map(|i| {
+                format!(
+                    "2026-12-27T12:00:{:02}Z INFO worker=01 processed batch {i:03} ok\n",
+                    i % 60
+                )
+            })
+            .collect();
+        assert!(repeated_big.len() > 9_000);
+
+        // Case A: Full `compact_live_zone` Turn 1 -> Turn 2 where a multi-block
+        // `tool_result` has identical oversized text at index 0 (before a
+        // protected `thinking` block) and index 2 (after it).
+        let t1 = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_multi", "name": "Bash", "input": {"command": "run_worker"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_multi", "content": [
+                        {"type": "text", "text": repeated_big},
+                        {"type": "thinking", "thinking": "signed step", "signature": "sig_1"},
+                        {"type": "text", "text": repeated_big}
+                    ]}
+                ]}
+            ]
+        });
+        let r1 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t1).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 1 must compact block 2 while leaving protected block 0 untouched");
+        assert_eq!(r1.stats.results, 1);
+        assert_eq!(r1.pending_sticky.len(), 1);
+        assert!(matches!(
+            r1.pending_sticky[0].0.locator,
+            StickyLocator::CallId {
+                block_idx: Some(2),
+                ..
+            }
+        ));
+        let out1: Value = serde_json::from_slice(&r1.body).unwrap();
+        assert_eq!(
+            out1["messages"][1]["content"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+            repeated_big,
+            "Turn 1 protected block 0 must remain untouched"
+        );
+        let compacted_b2 = out1["messages"][1]["content"][0]["content"][2]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(compacted_b2.len() < repeated_big.len());
+
+        // Commit Turn 1's StickyCache entry, then send Turn 2 where `tu_multi` is now a PRIOR turn.
+        sticky.lock().unwrap().commit_all(r1.pending_sticky);
+        let mut t2 = t1.clone();
+        t2["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "assistant", "content": "Observed batch logs."}));
+        t2["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "Continue."}));
+
+        let r2 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t2).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 2 must replay ONLY block 2");
+        assert_eq!(r2.sticky_replayed, 1);
+        assert_eq!(r2.stats.results, 0);
+        let out2: Value = serde_json::from_slice(&r2.body).unwrap();
+        assert_eq!(
+            out2["messages"][1]["content"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+            repeated_big,
+            "Turn 2 StickyCache replay MUST NEVER mutate protected block 0!"
+        );
+        assert_eq!(
+            out2["messages"][1]["content"][0]["content"][2]["text"]
+                .as_str()
+                .unwrap(),
+            compacted_b2,
+            "Turn 2 must deterministically replay block 2"
+        );
+
+        // Case B: Direct `compact_field_raw` -> `replay_field_raw` with nested
+        // `cache_control` on block 0 and identical text on block 1 (`split == 1`).
+        let field_doc = serde_json::to_vec(&json!({
+            "content": [
+                {"type": "text", "text": repeated_big, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": repeated_big}
+            ]
+        }))
+        .unwrap();
+        let field_body = Body::parse(&field_doc).unwrap();
+        let field_raw = field_body.raw("content").unwrap();
+        let base_locator = StickyLocator::CallId {
+            call_id: "tu_cc_inner".into(),
+            field_key: None,
+            block_idx: None,
+        };
+        let mut redactor = None;
+        let mut reps = Vec::new();
+        let mut pending = Vec::new();
+        compact_field_raw(
+            &ws,
+            &field_body,
+            field_raw,
+            &["text"],
+            &live_options(),
+            StickyEndpoint::OpenAiChat,
+            Some(&base_locator),
+            None,
+            None,
+            1,
+            Some(&sticky),
+            None,
+            &mut redactor,
+            &mut reps,
+            &mut pending,
+        );
+        assert_eq!(reps.len(), 1);
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            pending[0].0.locator,
+            StickyLocator::CallId {
+                block_idx: Some(1),
+                ..
+            }
+        ));
+        let expected_b1_encoded = pending[0].1.encoded_json.clone();
+        sticky.lock().unwrap().commit_all(pending);
+
+        let mut replay_reps = Vec::new();
+        let min_before = sticky_min_before(Some(&sticky));
+        replay_field_raw(
+            &field_body,
+            field_raw,
+            &["text"],
+            StickyEndpoint::OpenAiChat,
+            &base_locator,
+            1,
+            Some(&sticky),
+            min_before,
+            None,
+            &mut replay_reps,
+        );
+        assert_eq!(
+            replay_reps.len(),
+            1,
+            "replay must match ONLY block 1, NEVER cached block 0"
+        );
+        assert_eq!(replay_reps[0].encoded_json, expected_b1_encoded);
+        let replayed = apply_replacements(&field_body, replay_reps, Vec::new()).unwrap();
+        let replayed_val: Value = serde_json::from_slice(&replayed.body).unwrap();
+        assert_eq!(
+            replayed_val["content"][0]["text"].as_str().unwrap(),
+            repeated_big,
+            "cached block 0 must remain byte-for-byte untouched on StickyCache replay"
+        );
+        assert!(
+            replayed_val["content"][1]["text"].as_str().unwrap().len() < repeated_big.len(),
+            "block 1 must replay compacted text"
         );
     }
 }

@@ -133,17 +133,26 @@ pub struct Log(Arc<Mutex<PathBuf>>);
 
 impl Log {
     pub fn open(path: PathBuf) -> Self {
-        // Keep only the last megabyte from earlier runs.
-        if let Ok(mut file) = justless_core::text::open_regular(&path)
-            && let Ok(meta) = file.metadata()
-            && meta.len() > MAX_LOG
-            && file.seek(SeekFrom::Start(meta.len() - MAX_LOG)).is_ok()
-        {
-            let mut tail = Vec::new();
-            if file.read_to_end(&mut tail).is_ok() {
+        // Keep only the last megabyte from earlier runs, refusing symlinks and
+        // non-regular files on both read and rewrite.
+        let trimmed_tail = justless_core::text::open_regular_nofollow(&path)
+            .ok()
+            .and_then(|mut file| {
+                let meta = file.metadata().ok()?;
+                if meta.len() <= MAX_LOG {
+                    return None;
+                }
+                file.seek(SeekFrom::Start(meta.len() - MAX_LOG)).ok()?;
+                let mut tail = Vec::new();
+                file.read_to_end(&mut tail).ok()?;
                 let start = tail.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
-                let _ = fs::write(&path, &tail[start..]);
-            }
+                Some(tail[start..].to_vec())
+            });
+        if let Some(tail) = trimmed_tail
+            && let Ok(mut out) = justless_core::text::open_regular_write_nofollow(&path)
+            && out.set_len(0).is_ok()
+        {
+            let _ = out.write_all(&tail);
         }
         Self(Arc::new(Mutex::new(path)))
     }
@@ -947,5 +956,33 @@ mod tests {
             call_summary("Read", &json!({"file_path":"/repo/src/lib.rs"})),
             "/repo/src/lib.rs"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_open_refuses_symlinks_even_when_target_exceeds_max_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside-target.txt");
+        let mut original = b"SENTINEL_FIRST_LINE\n".to_vec();
+        original.extend(std::iter::repeat_n(b'x', (MAX_LOG as usize) + 4096));
+        original.push(b'\n');
+        fs::write(&target, &original).unwrap();
+
+        let link = dir.path().join("proxy.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let log = Log::open(link);
+        log.line("should-not-write-through-symlink");
+
+        // Target file must remain 100% untouched (neither truncated nor appended).
+        assert_eq!(fs::read(&target).unwrap(), original);
+
+        // Normal regular file exceeding MAX_LOG is still trimmed safely.
+        let regular = dir.path().join("regular.log");
+        fs::write(&regular, &original).unwrap();
+        let _ = Log::open(regular.clone());
+        let trimmed = fs::read(&regular).unwrap();
+        assert!(trimmed.len() <= MAX_LOG as usize);
+        assert!(!trimmed.starts_with(b"SENTINEL_FIRST_LINE"));
     }
 }

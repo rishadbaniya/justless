@@ -8080,3 +8080,124 @@ stringData:
         );
     }
 }
+
+#[test]
+fn p0_http11_framing_rejects_smuggled_te_signed_cl_and_excessive_trailers_with_400() {
+    let (_dir, mock, proxy) = session(|_| ok_json(), "");
+
+    let mut excessive_trailers =
+        b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n"
+            .to_vec();
+    for i in 0..129 {
+        excessive_trailers.extend_from_slice(format!("X-Trailer-{i}: v\r\n").as_bytes());
+    }
+    excessive_trailers.extend_from_slice(b"\r\n");
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "gzip, chunked",
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                .to_vec(),
+        ),
+        (
+            "chunked, gzip",
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked, gzip\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                .to_vec(),
+        ),
+        (
+            "chunked, chunked",
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked, chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                .to_vec(),
+        ),
+        (
+            "TE + CL",
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                .to_vec(),
+        ),
+        (
+            "Content-Length: +5",
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +5\r\nConnection: close\r\n\r\nhello"
+                .to_vec(),
+        ),
+        (
+            "signed chunk size +5",
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n+5\r\nhello\r\n0\r\n\r\n"
+                .to_vec(),
+        ),
+        ("129 chunk trailers", excessive_trailers),
+    ];
+
+    for (label, raw) in cases {
+        let mut stream = connect(proxy.port, 10);
+        stream.write_all(&raw).unwrap();
+        let resp = read_message(&mut BufReader::new(stream), false)
+            .unwrap_or_else(|| panic!("proxy closed without 400 reply for `{label}`"));
+        assert_eq!(
+            resp.status(),
+            400,
+            "expected HTTP 400 for `{label}`, got {}: {}",
+            resp.status(),
+            text(&resp.body)
+        );
+    }
+    assert!(
+        mock.seen().is_empty(),
+        "rejected framing requests must NEVER reach upstream"
+    );
+}
+
+#[test]
+fn p0_clearing_boundary_rolls_back_on_429_and_500_before_retry_succeeds() {
+    let attempts = Arc::new(Mutex::new(0usize));
+    let attempts_mock = attempts.clone();
+    let (dir, mock, proxy) = session(
+        move |_| {
+            let mut n = attempts_mock.lock().unwrap();
+            *n += 1;
+            match *n {
+                1 => Reply::Json(
+                    429,
+                    json!({"type": "error", "error": {"type": "rate_limit_error", "message": "try later"}}),
+                ),
+                2 => Reply::Json(
+                    500,
+                    json!({"type": "error", "error": {"type": "api_error", "message": "boom"}}),
+                ),
+                _ => stream(events("claude-haiku-4-5", Some((4, 2010)), 1500)),
+            }
+        },
+        CLEARING,
+    );
+
+    let body = conversation("claude-haiku-4-5", &SIZES);
+    let r1 = proxy.post(&[], &body);
+    assert_eq!(r1.status(), 429);
+    let r2 = proxy.post(&[], &body);
+    assert_eq!(r2.status(), 500);
+    let r3 = proxy.post(&[], &body);
+    assert_eq!(r3.status(), 200);
+
+    proxy.stop();
+    assert_eq!(mock.seen().len(), 3);
+
+    // Because 429 and 500 both rolled back the pushed clearing boundary, the
+    // 200 retry still computes and records the real payback move (rather than
+    // thinking the boundary was already committed on the failed 429 attempt).
+    let records = ledger(dir.path());
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0]["status"], 429);
+    assert_eq!(records[1]["status"], 500);
+    assert_eq!(records[2]["status"], 200);
+    assert_eq!(records[2]["mode"], "cleared");
+    assert_eq!(records[2]["boundary"], 4);
+    assert_eq!(records[2]["move"], "payback");
+
+    let saved: Value = serde_json::from_slice(
+        &fs::read(dir.path().join(".justless/proxy/conversations.json")).unwrap(),
+    )
+    .unwrap();
+    let boundaries = saved["conversations"]["toolu_00"]["boundaries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(boundaries, &[json!("toolu_03")]);
+}

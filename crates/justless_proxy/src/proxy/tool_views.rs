@@ -573,20 +573,119 @@ pub(super) fn compact_gh_list(text: &str, budget: usize, cmd_hint: Option<&str>)
 /// `aws sts ...`, `gcloud secrets ...`, `az keyvault ...`,
 /// `kubectl get secret ...`) so proxy live compaction fails closed and passes
 /// the output through completely untouched.
+/// Whether `path` names a credential, dotenv, kubeconfig, Justless state,
+/// `*secret*.json`, or Terraform variable/state file (`.env`, `.env.*`,
+/// `.env-*`, `.env_*`, `*.env`, `.tfvars`, `*.tfvars`, `*.tfvars.*`,
+/// `terraform.tfstate*`, `*.tfstate`, `*.tfstate.*`, `*secret*.json`,
+/// `kubeconfig*`, `.justless/`, `.ssh/`, `.aws/`, `.kube/`, `.docker/`,
+/// `.gnupg/`, `.git/`, `*.pem`, `*.key`, `.npmrc`, `.netrc`, etc.) that must
+/// NEVER be outlined, compacted, or value-cached in `StickyCache` (parity with
+/// `integrations/opencode.js`).
+pub(super) fn is_secret_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    let cleaned = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    if justless_core::text::secret_path(Path::new(cleaned)) {
+        return true;
+    }
+    let parts: Vec<String> = cleaned
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let Some(name) = parts.last() else {
+        return false;
+    };
+    parts
+        .iter()
+        .any(|part| part == "terraform.tfstate.d" || part == ".justless")
+        || name == ".tfvars"
+        || name.ends_with(".tfvars")
+        || name.contains(".tfvars.")
+        || name == "terraform.tfstate"
+        || name.starts_with("terraform.tfstate.")
+        || name.ends_with(".tfstate")
+        || name.contains(".tfstate.")
+        || (name.ends_with(".json") && name.contains("secret"))
+        || name == "kubeconfig"
+        || name.starts_with("kubeconfig.")
+        || name.starts_with("kubeconfig-")
+        || name.starts_with("kubeconfig_")
+        || name.ends_with(".kubeconfig")
+        || name.ends_with("-kubeconfig")
+        || name.ends_with("_kubeconfig")
+}
+
+fn word_references_secret_path(word: &str) -> bool {
+    let clean = word.trim_matches(|c: char| {
+        matches!(
+            c,
+            '\'' | '"' | '`' | ',' | ';' | '(' | ')' | '{' | '}' | '[' | ']'
+        )
+    });
+    if !clean.is_empty() && is_secret_path(clean) {
+        return true;
+    }
+    if let Some((_, rhs)) = clean.split_once('=') {
+        let rhs = rhs.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | ';'));
+        if !rhs.is_empty() && is_secret_path(rhs) {
+            return true;
+        }
+    }
+    false
+}
+
+fn cmd_hint_references_secret_path_depth(cmd: &str, depth: usize) -> bool {
+    if depth > 2 || cmd.trim().is_empty() {
+        return false;
+    }
+    for part in cmd.split(|c: char| {
+        c.is_whitespace() || matches!(c, '|' | '&' | ';' | '<' | '>' | '(' | ')' | '`')
+    }) {
+        if word_references_secret_path(part) {
+            return true;
+        }
+    }
+    if let Some(tokens) = shlex::split(cmd) {
+        for tok in &tokens {
+            if word_references_secret_path(tok) {
+                return true;
+            }
+            if depth < 2
+                && tok.contains(|c: char| {
+                    c.is_whitespace() || matches!(c, '|' | '&' | ';' | '<' | '>' | '(' | ')' | '`')
+                })
+                && cmd_hint_references_secret_path_depth(tok, depth + 1)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn cmd_hint_rejects_live_compaction(cmd: &str) -> bool {
-    matches!(
-        classify_security_audit_cmd_hint(cmd),
-        AuditCmdHint::ExplicitMachineMode
-    ) || matches!(
-        classify_compose_ps_cmd_hint(cmd),
-        ComposePsCmdHint::ExplicitMachineMode
-    ) || matches!(
-        classify_kube_events_cmd_hint(cmd),
-        KubeEventsCmdHint::ExplicitMachineMode
-    ) || matches!(
-        classify_gh_list_cmd_hint(cmd),
-        GhListCmdHint::ExplicitMachineMode
-    ) || is_rejected_cargo_deny_cmd_hint(cmd)
+    cmd_hint_references_secret_path_depth(cmd, 0)
+        || matches!(
+            classify_security_audit_cmd_hint(cmd),
+            AuditCmdHint::ExplicitMachineMode
+        )
+        || matches!(
+            classify_compose_ps_cmd_hint(cmd),
+            ComposePsCmdHint::ExplicitMachineMode
+        )
+        || matches!(
+            classify_kube_events_cmd_hint(cmd),
+            KubeEventsCmdHint::ExplicitMachineMode
+        )
+        || matches!(
+            classify_gh_list_cmd_hint(cmd),
+            GhListCmdHint::ExplicitMachineMode
+        )
+        || is_rejected_cargo_deny_cmd_hint(cmd)
         || is_strictly_rejected_cloud_cmd_hint(cmd)
 }
 
@@ -970,10 +1069,11 @@ fn rewrite_stream_tags(line: &str, out: &mut String) {
                 let rest_start = i + 8; // len("[stdout:") == len("[stderr:") == 8
                 if let Some(close_rel) = tag_prefix.find(']') {
                     let inner = &tag_prefix[..close_rel];
-                    if let Some((a, b)) = parse_line_range(inner) {
+                    let mut rewritten = String::new();
+                    if rewrite_stream_tag_inner(inner, &mut rewritten) {
                         out.push_str(&line[cursor..i]);
                         out.push('[');
-                        write_l_ref(out, a, b);
+                        out.push_str(&rewritten);
                         out.push(']');
                         i = rest_start + close_rel + 1;
                         cursor = i;
@@ -1002,6 +1102,31 @@ fn write_l_ref(out: &mut String, a: usize, b: usize) {
     } else {
         let _ = write!(out, "L{a}-L{b}");
     }
+}
+
+/// Parses comma-separated line numbers/ranges and `"…"` / `"..."` markers
+/// inside `[stdout:...]` / `[stderr:...]` (e.g. `12`, `12-34`, `12, 34`,
+/// `12, 34, …, 99`) and writes the proxy-native `L`-prefixed list into `out`.
+fn rewrite_stream_tag_inner(inner: &str, out: &mut String) -> bool {
+    let mut saw_line = false;
+    for (idx, raw_part) in inner.split(',').enumerate() {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return false;
+        }
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        if part == "…" || part == "..." {
+            out.push_str(part);
+        } else if let Some((a, b)) = parse_line_range(part) {
+            write_l_ref(out, a, b);
+            saw_line = true;
+        } else {
+            return false;
+        }
+    }
+    saw_line
 }
 
 fn parse_bare_stream_ref(s: &str) -> Option<(usize, usize, usize)> {
@@ -9276,5 +9401,93 @@ WARNING: Legacy webhook endpoint /v1/hook is deprecated.\n",
             "col_a\tcol_b\tcol_c\tcol_d\n".to_owned() + &"alpha\tbeta\tgamma\tdelta\n".repeat(40);
         assert!(compact_gh_list(&generic_tsv, 2048, None).is_none());
         assert!(compact_kube_events(&generic_tsv, 2048, None).is_none());
+    }
+
+    #[test]
+    fn rewrite_stream_tags_rewrites_comma_lists_ellipsis_and_deptree_views() {
+        assert_eq!(
+            normalize_proxy_refs(
+                "dup [stdout:12, 34] many [stdout:12, 34, …, 99] rng [stderr:5-8, 12, …, 40]"
+            ),
+            "dup [L12, L34] many [L12, L34, …, L99] rng [L5-L8, L12, …, L40]"
+        );
+        // Non-line bracketed payloads must stay untouched.
+        assert_eq!(
+            normalize_proxy_refs("keep [stdout:…] [stdout:error] [stdout:12, ]"),
+            "keep [stdout:…] [stdout:error] [stdout:12, ]"
+        );
+
+        // Real `npm ls` deptree with 5 repeated UNMET PEER DEPENDENCY lines produces
+        // `[stdout:A, B, …, Z]` inside deptree and must normalize to `[LA, LB, …, LZ]`.
+        let mut npm_ls = String::from("acme-web@1.0.0 /workspace/acme-web\n");
+        for i in 0..45 {
+            npm_ls.push_str(&format!("├── pkg-{i:02}@1.0.0\n"));
+            if i % 9 == 0 {
+                npm_ls.push_str("│   └── UNMET PEER DEPENDENCY react@^18.0.0\n");
+            } else {
+                npm_ls.push_str(&format!("│   ├── helper-{i:02}@2.1.0\n"));
+                npm_ls.push_str(&format!("│   └── util-{i:02}@3.0.1\n"));
+            }
+        }
+        let out = compact_deptree(&npm_ls, 2048, Some("npm ls --all"))
+            .expect("npm ls deptree with repeated problem lines must compact");
+        assert!(
+            out.contains("UNMET PEER DEPENDENCY react@^18.0.0 ×5 [L"),
+            "expected multi-line ref normalized to [L...]:\n{out}"
+        );
+        assert!(out.contains(", …, L"), "expected ellipsis list:\n{out}");
+        assert!(
+            !out.contains("[stdout:") && !out.contains("[stderr:"),
+            "stream pointer leaked in deptree output:\n{out}"
+        );
+    }
+
+    #[test]
+    fn broadened_secret_paths_and_shell_cmd_hints_reject_live_compaction() {
+        for secret in [
+            "prod.tfstate.1700000000.backup",
+            "infra/staging.tfstate.bak",
+            "infra/secrets.tfvars.bak",
+            "client_secret.json",
+            "config/gcp-secrets-prod.json",
+            ".justless/runs/r1/stdout",
+            "repo/.JUSTLESS/observations/abcd.json",
+            "kubeconfig",
+            "/etc/kubernetes/kubeconfig.yaml",
+            "clusters/prod.kubeconfig",
+        ] {
+            assert!(is_secret_path(secret), "must classify as secret: {secret}");
+        }
+        for cmd in [
+            "cat .env",
+            "cat prod.tfvars",
+            "cat terraform.tfstate",
+            "cat .justless/runs/r1/stdout",
+            "head -n 100 kubeconfig",
+            "cat prod.tfstate.1700000000.backup",
+            "cat staging.tfstate.bak",
+            "cat secrets.tfvars.bak",
+            "jq . client_secret.json",
+            "sh -c \"cat .env\"",
+            "terraform plan -var-file=prod.tfvars",
+            "cat .env | grep DB_PASS",
+        ] {
+            assert!(
+                cmd_hint_rejects_live_compaction(cmd),
+                "cmd_hint must reject secret path command: `{cmd}`"
+            );
+        }
+        for safe in [
+            "cargo test --locked",
+            "cat src/main.rs",
+            "kubectl get pods",
+            "gh pr list",
+            "cat package.json",
+        ] {
+            assert!(
+                !cmd_hint_rejects_live_compaction(safe),
+                "safe command must NOT be rejected: `{safe}`"
+            );
+        }
     }
 }

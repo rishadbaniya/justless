@@ -77,12 +77,26 @@ impl Head {
     }
 
     pub fn framing(&self) -> io::Result<Framing> {
-        if self
+        let has_te = self
             .headers
             .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding"))
-        {
-            return if self.has_token("transfer-encoding", "chunked") {
+            .any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding"));
+        let has_cl = self
+            .headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("content-length"));
+        if has_te {
+            if has_cl {
+                return Err(invalid("conflicting transfer-encoding and content-length"));
+            }
+            let tokens: Vec<&[u8]> = self
+                .headers
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding"))
+                .flat_map(|(_, v)| v.split(|&b| b == b','))
+                .map(|part| part.trim_ascii())
+                .collect();
+            return if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case(b"chunked") {
                 Ok(Framing::Chunked)
             } else {
                 Err(invalid("unsupported transfer-encoding"))
@@ -95,10 +109,8 @@ impl Head {
         match lengths.next() {
             None => Ok(Framing::Empty),
             Some((_, value)) => {
-                let length = std::str::from_utf8(value)
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .ok_or_else(|| invalid("invalid content-length"))?;
+                let length =
+                    parse_content_length(value).ok_or_else(|| invalid("invalid content-length"))?;
                 if lengths.any(|(_, other)| other != value) {
                     return Err(invalid("conflicting content-length"));
                 }
@@ -110,6 +122,16 @@ impl Head {
             }
         }
     }
+}
+
+/// Parses an RFC 9110 `Content-Length` value (`1*DIGIT`), rejecting signs (`+5`),
+/// empty strings, and non-digit characters.
+pub fn parse_content_length(raw: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(raw).ok()?.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -231,11 +253,19 @@ impl<R: BufRead> Read for Chunked<R> {
             let size = line.split(|&b| b == b';').next().unwrap_or_default();
             let size = std::str::from_utf8(size)
                 .ok()
-                .and_then(|s| u64::from_str_radix(s.trim(), 16).ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
                 .ok_or_else(|| invalid("malformed chunk size"))?;
             if size == 0 {
                 // Trailers, then the empty line that ends the body.
-                while !read_line(&mut self.inner)?.is_empty() {}
+                let mut trailers = 0usize;
+                while !read_line(&mut self.inner)?.is_empty() {
+                    trailers += 1;
+                    if trailers > MAX_HEADERS {
+                        return Err(invalid("too many chunk trailers"));
+                    }
+                }
                 self.done = true;
                 return Ok(0);
             }
@@ -459,5 +489,79 @@ mod tests {
                 .expect("non-origin-form target must be rejected");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    fn rejects_smuggled_transfer_encoding_signed_lengths_and_excessive_trailers() {
+        // Strict Transfer-Encoding token list: only exact ["chunked"] is accepted.
+        let valid_te = read_head(&mut BufReader::new(
+            &b"POST / HTTP/1.1\r\nTransfer-Encoding: CHUNKED\r\n\r\n"[..],
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(valid_te.framing().unwrap(), Framing::Chunked));
+
+        for bad_head in [
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".as_slice(),
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n".as_slice(),
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n".as_slice(),
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .as_slice(),
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"
+                .as_slice(),
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: \r\n\r\n".as_slice(),
+            b"POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n".as_slice(),
+            b"POST / HTTP/1.1\r\nContent-Length: -5\r\n\r\n".as_slice(),
+            b"POST / HTTP/1.1\r\nContent-Length: \r\n\r\n".as_slice(),
+        ] {
+            let head = read_head(&mut BufReader::new(bad_head)).unwrap().unwrap();
+            let err = head
+                .framing()
+                .err()
+                .unwrap_or_else(|| panic!("must reject {:?}", String::from_utf8_lossy(bad_head)));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // Strict parse_content_length rejects signed/empty values.
+        assert_eq!(parse_content_length(b"42"), Some(42));
+        assert_eq!(parse_content_length(b"  0  "), Some(0));
+        assert_eq!(parse_content_length(b"+5"), None);
+        assert_eq!(parse_content_length(b"-1"), None);
+        assert_eq!(parse_content_length(b""), None);
+
+        // Signed hex chunk sizes (+5 / +a) must be rejected.
+        for bad_chunk in [
+            b"+5\r\nhello\r\n0\r\n\r\n".as_slice(),
+            b"+a\r\n0123456789\r\n0\r\n\r\n".as_slice(),
+        ] {
+            let mut out = Vec::new();
+            let err = Chunked::new(BufReader::new(bad_chunk))
+                .read_to_end(&mut out)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // Chunk trailers: 128 allowed, 129 rejected.
+        let mut ok_trailers = b"5\r\nhello\r\n0\r\n".to_vec();
+        for i in 0..MAX_HEADERS {
+            ok_trailers.extend_from_slice(format!("x-t{i}: v\r\n").as_bytes());
+        }
+        ok_trailers.extend_from_slice(b"\r\n");
+        let mut decoded = Vec::new();
+        Chunked::new(BufReader::new(ok_trailers.as_slice()))
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, b"hello");
+
+        let mut too_many_trailers = b"5\r\nhello\r\n0\r\n".to_vec();
+        for i in 0..=MAX_HEADERS {
+            too_many_trailers.extend_from_slice(format!("x-t{i}: v\r\n").as_bytes());
+        }
+        too_many_trailers.extend_from_slice(b"\r\n");
+        let mut out = Vec::new();
+        let err = Chunked::new(BufReader::new(too_many_trailers.as_slice()))
+            .read_to_end(&mut out)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

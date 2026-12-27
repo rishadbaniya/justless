@@ -33,6 +33,8 @@ const MAX_NESTING_DEPTH: usize = 96;
 const MAX_INLINE_LINE_BYTES: usize = 140;
 /// Maximum visual indentation depth (in 2-space steps).
 const MAX_INDENT_LEVEL: usize = 6;
+/// Maximum bytes scanned for a single HTML tag before treating it as unclosed.
+const MAX_TAG_SCAN_BYTES: usize = 64 * 1024;
 
 const HTML_HEADER: &str = "[html: compact DOM]\n";
 
@@ -141,6 +143,7 @@ pub(super) fn looks_like_html(text: &str) -> bool {
     let mut tag_bytes = 0usize;
     let mut jsx_signals = 0usize;
     let mut scanned_tags = 0usize;
+    let mut unclosed_tags = 0usize;
 
     while i < bytes.len() && scanned_tags < 400 {
         let Some(rel_lt) = memchr_byte(&bytes[i..], b'<') else {
@@ -194,6 +197,14 @@ pub(super) fn looks_like_html(text: &str) -> bool {
         }
         let raw_name = &after_comments[name_start..p];
         let Some(tag_end) = find_tag_end(bytes, lt) else {
+            scanned_tags += 1;
+            unclosed_tags += 1;
+            if lt.saturating_add(MAX_TAG_SCAN_BYTES) >= bytes.len()
+                || unclosed_tags >= 8
+                || memchr_byte(&bytes[lt + 1..], b'>').is_none()
+            {
+                break;
+            }
             i = lt + 1;
             continue;
         };
@@ -1561,11 +1572,14 @@ fn find_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// Finds the byte index strictly past the closing `>` of a tag starting at `lt`,
-/// ignoring `>` characters inside single- or double-quoted attribute values.
+/// ignoring `>` characters inside single- or double-quoted attribute values,
+/// bounded to [`MAX_TAG_SCAN_BYTES`] bytes to prevent O(N^2) scans on malformed
+/// inputs lacking closing `>` delimiters.
 fn find_tag_end(bytes: &[u8], lt: usize) -> Option<usize> {
     let mut i = lt + 1;
+    let limit = bytes.len().min(lt.saturating_add(MAX_TAG_SCAN_BYTES));
     let mut quote: Option<u8> = None;
-    while i < bytes.len() {
+    while i < limit {
         let b = bytes[i];
         match quote {
             Some(q) => {
@@ -1633,8 +1647,10 @@ fn skip_nested_tag(bytes: &[u8], mut i: usize, tag: &str) -> usize {
             if bytes
                 .get(after)
                 .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
-                && let Some(tag_end) = find_tag_end(bytes, lt)
             {
+                let Some(tag_end) = find_tag_end(bytes, lt) else {
+                    return bytes.len();
+                };
                 let self_closing =
                     !is_closing && bytes[lt..tag_end - 1].trim_ascii_end().ends_with(b"/");
                 if is_closing {
@@ -1961,5 +1977,39 @@ mod tests {
         assert!(compacted.contains("checked disabled"));
         assert!(compacted.contains("alt=\"Badge\" src=\"[data-uri]\""));
         assert!(!compacted.contains("PHN2Zz4"));
+    }
+
+    #[test]
+    fn unclosed_tag_dos_completes_within_50ms() {
+        let one_mib_unclosed = "<div".repeat(250_000);
+        assert_eq!(one_mib_unclosed.len(), 1_000_000);
+
+        let start = std::time::Instant::now();
+        assert!(!looks_like_html(&one_mib_unclosed));
+        assert!(compact_html(&one_mib_unclosed, 2000).is_none());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "1 MiB unclosed <div scan took {elapsed:?}"
+        );
+
+        let mut with_tail_gt = one_mib_unclosed;
+        with_tail_gt.push('>');
+        let start2 = std::time::Instant::now();
+        assert!(!looks_like_html(&with_tail_gt));
+        let elapsed2 = start2.elapsed();
+        assert!(
+            elapsed2 < std::time::Duration::from_millis(50),
+            "1 MiB unclosed <div + '>' scan took {elapsed2:?}"
+        );
+
+        let svg_dos = format!("<!doctype html><html><svg>{}", "<svg".repeat(250_000));
+        let start3 = std::time::Instant::now();
+        assert!(!looks_like_html(&svg_dos));
+        let elapsed3 = start3.elapsed();
+        assert!(
+            elapsed3 < std::time::Duration::from_millis(50),
+            "1 MiB unclosed nested <svg scan took {elapsed3:?}"
+        );
     }
 }
