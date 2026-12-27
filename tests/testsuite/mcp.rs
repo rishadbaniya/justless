@@ -271,9 +271,9 @@ fn legacy_handshake_lists_and_calls_read_only_tools() {
         ("both", "exactly one"),
         ("context-at-run", "exactly one"),
         ("context-bad-run", "run ID"),
-        ("context-run-staged", "`staged` requires `changes: true`"),
-        ("base-alone", "`base` requires `changes: true`"),
-        ("base-target", "`base` requires `changes: true`"),
+        ("context-run-staged", "exactly one"),
+        ("base-alone", "--base needs a Git repository"),
+        ("base-target", "exactly one of `target`"),
         ("base-staged", "`staged` or `base`, not both"),
         ("base", "--base needs a Git repository"),
         ("review-nogit", "--base needs a Git repository"),
@@ -1273,4 +1273,81 @@ fn map_unused_over_mcp_and_exclusions_are_invalid() {
         with_cycles["error"]["message"].as_str().unwrap(),
         "`unused` cannot be combined with `cycles`",
     );
+}
+
+#[test]
+fn context_and_affected_accept_bare_base_and_staged_in_git_repo_over_mcp() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", text(&out.stderr));
+    };
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn price(x: i32) -> i32 {\n    x * 2\n}\n\npub fn total(x: i32) -> i32 {\n    price(x) + 1\n}\n",
+    )
+    .unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    // Commit a change to `price` so `HEAD~1` diff finds `price` and its dependent `total`.
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn price(x: i32) -> i32 {\n    x * 3\n}\n\npub fn total(x: i32) -> i32 {\n    price(x) + 1\n}\n",
+    )
+    .unwrap();
+    git(&["add", "src/lib.rs"]);
+    git(&["commit", "-q", "-m", "triple price"]);
+
+    // Stage a separate edit to `total` so `--staged` sees `total`.
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn price(x: i32) -> i32 {\n    x * 3\n}\n\npub fn total(x: i32) -> i32 {\n    price(x) + 2\n}\n",
+    )
+    .unwrap();
+    git(&["add", "src/lib.rs"]);
+
+    let responses = exchange(
+        root,
+        &[
+            legacy_initialize(),
+            call("ctx-base", "context", json!({"base": "HEAD~1"})),
+            call("ctx-staged", "context", json!({"staged": true})),
+            call("aff-base", "affected", json!({"base": "HEAD~1"})),
+            call("aff-staged", "affected", json!({"staged": true})),
+            call(
+                "aff-conflict",
+                "affected",
+                json!({"base": "HEAD~1", "staged": true}),
+            ),
+            call(
+                "ctx-conflict",
+                "context",
+                json!({"at": "src/lib.rs:1", "base": "HEAD~1"}),
+            ),
+        ],
+    );
+
+    has(&succeeded(by_id(&responses, "ctx-base")), "price");
+    has(&succeeded(by_id(&responses, "ctx-staged")), "total");
+    let aff_base = succeeded(by_id(&responses, "aff-base"));
+    has(&aff_base, "price");
+    has(&aff_base, "total");
+    has(&succeeded(by_id(&responses, "aff-staged")), "total");
+    has(
+        &failed(by_id(&responses, "aff-conflict")),
+        "`staged` or `base`, not both",
+    );
+    has(&failed(by_id(&responses, "ctx-conflict")), "exactly one");
 }

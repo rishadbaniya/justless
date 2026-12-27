@@ -394,7 +394,7 @@ fn cli() -> Command<'static> {
         .subcommand(exec::command())
         .subcommand(map::command())
         .subcommand(statusline::command())
-        .subcommand(impact::command())
+        .subcommand(affected_command())
         .subcommand(review::command())
         .subcommand(testrun::command())
         .subcommand(mcp::command())
@@ -505,6 +505,54 @@ fn cli() -> Command<'static> {
                         .help("Installed by init --global: find the project from the input's folder"),
                 )
             }),
+        )
+}
+
+/// Build the `affected` CLI subcommand so `--base <REF>` and `--staged` imply
+/// `--changes` (matching `context` and `review`), while keeping `--changes`
+/// valid and rejecting conflicting combinations.
+fn affected_command() -> Command<'static> {
+    Command::new("affected")
+        .about(
+            "Show what depends on a symbol, file or the current Git changes, and the tests that reach it",
+        )
+        .arg(
+            Arg::new("target")
+                .value_name("TARGET")
+                .conflicts_with_all(&["changes", "staged", "base"])
+                .help("Symbol name or workspace-relative file"),
+        )
+        .arg(
+            Arg::new("changes")
+                .long("changes")
+                .conflicts_with("target")
+                .help("Start from the symbols in current Git changes"),
+        )
+        .arg(
+            Arg::new("staged")
+                .long("staged")
+                .conflicts_with_all(&["target", "base"])
+                .help("Use staged changes (implies --changes)"),
+        )
+        .arg(
+            base_arg()
+                .conflicts_with_all(&["target", "staged"])
+                .help(
+                    "Compare with the merge base of REF and HEAD: the branch's commits and the working tree (implies --changes)",
+                ),
+        )
+        .group(
+            ArgGroup::new("input")
+                .required(true)
+                .multiple(true)
+                .args(&["target", "changes", "staged", "base"]),
+        )
+        .arg(number("depth", "3", "Dependency hops to follow"))
+        .arg(budget())
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .help("Print the selected items as JSON"),
         )
 }
 
@@ -1426,6 +1474,83 @@ mod tests {
                 parse(invalid).is_err(),
                 "expected {invalid:?} to be rejected by clap"
             );
+        }
+    }
+
+    #[test]
+    fn affected_base_and_staged_imply_changes_while_preserving_conflicts() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["justless", "affected"];
+            argv.extend_from_slice(args);
+            cli().try_get_matches_from(argv)
+        };
+
+        // `--base REF` and `--staged` satisfy the input group without explicit `--changes`.
+        let base_only = parse(&["--base", "HEAD~1"]).expect("affected --base should parse");
+        let (_, sub) = base_only.subcommand().unwrap();
+        assert_eq!(sub.value_of("base"), Some("HEAD~1"));
+        assert!(!sub.is_present("staged"));
+        assert!(!sub.is_present("changes"));
+        assert_eq!(sub.value_of("target"), None);
+
+        let staged_only = parse(&["--staged"]).expect("affected --staged should parse");
+        let (_, sub) = staged_only.subcommand().unwrap();
+        assert!(sub.is_present("staged"));
+        assert_eq!(sub.value_of("base"), None);
+        assert!(!sub.is_present("changes"));
+        assert_eq!(sub.value_of("target"), None);
+
+        // Explicit `--changes`, target, and extra options remain valid.
+        for valid in [
+            &["--changes"][..],
+            &["--changes", "--base", "HEAD~1"][..],
+            &["--changes", "--staged"][..],
+            &["dispatch"][..],
+            &["src/main.rs", "--depth", "2", "--json"][..],
+            &[
+                "--base", "main", "--depth", "2", "--budget", "1024", "--json",
+            ][..],
+            &["--staged", "--depth", "2"][..],
+        ] {
+            parse(valid).unwrap_or_else(|e| panic!("expected {valid:?} to parse: {e}"));
+        }
+
+        // Missing input and conflicting combinations are still rejected.
+        for invalid in [
+            &[][..],
+            &["--base", "HEAD~1", "--staged"][..],
+            &["--changes", "--base", "HEAD~1", "--staged"][..],
+            &["dispatch", "--changes"][..],
+            &["dispatch", "--base", "HEAD~1"][..],
+            &["dispatch", "--staged"][..],
+            &["dispatch", "--changes", "--base", "HEAD~1"][..],
+            &["dispatch", "--changes", "--staged"][..],
+        ] {
+            assert!(
+                parse(invalid).is_err(),
+                "expected {invalid:?} to be rejected by clap"
+            );
+        }
+
+        // MCP argv for `context` and `affected` with bare `base` / `staged` parses in CLI.
+        for (tool, args) in [
+            ("context", json!({"base": "HEAD~1"})),
+            ("context", json!({"staged": true})),
+            ("context", json!({"changes": true, "base": "HEAD~1"})),
+            ("context", json!({"changes": true, "staged": true})),
+            ("affected", json!({"base": "HEAD~1"})),
+            ("affected", json!({"staged": true})),
+            ("affected", json!({"changes": true, "base": "HEAD~1"})),
+            ("affected", json!({"changes": true, "staged": true})),
+        ] {
+            let argv = mcp::tool_argv(tool, &map(args.clone()))
+                .expect("tool exists")
+                .unwrap_or_else(|e| panic!("{tool} {args} rejected by mcp: {e}"));
+            let mut full = vec!["justless".to_owned()];
+            full.extend(argv);
+            cli()
+                .try_get_matches_from(&full)
+                .unwrap_or_else(|e| panic!("{tool} {full:?} failed clap parse: {e}"));
         }
     }
 }

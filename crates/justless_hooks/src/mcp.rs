@@ -1073,8 +1073,7 @@ const TOOLS: &[Tool] = &[
 ];
 
 fn context_input(arguments: &Map<String, Value>) -> Result<(), String> {
-    let changes = base_input(arguments)?;
-    let staged = arguments.get("staged") == Some(&Value::Bool(true));
+    let diff = base_input(arguments)?;
     let at = arguments.get("at").is_some_and(|value| !value.is_null());
     let symbol = arguments
         .get("symbol")
@@ -1082,14 +1081,11 @@ fn context_input(arguments: &Map<String, Value>) -> Result<(), String> {
     let run = arguments
         .get("run_id")
         .is_some_and(|value| !value.is_null());
-    if usize::from(changes) + usize::from(at) + usize::from(symbol) + usize::from(run) != 1 {
-        return Err("pass exactly one of `at`, `symbol`, `changes: true` or `run_id`".into());
-    }
-    if staged && !changes {
-        return Err("`staged` requires `changes: true`".into());
-    }
-    if staged && arguments.get("base").is_some_and(|value| !value.is_null()) {
-        return Err("pass `staged` or `base`, not both".into());
+    if usize::from(diff) + usize::from(at) + usize::from(symbol) + usize::from(run) != 1 {
+        return Err(
+            "pass exactly one of `at`, `symbol`, `run_id`, or diff (`changes: true`, `staged: true` or `base`)"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -1160,29 +1156,28 @@ fn recall_input(arguments: &Map<String, Value>) -> Result<(), String> {
     range_input(arguments)
 }
 
-/// Whether `changes` is true, after checking that a `base` comes with it.
+/// Whether Git diff mode is selected (`changes: true`, `staged: true` or
+/// `base`), after rejecting the conflicting combination of `staged` and `base`.
 fn base_input(arguments: &Map<String, Value>) -> Result<bool, String> {
     let changes = arguments.get("changes") == Some(&Value::Bool(true));
-    if !changes && arguments.get("base").is_some_and(|value| !value.is_null()) {
-        return Err("`base` requires `changes: true`".into());
+    let staged = arguments.get("staged") == Some(&Value::Bool(true));
+    let base = arguments.get("base").is_some_and(|value| !value.is_null());
+    if staged && base {
+        return Err("pass `staged` or `base`, not both".into());
     }
-    Ok(changes)
+    Ok(changes || staged || base)
 }
 
 fn affected_input(arguments: &Map<String, Value>) -> Result<(), String> {
-    let changes = base_input(arguments)?;
-    let staged = arguments.get("staged") == Some(&Value::Bool(true));
+    let diff = base_input(arguments)?;
     let target = arguments
         .get("target")
         .is_some_and(|value| !value.is_null());
-    if changes == target {
-        return Err("pass exactly one of `target` or `changes: true`".into());
-    }
-    if staged && !changes {
-        return Err("`staged` requires `changes: true`".into());
-    }
-    if staged && arguments.get("base").is_some_and(|value| !value.is_null()) {
-        return Err("pass `staged` or `base`, not both".into());
+    if diff == target {
+        return Err(
+            "pass exactly one of `target` or diff (`changes: true`, `staged: true` or `base`)"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -2874,6 +2869,149 @@ mod tests {
             Client::Gemini,
         ] {
             assert!(!client.is_global(), "{client:?}");
+        }
+    }
+
+    #[test]
+    fn context_and_affected_imply_changes_for_base_and_staged_while_rejecting_conflicts() {
+        // Positive cases: bare `base` and `staged`, plus explicit `changes: true` forms.
+        for (name, args, expected) in [
+            (
+                "context",
+                json!({"base": "HEAD~1"}),
+                &["context", "--base=HEAD~1"][..],
+            ),
+            (
+                "context",
+                json!({"staged": true}),
+                &["context", "--staged"][..],
+            ),
+            (
+                "context",
+                json!({"changes": true, "base": "HEAD~1"}),
+                &["context", "--changes", "--base=HEAD~1"][..],
+            ),
+            (
+                "context",
+                json!({"changes": true, "staged": true}),
+                &["context", "--changes", "--staged"][..],
+            ),
+            (
+                "affected",
+                json!({"base": "HEAD~1"}),
+                &["affected", "--base=HEAD~1"][..],
+            ),
+            (
+                "affected",
+                json!({"staged": true, "depth": 2}),
+                &["affected", "--staged", "--depth=2"][..],
+            ),
+            (
+                "affected",
+                json!({"changes": true, "base": "main"}),
+                &["affected", "--changes", "--base=main"][..],
+            ),
+            (
+                "affected",
+                json!({"changes": true, "staged": true}),
+                &["affected", "--changes", "--staged"][..],
+            ),
+        ] {
+            assert_eq!(
+                tool(name).argv(&map(args.clone())).unwrap(),
+                expected,
+                "{name} {args}"
+            );
+        }
+
+        // Diff mode on `context` never uses session dedup.
+        assert!(!uses_session("context", &map(json!({"base": "HEAD~1"}))));
+        assert!(!uses_session("context", &map(json!({"staged": true}))));
+
+        // Missing inputs and conflicting combinations are rejected cleanly.
+        for (name, bad, needle) in [
+            ("context", json!({}), "exactly one"),
+            ("context", json!({"changes": false}), "exactly one"),
+            ("context", json!({"staged": false}), "exactly one"),
+            (
+                "context",
+                json!({"base": "HEAD~1", "staged": true}),
+                "`staged` or `base`, not both",
+            ),
+            (
+                "context",
+                json!({"changes": true, "base": "HEAD~1", "staged": true}),
+                "`staged` or `base`, not both",
+            ),
+            (
+                "context",
+                json!({"at": "src/a.rs:1", "base": "HEAD~1"}),
+                "exactly one",
+            ),
+            (
+                "context",
+                json!({"at": "src/a.rs:1", "staged": true}),
+                "exactly one",
+            ),
+            (
+                "context",
+                json!({"symbol": "foo", "base": "HEAD~1"}),
+                "exactly one",
+            ),
+            (
+                "context",
+                json!({"symbol": "foo", "staged": true}),
+                "exactly one",
+            ),
+            (
+                "context",
+                json!({"run_id": "run-1a2b3c", "base": "HEAD~1"}),
+                "exactly one",
+            ),
+            (
+                "context",
+                json!({"run_id": "run-1a2b3c", "staged": true}),
+                "exactly one",
+            ),
+            ("affected", json!({}), "exactly one of `target`"),
+            (
+                "affected",
+                json!({"changes": false}),
+                "exactly one of `target`",
+            ),
+            (
+                "affected",
+                json!({"base": "HEAD~1", "staged": true}),
+                "`staged` or `base`, not both",
+            ),
+            (
+                "affected",
+                json!({"changes": true, "base": "HEAD~1", "staged": true}),
+                "`staged` or `base`, not both",
+            ),
+            (
+                "affected",
+                json!({"target": "foo", "base": "HEAD~1"}),
+                "exactly one of `target`",
+            ),
+            (
+                "affected",
+                json!({"target": "foo", "staged": true}),
+                "exactly one of `target`",
+            ),
+            (
+                "affected",
+                json!({"target": "foo", "changes": true}),
+                "exactly one of `target`",
+            ),
+        ] {
+            let err = tool(name)
+                .argv(&map(bad.clone()))
+                .expect_err(&format!("{name} should reject {bad}"));
+            assert!(
+                err.contains(needle),
+                "{name} {bad}: expected {needle:?} in {err:?}"
+            );
         }
     }
 }

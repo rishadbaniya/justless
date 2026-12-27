@@ -238,6 +238,22 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     // Containers and infrastructure, display and dry runs only
     (&["docker", "images"], &[]),
     (&["docker", "image", "ls"], &[]),
+    (
+        &["docker", "network", "ls"],
+        &["--format", "-q", "--quiet", "-h", "--help"],
+    ),
+    (
+        &["docker", "network", "list"],
+        &["--format", "-q", "--quiet", "-h", "--help"],
+    ),
+    (
+        &["docker", "volume", "ls"],
+        &["--format", "-q", "--quiet", "-h", "--help"],
+    ),
+    (
+        &["docker", "volume", "list"],
+        &["--format", "-q", "--quiet", "-h", "--help"],
+    ),
     (&["docker", "build"], &["--push"]),
     (
         &["docker", "buildx", "build"],
@@ -246,6 +262,22 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["docker", "compose", "build"], &["--push"]),
     (&["podman", "images"], &[]),
     (&["podman", "image", "ls"], &[]),
+    (
+        &["podman", "network", "ls"],
+        &["--format", "-q", "--quiet", "-h", "--help", "--noheading"],
+    ),
+    (
+        &["podman", "network", "list"],
+        &["--format", "-q", "--quiet", "-h", "--help", "--noheading"],
+    ),
+    (
+        &["podman", "volume", "ls"],
+        &["--format", "-q", "--quiet", "-h", "--help", "--noheading"],
+    ),
+    (
+        &["podman", "volume", "list"],
+        &["--format", "-q", "--quiet", "-h", "--help", "--noheading"],
+    ),
     (&["podman", "build"], &["--push"]),
     (&["kubectl", "describe"], &[]),
     (&["kubectl", "diff"], &[]),
@@ -646,9 +678,48 @@ fn longest<'a, T>(table: &'a [(&'static [&'static str], T)], words: &[&str]) -> 
     longest_entry(table, words).map(|(_, value)| value)
 }
 
+/// Whether `words` is a read-only one-shot `docker stats --no-stream` or
+/// `podman stats --no-stream` (or `container stats --no-stream`) display
+/// snapshot. Streaming invocations (missing `--no-stream`), custom/machine
+/// formats (`--format`), `--no-trunc`, `--help`, and unknown options return `false`.
+fn container_stats_oneshot(words: &[&str]) -> bool {
+    let words = crate::filters::unwrap_tool(words);
+    let Some((program, args)) = words.split_first() else {
+        return false;
+    };
+    let Some(program) = Path::new(program).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !matches!(program, "docker" | "podman") {
+        return false;
+    }
+    let tail = match args {
+        ["stats", rest @ ..] | ["container", "stats", rest @ ..] => rest,
+        _ => return false,
+    };
+    let mut no_stream = false;
+    let mut after_double_dash = false;
+    for &arg in tail {
+        if after_double_dash {
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        match arg {
+            "--no-stream" => no_stream = true,
+            "-a" | "--all" => {}
+            word if word.starts_with('-') => return false,
+            _ => {}
+        }
+    }
+    no_stream
+}
+
 /// Whether the hooks route this command for its preview alone.
 pub fn listed(words: &[&str]) -> bool {
-    longest(ROUTED, words).is_some()
+    longest(ROUTED, words).is_some() || container_stats_oneshot(words)
 }
 
 /// Whether the hooks may route this invocation: a listed command with none of
@@ -659,6 +730,9 @@ pub fn routes(words: &[&str]) -> bool {
     };
     let refs: Vec<&str> = unwrapped.iter().map(String::as_str).collect();
     let tool = crate::filters::unwrap_tool(&refs);
+    if container_stats_oneshot(tool) {
+        return true;
+    }
     longest(ROUTED, tool).is_some_and(|except| {
         !tool
             .iter()
@@ -1456,6 +1530,109 @@ mod tests {
             let words: Vec<&str> = rejected.split(' ').collect();
             assert!(!routes(&words), "must not route: {rejected}");
             assert_eq!(profile(&words), None, "must not select profile: {rejected}");
+        }
+    }
+
+    #[test]
+    fn container_stats_oneshot_and_network_volume_inventories_route_safely() {
+        for allowed in [
+            "docker stats --no-stream",
+            "docker stats -a --no-stream",
+            "docker stats --all --no-stream web db",
+            "docker stats web --no-stream",
+            "docker container stats --no-stream",
+            "docker container stats --no-stream -a",
+            "podman stats --no-stream",
+            "podman stats -a --no-stream web",
+            "podman container stats --no-stream",
+            "timeout 10 docker stats --no-stream",
+            "docker network ls",
+            "docker network list",
+            "docker network ls --filter driver=bridge",
+            "docker volume ls",
+            "docker volume list",
+            "docker volume ls -f dangling=true",
+            "podman network ls",
+            "podman network list",
+            "podman volume ls",
+            "podman volume list",
+        ] {
+            let words: Vec<&str> = allowed.split(' ').collect();
+            assert!(routes(&words), "expected routed: {allowed}");
+            assert!(!approvable(&words), "must never auto-approve: {allowed}");
+            assert!(
+                !legacy_hook(&words) && profile(&words).is_none(),
+                "must not duplicate legacy_hook or profile: {allowed}"
+            );
+        }
+
+        for rejected in [
+            // Streaming `stats` without `--no-stream` must stay unrouted.
+            "docker stats",
+            "docker stats -a",
+            "docker stats web",
+            "docker container stats",
+            "podman stats",
+            "podman stats -a",
+            "podman container stats",
+            "docker stats -- --no-stream",
+            // Machine/custom formats, `--no-trunc`, `--help`, and unknown options stay unrouted.
+            "docker stats --no-stream --format json",
+            "docker stats --no-stream --format={{.Name}}",
+            "docker stats --no-stream --no-trunc",
+            "docker stats --no-stream --help",
+            "docker stats --no-stream -h",
+            "docker stats --no-stream=false",
+            "docker --host tcp://remote:2375 stats --no-stream",
+            "podman stats --no-stream --format json",
+            "podman stats --no-stream --no-trunc",
+            "podman stats --no-stream --help",
+            "podman stats --no-stream --no-reset",
+            "podman stats --no-stream -i 2",
+            // Machine formats, quiet flags, help, and mutating subcommands on network/volume stay unrouted.
+            "docker network ls --format json",
+            "docker network ls --format={{.Name}}",
+            "docker network ls -q",
+            "docker network ls --quiet",
+            "docker network ls --help",
+            "docker network ls -h",
+            "docker network list -q",
+            "docker network create mynet",
+            "docker network rm mynet",
+            "docker network prune",
+            "docker network inspect mynet",
+            "docker volume ls --format json",
+            "docker volume ls -q",
+            "docker volume ls --quiet",
+            "docker volume ls --help",
+            "docker volume list --format={{.Name}}",
+            "docker volume create myvol",
+            "docker volume rm myvol",
+            "docker volume prune",
+            "docker volume inspect myvol",
+            "podman network ls --format json",
+            "podman network ls -q",
+            "podman network ls --quiet",
+            "podman network ls --noheading",
+            "podman network ls --help",
+            "podman network rm mynet",
+            "podman volume ls --format json",
+            "podman volume ls -q",
+            "podman volume ls --quiet",
+            "podman volume ls --noheading",
+            "podman volume ls --help",
+            "podman volume prune",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert!(!routes(&words), "must stay unrouted: {rejected}");
+        }
+
+        // `git worktree list` and `git submodule status` belong in `filters::legacy_hook`,
+        // not `known::ROUTED`.
+        for git_cmd in ["git worktree list", "git submodule status"] {
+            let words: Vec<&str> = git_cmd.split(' ').collect();
+            assert!(!routes(&words), "must stay out of known::ROUTED: {git_cmd}");
+            assert!(legacy_hook(&words), "expected legacy_hook: {git_cmd}");
         }
     }
 }

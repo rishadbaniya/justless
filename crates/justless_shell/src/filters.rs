@@ -1753,6 +1753,10 @@ fn git_display_match(sub: &[&str]) -> bool {
         ["stash", "list", stash_args @ ..] => git_stash_list_display(stash_args),
         ["reflog", reflog_args @ ..] => git_reflog_display(reflog_args),
         ["blame", blame_args @ ..] => git_blame_display(blame_args),
+        ["worktree", "list", worktree_args @ ..] => git_worktree_list_display(worktree_args),
+        ["submodule", "status", submodule_args @ ..] => {
+            git_submodule_status_display(submodule_args)
+        }
         _ => false,
     }
 }
@@ -1972,6 +1976,50 @@ fn git_reflog_display(args: &[&str]) -> bool {
             if matches!(arg, "expire" | "delete" | "exists") {
                 return false;
             }
+        }
+    }
+    true
+}
+
+/// Whether `git worktree list` arguments only list worktrees in human-readable
+/// display format. Machine formats (`--porcelain`, `-z`), help, and unexpected
+/// options or positional arguments return `false`.
+fn git_worktree_list_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        match arg {
+            "-v" | "--verbose" | "--no-verbose" | "--no-porcelain" | "--no-expire" => {}
+            _ => {
+                let (flag, inline) = split_flag(arg);
+                if flag == "--expire" {
+                    if !valid_opt_value(inline, &mut iter) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether `git submodule status` arguments only display submodule status in
+/// human-readable format. Quiet, machine, help, and unknown options return `false`.
+fn git_submodule_status_display(args: &[&str]) -> bool {
+    let mut after_double_dash = false;
+    for &arg in args {
+        if after_double_dash {
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        match arg {
+            "--cached" | "--recursive" => {}
+            word if word.starts_with('-') => return false,
+            _ => {}
         }
     }
     true
@@ -2632,9 +2680,11 @@ pub fn approvable(words: &[&str]) -> bool {
             Some(["test", ..] | ["run", "test", ..])
         ),
         "bun" => matches!(args, ["test", ..] | ["run", "test", ..]),
-        "docker" | "podman" => {
-            args.first() != Some(&"compose") || compose_subcommand(&args[1..]).is_some()
-        }
+        "docker" | "podman" => match args {
+            ["stats", ..] | ["container", "stats", ..] => false,
+            ["compose", rest @ ..] => compose_subcommand(rest).is_some(),
+            _ => true,
+        },
         _ => true,
     }
 }
@@ -5037,6 +5087,103 @@ mod tests {
         ] {
             let words: Vec<&str> = rejected.split(' ').collect();
             assert_eq!(profile(&words), None, "must stay unrouted: {rejected}");
+        }
+    }
+
+    #[test]
+    fn git_worktree_list_and_submodule_status_route_safely_and_block_mutating_or_machine_modes() {
+        for (cmd, expected_legacy, expected_approvable, expected_local) in [
+            ("git worktree list", true, true, true),
+            ("git worktree list -v", true, true, true),
+            ("git worktree list --verbose", true, true, true),
+            ("git worktree list --expire=2.weeks.ago", true, true, true),
+            ("git worktree list --expire now", true, true, true),
+            ("git --no-pager worktree list", true, true, true),
+            ("git -P worktree list -v", true, true, true),
+            ("git -c color.ui=never worktree list", true, true, true),
+            ("git -C subdir worktree list", true, false, true),
+            ("git submodule status", true, true, true),
+            ("git submodule status --cached", true, true, true),
+            ("git submodule status --recursive", true, true, true),
+            (
+                "git submodule status --cached --recursive vendor/foo",
+                true,
+                true,
+                true,
+            ),
+            ("git submodule status -- vendor/foo", true, true, true),
+            ("git --no-pager submodule status", true, true, true),
+            ("git -C subdir submodule status", true, false, true),
+            // Local-path check blocks parent traversal on auto-approval.
+            ("git submodule status ../outside", true, false, true),
+            // Machine formats, help, quiet, bare submodule, and mutating commands stay rejected.
+            ("git worktree list --porcelain", false, false, false),
+            ("git worktree list --porcelain -z", false, false, false),
+            ("git worktree list -z", false, false, false),
+            ("git worktree list --help", false, false, false),
+            ("git worktree list -h", false, false, false),
+            ("git worktree list --expire", false, false, false),
+            ("git worktree list extra", false, false, false),
+            ("git worktree", false, false, false),
+            ("git worktree add ../wt main", false, false, false),
+            ("git worktree remove wt", false, false, false),
+            ("git worktree prune", false, false, false),
+            ("git worktree move wt1 wt2", false, false, false),
+            ("git worktree lock wt", false, false, false),
+            ("git worktree unlock wt", false, false, false),
+            ("git worktree repair", false, false, false),
+            ("git -C /tmp worktree list", false, false, false),
+            ("git submodule", false, false, false),
+            ("git submodule status --help", false, false, false),
+            ("git submodule status -h", false, false, false),
+            ("git submodule status -q", false, false, false),
+            ("git submodule status --quiet", false, false, false),
+            ("git submodule status --porcelain", false, false, false),
+            ("git submodule status -z", false, false, false),
+            ("git submodule --quiet status", false, false, false),
+            ("git submodule init", false, false, false),
+            ("git submodule update", false, false, false),
+            (
+                "git submodule update --init --recursive",
+                false,
+                false,
+                false,
+            ),
+            (
+                "git submodule add https://example.com/r.git",
+                false,
+                false,
+                false,
+            ),
+            ("git submodule deinit --all", false, false, false),
+            ("git submodule sync", false, false, false),
+            ("git submodule foreach echo", false, false, false),
+            ("git submodule summary", false, false, false),
+            ("git -C /tmp submodule status", false, false, false),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(legacy_hook(&words), expected_legacy, "legacy: {cmd}");
+            assert_eq!(approvable(&words), expected_approvable, "approvable: {cmd}");
+            assert_eq!(git_local_routed(&words), expected_local, "local: {cmd}");
+            assert_eq!(profile(&words), None, "profile: {cmd}");
+        }
+
+        // Container stats and network/volume inventories never auto-approve.
+        for cmd in [
+            "docker stats",
+            "docker stats --no-stream",
+            "docker container stats",
+            "docker container stats --no-stream",
+            "podman stats",
+            "podman stats --no-stream",
+            "podman container stats --no-stream",
+            "docker network ls",
+            "docker volume ls",
+            "podman network ls",
+            "podman volume ls",
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert!(!approvable(&words), "must never auto-approve: {cmd}");
         }
     }
 }
