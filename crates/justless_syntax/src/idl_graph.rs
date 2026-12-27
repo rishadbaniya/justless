@@ -14,7 +14,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::polyglot::{Definition, Import, Reference, Route};
-use crate::rust_syntax::{HttpMethod, Kind, join_route_paths};
+use crate::rust_syntax::{HttpMethod, Kind, join_route_paths, normalize_route_template};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum IdlLanguage {
@@ -321,7 +321,18 @@ fn lex_proto(source: &str) -> Vec<Tok> {
         }
         if matches!(
             b,
-            b'{' | b'}' | b'(' | b')' | b'[' | b']' | b'<' | b'>' | b';' | b',' | b'=' | b'.'
+            b'{' | b'}'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'<'
+                | b'>'
+                | b';'
+                | b','
+                | b'='
+                | b'.'
+                | b':'
         ) {
             tokens.push(Tok {
                 kind: TokKind::Punct(b),
@@ -351,6 +362,7 @@ fn lex_proto(source: &str) -> Vec<Tok> {
                         | b','
                         | b'='
                         | b'.'
+                        | b':'
                         | b'"'
                         | b'\''
                         | b'/'
@@ -375,16 +387,49 @@ fn parse_proto(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
     let tokens = lex_proto(source);
     let mut pos = 0usize;
     let mut scope = Vec::<String>::new();
+    let mut package_name: Option<String> = None;
     parse_proto_items(
         source,
         line_starts,
         &tokens,
         &mut pos,
         &mut scope,
+        &mut package_name,
         None,
         false,
         facts,
     );
+    // Resolve same-file package-qualified message/enum references (e.g.
+    // `acme.orders.v1.Order` or `.acme.orders.v1.Order.LineItem` inside a file
+    // declaring `package acme.orders.v1;`) directly to their local definition
+    // while keeping the source-written qualifier intact.
+    if let Some(pkg) = package_name.as_deref() {
+        let mut local_by_path = HashMap::<&str, Option<usize>>::new();
+        for (id, def) in facts.definitions.iter().enumerate() {
+            local_by_path
+                .entry(def.path.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(id));
+        }
+        for r in &mut facts.references {
+            if r.target.is_some() {
+                continue;
+            }
+            let Some(qual) = r.qualifier.as_deref() else {
+                continue;
+            };
+            if qual == pkg {
+                if let Some(&Some(id)) = local_by_path.get(r.name.as_str()) {
+                    r.target = Some(id);
+                }
+            } else if let Some(rest) = qual.strip_prefix(pkg).and_then(|s| s.strip_prefix('.')) {
+                let nested = format!("{}::{}", rest.replace('.', "::"), r.name);
+                if let Some(&Some(id)) = local_by_path.get(nested.as_str()) {
+                    r.target = Some(id);
+                }
+            }
+        }
+    }
 }
 
 /// Parses a dotted Protobuf type reference (`[.] ident ( . ident )*`), returning
@@ -467,6 +512,7 @@ fn parse_proto_items(
     tokens: &[Tok],
     pos: &mut usize,
     scope: &mut Vec<String>,
+    package_name: &mut Option<String>,
     owner: Option<usize>,
     in_block: bool,
     facts: &mut IdlFacts,
@@ -513,6 +559,26 @@ fn parse_proto_items(
                         namespace: None,
                     });
                 }
+            }
+            last_end = skip_proto_stmt_tail(tokens, pos);
+            continue;
+        }
+
+        // Top-level `package acme.orders.v1;`
+        if !in_block && tok.is_kw(source, "package") {
+            *pos += 1;
+            if package_name.is_none() && *pos < tokens.len() && tokens[*pos].is_ident() {
+                let mut segs = vec![tokens[*pos].text(source)];
+                *pos += 1;
+                while *pos + 1 < tokens.len()
+                    && tokens[*pos].is_punct(b'.')
+                    && tokens[*pos + 1].is_ident()
+                {
+                    *pos += 1;
+                    segs.push(tokens[*pos].text(source));
+                    *pos += 1;
+                }
+                *package_name = Some(segs.join("."));
             }
             last_end = skip_proto_stmt_tail(tokens, pos);
             continue;
@@ -606,6 +672,7 @@ fn parse_proto_items(
                         tokens,
                         pos,
                         scope,
+                        package_name,
                         Some(def_id),
                         true,
                         facts,
@@ -664,8 +731,17 @@ fn parse_proto_items(
             }
             if *pos < tokens.len() && tokens[*pos].is_punct(b'{') {
                 *pos += 1;
-                last_end =
-                    parse_proto_items(source, line_starts, tokens, pos, scope, owner, true, facts);
+                last_end = parse_proto_items(
+                    source,
+                    line_starts,
+                    tokens,
+                    pos,
+                    scope,
+                    package_name,
+                    owner,
+                    true,
+                    facts,
+                );
             } else {
                 last_end = skip_proto_stmt_tail(tokens, pos);
             }
@@ -689,8 +765,17 @@ fn parse_proto_items(
             }
             if *pos < tokens.len() && tokens[*pos].is_punct(b'{') {
                 *pos += 1;
-                last_end =
-                    parse_proto_items(source, line_starts, tokens, pos, scope, owner, true, facts);
+                last_end = parse_proto_items(
+                    source,
+                    line_starts,
+                    tokens,
+                    pos,
+                    scope,
+                    package_name,
+                    owner,
+                    true,
+                    facts,
+                );
             } else {
                 last_end = skip_proto_stmt_tail(tokens, pos);
             }
@@ -714,20 +799,35 @@ fn parse_proto_items(
                         target: None,
                     });
                 }
-                if *pos < tokens.len() && tokens[*pos].is_punct(b',') {
+                while *pos < tokens.len()
+                    && !tokens[*pos].is_punct(b',')
+                    && !tokens[*pos].is_punct(b'>')
+                    && !tokens[*pos].is_punct(b';')
+                    && !tokens[*pos].is_punct(b'}')
+                {
                     *pos += 1;
                 }
-                if let Some((val_name, val_qual, val_line)) =
-                    parse_proto_type_ref(source, line_starts, tokens, pos)
+                if *pos < tokens.len() && tokens[*pos].is_punct(b',') {
+                    *pos += 1;
+                    if let Some((val_name, val_qual, val_line)) =
+                        parse_proto_type_ref(source, line_starts, tokens, pos)
+                    {
+                        facts.references.push(Reference {
+                            name: val_name,
+                            from: owner,
+                            line: val_line,
+                            kind: Kind::Reference,
+                            qualifier: val_qual,
+                            target: None,
+                        });
+                    }
+                }
+                while *pos < tokens.len()
+                    && !tokens[*pos].is_punct(b'>')
+                    && !tokens[*pos].is_punct(b';')
+                    && !tokens[*pos].is_punct(b'}')
                 {
-                    facts.references.push(Reference {
-                        name: val_name,
-                        from: owner,
-                        line: val_line,
-                        kind: Kind::Reference,
-                        qualifier: val_qual,
-                        target: None,
-                    });
+                    *pos += 1;
                 }
                 if *pos < tokens.len() && tokens[*pos].is_punct(b'>') {
                     *pos += 1;
@@ -784,6 +884,7 @@ fn parse_proto_items(
                             tokens,
                             pos,
                             scope,
+                            package_name,
                             Some(def_id),
                             true,
                             facts,
@@ -927,8 +1028,9 @@ fn parse_proto_service_body(
                         }
                     }
                 }
+                let mut rpc_routes = Vec::new();
                 let end_byte = if *pos < tokens.len() && tokens[*pos].is_punct(b'{') {
-                    let close_end = skip_balanced(tokens, pos, b'{', b'}');
+                    let close_end = parse_proto_rpc_body(source, tokens, pos, &mut rpc_routes);
                     if *pos < tokens.len() && tokens[*pos].is_punct(b';') {
                         let semi_end = tokens[*pos].end;
                         *pos += 1;
@@ -966,6 +1068,16 @@ fn parse_proto_service_body(
                         target: None,
                     });
                 }
+                let mut seen_rpc_routes = HashSet::<(HttpMethod, String)>::new();
+                for (method, path) in rpc_routes {
+                    if seen_rpc_routes.insert((method, path.clone())) {
+                        facts.routes.push(Route {
+                            method: Some(method),
+                            path,
+                            handler: def_id,
+                        });
+                    }
+                }
                 last_end = end_byte;
                 continue;
             }
@@ -980,6 +1092,317 @@ fn parse_proto_service_body(
         }
     }
 
+    last_end
+}
+
+/// Normalizes a gRPC-Gateway / Google API HTTP path template such as
+/// `"/v1/orders/{id}"`, `"/v1/{name=projects/*/orders/*}"`, or
+/// `"/v1/orders/{id}:cancel"` into the canonical route template format shared
+/// with OpenAPI and polyglot HTTP routers.
+fn normalize_proto_http_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') || trimmed.starts_with("//") {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut expanded = String::with_capacity(trimmed.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i + 1;
+            let mut depth = 1usize;
+            i += 1;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+            let inner = trimmed[start..i - 1].trim();
+            if inner.is_empty() {
+                return None;
+            }
+            if let Some((_, pat)) = inner.split_once('=') {
+                let pat = pat.trim();
+                if pat.contains('/') {
+                    let mut first = true;
+                    for seg in pat.split('/') {
+                        if seg.is_empty() {
+                            continue;
+                        }
+                        if !first {
+                            expanded.push('/');
+                        }
+                        first = false;
+                        if seg == "*" || seg == "**" {
+                            expanded.push_str(":param");
+                        } else {
+                            expanded.push_str(seg);
+                        }
+                    }
+                } else {
+                    expanded.push_str(":param");
+                }
+            } else {
+                expanded.push_str(":param");
+            }
+        } else {
+            let ch = trimmed[i..].chars().next()?;
+            expanded.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    normalize_route_template(&expanded)
+}
+
+/// Reads one or more adjacent Protobuf string literals (which Protobuf
+/// concatenates at parse time) starting at `tokens[*pos]`.
+fn parse_proto_concat_string(source: &str, tokens: &[Tok], pos: &mut usize) -> Option<String> {
+    if *pos >= tokens.len() || tokens[*pos].kind != TokKind::Str {
+        return None;
+    }
+    let mut out = String::new();
+    while *pos < tokens.len() && tokens[*pos].kind == TokKind::Str {
+        out.push_str(&unquote_string(tokens[*pos].text(source)));
+        *pos += 1;
+    }
+    Some(out)
+}
+
+/// Consumes `(google.api.http)` or `(.google.api.http)` if present at
+/// `tokens[*pos]`, advancing past the closing `)`.
+fn consume_google_api_http_opt_name(source: &str, tokens: &[Tok], pos: &mut usize) -> bool {
+    let save = *pos;
+    if *pos >= tokens.len() || !tokens[*pos].is_punct(b'(') {
+        return false;
+    }
+    *pos += 1;
+    if *pos < tokens.len() && tokens[*pos].is_punct(b'.') {
+        *pos += 1;
+    }
+    let expected = ["google", "api", "http"];
+    for (idx, seg) in expected.iter().enumerate() {
+        if idx > 0 {
+            if *pos >= tokens.len() || !tokens[*pos].is_punct(b'.') {
+                *pos = save;
+                return false;
+            }
+            *pos += 1;
+        }
+        if *pos >= tokens.len() || !tokens[*pos].is_kw(source, seg) {
+            *pos = save;
+            return false;
+        }
+        *pos += 1;
+    }
+    if *pos < tokens.len() && tokens[*pos].is_punct(b')') {
+        *pos += 1;
+        true
+    } else {
+        *pos = save;
+        false
+    }
+}
+
+/// Parses a Protobuf `google.api.HttpRule` textformat block `{ ... }`,
+/// extracting `get`/`post`/`put`/`patch`/`delete`, `custom { kind, path }`,
+/// and nested `additional_bindings`.
+fn parse_proto_http_rule_block(
+    source: &str,
+    tokens: &[Tok],
+    pos: &mut usize,
+    out: &mut Vec<(HttpMethod, String)>,
+    depth: u8,
+) {
+    if *pos >= tokens.len() || !tokens[*pos].is_punct(b'{') {
+        return;
+    }
+    if depth >= 8 {
+        skip_balanced(tokens, pos, b'{', b'}');
+        return;
+    }
+    *pos += 1; // consume `{`
+    while *pos < tokens.len() {
+        let tok = tokens[*pos];
+        if tok.is_punct(b'}') {
+            *pos += 1;
+            return;
+        }
+        if tok.is_punct(b';') || tok.is_punct(b',') {
+            *pos += 1;
+            continue;
+        }
+        if tok.is_ident() {
+            let key = tok.text(source);
+            *pos += 1;
+            if *pos < tokens.len() && tokens[*pos].is_punct(b':') {
+                *pos += 1;
+            }
+            match key {
+                "get" | "post" | "put" | "patch" | "delete" => {
+                    if let Some(raw) = parse_proto_concat_string(source, tokens, pos)
+                        && let Some(method) = HttpMethod::parse(key)
+                        && let Some(path) = normalize_proto_http_path(&raw)
+                    {
+                        out.push((method, path));
+                    }
+                }
+                "custom" => {
+                    if *pos < tokens.len() && tokens[*pos].is_punct(b'{') {
+                        *pos += 1;
+                        let mut custom_kind: Option<HttpMethod> = None;
+                        let mut custom_path: Option<String> = None;
+                        while *pos < tokens.len() && !tokens[*pos].is_punct(b'}') {
+                            let ctok = tokens[*pos];
+                            if ctok.is_ident() {
+                                let ck = ctok.text(source);
+                                *pos += 1;
+                                if *pos < tokens.len() && tokens[*pos].is_punct(b':') {
+                                    *pos += 1;
+                                }
+                                if ck == "kind" {
+                                    if let Some(raw) =
+                                        parse_proto_concat_string(source, tokens, pos)
+                                    {
+                                        custom_kind = HttpMethod::parse(&raw);
+                                    }
+                                } else if ck == "path" {
+                                    if let Some(raw) =
+                                        parse_proto_concat_string(source, tokens, pos)
+                                    {
+                                        custom_path = normalize_proto_http_path(&raw);
+                                    }
+                                } else if *pos < tokens.len() && tokens[*pos].is_punct(b'{') {
+                                    skip_balanced(tokens, pos, b'{', b'}');
+                                } else if *pos < tokens.len() && tokens[*pos].is_punct(b'[') {
+                                    skip_balanced(tokens, pos, b'[', b']');
+                                } else if *pos < tokens.len() && !tokens[*pos].is_punct(b'}') {
+                                    *pos += 1;
+                                }
+                            } else if ctok.is_punct(b'{') {
+                                skip_balanced(tokens, pos, b'{', b'}');
+                            } else if ctok.is_punct(b'[') {
+                                skip_balanced(tokens, pos, b'[', b']');
+                            } else {
+                                *pos += 1;
+                            }
+                        }
+                        if *pos < tokens.len() && tokens[*pos].is_punct(b'}') {
+                            *pos += 1;
+                        }
+                        if let (Some(method), Some(path)) = (custom_kind, custom_path) {
+                            out.push((method, path));
+                        }
+                    }
+                }
+                "additional_bindings" => {
+                    if *pos < tokens.len() && tokens[*pos].is_punct(b'{') {
+                        parse_proto_http_rule_block(source, tokens, pos, out, depth + 1);
+                    } else if *pos < tokens.len() && tokens[*pos].is_punct(b'[') {
+                        *pos += 1;
+                        while *pos < tokens.len() && !tokens[*pos].is_punct(b']') {
+                            if tokens[*pos].is_punct(b'{') {
+                                parse_proto_http_rule_block(source, tokens, pos, out, depth + 1);
+                            } else {
+                                *pos += 1;
+                            }
+                        }
+                        if *pos < tokens.len() && tokens[*pos].is_punct(b']') {
+                            *pos += 1;
+                        }
+                    }
+                }
+                _ => {
+                    if *pos < tokens.len() && tokens[*pos].is_punct(b'{') {
+                        skip_balanced(tokens, pos, b'{', b'}');
+                    } else if *pos < tokens.len() && tokens[*pos].is_punct(b'[') {
+                        skip_balanced(tokens, pos, b'[', b']');
+                    } else if *pos < tokens.len() && tokens[*pos].kind == TokKind::Str {
+                        let _ = parse_proto_concat_string(source, tokens, pos);
+                    } else if *pos < tokens.len() && !tokens[*pos].is_punct(b'}') {
+                        *pos += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        if tok.is_punct(b'{') {
+            skip_balanced(tokens, pos, b'{', b'}');
+        } else if tok.is_punct(b'[') {
+            skip_balanced(tokens, pos, b'[', b']');
+        } else {
+            *pos += 1;
+        }
+    }
+}
+
+/// Parses an `rpc ... { ... }` options block, returning its end byte offset
+/// and extracting any `option (google.api.http)` HTTP route bindings.
+fn parse_proto_rpc_body(
+    source: &str,
+    tokens: &[Tok],
+    pos: &mut usize,
+    out: &mut Vec<(HttpMethod, String)>,
+) -> usize {
+    if *pos >= tokens.len() || !tokens[*pos].is_punct(b'{') {
+        return tokens.get(pos.saturating_sub(1)).map_or(0, |tok| tok.end);
+    }
+    let mut last_end = tokens[*pos].end;
+    *pos += 1; // consume `{`
+    while *pos < tokens.len() {
+        let tok = tokens[*pos];
+        if tok.is_punct(b'}') {
+            last_end = tok.end;
+            *pos += 1;
+            return last_end;
+        }
+        if tok.is_punct(b';') {
+            last_end = tok.end;
+            *pos += 1;
+            continue;
+        }
+        if tok.is_kw(source, "option") {
+            *pos += 1;
+            if consume_google_api_http_opt_name(source, tokens, pos) {
+                // Sub-field form: `option (google.api.http).get = "/v1/orders/{id}";`
+                if *pos + 1 < tokens.len()
+                    && tokens[*pos].is_punct(b'.')
+                    && tokens[*pos + 1].is_ident()
+                {
+                    let sub_key = tokens[*pos + 1].text(source);
+                    *pos += 2;
+                    if *pos < tokens.len() && tokens[*pos].is_punct(b'=') {
+                        *pos += 1;
+                        if matches!(sub_key, "get" | "post" | "put" | "patch" | "delete")
+                            && let Some(raw) = parse_proto_concat_string(source, tokens, pos)
+                            && let Some(method) = HttpMethod::parse(sub_key)
+                            && let Some(path) = normalize_proto_http_path(&raw)
+                        {
+                            out.push((method, path));
+                        }
+                    }
+                } else if *pos < tokens.len() && tokens[*pos].is_punct(b'=') {
+                    *pos += 1;
+                    if *pos < tokens.len() && tokens[*pos].is_punct(b'{') {
+                        parse_proto_http_rule_block(source, tokens, pos, out, 0);
+                    }
+                }
+            }
+            last_end = skip_proto_stmt_tail(tokens, pos);
+            continue;
+        }
+        if tok.is_punct(b'{') {
+            last_end = skip_balanced(tokens, pos, b'{', b'}');
+        } else {
+            last_end = tok.end;
+            *pos += 1;
+        }
+    }
     last_end
 }
 
@@ -1628,14 +2051,17 @@ fn parse_graphql(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                 header_end
             };
             if is_extend {
+                let hdr_idx = facts.references.len();
                 facts.references.push(Reference {
-                    name: enum_name,
+                    name: enum_name.clone(),
                     from: None,
                     line: line_of(line_starts, name_tok.start),
                     kind: Kind::Reference,
                     qualifier: None,
                     target: None,
                 });
+                let body_end = facts.references.len();
+                extend_records.push((enum_name, hdr_idx, body_end, body_end));
             } else {
                 facts.definitions.push(Definition {
                     bytes: start_byte..end_byte,
@@ -2405,6 +2831,184 @@ fn skip_prisma_attribute(tokens: &[Tok], pos: &mut usize) {
     }
 }
 
+fn valid_prisma_sql_table(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 128 || raw != raw.trim() {
+        return None;
+    }
+    let mut parts = raw.split('.');
+    let first = parts.next()?;
+    let second = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_valid_part = |part: &str, min_len: usize| -> bool {
+        if part.len() < min_len {
+            return false;
+        }
+        let mut bytes = part.bytes();
+        let Some(first_byte) = bytes.next() else {
+            return false;
+        };
+        if !(first_byte.is_ascii_alphabetic() || first_byte == b'_') {
+            return false;
+        }
+        let mut has_alpha = first_byte.is_ascii_alphabetic();
+        for b in bytes {
+            if b.is_ascii_alphabetic() {
+                has_alpha = true;
+            } else if !(b.is_ascii_digit() || b == b'_') {
+                return false;
+            }
+        }
+        has_alpha
+    };
+    match second {
+        None => is_valid_part(first, 2).then(|| first.to_ascii_lowercase()),
+        Some(table) => (is_valid_part(first, 1) && is_valid_part(table, 2)).then(|| {
+            format!(
+                "{}.{}",
+                first.to_ascii_lowercase(),
+                table.to_ascii_lowercase()
+            )
+        }),
+    }
+}
+
+/// Parses a Prisma block attribute (`@@map("purchase_orders")`,
+/// `@@map(name: "purchase_orders")`, `@@schema("app")`, `@@index(...)`, etc.),
+/// extracting `@@map` / `@@schema` targets while advancing cleanly past the
+/// full attribute.
+fn parse_prisma_block_attr(
+    source: &str,
+    line_starts: &[usize],
+    tokens: &[Tok],
+    pos: &mut usize,
+    mapped_table: &mut Option<(String, usize)>,
+    mapped_schema: &mut Option<String>,
+) {
+    let is_block_attr = tokens.get(*pos).is_some_and(|t| t.is_punct(b'@'))
+        && tokens.get(*pos + 1).is_some_and(|t| t.is_punct(b'@'));
+    if !is_block_attr {
+        skip_prisma_attribute(tokens, pos);
+        return;
+    }
+    *pos += 2;
+    let attr_name = if *pos < tokens.len() && tokens[*pos].is_ident() {
+        let name = tokens[*pos].text(source);
+        *pos += 1;
+        while *pos + 1 < tokens.len() && tokens[*pos].is_punct(b'.') && tokens[*pos + 1].is_ident()
+        {
+            *pos += 2;
+        }
+        Some(name)
+    } else {
+        None
+    };
+    if *pos < tokens.len() && tokens[*pos].is_punct(b'(') {
+        if matches!(attr_name, Some("map" | "schema")) {
+            let arg_start = *pos + 1;
+            let _ = skip_balanced(tokens, pos, b'(', b')');
+            let arg_end = pos.saturating_sub(1);
+            if arg_start < arg_end {
+                // Accept `@@map("purchase_orders")` or `@@map(name: "purchase_orders")`.
+                let str_tok = if tokens[arg_start].kind == TokKind::Str {
+                    Some(tokens[arg_start])
+                } else if arg_start + 2 < arg_end
+                    && tokens[arg_start].is_kw(source, "name")
+                    && tokens[arg_start + 1].is_punct(b':')
+                    && tokens[arg_start + 2].kind == TokKind::Str
+                {
+                    Some(tokens[arg_start + 2])
+                } else {
+                    None
+                };
+                if let Some(st) = str_tok {
+                    let val = unquote_string(st.text(source));
+                    if attr_name == Some("map") {
+                        *mapped_table = Some((val, line_of(line_starts, st.start)));
+                    } else {
+                        *mapped_schema = Some(val);
+                    }
+                }
+            }
+        } else {
+            skip_balanced(tokens, pos, b'(', b')');
+        }
+    }
+}
+
+fn emit_prisma_mapped_table(
+    owner: usize,
+    mapped_table: Option<(String, usize)>,
+    mapped_schema: Option<String>,
+    facts: &mut IdlFacts,
+) {
+    let Some((raw_table, line)) = mapped_table else {
+        return;
+    };
+    let qualified = match mapped_schema {
+        Some(schema) if !schema.is_empty() && !raw_table.contains('.') => {
+            format!("{schema}.{raw_table}")
+        }
+        _ => raw_table,
+    };
+    if let Some(table) = valid_prisma_sql_table(&qualified) {
+        facts.references.push(Reference {
+            name: table,
+            from: Some(owner),
+            line,
+            kind: Kind::Data,
+            qualifier: None,
+            target: None,
+        });
+    }
+}
+
+fn parse_prisma_enum_body(
+    source: &str,
+    line_starts: &[usize],
+    tokens: &[Tok],
+    pos: &mut usize,
+    owner: usize,
+    facts: &mut IdlFacts,
+) -> usize {
+    let mut last_end = tokens.get(pos.saturating_sub(1)).map_or(0, |tok| tok.end);
+    let mut mapped_table: Option<(String, usize)> = None;
+    let mut mapped_schema: Option<String> = None;
+
+    while *pos < tokens.len() {
+        let tok = tokens[*pos];
+        if tok.is_punct(b'}') {
+            last_end = tok.end;
+            *pos += 1;
+            break;
+        }
+        if tok.is_punct(b'@') {
+            parse_prisma_block_attr(
+                source,
+                line_starts,
+                tokens,
+                pos,
+                &mut mapped_table,
+                &mut mapped_schema,
+            );
+            last_end = tokens
+                .get(pos.saturating_sub(1))
+                .map_or(last_end, |t| t.end);
+            continue;
+        }
+        if tok.is_punct(b'{') {
+            last_end = skip_balanced(tokens, pos, b'{', b'}');
+        } else {
+            last_end = tok.end;
+            *pos += 1;
+        }
+    }
+
+    emit_prisma_mapped_table(owner, mapped_table, mapped_schema, facts);
+    last_end
+}
+
 fn parse_prisma(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
     let tokens = lex_prisma(source);
     let mut pos = 0usize;
@@ -2457,10 +3061,17 @@ fn parse_prisma(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
                     test: false,
                 });
                 if pos < tokens.len() && tokens[pos].is_punct(b'{') {
+                    pos += 1;
                     let end_byte = if kind == "enum" {
-                        skip_balanced(&tokens, &mut pos, b'{', b'}')
+                        parse_prisma_enum_body(
+                            source,
+                            line_starts,
+                            &tokens,
+                            &mut pos,
+                            def_id,
+                            facts,
+                        )
                     } else {
-                        pos += 1;
                         parse_prisma_fields(source, line_starts, &tokens, &mut pos, def_id, facts)
                     };
                     facts.definitions[def_id].bytes = start_byte..end_byte;
@@ -2488,17 +3099,26 @@ fn parse_prisma_fields(
     facts: &mut IdlFacts,
 ) -> usize {
     let mut last_end = tokens.get(pos.saturating_sub(1)).map_or(0, |tok| tok.end);
+    let mut mapped_table: Option<(String, usize)> = None;
+    let mut mapped_schema: Option<String> = None;
 
     while *pos < tokens.len() {
         let tok = tokens[*pos];
         if tok.is_punct(b'}') {
             last_end = tok.end;
             *pos += 1;
-            return last_end;
+            break;
         }
-        // Block attribute `@@index(...)`, `@@map(...)`, etc.
+        // Block attribute `@@index(...)`, `@@map(...)`, `@@schema(...)`, etc.
         if tok.is_punct(b'@') {
-            skip_prisma_attribute(tokens, pos);
+            parse_prisma_block_attr(
+                source,
+                line_starts,
+                tokens,
+                pos,
+                &mut mapped_table,
+                &mut mapped_schema,
+            );
             last_end = tokens
                 .get(pos.saturating_sub(1))
                 .map_or(last_end, |t| t.end);
@@ -2569,6 +3189,7 @@ fn parse_prisma_fields(
         }
     }
 
+    emit_prisma_mapped_table(owner, mapped_table, mapped_schema, facts);
     last_end
 }
 
@@ -2646,7 +3267,7 @@ fn is_openapi_yaml(body: &str) -> bool {
                     has_spec = true;
                 }
             }
-            "paths" | "components" | "definitions" => {
+            "paths" | "webhooks" | "components" | "definitions" => {
                 if val_raw.is_empty() || val_raw.starts_with('{') {
                     has_structure = true;
                 }
@@ -2710,7 +3331,7 @@ fn is_openapi_json(body: &str) -> bool {
                     return false;
                 }
             }
-            "paths" | "components" | "definitions" => {
+            "paths" | "webhooks" | "components" | "definitions" => {
                 if cur.peek() == Some(b'{') {
                     has_structure = true;
                     if has_spec {
@@ -2829,7 +3450,13 @@ fn extract_schema_name_from_fragment(frag: &str) -> Option<String> {
 
 fn extract_component_alias_from_fragment(frag: &str) -> Option<(String, String)> {
     let ptr = frag.strip_prefix('/').unwrap_or(frag);
-    for section in ["responses", "requestBodies", "parameters"] {
+    for section in [
+        "responses",
+        "requestBodies",
+        "parameters",
+        "pathItems",
+        "callbacks",
+    ] {
         let prefix = format!("components/{section}/");
         if let Some(rest) = ptr.strip_prefix(&prefix) {
             let name = rest.split('/').next().unwrap_or("");
@@ -2839,6 +3466,12 @@ fn extract_component_alias_from_fragment(frag: &str) -> Option<(String, String)>
         }
     }
     None
+}
+
+fn extract_internal_path_item_ref(raw_ref: &str) -> Option<String> {
+    let frag = raw_ref.trim().strip_prefix('#')?;
+    let (sec, name) = extract_component_alias_from_fragment(frag)?;
+    (sec == "pathItems").then_some(name)
 }
 
 fn is_safe_relative_ref_file(path: &str) -> bool {
@@ -2891,6 +3524,7 @@ fn parse_openapi_ref(raw: &str) -> Option<ParsedOpenApiRef> {
 
 struct OpenApiOpRaw {
     path_key: String,
+    is_webhook: bool,
     method: HttpMethod,
     operation_id: Option<String>,
     start_byte: usize,
@@ -2899,6 +3533,12 @@ struct OpenApiOpRaw {
     start_line: usize,
     end_line: usize,
     refs: Vec<(usize, String)>,
+}
+
+struct OpenApiPathItemRaw {
+    name: String,
+    ops: Vec<OpenApiOpRaw>,
+    item_refs: Vec<(usize, String)>,
 }
 
 struct OpenApiSchemaRaw {
@@ -2916,6 +3556,10 @@ struct OpenApiCollected {
     swagger_base_path: Option<String>,
     server_base_path: Option<String>,
     ops: Vec<OpenApiOpRaw>,
+    path_items: Vec<OpenApiPathItemRaw>,
+    /// `(path_or_webhook_key, target_path_item_name, is_webhook)` when a
+    /// `paths:` or `webhooks:` entry references `#/components/pathItems/<Name>`.
+    path_item_bindings: Vec<(String, String, bool)>,
     schemas: Vec<OpenApiSchemaRaw>,
     file_refs: Vec<(usize, String)>,
     component_aliases: HashMap<(String, String), Vec<String>>,
@@ -2932,12 +3576,27 @@ fn parse_openapi(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
     finalize_openapi(collected, facts);
 }
 
+fn format_webhook_display_name(method: HttpMethod, key: &str) -> String {
+    if key.starts_with('/') {
+        format!("{} {}", method.as_str(), clean_openapi_path(key))
+    } else {
+        format!("{} {key}", method.as_str())
+    }
+}
+
 fn finalize_openapi(collected: OpenApiCollected, facts: &mut IdlFacts) {
     let base_path = collected
         .swagger_base_path
         .as_deref()
         .and_then(extract_server_base_path)
         .or(collected.server_base_path);
+
+    let path_item_has_ops: HashSet<&str> = collected
+        .path_items
+        .iter()
+        .filter(|pi| !pi.ops.is_empty())
+        .map(|pi| pi.name.as_str())
+        .collect();
 
     let mut seen_imports = HashSet::<String>::new();
     let mut emit_ref = |owner: Option<usize>,
@@ -2963,7 +3622,7 @@ fn finalize_openapi(collected: OpenApiCollected, facts: &mut IdlFacts) {
                     });
                 }
                 ParsedOpenApiRef::InternalComponent(section, name) => {
-                    if depth < 2
+                    if depth < 4
                         && visited_aliases.insert((section.clone(), name.clone()))
                         && let Some(targets) = aliases.get(&(section, name))
                     {
@@ -3009,15 +3668,27 @@ fn finalize_openapi(collected: OpenApiCollected, facts: &mut IdlFacts) {
     };
 
     for (line, raw_ref) in &collected.file_refs {
+        if let Some(pi_name) = extract_internal_path_item_ref(raw_ref)
+            && path_item_has_ops.contains(pi_name.as_str())
+        {
+            continue;
+        }
         emit_ref(None, *line, raw_ref, facts, &collected.component_aliases);
     }
 
     for op in collected.ops {
-        let display_path = join_openapi_display_path(base_path.as_deref(), &op.path_key);
         let sym_name = op
             .operation_id
             .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| format!("{} {display_path}", op.method.as_str()));
+            .unwrap_or_else(|| {
+                if op.is_webhook {
+                    format_webhook_display_name(op.method, &op.path_key)
+                } else {
+                    let display_path =
+                        join_openapi_display_path(base_path.as_deref(), &op.path_key);
+                    format!("{} {display_path}", op.method.as_str())
+                }
+            });
         let def_id = facts.definitions.len();
         facts.definitions.push(Definition {
             bytes: op.start_byte..op.end_byte,
@@ -3031,7 +3702,19 @@ fn finalize_openapi(collected: OpenApiCollected, facts: &mut IdlFacts) {
             declaration: op.start_line,
             test: false,
         });
-        if let Some(normalized) = join_route_paths(base_path.as_deref().unwrap_or(""), &op.path_key)
+        if !op.is_webhook {
+            if let Some(normalized) =
+                join_route_paths(base_path.as_deref().unwrap_or(""), &op.path_key)
+            {
+                facts.routes.push(Route {
+                    method: Some(op.method),
+                    path: normalized,
+                    handler: def_id,
+                });
+            }
+        } else if op.path_key.starts_with('/')
+            && !op.path_key.contains("{$")
+            && let Some(normalized) = join_route_paths("", &op.path_key)
         {
             facts.routes.push(Route {
                 method: Some(op.method),
@@ -3047,6 +3730,85 @@ fn finalize_openapi(collected: OpenApiCollected, facts: &mut IdlFacts) {
                 facts,
                 &collected.component_aliases,
             );
+        }
+    }
+
+    // Reusable OpenAPI 3.1 `components.pathItems` operations, linked to any
+    // `paths:` or `webhooks:` entries that `$ref` them.
+    let mut bindings_by_item = HashMap::<&str, Vec<(&str, bool)>>::new();
+    for (path_key, item_name, is_webhook) in &collected.path_item_bindings {
+        let slot = bindings_by_item.entry(item_name.as_str()).or_default();
+        let entry = (path_key.as_str(), *is_webhook);
+        if !slot.contains(&entry) {
+            slot.push(entry);
+        }
+    }
+    for path_item in collected.path_items {
+        let bindings = bindings_by_item
+            .get(path_item.name.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for mut op in path_item.ops {
+            if !path_item.item_refs.is_empty() {
+                op.refs.extend(path_item.item_refs.iter().cloned());
+            }
+            let sym_name = op
+                .operation_id
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if let &[(bound_key, is_wh)] = bindings {
+                        if is_wh {
+                            format_webhook_display_name(op.method, bound_key)
+                        } else {
+                            let display_path =
+                                join_openapi_display_path(base_path.as_deref(), bound_key);
+                            format!("{} {display_path}", op.method.as_str())
+                        }
+                    } else {
+                        format!("{} {}", op.method.as_str(), path_item.name)
+                    }
+                });
+            let def_id = facts.definitions.len();
+            facts.definitions.push(Definition {
+                bytes: op.start_byte..op.end_byte,
+                signature_start: op.start_byte,
+                header_end: op.header_end,
+                name: sym_name.clone(),
+                kind: "endpoint".to_owned(),
+                path: sym_name,
+                start: op.start_line,
+                end: op.end_line,
+                declaration: op.start_line,
+                test: false,
+            });
+            for &(bound_key, is_wh) in bindings {
+                let normalized = if !is_wh {
+                    join_route_paths(base_path.as_deref().unwrap_or(""), bound_key)
+                } else if bound_key.starts_with('/') && !bound_key.contains("{$") {
+                    join_route_paths("", bound_key)
+                } else {
+                    None
+                };
+                if let Some(path) = normalized {
+                    let route = Route {
+                        method: Some(op.method),
+                        path,
+                        handler: def_id,
+                    };
+                    if !facts.routes.contains(&route) {
+                        facts.routes.push(route);
+                    }
+                }
+            }
+            for (line, raw_ref) in &op.refs {
+                emit_ref(
+                    Some(def_id),
+                    *line,
+                    raw_ref,
+                    facts,
+                    &collected.component_aliases,
+                );
+            }
         }
     }
 
@@ -3467,6 +4229,7 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
         None,
         Servers,
         Paths,
+        Webhooks,
         Components,
         Definitions,
     }
@@ -3480,6 +4243,7 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
 
     struct ActiveOp {
         path_key: String,
+        is_webhook: bool,
         method: HttpMethod,
         operation_id: Option<String>,
         start_byte: usize,
@@ -3550,6 +4314,7 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
         if let Some(op) = active_op.take() {
             out.ops.push(OpenApiOpRaw {
                 path_key: op.path_key,
+                is_webhook: op.is_webhook,
                 method: op.method,
                 operation_id: op.operation_id,
                 start_byte: op.start_byte,
@@ -3669,6 +4434,9 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                 "paths" => {
                     section = TopSection::Paths;
                 }
+                "webhooks" => {
+                    section = TopSection::Webhooks;
+                }
                 "components" => {
                     section = TopSection::Components;
                 }
@@ -3732,7 +4500,10 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                     }
                 }
             }
-            TopSection::Paths => {
+            TopSection::Paths | TopSection::Webhooks => {
+                // OpenAPI 3.1 `webhooks:` entries share the `paths:` layout but are
+                // keyed by event name rather than a `/` path.
+                let webhook = section == TopSection::Webhooks;
                 // Close active op if dedented back to or above its indent.
                 if let Some(op) = active_op.as_ref()
                     && indent <= op.op_indent
@@ -3756,7 +4527,7 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                         let val_clean = strip_yaml_inline_comment(rest).trim();
                         if is_yaml_block_scalar_header(val_clean) {
                             block_scalar_indent = Some(indent);
-                        } else if key.starts_with('/') {
+                        } else if key.starts_with('/') || (webhook && !key.starts_with('$')) {
                             current_path = Some(key);
                         }
                     }
@@ -3789,6 +4560,7 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                                 let refs = line_refs.drain(..).map(|r| (line_no, r)).collect();
                                 active_op = Some(ActiveOp {
                                     path_key: path_key.to_owned(),
+                                    is_webhook: webhook,
                                     method: http_method,
                                     operation_id: op_id,
                                     start_byte,
@@ -3893,6 +4665,7 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                                 "responses" => CompSub::Alias("responses"),
                                 "requestBodies" => CompSub::Alias("requestBodies"),
                                 "parameters" => CompSub::Alias("parameters"),
+                                "pathItems" => CompSub::Alias("pathItems"),
                                 _ => CompSub::None,
                             };
                         }
@@ -4455,10 +5228,11 @@ fn collect_openapi_json(source: &str, bom: usize, line_starts: &[usize]) -> Open
                     }
                 }
             }
-            "paths" => {
+            "paths" | "webhooks" => {
+                let is_webhook = entry.key == "webhooks";
                 if let JsonVal::Object(paths) = &entry.val.val {
                     for path_entry in paths {
-                        if !path_entry.key.starts_with('/') {
+                        if !is_webhook && !path_entry.key.starts_with('/') {
                             continue;
                         }
                         let JsonVal::Object(methods) = &path_entry.val.val else {
@@ -4485,6 +5259,7 @@ fn collect_openapi_json(source: &str, bom: usize, line_starts: &[usize]) -> Open
                                 let header_end = bom + method_entry.key_end;
                                 out.ops.push(OpenApiOpRaw {
                                     path_key: path_entry.key.clone(),
+                                    is_webhook,
                                     method: http_method,
                                     operation_id: op_id,
                                     start_byte,
@@ -4497,6 +5272,13 @@ fn collect_openapi_json(source: &str, bom: usize, line_starts: &[usize]) -> Open
                             } else if method_entry.key == "$ref"
                                 && let JsonVal::Str(ref_str) = &method_entry.val.val
                             {
+                                if let Some(item) = extract_internal_path_item_ref(ref_str) {
+                                    out.path_item_bindings.push((
+                                        path_entry.key.clone(),
+                                        item,
+                                        is_webhook,
+                                    ));
+                                }
                                 path_refs.push((
                                     line_of(line_starts, bom + method_entry.val.start),
                                     ref_str.clone(),
@@ -4556,6 +5338,77 @@ fn collect_openapi_json(source: &str, bom: usize, line_starts: &[usize]) -> Open
                                             .entry((sec.key.clone(), item.key.clone()))
                                             .or_default()
                                             .extend(refs.into_iter().map(|(_, r)| r));
+                                    }
+                                }
+                            }
+                            "pathItems" => {
+                                for item in items {
+                                    let JsonVal::Object(methods) = &item.val.val else {
+                                        continue;
+                                    };
+                                    let mut ops = Vec::new();
+                                    let mut item_refs = Vec::new();
+                                    for method_entry in methods {
+                                        let Some(http_method) =
+                                            HttpMethod::parse(&method_entry.key)
+                                        else {
+                                            collect_json_refs(
+                                                &method_entry.val,
+                                                bom,
+                                                line_starts,
+                                                &mut item_refs,
+                                            );
+                                            continue;
+                                        };
+                                        let JsonVal::Object(op_fields) = &method_entry.val.val
+                                        else {
+                                            continue;
+                                        };
+                                        let operation_id = op_fields.iter().find_map(|f| {
+                                            match (&*f.key, &f.val.val) {
+                                                ("operationId", JsonVal::Str(s)) => Some(s.clone()),
+                                                _ => None,
+                                            }
+                                        });
+                                        let mut refs = Vec::new();
+                                        collect_json_refs(
+                                            &method_entry.val,
+                                            bom,
+                                            line_starts,
+                                            &mut refs,
+                                        );
+                                        let start_byte = bom + method_entry.key_start;
+                                        let end_byte = bom + method_entry.val.end;
+                                        ops.push(OpenApiOpRaw {
+                                            path_key: item.key.clone(),
+                                            is_webhook: false,
+                                            method: http_method,
+                                            operation_id,
+                                            start_byte,
+                                            end_byte,
+                                            header_end: bom + method_entry.key_end,
+                                            start_line: line_of(line_starts, start_byte),
+                                            end_line: span_end_line(
+                                                line_starts,
+                                                start_byte,
+                                                end_byte,
+                                            ),
+                                            refs,
+                                        });
+                                    }
+                                    if ops.is_empty() {
+                                        if !item_refs.is_empty() {
+                                            out.component_aliases
+                                                .entry((sec.key.clone(), item.key.clone()))
+                                                .or_default()
+                                                .extend(item_refs.into_iter().map(|(_, r)| r));
+                                        }
+                                    } else {
+                                        out.path_items.push(OpenApiPathItemRaw {
+                                            name: item.key.clone(),
+                                            ops,
+                                            item_refs,
+                                        });
                                     }
                                 }
                             }
@@ -6603,7 +7456,14 @@ view ActiveOrder {
 
         assert_eq!(
             refs_of("Order"),
-            vec!["Customer", "OrderItem", "Address", "OrderStatus"]
+            vec!["Customer", "OrderItem", "Address", "OrderStatus", "orders"]
+        );
+        // `@@map("orders")` links the model to its SQL table as a data reference.
+        assert!(
+            facts
+                .references
+                .iter()
+                .any(|r| r.name == "orders" && r.kind == Kind::Data)
         );
         assert_eq!(refs_of("Address"), vec!["GeoPoint"]);
         assert_eq!(refs_of("ActiveOrder"), vec!["Customer"]);
@@ -7122,6 +7982,86 @@ components:
             IdlLanguage::OpenApi,
             "openapi: 3.0.3\npaths:\n  /a:\n    get:\n      operationId: \"unclosed",
         );
+    }
+
+    #[test]
+    fn openapi_31_webhooks_and_reusable_path_items_link_operations_to_schemas() {
+        let yaml = "\
+openapi: 3.1.0
+info:
+  title: Orders
+  version: 1.0.0
+paths:
+  /orders:
+    get:
+      operationId: listOrders
+webhooks:
+  orderCreated:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Order'
+  $comment: not a webhook
+components:
+  schemas:
+    Order:
+      type: object
+";
+        let facts = parse(IdlLanguage::OpenApi, yaml);
+        let names: Vec<&str> = facts.definitions.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["listOrders", "POST orderCreated", "Order"]);
+        let webhook = names
+            .iter()
+            .position(|n| *n == "POST orderCreated")
+            .unwrap();
+        assert!(
+            facts
+                .references
+                .iter()
+                .any(|r| r.name == "Order" && r.from == Some(webhook)),
+            "webhook payload must reference its schema: {:?}",
+            facts.references
+        );
+        // Event-named webhooks are not HTTP routes; only `paths:` entries are.
+        let routes: Vec<&str> = facts.routes.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(routes, vec!["/orders"]);
+
+        let json = r##"{
+  "openapi": "3.1.0",
+  "info": {"title": "Items", "version": "1"},
+  "paths": {"/items": {"$ref": "#/components/pathItems/ItemOps"}},
+  "webhooks": {
+    "itemDeleted": {"post": {"operationId": "onItemDeleted",
+      "requestBody": {"$ref": "#/components/requestBodies/ItemBody"}}}
+  },
+  "components": {
+    "pathItems": {
+      "ItemOps": {"get": {"responses": {"200": {"content": {"application/json":
+        {"schema": {"$ref": "#/components/schemas/Item"}}}}}}}
+    },
+    "requestBodies": {"ItemBody": {"content": {"application/json":
+      {"schema": {"$ref": "#/components/schemas/Item"}}}}},
+    "schemas": {"Item": {"type": "object"}}
+  }
+}"##;
+        let facts = parse(IdlLanguage::OpenApi, json);
+        let names: Vec<&str> = facts.definitions.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"onItemDeleted"), "{names:?}");
+        assert!(names.contains(&"GET /items"), "{names:?}");
+        assert!(names.contains(&"Item"), "{names:?}");
+        for owner in ["onItemDeleted", "GET /items"] {
+            let id = names.iter().position(|n| *n == owner).unwrap();
+            assert!(
+                facts
+                    .references
+                    .iter()
+                    .any(|r| r.name == "Item" && r.from == Some(id)),
+                "{owner} must reach Item: {:?}",
+                facts.references
+            );
+        }
     }
 
     #[test]
