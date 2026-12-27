@@ -496,9 +496,9 @@ impl Report<'_> {
             .map(|rule| {
                 let candidate = rule.candidate;
                 let (state, detail) = match &rule.check {
-                    Check::Verified(detail) => ("verified", Value::from(detail.as_str())),
+                    Check::Verified(detail) => ("verified", Value::from(redact_note(detail))),
                     Check::Unverified => ("unverified", Value::Null),
-                    Check::Stale(detail) => ("stale", Value::from(detail.as_str())),
+                    Check::Stale(detail) => ("stale", Value::from(redact_note(detail))),
                 };
                 let example = patterns::example(candidate.class, &candidate.slots).map(
                     |(wrong, right, signal)| json!({"wrong": wrong, "right": right, "signal": signal}),
@@ -883,7 +883,7 @@ fn stats_line(rule: &Rule) -> String {
         counts.push_str(&format!(", {} thread(s)", candidate.threads.len()));
     }
     let check = match &rule.check {
-        Check::Verified(detail) => format!("checked: {detail}"),
+        Check::Verified(detail) => format!("checked: {}", redact_note(detail)),
         _ => "not checked".to_owned(),
     };
     format!(
@@ -895,23 +895,38 @@ fn stats_line(rule: &Rule) -> String {
     )
 }
 
-/// Redact any secret-shaped token in a diagnostic note before emitting it in
-/// text or JSON reports, without creating `.justless/` state on disk.
+/// Redact any secret-shaped token in a diagnostic note or check detail before
+/// emitting it in text or JSON reports, without creating `.justless/` state on
+/// disk.
 fn redact_note(note: &str) -> String {
     if !justless_core::redact::finds_secret(note) {
         return note.to_owned();
     }
     let redacted = note
-        .split(' ')
-        .map(|part| {
-            if justless_core::redact::finds_secret(part) {
-                "[redacted]"
+        .split('\n')
+        .map(|line| {
+            if !justless_core::redact::finds_secret(line) {
+                return line.to_owned();
+            }
+            let cleaned = line
+                .split(' ')
+                .map(|part| {
+                    if justless_core::redact::finds_secret(part) {
+                        "[redacted]"
+                    } else {
+                        part
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if justless_core::redact::finds_secret(&cleaned) {
+                "[redacted]".to_owned()
             } else {
-                part
+                cleaned
             }
         })
         .collect::<Vec<_>>()
-        .join(" ");
+        .join("\n");
     if justless_core::redact::finds_secret(&redacted) {
         "[redacted]".to_owned()
     } else {

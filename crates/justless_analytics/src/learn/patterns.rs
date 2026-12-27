@@ -41,10 +41,11 @@ pub enum Class {
     WrongPackageManager,
     PrerequisiteStep,
     ToolchainWrapper,
+    RecurringFailure,
 }
 
 impl Class {
-    const META: [(Self, &'static str, &'static str); 12] = [
+    const META: [(Self, &'static str, &'static str); 13] = [
         (Self::MissingProgram, "missing_program", "missing program"),
         (Self::ZshGlob, "zsh_glob", "zsh glob"),
         (Self::ZshEquals, "zsh_equals", "zsh equals"),
@@ -68,6 +69,11 @@ impl Class {
             Self::ToolchainWrapper,
             "toolchain_wrapper",
             "toolchain wrapper",
+        ),
+        (
+            Self::RecurringFailure,
+            "recurring_failure",
+            "recurring failure",
         ),
     ];
 
@@ -452,21 +458,53 @@ static TRAILING_LINE_COL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(\.[a-z0-9]{1,8}):\d+(?::\d+)?$").expect("trailing line col pattern")
 });
 
-/// Strip volatile BuildKit step numbers, timestamps, Bazel clock stamps, and
-/// Terraform box-drawing gutters from the start of lines before matching
-/// signatures, so recurring failures cluster cleanly across runs.
+static GO_RACE_GOROUTINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bgoroutine\s+\d+\b").expect("go race goroutine pattern"));
+
+static GO_RACE_ADDR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b0x[0-9a-fA-F]{6,16}\b").expect("go race addr pattern"));
+
+static GO_RACE_OFFSET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\+0x[0-9a-fA-F]{1,8}\b").expect("go race offset pattern"));
+
+/// Strip volatile ANSI codes, BuildKit step numbers, timestamps, Bazel clock
+/// stamps, Terraform box-drawing gutters, and Go race detector goroutine IDs /
+/// memory addresses so recurring failures cluster cleanly across runs.
 fn normalize_error_text(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains('#')
-        || text.contains('│')
-        || text.contains('┃')
-        || text.contains('(')
-        || text.contains('[')
-        || text.contains('T')
-    {
-        LINE_NOISE_PREFIX.replace_all(text, "")
+    let mut cur: std::borrow::Cow<'_, str> = if text.contains('\x1b') {
+        justless_core::view_util::strip_ansi_cow(text)
     } else {
         std::borrow::Cow::Borrowed(text)
+    };
+    if (cur.contains('#')
+        || cur.contains('│')
+        || cur.contains('┃')
+        || cur.contains('(')
+        || cur.contains('[')
+        || cur.contains('T'))
+        && let std::borrow::Cow::Owned(replaced) = LINE_NOISE_PREFIX.replace_all(cur.as_ref(), "")
+    {
+        cur = std::borrow::Cow::Owned(replaced);
     }
+    if cur.contains("goroutine ")
+        && let std::borrow::Cow::Owned(replaced) =
+            GO_RACE_GOROUTINE.replace_all(cur.as_ref(), "goroutine <N>")
+    {
+        cur = std::borrow::Cow::Owned(replaced);
+    }
+    if cur.contains("0x") {
+        if let std::borrow::Cow::Owned(replaced) =
+            GO_RACE_ADDR.replace_all(cur.as_ref(), "0x<ADDR>")
+        {
+            cur = std::borrow::Cow::Owned(replaced);
+        }
+        if let std::borrow::Cow::Owned(replaced) =
+            GO_RACE_OFFSET.replace_all(cur.as_ref(), "+0x<OFF>")
+        {
+            cur = std::borrow::Cow::Owned(replaced);
+        }
+    }
+    cur
 }
 
 /// Normalize a captured test file path by stripping ephemeral temp/Bazel
@@ -856,6 +894,26 @@ static SIGNALS: LazyLock<Regex> = LazyLock::new(|| {
         "ModuleNotFoundError",
         "not found in workspace",
         "No projects matched the filters",
+        "WARNING: DATA RACE",
+        "LEAK-FAIL",
+        "SIGSEGV",
+        "TIMEOUT [",
+        "Diff < left / right > :",
+        "Check: CKV",
+        "CVE-",
+        "GHSA-",
+        "PYSEC-",
+        "AVD-",
+        "Advisory:",
+        "Insecure Source URI",
+        "Error: Reference to undeclared",
+        "Error: Unsupported argument",
+        "Error: Missing required argument",
+        "Error: Unsupported block type",
+        "Error: Duplicate ",
+        "Error: Invalid reference",
+        "Error: Invalid function argument",
+        "Error: Incorrect attribute value type",
     ];
     let pattern = words.map(regex::escape).join("|");
     Regex::new(&pattern).expect("signal words")
@@ -1211,6 +1269,7 @@ pub fn analyze(root: &Path, events: &[Event]) -> Analysis {
             }
             builder.self_evident(&thread, at);
             builder.corrected(&thread, at);
+            builder.recurring_failures(&thread, at);
         }
     }
     let mut candidates: Vec<Candidate> = builder.candidates.into_values().collect();
@@ -1484,6 +1543,428 @@ impl Builder<'_> {
             );
         }
     }
+
+    fn recurring_failures(&mut self, thread: &Thread, at: usize) {
+        let event = thread.events[at];
+        let Some(f) = event.simple() else {
+            return;
+        };
+        let Status::Code(code) = event.status else {
+            return;
+        };
+        if basename(f.program()) == "justless" {
+            return;
+        }
+        let words = events::unwrap(&f.argv);
+        let Some(first) = words.first() else {
+            return;
+        };
+        let program = basename(first);
+        // Most failure extractors only apply to failed runs; `trivy` may exit 0
+        // with findings unless `--exit-code 1` was passed.
+        if code == 0 && !f.masked && program != "trivy" {
+            return;
+        }
+        let findings = recurring_failures_in_event(f, event);
+        if findings.is_empty() {
+            return;
+        }
+        let event_raw = bazel_privacy_raw(&event.raw, Some(f));
+        if privacy::unsafe_command(&event_raw, &event.env, self.root)
+            || justless_core::redact::finds_secret(&event.raw)
+            || event
+                .env
+                .iter()
+                .any(|e| justless_core::redact::finds_secret(e))
+        {
+            if self.skipped.insert((thread.index, at)) {
+                self.credentials += 1;
+            }
+            return;
+        }
+        for (key, pointer) in findings {
+            if key.iter().any(|(_, val)| {
+                (!val.is_empty() && !val.split(' ').all(privacy::safe_token))
+                    || justless_core::redact::finds_secret(val)
+            }) {
+                continue;
+            }
+            let candidate = self.entry(Class::RecurringFailure, &key);
+            candidate.fail((thread.index, at), event, pointer, event.failure_bytes);
+            candidate.context(event.time_ms, &[("dir", f.dir.clone())]);
+            candidate.expect(Wrong::cmd(f));
+        }
+    }
+}
+
+/// Cap recurring-failure candidates emitted per single command run so large
+/// audit/lint scans stay focused and bounded.
+const MAX_RECURRING_PER_EVENT: usize = 4;
+
+static GO_FAIL_TEST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^---\s*FAIL:\s+([A-Za-z0-9_.-]+)").expect("go fail test pattern")
+});
+static GO_RACE_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([A-Za-z0-9_.-]+\.go):\d+").expect("go race file pattern"));
+static NEXTEST_FAILURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)^\s*(TIMEOUT|SIGSEGV|LEAK-FAIL)\s+\[\s*\d+(?:\.\d+)?s\s*\]\s+(?:\(\d+/\d+\)\s+|\[retry\s+\d+/\d+\]\s+)?([A-Za-z0-9_.-]+(?:::[A-Za-z0-9_.-]+)*)\s+([A-Za-z0-9_:.-]+)\s*$",
+    )
+    .expect("nextest failure pattern")
+});
+static RUST_PANIC_TEST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^thread '([A-Za-z0-9_:.-]+)' panicked at\b").expect("rust panic test pattern")
+});
+static RUST_FAIL_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^---- ([A-Za-z0-9_:.-]+) stdout ----$").expect("rust fail header pattern")
+});
+static TRIVY_FINDING_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(CVE-\d{4}-\d{4,7}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|AVD-[A-Z0-9]+-\d{4}|(?:DS|KSV|AWS|GCP|AZU)\d{3,4})\b",
+    )
+    .expect("trivy finding id pattern")
+});
+static CHECKOV_FINDING_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^Check:\s+(CKV2?_[A-Z0-9_]+):").expect("checkov finding id pattern")
+});
+static OXLINT_RULE_PAREN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*[×✖!⚠x]\x{fe0f}?\s+([A-Za-z0-9_@/-]+)\(([A-Za-z0-9_./-]+)\):")
+        .expect("oxlint paren rule pattern")
+});
+static OXLINT_RULE_SLASH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*[×✖!⚠x]\x{fe0f}?\s+([a-z][a-z0-9_-]*/[a-z][a-z0-9_./-]+):")
+        .expect("oxlint slash rule pattern")
+});
+static TF_VALIDATE_ERROR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^Error:\s+([^\r\n]+)$").expect("tf validate error pattern"));
+static PIP_AUDIT_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(PYSEC-\d{4}-\d{1,6}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|CVE-\d{4}-\d{4,7})\b",
+    )
+    .expect("pip-audit id pattern")
+});
+static BUNDLE_AUDIT_ADVISORY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)^Advisory:\s+(CVE-\d{4}-\d{4,7}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|OSV-[A-Za-z0-9-]+)\b",
+    )
+    .expect("bundle-audit advisory pattern")
+});
+
+fn terraform_validate_error_slug(title: &str) -> Option<&'static str> {
+    let t = title.trim();
+    if t.starts_with("Reference to undeclared input variable") {
+        Some("undeclared-input-variable")
+    } else if t.starts_with("Reference to undeclared resource") {
+        Some("undeclared-resource")
+    } else if t.starts_with("Reference to undeclared local value") {
+        Some("undeclared-local-value")
+    } else if t.starts_with("Reference to undeclared module") {
+        Some("undeclared-module")
+    } else if t.starts_with("Unsupported argument") {
+        Some("unsupported-argument")
+    } else if t.starts_with("Missing required argument") {
+        Some("missing-required-argument")
+    } else if t.starts_with("Unsupported block type") {
+        Some("unsupported-block-type")
+    } else if t.starts_with("Duplicate resource") {
+        Some("duplicate-resource")
+    } else if t.starts_with("Duplicate variable") {
+        Some("duplicate-variable")
+    } else if t.starts_with("Duplicate output") {
+        Some("duplicate-output")
+    } else if t.starts_with("Invalid reference") {
+        Some("invalid-reference")
+    } else if t.starts_with("Invalid function argument") {
+        Some("invalid-function-argument")
+    } else if t.starts_with("Incorrect attribute value type") {
+        Some("incorrect-attribute-type")
+    } else if t.starts_with("Invalid block definition")
+        || t.starts_with("Argument or block definition required")
+    {
+        Some("invalid-hcl-syntax")
+    } else {
+        None
+    }
+}
+
+fn trivy_stem(words: &[String]) -> String {
+    let mut i = 1;
+    while i < words.len() {
+        let arg = words[i].as_str();
+        if matches!(arg, "-c" | "--config" | "--cache-dir" | "--timeout") {
+            i += 2;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else {
+            return match arg {
+                "fs" | "config" | "repo" | "image" => format!("trivy {arg}"),
+                _ => "trivy".to_owned(),
+            };
+        }
+    }
+    "trivy".to_owned()
+}
+
+fn terraform_validate_stem(program: &str, words: &[String]) -> Option<String> {
+    let mut i = 1;
+    while i < words.len() {
+        let arg = words[i].as_str();
+        if matches!(arg, "-chdir" | "--terragrunt-working-dir" | "--working-dir") {
+            i += 2;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else if arg == "validate" {
+            return Some(format!("{program} validate"));
+        } else if program == "terragrunt"
+            && arg == "run-all"
+            && words.get(i + 1).map(String::as_str) == Some("validate")
+        {
+            return Some("terragrunt validate".to_owned());
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+type RecurringKey = Vec<(&'static str, String)>;
+
+fn push_recurring(out: &mut Vec<(RecurringKey, Pointer)>, key: RecurringKey, pointer: &Pointer) {
+    if out.len() < MAX_RECURRING_PER_EVENT && !out.iter().any(|(seen, _)| *seen == key) {
+        out.push((key, pointer.clone()));
+    }
+}
+
+/// Extract bounded, normalized, allowlisted Wave 27–29 recurring failure keys
+/// from one event's output streams.
+fn recurring_failures_in_event(cmd: &Cmd, event: &Event) -> Vec<(RecurringKey, Pointer)> {
+    let words = events::unwrap(&cmd.argv);
+    let Some(first) = words.first() else {
+        return Vec::new();
+    };
+    let program = basename(first);
+    let sub = words.get(1).map(String::as_str);
+
+    let mut out: Vec<(RecurringKey, Pointer)> = Vec::new();
+
+    for text in &event.texts {
+        if text.body.is_empty() || out.len() >= MAX_RECURRING_PER_EVENT {
+            continue;
+        }
+        let pointer = match &text.run {
+            Some(id) => Pointer::Run {
+                id: id.clone(),
+                stream: text.stream,
+            },
+            None => event.pointer.clone(),
+        };
+        let normalized = normalize_error_text(&text.body);
+        let body = normalized.as_ref();
+
+        match (program, sub) {
+            ("go", Some("test")) if body.contains("WARNING: DATA RACE") => {
+                let target = GO_FAIL_TEST
+                    .captures(body)
+                    .map(|c| c[1].to_owned())
+                    .or_else(|| {
+                        body.find("WARNING: DATA RACE").and_then(|pos| {
+                            GO_RACE_FILE
+                                .captures(&body[pos..])
+                                .map(|c| basename(&c[1]).to_owned())
+                        })
+                    })
+                    .filter(|t| privacy::safe_token(t))
+                    .unwrap_or_default();
+                push_recurring(
+                    &mut out,
+                    vec![
+                        ("kind", "go_data_race".to_owned()),
+                        ("stem", "go test".to_owned()),
+                        ("target", target),
+                    ],
+                    &pointer,
+                );
+            }
+            ("cargo", Some("nextest")) => {
+                for cap in NEXTEST_FAILURE.captures_iter(body) {
+                    let status = cap[1].to_owned();
+                    let target = cap[3].to_owned();
+                    if privacy::safe_token(&target) {
+                        push_recurring(
+                            &mut out,
+                            vec![
+                                ("kind", "nextest_failure".to_owned()),
+                                ("stem", "cargo nextest".to_owned()),
+                                ("status", status),
+                                ("target", target),
+                            ],
+                            &pointer,
+                        );
+                    }
+                }
+                if body.contains("Diff < left / right > :") {
+                    let target = RUST_PANIC_TEST
+                        .captures(body)
+                        .or_else(|| RUST_FAIL_HEADER.captures(body))
+                        .map(|c| c[1].to_owned())
+                        .filter(|t| privacy::safe_token(t))
+                        .unwrap_or_default();
+                    push_recurring(
+                        &mut out,
+                        vec![
+                            ("kind", "pretty_assertions".to_owned()),
+                            ("stem", "cargo nextest".to_owned()),
+                            ("target", target),
+                        ],
+                        &pointer,
+                    );
+                }
+            }
+            ("cargo", Some("test")) if body.contains("Diff < left / right > :") => {
+                let target = RUST_PANIC_TEST
+                    .captures(body)
+                    .or_else(|| RUST_FAIL_HEADER.captures(body))
+                    .map(|c| c[1].to_owned())
+                    .filter(|t| privacy::safe_token(t))
+                    .unwrap_or_default();
+                push_recurring(
+                    &mut out,
+                    vec![
+                        ("kind", "pretty_assertions".to_owned()),
+                        ("stem", "cargo test".to_owned()),
+                        ("target", target),
+                    ],
+                    &pointer,
+                );
+            }
+            ("trivy", _) => {
+                let stem_str = trivy_stem(words);
+                for cap in TRIVY_FINDING_ID.captures_iter(body) {
+                    let rule = cap[1].to_owned();
+                    if privacy::safe_token(&rule) {
+                        push_recurring(
+                            &mut out,
+                            vec![
+                                ("kind", "trivy_finding".to_owned()),
+                                ("stem", stem_str.clone()),
+                                ("rule", rule),
+                            ],
+                            &pointer,
+                        );
+                    }
+                }
+            }
+            ("checkov", _) => {
+                for cap in CHECKOV_FINDING_ID.captures_iter(body) {
+                    let rule = cap[1].to_owned();
+                    if privacy::safe_token(&rule) {
+                        push_recurring(
+                            &mut out,
+                            vec![
+                                ("kind", "checkov_finding".to_owned()),
+                                ("stem", "checkov".to_owned()),
+                                ("rule", rule),
+                            ],
+                            &pointer,
+                        );
+                    }
+                }
+            }
+            ("oxlint", _) => {
+                for cap in OXLINT_RULE_PAREN.captures_iter(body) {
+                    let plugin = cap[1].trim_start_matches('@');
+                    let rule = format!("{plugin}/{}", &cap[2]);
+                    if privacy::safe_token(&rule) {
+                        push_recurring(
+                            &mut out,
+                            vec![
+                                ("kind", "oxlint_rule".to_owned()),
+                                ("stem", "oxlint".to_owned()),
+                                ("rule", rule),
+                            ],
+                            &pointer,
+                        );
+                    }
+                }
+                for cap in OXLINT_RULE_SLASH.captures_iter(body) {
+                    let rule = cap[1].to_owned();
+                    if privacy::safe_token(&rule) {
+                        push_recurring(
+                            &mut out,
+                            vec![
+                                ("kind", "oxlint_rule".to_owned()),
+                                ("stem", "oxlint".to_owned()),
+                                ("rule", rule),
+                            ],
+                            &pointer,
+                        );
+                    }
+                }
+            }
+            (prog @ ("terraform" | "tofu" | "terragrunt"), _) => {
+                if let Some(stem_str) = terraform_validate_stem(prog, words) {
+                    for cap in TF_VALIDATE_ERROR.captures_iter(body) {
+                        if let Some(slug) = terraform_validate_error_slug(&cap[1]) {
+                            push_recurring(
+                                &mut out,
+                                vec![
+                                    ("kind", "terraform_validate".to_owned()),
+                                    ("stem", stem_str.clone()),
+                                    ("error", slug.to_owned()),
+                                ],
+                                &pointer,
+                            );
+                        }
+                    }
+                }
+            }
+            ("pip-audit", _) => {
+                for cap in PIP_AUDIT_ID.captures_iter(body) {
+                    let advisory = cap[1].to_owned();
+                    if privacy::safe_token(&advisory) {
+                        push_recurring(
+                            &mut out,
+                            vec![
+                                ("kind", "audit_vuln".to_owned()),
+                                ("stem", "pip-audit".to_owned()),
+                                ("advisory", advisory),
+                            ],
+                            &pointer,
+                        );
+                    }
+                }
+            }
+            ("bundle-audit" | "bundler-audit", _) | ("bundle" | "bundler", Some("audit")) => {
+                for cap in BUNDLE_AUDIT_ADVISORY.captures_iter(body) {
+                    let advisory = cap[1].to_owned();
+                    if privacy::safe_token(&advisory) {
+                        push_recurring(
+                            &mut out,
+                            vec![
+                                ("kind", "audit_vuln".to_owned()),
+                                ("stem", "bundle-audit".to_owned()),
+                                ("advisory", advisory),
+                            ],
+                            &pointer,
+                        );
+                    }
+                }
+                if body.contains("Insecure Source URI found:") {
+                    push_recurring(
+                        &mut out,
+                        vec![
+                            ("kind", "audit_vuln".to_owned()),
+                            ("stem", "bundle-audit".to_owned()),
+                            ("advisory", "insecure-source-uri".to_owned()),
+                        ],
+                        &pointer,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Whether `word` is a workspace-local Bazel target/package label (`//pkg:target`,
@@ -1985,7 +2466,7 @@ fn wrong_test_path(path: &str, f: &Cmd, code: i32, g: &Cmd) -> Option<Outcome> {
     let valid = match runner {
         Runner::Pytest => code == 4,
         Runner::NodeTest | Runner::Mocha | Runner::Minitest | Runner::Zig => code != 0,
-        Runner::Cargo | Runner::Bazel => false,
+        Runner::Cargo | Runner::Nextest | Runner::Bazel => false,
     };
     if !valid || !f.same_place(g) || stem(&f.argv) != stem(&g.argv) {
         return None;
@@ -2218,10 +2699,24 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
                 stem(&f.argv),
             )
         }
+        Hit::CargoDenyFetch
+            if (matches!(f_prog, "bundle-audit" | "bundler-audit")
+                || (matches!(f_prog, "bundle" | "bundler") && f_sub == "audit"))
+                && ((matches!(g_prog, "bundle-audit" | "bundler-audit")
+                    && matches!(g_tail.as_slice(), ["update", ..]))
+                    || (matches!(g_prog, "bundle" | "bundler")
+                        && matches!(g_tail.as_slice(), ["audit", "update", ..]))) =>
+        {
+            (
+                "bundle_audit_update",
+                "bundle-audit update".to_owned(),
+                "bundle-audit".to_owned(),
+            )
+        }
         Hit::BundleInstall
             if matches!(
                 f_prog,
-                "rails" | "rake" | "rspec" | "rubocop" | "ruby" | "bundle"
+                "rails" | "rake" | "rspec" | "rubocop" | "ruby" | "bundle" | "bundle-audit"
             ) && !(f_prog == "bundle" && f_sub == "install")
                 && g_prog == "bundle"
                 && matches!(g_tail.as_slice(), ["install", ..]) =>
@@ -2237,7 +2732,15 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
                     )
                     || matches!(
                         f_prog,
-                        "python" | "python3" | "pytest" | "ruff" | "mypy" | "bandit" | "semgrep"
+                        "python"
+                            | "python3"
+                            | "pytest"
+                            | "ruff"
+                            | "mypy"
+                            | "bandit"
+                            | "semgrep"
+                            | "checkov"
+                            | "pip-audit"
                     )) =>
         {
             let [action @ ("sync" | "lock"), ..] = g_tail.as_slice() else {
@@ -2286,7 +2789,15 @@ fn toolchain_wrapper(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
         Hit::ModuleNotFound
             if matches!(
                 f_prog,
-                "python" | "python3" | "pytest" | "ruff" | "mypy" | "bandit" | "semgrep"
+                "python"
+                    | "python3"
+                    | "pytest"
+                    | "ruff"
+                    | "mypy"
+                    | "bandit"
+                    | "semgrep"
+                    | "checkov"
+                    | "pip-audit"
             ) && g_prog == "uv"
                 && g.argv.get(1).map(String::as_str) == Some("run")
                 && g.argv.len() == f.argv.len() + 2
@@ -2301,8 +2812,10 @@ fn toolchain_wrapper(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
             same_tool.then(|| ("uv", f_prog.to_owned(), format!("uv run {inner}")))?
         }
         Hit::BundlerExec
-            if matches!(f_prog, "rails" | "rake" | "rspec" | "rubocop")
-                && g_prog == "bundle"
+            if matches!(
+                f_prog,
+                "rails" | "rake" | "rspec" | "rubocop" | "bundle-audit"
+            ) && g_prog == "bundle"
                 && g.argv.get(1).map(String::as_str) == Some("exec")
                 && g.argv.len() == f.argv.len() + 2
                 && g.argv.get(2).map(String::as_str) == Some(f_prog)
@@ -2602,6 +3115,12 @@ fn empty_run(event: &Event, f: &Cmd) -> Option<Runner> {
         {
             Some(Runner::Cargo)
         }
+        (Runner::Nextest, Status::Code(4))
+            if event.tests.reports > 0 && !event.tests.ran
+                || event.texts.iter().any(|t| t.body.contains("0 tests run:")) =>
+        {
+            Some(Runner::Nextest)
+        }
         (Runner::Pytest, Status::Code(5)) => Some(Runner::Pytest),
         (Runner::Bazel, Status::Code(4))
             if event
@@ -2618,6 +3137,7 @@ fn empty_run(event: &Event, f: &Cmd) -> Option<Runner> {
 fn ran_tests(runner: Runner, event: &Event) -> bool {
     match runner {
         Runner::Cargo => event.tests.ran,
+        Runner::Nextest => event.tests.ran || matches!(event.status, Status::Code(0 | 100)),
         // ExitCode.OK and TESTS_FAILED [source].
         Runner::Pytest => matches!(event.status, Status::Code(0 | 1)),
         // Bazel ExitCode.SUCCESS (0) and ExitCode.TESTS_FAILED (3) [source].
@@ -2771,7 +3291,23 @@ fn related(kind: Missing, operand: &str, failed: &Cmd, words: &[String]) -> bool
                     &["pnpm", "exec", "mocha"],
                     &["yarn", "mocha"],
                 ],
-                "oxlint" => &[&["npx", "oxlint"], &["pnpm", "exec", "oxlint"]],
+                "oxlint" => &[
+                    &["npx", "oxlint"],
+                    &["pnpm", "exec", "oxlint"],
+                    &["bunx", "oxlint"],
+                ],
+                "checkov" => &[
+                    &["uv", "run", "checkov"],
+                    &["poetry", "run", "checkov"],
+                    &[".venv/bin/checkov"],
+                ],
+                "pip-audit" => &[
+                    &["uv", "run", "pip-audit"],
+                    &["uvx", "pip-audit"],
+                    &["poetry", "run", "pip-audit"],
+                    &[".venv/bin/pip-audit"],
+                ],
+                "bundle-audit" => &[&["bundle", "exec", "bundle-audit"], &["bundle", "audit"]],
                 "rails" => &[&["bundle", "exec", "rails"]],
                 "rake" => &[&["bundle", "exec", "rake"]],
                 "bazel" => &[&["bazelisk"]],
@@ -2836,6 +3372,7 @@ fn contradicts(candidate: &Candidate, event: &Event) -> bool {
                 && cmd.dir == *dir
                 && same_argv(&cmd.argv, argv)
                 && event_hits(event).is_empty()
+                && recurring_failures_in_event(cmd, event).is_empty()
         }
         Wrong::Program(lead) => {
             code == 0
@@ -2872,6 +3409,11 @@ const TEST_FAILED: &[&str] = &[
     "test result: FAILED",
     "to rerun pass",
     "--- FAIL",
+    "WARNING: DATA RACE",
+    "LEAK-FAIL [",
+    "SIGSEGV [",
+    "TIMEOUT [",
+    "Diff < left / right > :",
     "FAILED (",
     "tests failed",
     "Tests failed",
@@ -2923,6 +3465,7 @@ pub fn stem(argv: &[String]) -> String {
         basename(first)
     };
     match events::runner(words) {
+        Some(Runner::Nextest) => return "cargo nextest".into(),
         Some(Runner::Pytest) => return "pytest".into(),
         Some(Runner::NodeTest) => return "node --test".into(),
         Some(Runner::Mocha) => return "mocha".into(),
@@ -3117,6 +3660,13 @@ pub fn scope(class: Class, slots: &BTreeMap<String, String>) -> Scope {
                 "bandit",
                 "rails",
                 "rake",
+                "trivy",
+                "checkov",
+                "detekt",
+                "gitleaks",
+                "oxlint",
+                "pip-audit",
+                "bundle-audit",
             ];
             let head = get("stem").split(' ').next().unwrap_or("");
             if head == "kubectl" && get("flag") == "--context" {
@@ -3579,6 +4129,7 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
                     find_upward(root, dir, &[".tflint.hcl"]).or_else(|| find_tf_manifest(root, dir))
                 }
                 "cargo_deny_fetch" => find_upward(root, dir, &["deny.toml", "Cargo.toml"]),
+                "bundle_audit_update" => find_upward(root, dir, &["Gemfile.lock", "Gemfile"]),
                 "bundle_install" => find_upward(root, dir, &["Gemfile", "Gemfile.lock"]),
                 _ => None,
             };
@@ -3591,6 +4142,52 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
                 "uv" => find_upward(root, dir, &["uv.lock", "pyproject.toml"]),
                 "buildx" => find_upward(root, dir, &DOCKER_MANIFESTS[..4]),
                 "bundler" => find_upward(root, dir, &["Gemfile.lock", "Gemfile"]),
+                _ => None,
+            };
+            found.map_or(Check::Unverified, Check::Verified)
+        }
+        Class::RecurringFailure => {
+            let dir = get("dir");
+            let found = match get("kind") {
+                "go_data_race" => find_upward(root, dir, &["go.mod"]),
+                "nextest_failure" | "pretty_assertions" => find_upward(root, dir, &["Cargo.toml"]),
+                "trivy_finding" => find_upward(
+                    root,
+                    dir,
+                    &[
+                        ".trivyignore",
+                        "trivy.yaml",
+                        "trivy.yml",
+                        "Dockerfile",
+                        "Cargo.toml",
+                        "package.json",
+                        "go.mod",
+                        "pyproject.toml",
+                    ],
+                )
+                .or_else(|| find_tf_manifest(root, dir)),
+                "checkov_finding" => {
+                    find_tf_manifest(root, dir).or_else(|| find_upward(root, dir, DOCKER_MANIFESTS))
+                }
+                "oxlint_rule" => find_upward(
+                    root,
+                    dir,
+                    &[".oxlintrc.json", "oxlint.json", "package.json"],
+                ),
+                "terraform_validate" => find_tf_manifest(root, dir),
+                "audit_vuln" => match get("stem") {
+                    "bundle-audit" => find_upward(root, dir, &["Gemfile.lock", "Gemfile"]),
+                    _ => find_upward(
+                        root,
+                        dir,
+                        &[
+                            "requirements.txt",
+                            "pyproject.toml",
+                            "uv.lock",
+                            "poetry.lock",
+                        ],
+                    ),
+                },
                 _ => None,
             };
             found.map_or(Check::Unverified, Check::Verified)
@@ -3721,6 +4318,11 @@ const PREREQ_META: &[(&str, &str, &str)] = &[
         "cargo_deny_fetch",
         "when the advisory database is missing",
         "cargo-deny: fetch required",
+    ),
+    (
+        "bundle_audit_update",
+        "when the Ruby advisory database is missing",
+        "bundle-audit: update required",
     ),
     (
         "bundle_install",
@@ -3931,6 +4533,89 @@ pub fn render(class: Class, slots: &BTreeMap<String, String>, check: &Check) -> 
                 _ => format!("Use `{right}`, not `{wrong}`, in this project."),
             }
         }
+        Class::RecurringFailure => {
+            let kind = get("kind");
+            let stem = get("stem");
+            safe(&[stem]).then_some(())?;
+            match kind {
+                "go_data_race" => {
+                    let target = get("target");
+                    if target.is_empty() {
+                        "Recurring `go test` data race (`WARNING: DATA RACE`); guard shared state and verify with `go test -race`.".to_owned()
+                    } else {
+                        safe(&[target]).then_some(())?;
+                        format!(
+                            "Recurring `go test` data race in `{target}`; guard shared state and verify with `go test -race`."
+                        )
+                    }
+                }
+                "nextest_failure" => {
+                    let (status, target) = (get("status"), get("target"));
+                    safe(&[status, target]).then_some(())?;
+                    match status {
+                        "TIMEOUT" => format!(
+                            "Recurring `cargo nextest` `TIMEOUT` in `{target}`; check blocking I/O or slow-timeout config."
+                        ),
+                        "SIGSEGV" => format!(
+                            "Recurring `cargo nextest` `SIGSEGV` in `{target}`; inspect unsafe/FFI code under a sanitizer."
+                        ),
+                        "LEAK-FAIL" => format!(
+                            "Recurring `cargo nextest` `LEAK-FAIL` in `{target}`; close child processes and handles on exit."
+                        ),
+                        _ => return None,
+                    }
+                }
+                "pretty_assertions" => {
+                    let target = get("target");
+                    if target.is_empty() {
+                        format!(
+                            "Recurring `pretty_assertions` diff failure in `{stem}`; check the `< left / right >` delta."
+                        )
+                    } else {
+                        safe(&[target]).then_some(())?;
+                        format!(
+                            "Recurring `pretty_assertions` diff in `{stem}` test `{target}`; check `< left / right >` delta."
+                        )
+                    }
+                }
+                "trivy_finding" => {
+                    let rule = get("rule");
+                    safe(&[rule]).then_some(())?;
+                    format!(
+                        "Recurring `{stem}` finding `{rule}`; remediate or document a `.trivyignore` entry."
+                    )
+                }
+                "checkov_finding" => {
+                    let rule = get("rule");
+                    safe(&[rule]).then_some(())?;
+                    format!(
+                        "Recurring `checkov` policy failure `{rule}`; fix the IaC resource or add a justified skip."
+                    )
+                }
+                "oxlint_rule" => {
+                    let rule = get("rule");
+                    safe(&[rule]).then_some(())?;
+                    format!(
+                        "Recurring `oxlint` rule `{rule}`; fix lint violations before rerunning checks."
+                    )
+                }
+                "terraform_validate" => {
+                    let error = get("error");
+                    safe(&[error]).then_some(())?;
+                    format!(
+                        "Recurring `{stem}` error `{error}`; check variable declarations and provider schemas."
+                    )
+                }
+                "audit_vuln" => {
+                    let advisory = get("advisory");
+                    safe(&[advisory]).then_some(())?;
+                    format!(
+                        "Recurring `{stem}` advisory `{advisory}`; upgrade or pin a patched dependency version."
+                    )
+                }
+                _ => return None,
+            }
+        }
     };
     (privacy::safe_rule_text(&text) && !justless_core::redact::finds_secret(&text)).then_some(text)
 }
@@ -4132,6 +4817,7 @@ pub fn example(
             };
             (wrong.to_owned(), right.to_owned(), signal)
         }
+        Class::RecurringFailure => return None,
     };
     let (wrong, right, signal) = pair;
     (!justless_core::redact::finds_secret(&wrong) && !justless_core::redact::finds_secret(&right))
@@ -5942,6 +6628,318 @@ mod tests {
         for (_, _, text, _, _) in &rendered {
             assert!(!text.contains(do_token), "{text}");
             assert!(!text.contains(shopify_token), "{text}");
+        }
+    }
+
+    #[test]
+    fn wave_27_to_29_error_normalization_and_recurring_failure_mining_cluster_and_redact() {
+        // 1. Go data race normalization strips volatile goroutine IDs, addresses, and PC offsets.
+        let race_a = normalize_error_text(
+            "==================\nWARNING: DATA RACE\nWrite at 0x00c00012a010 by goroutine 7:\n  /repo/cache/store.go:42 +0x88\n",
+        );
+        let race_b = normalize_error_text(
+            "==================\nWARNING: DATA RACE\nWrite at 0x00c00099ff20 by goroutine 42:\n  /repo/cache/store.go:42 +0x1a4\n",
+        );
+        assert_eq!(race_a, race_b);
+        assert!(race_a.contains("0x<ADDR>"), "{race_a}");
+        assert!(race_a.contains("goroutine <N>"), "{race_a}");
+        assert!(race_a.contains("+0x<OFF>"), "{race_a}");
+
+        // 2. End-to-end clustering across 2 sessions for all Wave 27-29 recurring formats,
+        //    plus contradiction on clean pass and zero secret leakage.
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("go.mod"), "module example.com/app\n").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(
+            root.join("main.tf"),
+            "resource \"null_resource\" \"x\" {}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("package.json"), "{}\n").unwrap();
+        std::fs::write(root.join("requirements.txt"), "requests==2.28.0\n").unwrap();
+        std::fs::write(root.join("Gemfile.lock"), "GEM\n").unwrap();
+
+        let mk = |thread: &str, time_ms: u64, argv: &[&str], code: i32, body: &str| {
+            let cmd = Cmd {
+                checkout: String::new(),
+                dir: String::new(),
+                argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+                masked: false,
+            };
+            Event {
+                thread: thread.to_owned(),
+                session: thread.to_owned(),
+                transcript: false,
+                codex: false,
+                time_ms,
+                raw: argv.join(" "),
+                env: Vec::new(),
+                shape: events::Shape::Simple(cmd),
+                status: Status::Code(code),
+                texts: vec![events::Text {
+                    run: Some(format!("run-{thread}-{time_ms}")),
+                    stream: "stderr",
+                    body: body.to_owned(),
+                }],
+                tests: events::Tests::default(),
+                failure_bytes: body.len() as u64,
+                pointer: Pointer::Run {
+                    id: format!("run-{thread}-{time_ms}"),
+                    stream: "stderr",
+                },
+            }
+        };
+
+        let gh_token = concat!("ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
+        let events = vec![
+            // Go DATA RACE across 2 sessions with different addresses & goroutines -> 1 cluster!
+            mk(
+                "s1",
+                1_000,
+                &["go", "test", "-race", "./..."],
+                1,
+                "==================\nWARNING: DATA RACE\nWrite at 0x00c00012a010 by goroutine 7:\n  /repo/cache/store.go:42 +0x88\nPrevious read at 0x00c00012a010 by goroutine 6:\n  /repo/cache/store.go:28 +0x64\n==================\n--- FAIL: TestCacheStore (0.02s)\n",
+            ),
+            mk(
+                "s2",
+                2_000,
+                &["go", "test", "-race", "./..."],
+                1,
+                "==================\nWARNING: DATA RACE\nWrite at 0x00c00088fe00 by goroutine 91:\n  /repo/cache/store.go:42 +0x90\nPrevious read at 0x00c00088fe00 by goroutine 14:\n  /repo/cache/store.go:28 +0x70\n==================\n--- FAIL: TestCacheStore (0.05s)\n",
+            ),
+            // cargo nextest TIMEOUT / SIGSEGV / LEAK-FAIL across 2 sessions with different timings -> 3 clusters!
+            mk(
+                "s1",
+                3_000,
+                &["cargo", "nextest", "run"],
+                100,
+                "     SIGSEGV [   0.009s] (2/2) demo tests::escalates_to_segv\n     TIMEOUT [  60.001s] demo tests::hung_rpc\n   LEAK-FAIL [   0.104s] demo tests::leaked_child\n",
+            ),
+            mk(
+                "s2",
+                4_000,
+                &["cargo", "nextest", "run"],
+                100,
+                "     SIGSEGV [   0.015s] (1/2) demo tests::escalates_to_segv\n     TIMEOUT [  60.214s] demo tests::hung_rpc\n   LEAK-FAIL [   0.250s] demo tests::leaked_child\n",
+            ),
+            // pretty_assertions diff with ANSI + secret inside assertion diff body -> clusters cleanly, zero secret leak!
+            mk(
+                "s1",
+                5_000,
+                &["cargo", "test", "config::tests::loads_defaults"],
+                101,
+                &format!(
+                    "thread 'config::tests::loads_defaults' panicked at src/config.rs:42:5:\nassertion failed: `(left == right)`\n\n\x1b[1mDiff < left / right > :\x1b[0m\n< token: \"{gh_token}\"\n> token: \"expected\"\n"
+                ),
+            ),
+            mk(
+                "s2",
+                6_000,
+                &["cargo", "test", "config::tests::loads_defaults"],
+                101,
+                "thread 'config::tests::loads_defaults' panicked at src/config.rs:88:5:\nassertion failed: `(left == right)`\n\nDiff < left / right > :\n< port: 8080\n> port: 9090\n",
+            ),
+            // Trivy CVE & AVD rule findings
+            mk(
+                "s1",
+                7_000,
+                &["trivy", "fs", "."],
+                1,
+                "2026-05-01T10:00:01Z INFO Scanning\n│ openssl │ CVE-2024-3094 │ CRITICAL │\nAVD-AWS-0086 (HIGH): Public access block missing\n",
+            ),
+            mk(
+                "s2",
+                8_000,
+                &["trivy", "fs", "."],
+                1,
+                "2026-05-02T11:00:01Z INFO Scanning\n│ openssl │ CVE-2024-3094 │ CRITICAL │\nAVD-AWS-0086 (HIGH): Public access block missing\n",
+            ),
+            // Checkov CKV_* findings
+            mk(
+                "s1",
+                9_000,
+                &["checkov", "-d", "."],
+                1,
+                "Check: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"\n\tFAILED for resource: aws_s3_bucket.logs\n",
+            ),
+            mk(
+                "s2",
+                10_000,
+                &["checkov", "-d", "."],
+                1,
+                "Check: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"\n\tFAILED for resource: aws_s3_bucket.logs\n",
+            ),
+            // Oxlint rules (plugin(rule) normalized to plugin/rule for safe_token)
+            mk(
+                "s1",
+                11_000,
+                &["oxlint", "src/"],
+                1,
+                "  × eslint(no-unused-vars): Variable 'x' is declared but never used.\n  ! @next/next(no-img-element): Do not use <img>.\n",
+            ),
+            mk(
+                "s2",
+                12_000,
+                &["oxlint", "src/"],
+                1,
+                "  × eslint(no-unused-vars): Variable 'y' is declared but never used.\n  ! @next/next(no-img-element): Do not use <img>.\n",
+            ),
+            // Terraform validate error with box-drawing gutters and different line numbers
+            mk(
+                "s1",
+                13_000,
+                &["terraform", "validate"],
+                1,
+                "╷\n│ Error: Reference to undeclared input variable\n│ \n│   on main.tf line 14, in resource \"aws_s3_bucket\" \"logs\":\n╵\n",
+            ),
+            mk(
+                "s2",
+                14_000,
+                &["terraform", "validate"],
+                1,
+                "╷\n│ Error: Reference to undeclared input variable\n│ \n│   on main.tf line 29, in resource \"aws_s3_bucket\" \"logs\":\n╵\n",
+            ),
+            // pip-audit & bundle-audit vulnerability findings
+            mk(
+                "s1",
+                15_000,
+                &["pip-audit", "-r", "requirements.txt"],
+                1,
+                "Name      Version ID             Fix Versions\nrequests  2.28.0  PYSEC-2023-74  2.31.0\n",
+            ),
+            mk(
+                "s2",
+                16_000,
+                &["pip-audit", "-r", "requirements.txt"],
+                1,
+                "Name      Version ID             Fix Versions\nrequests  2.28.0  PYSEC-2023-74  2.31.0\n",
+            ),
+            mk(
+                "s1",
+                17_000,
+                &["bundle", "audit", "check"],
+                1,
+                "Name: actionpack\nVersion: 6.1.7\nAdvisory: CVE-2023-22795\nCriticality: High\n",
+            ),
+            mk(
+                "s2",
+                18_000,
+                &["bundle", "audit", "check"],
+                1,
+                "Name: actionpack\nVersion: 6.1.7\nAdvisory: CVE-2023-22795\nCriticality: High\n",
+            ),
+            // Secret in command line MUST drop the event as a credential!
+            mk(
+                "sec1",
+                19_000,
+                &["trivy", "fs", "--token", gh_token, "."],
+                1,
+                "│ curl │ CVE-2024-9999 │ HIGH │\n",
+            ),
+            // Later clean pass of `checkov -d .` contradicts the Checkov candidate!
+            mk(
+                "s3",
+                20_000,
+                &["checkov", "-d", "."],
+                0,
+                "Passed checks: 5, Failed checks: 0\n",
+            ),
+        ];
+
+        let analysis = analyze(root, &events);
+        assert!(
+            analysis.credentials >= 1,
+            "secret-bearing trivy command must be dropped as credential"
+        );
+        let env = Env {
+            path: None,
+            shell: None,
+        };
+        let mut active = Vec::new();
+        let mut contradicted = Vec::new();
+        for c in &analysis.candidates {
+            let chk = check(root, &env, c.class, &c.slots);
+            let text = render(c.class, &c.slots, &chk).expect("renderable recurring rule");
+            assert!(
+                !text.contains(gh_token) && !justless_core::redact::finds_secret(&text),
+                "leaked secret in rule text: {text}"
+            );
+            assert!(!text.contains("CVE-2024-9999"), "dropped secret run leaked");
+            if c.contradicted {
+                contradicted.push(text);
+            } else {
+                active.push((c.class, chk, text, c.sessions.len()));
+            }
+        }
+
+        // Checkov finding was contradicted by the later clean pass!
+        assert!(
+            contradicted.iter().any(|t| t.contains("CKV_AWS_18")),
+            "expected CKV_AWS_18 to be contradicted, got contradicted={contradicted:#?} active={active:#?}"
+        );
+
+        for (expected_text, expected_check) in [
+            (
+                "Recurring `go test` data race in `TestCacheStore`; guard shared state and verify with `go test -race`.",
+                Check::Verified("go.mod".into()),
+            ),
+            (
+                "Recurring `cargo nextest` `SIGSEGV` in `tests::escalates_to_segv`; inspect unsafe/FFI code under a sanitizer.",
+                Check::Verified("Cargo.toml".into()),
+            ),
+            (
+                "Recurring `cargo nextest` `TIMEOUT` in `tests::hung_rpc`; check blocking I/O or slow-timeout config.",
+                Check::Verified("Cargo.toml".into()),
+            ),
+            (
+                "Recurring `cargo nextest` `LEAK-FAIL` in `tests::leaked_child`; close child processes and handles on exit.",
+                Check::Verified("Cargo.toml".into()),
+            ),
+            (
+                "Recurring `pretty_assertions` diff in `cargo test` test `config::tests::loads_defaults`; check `< left / right >` delta.",
+                Check::Verified("Cargo.toml".into()),
+            ),
+            (
+                "Recurring `trivy fs` finding `CVE-2024-3094`; remediate or document a `.trivyignore` entry.",
+                Check::Verified("Cargo.toml".into()),
+            ),
+            (
+                "Recurring `trivy fs` finding `AVD-AWS-0086`; remediate or document a `.trivyignore` entry.",
+                Check::Verified("Cargo.toml".into()),
+            ),
+            (
+                "Recurring `oxlint` rule `eslint/no-unused-vars`; fix lint violations before rerunning checks.",
+                Check::Verified("package.json".into()),
+            ),
+            (
+                "Recurring `oxlint` rule `next/next/no-img-element`; fix lint violations before rerunning checks.",
+                Check::Verified("package.json".into()),
+            ),
+            (
+                "Recurring `terraform validate` error `undeclared-input-variable`; check variable declarations and provider schemas.",
+                Check::Verified("main.tf".into()),
+            ),
+            (
+                "Recurring `pip-audit` advisory `PYSEC-2023-74`; upgrade or pin a patched dependency version.",
+                Check::Verified("requirements.txt".into()),
+            ),
+            (
+                "Recurring `bundle-audit` advisory `CVE-2023-22795`; upgrade or pin a patched dependency version.",
+                Check::Verified("Gemfile.lock".into()),
+            ),
+        ] {
+            let found = active
+                .iter()
+                .find(|(cls, _, text, _)| *cls == Class::RecurringFailure && text == expected_text);
+            let Some((_, chk, _, sessions)) = found else {
+                panic!("missing expected recurring rule {expected_text:?} in:\n{active:#?}");
+            };
+            assert_eq!(
+                *sessions, 2,
+                "expected 2 clustered sessions for {expected_text:?}"
+            );
+            assert_eq!(chk, &expected_check, "check mismatch for {expected_text:?}");
         }
     }
 }

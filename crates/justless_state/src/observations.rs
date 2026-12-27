@@ -227,15 +227,62 @@ fn modified_nanos(meta: &fs::Metadata) -> u128 {
         .map_or(0, |duration| duration.as_nanos())
 }
 
+/// Validates that an observation archive file at `path` is a non-empty real
+/// regular file within `MAX_OBSERVATION_BYTES`, matches SHA-256 `id`, and
+/// parses as valid UTF-8 JSON. Returns a short static reason when corrupt or
+/// partially written so `--list` and pruning can skip it with a warning.
+fn verify_observation_file(
+    path: &std::path::Path,
+    id: &str,
+) -> std::result::Result<(), &'static str> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err("missing"),
+        Err(_) => return Err("unreadable"),
+    };
+    if !is_real_regular_file(&meta) {
+        return Err("not a regular file");
+    }
+    if meta.len() == 0 {
+        return Err("empty or partially written");
+    }
+    let bytes = match justless_core::text::read_regular_capped_nofollow(path, MAX_OBSERVATION_BYTES)
+    {
+        Ok(bytes) => bytes,
+        Err(error) if justless_core::text::is_over_cap(&error) => {
+            return Err("exceeds maximum size");
+        }
+        Err(_) => return Err("unreadable"),
+    };
+    if source_digest(&bytes) != id {
+        return Err("checksum mismatch or partially written");
+    }
+    if serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err() {
+        return Err("corrupt JSON");
+    }
+    Ok(())
+}
+
 /// Prunes the oldest `<64-hex>.json` files under `.justless/observations/` when
 /// total bytes exceed `max_bytes`, always keeping every ID in `keep_obs` and at
-/// least `MIN_KEEP_OBSERVATIONS` newest entries. Never follows symlinks, never
-/// deletes `.gitignore` or non-observation files, and ignores benign races.
+/// least `MIN_KEEP_OBSERVATIONS` newest valid entries. Corrupt or partially
+/// written observation files are skipped cleanly with a warning instead of
+/// aborting pruning or displacing healthy entries. Never follows symlinks,
+/// never deletes `.gitignore` or non-observation files, and ignores benign races.
 /// Returns `(surviving_bytes, removed_observation_ids)`.
 fn prune_observations_dir(
     ws: &Workspace,
     max_bytes: u64,
     keep_obs: &HashSet<&str>,
+) -> (u64, HashSet<String>) {
+    prune_observations_dir_with_warn(ws, max_bytes, keep_obs, &mut io::stderr())
+}
+
+fn prune_observations_dir_with_warn(
+    ws: &Workspace,
+    max_bytes: u64,
+    keep_obs: &HashSet<&str>,
+    warn: &mut impl Write,
 ) -> (u64, HashSet<String>) {
     let dir = ws.state.join("observations");
     if !is_real_state_dir(&dir) {
@@ -259,6 +306,15 @@ fn prune_observations_dir(
             continue;
         };
         if !is_real_regular_file(&meta) {
+            continue;
+        }
+        if !keep_obs.contains(id)
+            && let Err(reason) = verify_observation_file(&path, id)
+        {
+            let _ = writeln!(
+                warn,
+                "justless: skipping corrupt observation {name} during pruning ({reason})"
+            );
             continue;
         }
         let size = meta.len();
@@ -310,13 +366,24 @@ fn prune_observations_dir(
 
 /// Removes `.justless/tool-uses/<64-hex>.json` entries whose referenced
 /// observation was just pruned, then enforces the same `max_bytes` /
-/// `MIN_KEEP_OBSERVATIONS` mtime cap on `.justless/tool-uses/`. Never deletes
-/// `keep_file`, `.gitignore`, non-JSON files, or symlinks.
+/// `MIN_KEEP_OBSERVATIONS` mtime cap on `.justless/tool-uses/`. Corrupt or
+/// partially written tool-use files are skipped cleanly with a warning. Never
+/// deletes `keep_file`, `.gitignore`, non-JSON files, or symlinks.
 fn prune_tool_uses_dir(
     ws: &Workspace,
     max_bytes: u64,
     keep_file: Option<&str>,
     removed_obs: &HashSet<String>,
+) -> u64 {
+    prune_tool_uses_dir_with_warn(ws, max_bytes, keep_file, removed_obs, &mut io::stderr())
+}
+
+fn prune_tool_uses_dir_with_warn(
+    ws: &Workspace,
+    max_bytes: u64,
+    keep_file: Option<&str>,
+    removed_obs: &HashSet<String>,
+    warn: &mut impl Write,
 ) -> u64 {
     let dir = ws.state.join("tool-uses");
     if !is_real_state_dir(&dir) {
@@ -342,18 +409,28 @@ fn prune_tool_uses_dir(
         if !is_real_regular_file(&meta) {
             continue;
         }
-        if !removed_obs.is_empty()
-            && keep_file != Some(name)
-            && let Ok(bytes) =
+        if keep_file != Some(name) {
+            let parsed =
                 justless_core::text::read_regular_capped_nofollow(&path, MAX_TOOL_USE_META_BYTES)
-            && let Ok(tu) = serde_json::from_slice::<ToolUseObservationRef>(&bytes)
-            && removed_obs.contains(&tu.observation)
-            && fs::symlink_metadata(&path).is_ok_and(|m| is_real_regular_file(&m))
-        {
-            match fs::remove_file(&path) {
-                Ok(()) => continue,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => {}
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<ToolUseObservationRef>(&bytes).ok())
+                    .filter(|tu| valid_id(&tu.observation));
+            let Some(tu) = parsed else {
+                let _ = writeln!(
+                    warn,
+                    "justless: skipping corrupt tool-use index {name} during pruning"
+                );
+                continue;
+            };
+            if !removed_obs.is_empty()
+                && removed_obs.contains(&tu.observation)
+                && fs::symlink_metadata(&path).is_ok_and(|m| is_real_regular_file(&m))
+            {
+                match fs::remove_file(&path) {
+                    Ok(()) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => {}
+                }
             }
         }
         let size = meta.len();
@@ -717,25 +794,111 @@ pub fn archive_tool_use(
     }
 }
 
-fn tool_uses(ws: &Workspace) -> Result<Vec<ToolUse>> {
+/// Scans `.justless/tool-uses/` and `.justless/observations/` for `--list`,
+/// skipping corrupt, partially written, or unreadable files with human-readable
+/// warnings instead of aborting.
+fn scan_tool_uses(ws: &Workspace) -> Result<(Vec<ToolUse>, Vec<String>)> {
     let mut entries = Vec::new();
-    let listing = match fs::read_dir(ws.state.join("tool-uses")) {
-        Ok(listing) => listing,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(entries),
+    let mut warnings = Vec::new();
+    let mut warned_obs = HashSet::new();
+    let obs_dir = ws.state.join("observations");
+    let tool_uses_dir = ws.state.join("tool-uses");
+
+    match fs::read_dir(&tool_uses_dir) {
+        Ok(listing) => {
+            for file in listing.flatten() {
+                let path = file.path();
+                if path.extension().is_none_or(|e| e != "json") {
+                    continue;
+                }
+                let name = file.file_name().to_string_lossy().into_owned();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !is_real_regular_file(&meta) {
+                    continue;
+                }
+                let bytes = match justless_core::text::read_regular_capped_nofollow(
+                    &path,
+                    MAX_TOOL_USE_META_BYTES,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error) if justless_core::text::is_over_cap(&error) => {
+                        warnings.push(format!(
+                            "justless: skipping tool-use index {name} (exceeds maximum size)"
+                        ));
+                        continue;
+                    }
+                    Err(_) => {
+                        warnings.push(format!(
+                            "justless: skipping unreadable tool-use index {name}"
+                        ));
+                        continue;
+                    }
+                };
+                let entry = match serde_json::from_slice::<ToolUse>(&bytes) {
+                    Ok(entry) if valid_tool_use_id(&entry.id) && valid_id(&entry.observation) => {
+                        entry
+                    }
+                    _ => {
+                        warnings.push(format!("justless: skipping corrupt tool-use index {name}"));
+                        continue;
+                    }
+                };
+                let obs_path = obs_dir.join(format!("{}.json", entry.observation));
+                if let Err(reason) = verify_observation_file(&obs_path, &entry.observation) {
+                    warned_obs.insert(entry.observation.clone());
+                    warnings.push(format!(
+                        "justless: skipping tool result {} (observation {}.json is {reason})",
+                        entry.id, entry.observation
+                    ));
+                    continue;
+                }
+                entries.push(entry);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
-    };
-    for file in listing.flatten() {
-        let path = file.path();
-        if path.extension().is_some_and(|e| e == "json")
-            && let Ok(bytes) =
-                justless_core::text::read_regular_capped_nofollow(&path, MAX_TOOL_USE_META_BYTES)
-            && let Ok(entry) = serde_json::from_slice::<ToolUse>(&bytes)
-        {
-            entries.push(entry);
+    }
+
+    // Also audit `.justless/observations/` so standalone corrupt or partially
+    // written observation files (from `mask` or interrupted writes) are flagged
+    // cleanly during `--list` without aborting.
+    if is_real_state_dir(&obs_dir)
+        && let Ok(listing) = fs::read_dir(&obs_dir)
+    {
+        for file in listing.flatten() {
+            let file_name = file.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(id) = name.strip_suffix(".json").filter(|id| valid_id(id)) else {
+                continue;
+            };
+            if warned_obs.contains(id) {
+                continue;
+            }
+            let path = file.path();
+            if !fs::symlink_metadata(&path).is_ok_and(|meta| is_real_regular_file(&meta)) {
+                continue;
+            }
+            if let Err(reason) = verify_observation_file(&path, id) {
+                warned_obs.insert(id.to_owned());
+                warnings.push(format!(
+                    "justless: skipping corrupt observation {name} ({reason})"
+                ));
+            }
         }
     }
+
     entries.sort_by(|a, b| b.first_seen_ms.cmp(&a.first_seen_ms).then(a.id.cmp(&b.id)));
-    Ok(entries)
+    warnings.sort();
+    Ok((entries, warnings))
+}
+
+#[cfg(test)]
+fn tool_uses(ws: &Workspace) -> Result<Vec<ToolUse>> {
+    Ok(scan_tool_uses(ws)?.0)
 }
 
 /// Prints an archived result by its tool_use ID. Returns the bytes printed.
@@ -795,12 +958,26 @@ fn block_text(block: &Value) -> String {
 }
 
 fn list_tool_uses(ws: &Workspace, text: Option<&str>, limit: usize) -> Result<()> {
-    let entries = tool_uses(ws)?;
+    list_tool_uses_to(ws, text, limit, &mut io::stdout().lock(), &mut io::stderr())
+}
+
+fn list_tool_uses_to(
+    ws: &Workspace,
+    text: Option<&str>,
+    limit: usize,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<()> {
+    let (entries, warnings) = scan_tool_uses(ws)?;
+    for warning in warnings {
+        let _ = writeln!(err, "{warning}");
+    }
     if entries.is_empty() {
         let justless = ws.justless();
-        println!(
+        writeln!(
+            out,
             "No archived tool results yet. `{justless} wrap claude` and `{justless} proxy` archive them."
-        );
+        )?;
         return Ok(());
     }
     let needle = text.map(str::to_ascii_lowercase);
@@ -815,7 +992,8 @@ fn list_tool_uses(ws: &Workspace, text: Option<&str>, limit: usize) -> Result<()
         })
         .collect();
     for entry in matching.iter().take(limit) {
-        println!(
+        writeln!(
+            out,
             "{}  {}  {}  {}  {}{}",
             entry.id,
             if entry.tool.is_empty() {
@@ -827,7 +1005,7 @@ fn list_tool_uses(ws: &Workspace, text: Option<&str>, limit: usize) -> Result<()
             human_bytes(entry.bytes),
             age(entry.first_seen_ms),
             if entry.is_error { "  error" } else { "" }
-        );
+        )?;
     }
     let summary = match text {
         Some(text) => format!(
@@ -843,10 +1021,11 @@ fn list_tool_uses(ws: &Workspace, text: Option<&str>, limit: usize) -> Result<()
     } else {
         String::new()
     };
-    println!(
+    writeln!(
+        out,
         "{summary}{newest}. Print one with `{} recall --tool-use ID`.",
         ws.justless()
-    );
+    )?;
     Ok(())
 }
 
@@ -1745,8 +1924,8 @@ fn has_nonzero_exit_code(map: &serde_json::Map<String, Value>) -> bool {
         .is_some_and(|code| code != 0)
 }
 
-fn gemini_response_has_protected_media_or_cache(content: &Value, part: &Value, fr: &Value) -> bool {
-    direct_cache_control(content) || value_has_cache_control(part) || value_has_media(fr)
+fn gemini_response_has_cache_control(content: &Value, part: &Value) -> bool {
+    direct_cache_control(content) || value_has_cache_control(part)
 }
 
 fn classify_gemini_response(response_path: &str, response: &Value) -> (String, OutputShape, bool) {
@@ -1936,15 +2115,16 @@ fn gemini_outputs(contents: &[Value]) -> Vec<Output> {
                     || map.get("is_error").is_some_and(|v| v == true)
                     || map.get("error").is_some_and(is_truthy_error_value)
             });
-            let media_or_cache = gemini_response_has_protected_media_or_cache(content, part, fr);
+            let media = value_has_media(fr);
+            let cache_protected = gemini_response_has_cache_control(content, part);
             let failed_exit = response_map.is_some_and(has_nonzero_exit_code);
 
             out.push(Output {
                 path,
                 call: call_id,
                 tool: tool_name,
-                protected: non_object || fr_is_error || resp_is_error || media_or_cache,
-                cache_protected: false,
+                protected: non_object || fr_is_error || resp_is_error || media,
+                cache_protected,
                 target,
                 shape,
                 failed_exit,
@@ -6009,5 +6189,247 @@ mod tests {
             json!(big)
         );
         assert!(marker(&oc_v2["messages"][0]["content"][3]["result"]["value"]).is_some());
+    }
+
+    #[test]
+    fn corrupt_or_partial_observations_skip_with_warning_during_list_and_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace {
+            state: root.join(".justless"),
+            cwd: root.clone(),
+            origin: root.clone(),
+            root: root.clone(),
+        };
+        fs::write(root.join(".justless.toml"), "max_archive_bytes = 3600\n").unwrap();
+
+        // Archive healthy tool-use entries plus observations.
+        let healthy_payload = json!(format!("healthy-output-{}", "h".repeat(120)));
+        let healthy_call = ToolCall {
+            id: "toolu_healthy_1",
+            tool: "Read",
+            summary: "src/lib.rs",
+            input: &json!({"path": "src/lib.rs"}),
+        };
+        assert!(archive_tool_use(&ws, &healthy_call, &healthy_payload, false).unwrap());
+
+        let broken_ref_payload = json!(format!("broken-ref-output-{}", "b".repeat(120)));
+        let broken_ref_call = ToolCall {
+            id: "toolu_broken_ref",
+            tool: "Bash",
+            summary: "cargo test",
+            input: &json!({"command": "cargo test"}),
+        };
+        assert!(archive_tool_use(&ws, &broken_ref_call, &broken_ref_payload, false).unwrap());
+        let broken_obs_id = source_digest(&serde_json::to_vec(&broken_ref_payload).unwrap());
+        // Simulate a partially written / truncated observation file on disk.
+        let obs_dir = ws.state.join("observations");
+        fs::write(obs_dir.join(format!("{broken_obs_id}.json")), b"{\"partial").unwrap();
+
+        // Plant a 0-byte observation file, a checksum-mismatched file, and a corrupt tool-use file.
+        let empty_id = "1".repeat(64);
+        let mismatch_id = "2".repeat(64);
+        fs::write(obs_dir.join(format!("{empty_id}.json")), b"").unwrap();
+        fs::write(
+            obs_dir.join(format!("{mismatch_id}.json")),
+            b"\"valid json but wrong sha256\"",
+        )
+        .unwrap();
+        let corrupt_tu_name = format!("{}.json", "3".repeat(64));
+        fs::write(ws.state.join("tool-uses").join(&corrupt_tu_name), b"{trunc").unwrap();
+
+        // 1. `recall --list` (`list_tool_uses_to`) must NOT abort: it skips corrupt entries,
+        //    emits warnings to stderr, and prints every healthy entry cleanly!
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        list_tool_uses_to(&ws, None, 20, &mut stdout, &mut stderr).unwrap();
+        let out_str = String::from_utf8(stdout).unwrap();
+        let err_str = String::from_utf8(stderr).unwrap();
+        assert!(out_str.contains("toolu_healthy_1"), "{out_str}");
+        assert!(!out_str.contains("toolu_broken_ref"), "{out_str}");
+        assert!(out_str.contains("1 archived tool results"), "{out_str}");
+        assert!(err_str.contains("toolu_broken_ref"), "{err_str}");
+        assert!(err_str.contains(&empty_id), "{err_str}");
+        assert!(err_str.contains(&mismatch_id), "{err_str}");
+        assert!(err_str.contains(&corrupt_tu_name), "{err_str}");
+
+        // 2. Pruning must NOT abort on corrupt/partial observation or tool-use files,
+        //    must warn cleanly, and must preserve at least MIN_KEEP_OBSERVATIONS healthy entries!
+        let base_time = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let mut healthy_ids = Vec::new();
+        for i in 0..36usize {
+            let payload = json!(format!("prune-healthy-{i:03}-{}", "p".repeat(88)));
+            let id = archive(&ws, &payload).unwrap();
+            set_file_mtime(
+                &obs_dir.join(format!("{id}.json")),
+                base_time + std::time::Duration::from_secs(i as u64 * 5),
+            );
+            healthy_ids.push((id, payload));
+        }
+        let mut prune_warn = Vec::new();
+        let keep_obs = HashSet::new();
+        let (_, removed) = prune_observations_dir_with_warn(&ws, 500, &keep_obs, &mut prune_warn);
+        let prune_warn_str = String::from_utf8(prune_warn).unwrap();
+        assert!(
+            prune_warn_str.contains(&broken_obs_id)
+                && prune_warn_str.contains(&empty_id)
+                && prune_warn_str.contains(&mismatch_id),
+            "expected warnings for corrupt observations during pruning:\n{prune_warn_str}"
+        );
+        // Corrupt files did not displace healthy entries below MIN_KEEP_OBSERVATIONS.
+        let surviving_healthy = healthy_ids
+            .iter()
+            .filter(|(id, _)| !removed.contains(id) && recover(&ws, id).is_ok())
+            .count();
+        assert!(
+            surviving_healthy >= MIN_KEEP_OBSERVATIONS - 1,
+            "expected >= {} healthy observations preserved, got {surviving_healthy}",
+            MIN_KEEP_OBSERVATIONS - 1
+        );
+
+        let mut tu_warn = Vec::new();
+        let _ = prune_tool_uses_dir_with_warn(&ws, 500, None, &removed, &mut tu_warn);
+        let tu_warn_str = String::from_utf8(tu_warn).unwrap();
+        assert!(
+            tu_warn_str.contains(&corrupt_tu_name),
+            "expected warning for corrupt tool-use index:\n{tu_warn_str}"
+        );
+    }
+
+    #[test]
+    fn large_gemini_function_response_arrays_and_openai_responses_round_trip_byte_exact() {
+        let (_dir, ws) = test_workspace();
+
+        // 1. Large Gemini `functionResponse` array turn (20 responses in one `parts` array,
+        //    mixing large JSON arrays, nested objects, text blocks, and cache_control) round-trips
+        //    byte-exact through `encode_request` / `decode_request` / `mask` / `mask --restore`.
+        let mut fc_parts = Vec::new();
+        let mut fr_parts = Vec::new();
+        for i in 0..20usize {
+            let id = format!("gem_arr_{i:02}");
+            fc_parts.push(json!({
+                "functionCall": {"id": id, "name": "query_batch", "args": {"batch": i}}
+            }));
+            let response = match i % 4 {
+                0 => {
+                    let rows: Vec<Value> = (0..60)
+                        .map(|r| {
+                            json!({
+                                "idx": r,
+                                "batch": i,
+                                "label": format!("row-{i}-{r} 🦀\r\nline"),
+                                "tags": ["a", "b", "c"],
+                            })
+                        })
+                        .collect();
+                    json!({"items": rows, "total": 60})
+                }
+                1 => {
+                    let output_arr: Vec<Value> = (0..50)
+                        .map(|r| json!({"id": r, "val": format!("entry-{i}-{r}")}))
+                        .collect();
+                    json!({"output": output_arr})
+                }
+                2 => json!({
+                    "content": [
+                        {"type": "text", "text": format!("chunk A {i}\n").repeat(60)},
+                        {"type": "text", "text": format!("chunk B {i}\n").repeat(60)}
+                    ]
+                }),
+                _ => json!({
+                    "output": format!("plain large gemini line {i} — café\r\n").repeat(80),
+                    "exitCode": 0
+                }),
+            };
+            fr_parts.push(json!({
+                "functionResponse": {"id": id, "name": "query_batch", "response": response}
+            }));
+        }
+        let gemini_original = json!({
+            "model": "gemini-2.5-pro",
+            "contents": [
+                {"role": "model", "parts": fc_parts},
+                {"role": "user", "parts": fr_parts}
+            ]
+        });
+        let gemini_bytes = serde_json::to_vec(&gemini_original).unwrap();
+
+        let (mut gemini_masked, gem_surr) = decode_request(&gemini_bytes).unwrap();
+        let (changed, saved) =
+            mask_request(&ws, &mut gemini_masked, gem_surr.as_ref(), &default_opts(3)).unwrap();
+        assert_eq!(changed, 17);
+        assert!(saved > 40_000, "saved={saved}");
+        let masked_wire = encode_request(&gemini_masked, gem_surr.as_ref()).unwrap();
+        assert!(masked_wire.len() < gemini_bytes.len());
+
+        // Even if a cache_control breakpoint later lands on a retired Gemini part,
+        // `--restore` still reproduces the exact original bytes!
+        let (mut gemini_restored, gem_surr2) = decode_request(&masked_wire).unwrap();
+        gemini_restored["contents"][1]["parts"][0]["cache_control"] = json!({"type": "ephemeral"});
+        let mut restore_opts = default_opts(3);
+        restore_opts.restore = true;
+        let (restored_n, _) =
+            mask_request(&ws, &mut gemini_restored, gem_surr2.as_ref(), &restore_opts).unwrap();
+        assert_eq!(restored_n, 17);
+        gemini_restored["contents"][1]["parts"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("cache_control");
+        let restored_wire = encode_request(&gemini_restored, gem_surr2.as_ref()).unwrap();
+        assert_eq!(restored_wire, gemini_bytes);
+
+        // 2. Large OpenAI Responses `function_call_output` (string, multi-part `input_text`,
+        //    `output_text`, embedded JSON, CRLF/UTF-8, superseded call, incomplete status)
+        //    round-trips byte-exact through `mask` -> `mask --restore`.
+        let big_utf8 = format!(
+            "{{\"nested\":\"json\",\"emoji\":\"🦀\"}}\r\n{}",
+            "response line with unicode café & tabs\t123\r\n".repeat(200)
+        );
+        let big_parts = json!([
+            {"type": "input_text", "text": "part-1 payload\r\n".repeat(120)},
+            {"type": "input_text", "text": "part-2 payload 🦀\n".repeat(120)},
+            {"type": "input_text", "text": "part-3 payload\n".repeat(120)}
+        ]);
+        let big_out_text = json!([
+            {"type": "output_text", "text": "out-part-1\n".repeat(150)},
+            {"type": "output_text", "text": "out-part-2\n".repeat(150)}
+        ]);
+        let incomplete_out = "partial incomplete tool output\n".repeat(120);
+        let latest_read = "latest read of src/lib.rs\n".repeat(120);
+
+        let responses_original = json!({
+            "model": "gpt-5.5",
+            "input": [
+                {"type": "function_call", "call_id": "fc_1", "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"},
+                {"type": "function_call_output", "call_id": "fc_1", "output": big_utf8},
+                {"type": "function_call", "call_id": "fc_2", "name": "run_command", "arguments": "{\"command\":\"cargo check\"}"},
+                {"type": "function_call_output", "call_id": "fc_2", "output": big_parts},
+                {"type": "function_call", "call_id": "fc_3", "name": "run_command", "arguments": "{\"command\":\"cargo clippy\"}"},
+                {"type": "function_call_output", "call_id": "fc_3", "output": big_out_text},
+                {"type": "function_call", "call_id": "fc_4", "name": "run_command", "arguments": "{\"command\":\"long\"}"},
+                {"type": "function_call_output", "call_id": "fc_4", "status": "incomplete", "output": incomplete_out},
+                {"type": "function_call", "call_id": "fc_5", "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"},
+                {"type": "function_call_output", "call_id": "fc_5", "output": latest_read}
+            ]
+        });
+        let responses_bytes = serde_json::to_vec(&responses_original).unwrap();
+
+        let (mut resp_masked, resp_surr) = decode_request(&responses_bytes).unwrap();
+        let (resp_changed, resp_saved) =
+            mask_request(&ws, &mut resp_masked, resp_surr.as_ref(), &default_opts(1)).unwrap();
+        // fc_1, fc_2, fc_3 retire; fc_4 stays (status == "incomplete"), fc_5 stays (keep=1).
+        assert_eq!(resp_changed, 3);
+        assert!(resp_saved > 15_000, "resp_saved={resp_saved}");
+        assert_eq!(resp_masked["input"][7]["output"], json!(incomplete_out));
+        assert_eq!(resp_masked["input"][9]["output"], json!(latest_read));
+
+        let resp_masked_wire = encode_request(&resp_masked, resp_surr.as_ref()).unwrap();
+        let (mut resp_restored, resp_surr2) = decode_request(&resp_masked_wire).unwrap();
+        let (resp_restored_n, resp_delta) =
+            mask_request(&ws, &mut resp_restored, resp_surr2.as_ref(), &restore_opts).unwrap();
+        assert_eq!(resp_restored_n, 3);
+        assert_eq!(resp_delta, -resp_saved);
+        let resp_restored_wire = encode_request(&resp_restored, resp_surr2.as_ref()).unwrap();
+        assert_eq!(resp_restored_wire, responses_bytes);
     }
 }

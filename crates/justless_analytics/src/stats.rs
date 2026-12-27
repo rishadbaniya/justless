@@ -148,9 +148,16 @@ fn classify_replaced_by_command(argv: &[String], label: &str) -> ViewKind {
         match justless_shell::filters::profile(&words) {
             Some(justless_shell::filters::Profile::Logs) => return ViewKind::LogView,
             Some(justless_shell::filters::Profile::Lint) => return ViewKind::LintReport,
+            Some(profile) if profile.inventory() => return ViewKind::InventoryView,
             _ => {}
         }
+        if justless_reports::lint::known_tool_for_words(&words).is_some() {
+            return ViewKind::LintReport;
+        }
         if let Some(compactor) = justless_reports::summary::compactor_label(&words) {
+            if compactor == "lint" {
+                return ViewKind::LintReport;
+            }
             if compactor == "system logs (journalctl)" {
                 return ViewKind::LogView;
             }
@@ -162,7 +169,21 @@ fn classify_replaced_by_command(argv: &[String], label: &str) -> ViewKind {
             }
             if matches!(
                 compactor,
-                "helm manifest" | "aws s3 ls" | "gcloud list" | "az list" | "aws stack events"
+                "terraform validate"
+                    | "tofu validate"
+                    | "terragrunt validate"
+                    | "kubectl rollout history"
+            ) {
+                return ViewKind::StructuredView;
+            }
+            if matches!(
+                compactor,
+                "helm manifest"
+                    | "aws s3 ls"
+                    | "aws ec2 describe-instances"
+                    | "gcloud list"
+                    | "az list"
+                    | "aws stack events"
             ) {
                 return ViewKind::CliView;
             }
@@ -178,6 +199,11 @@ fn classify_replaced_by_command(argv: &[String], label: &str) -> ViewKind {
         return ViewKind::StructuredView;
     }
     match label {
+        "trivy" | "trivy fs" | "trivy config" | "trivy repo" | "checkov" | "detekt"
+        | "gitleaks" | "gitleaks detect" | "gitleaks protect" | "oxlint" | "tflint" | "bandit"
+        | "semgrep" | "semgrep scan" | "helm lint" | "cargo deny" | "cargo deny check"
+        | "cargo clippy" => ViewKind::LintReport,
+        "docker compose ps" | "podman compose ps" => ViewKind::InventoryView,
         "cargo tree"
         | "npm ls"
         | "npm list"
@@ -204,7 +230,22 @@ fn classify_replaced_by_command(argv: &[String], label: &str) -> ViewKind {
         "docker build" | "docker compose build" | "podman build" | "podman compose build" => {
             ViewKind::BuildLog
         }
-        "kubectl describe"
+        "pip-audit"
+        | "bundle-audit"
+        | "bundler-audit"
+        | "bundle audit"
+        | "npm audit"
+        | "pnpm audit"
+        | "yarn audit"
+        | "cargo audit"
+        | "gcloud run"
+        | "gcloud sql"
+        | "gcloud compute"
+        | "gcloud container"
+        | "az aks"
+        | "az webapp"
+        | "az vm"
+        | "kubectl describe"
         | "kubectl top"
         | "kubectl top pods"
         | "kubectl top nodes"
@@ -221,6 +262,11 @@ fn classify_replaced_by_command(argv: &[String], label: &str) -> ViewKind {
         | "git blame"
         | "git worktree list"
         | "git submodule status" => ViewKind::CliView,
+        "terraform validate"
+        | "tofu validate"
+        | "terragrunt validate"
+        | "kubectl rollout history"
+        | "oc rollout history" => ViewKind::StructuredView,
         _ => ViewKind::StructuredView,
     }
 }
@@ -379,6 +425,11 @@ fn is_valid_stats_label(label: &str) -> bool {
         (Some("get"), Some(resource), None)
             if matches!(program, "kubectl" | "oc") && is_subword(resource) => {}
         (Some("top"), Some("pods" | "nodes"), None) if matches!(program, "kubectl" | "oc") => {}
+        (Some("rollout"), Some("history" | "status"), None)
+            if matches!(program, "kubectl" | "oc") => {}
+        (Some("state"), Some("list"), None)
+            if matches!(program, "terraform" | "tofu" | "terragrunt") => {}
+        (Some("run-all"), Some("plan" | "validate" | "init"), None) if program == "terragrunt" => {}
         (Some("compose"), Some(sub), None)
             if matches!(program, "docker" | "podman") && is_subword(sub) => {}
         (Some("deny"), Some("check"), None) if program == "cargo" => {}
@@ -409,6 +460,29 @@ fn display_command(family: &str, label: &str) -> String {
         }
     }
     family.to_owned()
+}
+
+/// Refines `record.family` using both `record.label` and (when available) the
+/// strictly allowlisted Wave 27–31 label from `record.argv` when that is more
+/// specific than `record.label` (for example `gitleaks detect`,
+/// `kubectl rollout history`, `terraform validate`, `gcloud run`, `az aks`).
+fn display_command_for_record(family: &str, label: &str, argv: &[String]) -> String {
+    if !argv.is_empty() {
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if let Some(refined) = crate::discover::refine_stage_label(&refs)
+            && is_valid_stats_label(&refined)
+            && (label.is_empty()
+                || label == "other"
+                || refined
+                    .strip_prefix(label)
+                    .is_some_and(|rest| rest.starts_with(' '))
+                || (label == "bundler-audit" && refined == "bundle-audit")
+                || (label == "bundler" && refined == "bundle audit"))
+        {
+            return display_command(family, &refined);
+        }
+    }
+    display_command(family, label)
 }
 
 /// Single-pass streaming scan of the `runs/` folder of each state folder in
@@ -489,7 +563,11 @@ fn collect_stats(states: &[&Path], since: u64) -> Result<StatsData> {
                             let family = if record.family.is_empty() {
                                 "legacy".into()
                             } else {
-                                display_command(&record.family, &record.label)
+                                display_command_for_record(
+                                    &record.family,
+                                    &record.label,
+                                    &record.argv,
+                                )
                             };
                             (
                                 record.raw_bytes,
@@ -2528,5 +2606,310 @@ mod tests {
         let line = combined.graph.line();
         assert!(line.contains("Code graph: 6 call(s)"), "{line}");
         assert!(line.contains("estimated at"), "{line}");
+    }
+
+    #[test]
+    fn wave_27_to_31_labels_refinement_and_view_classification_stay_aligned() {
+        // 1. Strictly allowlisted Wave 27-31 labels validate cleanly in `is_valid_stats_label`
+        //    and refine coarse families without ever leaking arguments or secrets.
+        for (family, label, argv, expected) in [
+            (
+                "other",
+                "pip-audit",
+                &["pip-audit", "-r", "requirements.txt"][..],
+                "pip-audit",
+            ),
+            (
+                "other",
+                "bundle-audit",
+                &["bundle-audit", "check"][..],
+                "bundle-audit",
+            ),
+            (
+                "other",
+                "bundler-audit",
+                &["bundler-audit", "check"][..],
+                "bundle-audit",
+            ),
+            (
+                "other",
+                "bundle audit",
+                &["bundle", "audit", "check"][..],
+                "bundle audit",
+            ),
+            (
+                "other",
+                "trivy",
+                &["trivy", "--cache-dir", "/tmp/c", "fs", "."][..],
+                "trivy fs",
+            ),
+            (
+                "other",
+                "trivy config",
+                &["trivy", "config", "infra/"][..],
+                "trivy config",
+            ),
+            (
+                "other",
+                "trivy repo",
+                &["trivy", "repo", "https://example.com/r"][..],
+                "trivy repo",
+            ),
+            (
+                "other",
+                "checkov",
+                &["checkov", "-d", "infra"][..],
+                "checkov",
+            ),
+            (
+                "other",
+                "detekt",
+                &["detekt", "--input", "src"][..],
+                "detekt",
+            ),
+            (
+                "other",
+                "gitleaks",
+                &["gitleaks", "detect", "--source", "."][..],
+                "gitleaks detect",
+            ),
+            (
+                "other",
+                "gitleaks",
+                &["gitleaks", "protect", "--staged"][..],
+                "gitleaks protect",
+            ),
+            ("other", "oxlint", &["oxlint", "src/"][..], "oxlint"),
+            (
+                "other",
+                "terraform",
+                &["terraform", "-chdir=infra", "validate"][..],
+                "terraform validate",
+            ),
+            (
+                "other",
+                "tofu",
+                &["tofu", "-chdir=env", "validate"][..],
+                "tofu validate",
+            ),
+            (
+                "other",
+                "kubectl rollout",
+                &["kubectl", "-n", "prod", "rollout", "history", "deploy/api"][..],
+                "kubectl rollout history",
+            ),
+            (
+                "other",
+                "oc",
+                &["oc", "-n", "prod", "rollout", "history", "deploy/api"][..],
+                "oc rollout history",
+            ),
+            (
+                "other",
+                "helm",
+                &["helm", "-n", "prod", "history", "api"][..],
+                "helm history",
+            ),
+            (
+                "other",
+                "docker compose ps",
+                &["docker", "compose", "ps"][..],
+                "docker compose ps",
+            ),
+            (
+                "other",
+                "podman compose ps",
+                &["podman", "compose", "ps"][..],
+                "podman compose ps",
+            ),
+            (
+                "other",
+                "gcloud",
+                &[
+                    "gcloud",
+                    "--project",
+                    "secret-p",
+                    "sql",
+                    "instances",
+                    "list",
+                ][..],
+                "gcloud sql",
+            ),
+            (
+                "other",
+                "gcloud",
+                &["gcloud", "run", "services", "list"][..],
+                "gcloud run",
+            ),
+            (
+                "other",
+                "az",
+                &[
+                    "az",
+                    "--subscription",
+                    "secret-sub",
+                    "aks",
+                    "list",
+                    "-o",
+                    "table",
+                ][..],
+                "az aks",
+            ),
+            (
+                "other",
+                "az",
+                &["az", "webapp", "list", "-o", "table"][..],
+                "az webapp",
+            ),
+        ] {
+            let owned_argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+            assert!(
+                is_valid_stats_label(expected),
+                "expected valid stats label: {expected}"
+            );
+            assert_eq!(
+                display_command_for_record(family, label, &owned_argv),
+                expected,
+                "family={family:?} label={label:?} argv={argv:?}"
+            );
+            // Empty argv fallback also preserves valid labels.
+            assert_eq!(display_command(family, expected), expected);
+        }
+
+        // Non-allowlisted 3-word labels (e.g. `kubectl rollout restart`) stay rejected.
+        assert!(!is_valid_stats_label("kubectl rollout restart"));
+        assert!(!is_valid_stats_label("gcloud auth print-access-token"));
+        assert!(!is_valid_stats_label("az keyvault secret"));
+
+        // 2. View classification for Wave 27-31 commands (both with argv AND empty-argv fallback!).
+        let view_cases: &[(&[&str], &str, ViewKind)] = &[
+            (&["trivy", "fs", "."], "trivy fs", ViewKind::LintReport),
+            (
+                &["trivy", "config", "."],
+                "trivy config",
+                ViewKind::LintReport,
+            ),
+            (
+                &["trivy", "repo", "https://example.com/r"],
+                "trivy repo",
+                ViewKind::LintReport,
+            ),
+            (&["checkov", "-d", "."], "checkov", ViewKind::LintReport),
+            (
+                &["detekt", "--input", "src/"],
+                "detekt",
+                ViewKind::LintReport,
+            ),
+            (
+                &["gitleaks", "detect"],
+                "gitleaks detect",
+                ViewKind::LintReport,
+            ),
+            (
+                &["gitleaks", "protect"],
+                "gitleaks protect",
+                ViewKind::LintReport,
+            ),
+            (&["oxlint", "src/"], "oxlint", ViewKind::LintReport),
+            (
+                &["pip-audit", "-r", "requirements.txt"],
+                "pip-audit",
+                ViewKind::CliView,
+            ),
+            (
+                &["bundle-audit", "check"],
+                "bundle-audit",
+                ViewKind::CliView,
+            ),
+            (
+                &["bundle", "audit", "check"],
+                "bundle audit",
+                ViewKind::CliView,
+            ),
+            (
+                &["gcloud", "run", "services", "list"],
+                "gcloud run",
+                ViewKind::CliView,
+            ),
+            (
+                &["gcloud", "sql", "instances", "list"],
+                "gcloud sql",
+                ViewKind::CliView,
+            ),
+            (
+                &["az", "aks", "list", "-o", "table"],
+                "az aks",
+                ViewKind::CliView,
+            ),
+            (
+                &["az", "webapp", "list", "-o", "table"],
+                "az webapp",
+                ViewKind::CliView,
+            ),
+            (
+                &["terraform", "validate"],
+                "terraform validate",
+                ViewKind::StructuredView,
+            ),
+            (
+                &["tofu", "validate"],
+                "tofu validate",
+                ViewKind::StructuredView,
+            ),
+            (
+                &["kubectl", "rollout", "history", "deploy/api"],
+                "kubectl rollout history",
+                ViewKind::StructuredView,
+            ),
+            (
+                &["oc", "rollout", "history", "deploy/api"],
+                "oc rollout history",
+                ViewKind::StructuredView,
+            ),
+            (
+                &["docker", "compose", "ps"],
+                "docker compose ps",
+                ViewKind::InventoryView,
+            ),
+            (
+                &["podman", "compose", "ps"],
+                "podman compose ps",
+                ViewKind::InventoryView,
+            ),
+        ];
+
+        for &(argv, label, expected_kind) in view_cases {
+            let owned_argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+            // Even when `summary_kind` is empty (e.g. clean lint run or direct view compactor),
+            // both argv-based and label-fallback classification must hit the exact bucket.
+            let with_argv = classify_view(&ViewInput {
+                unchanged: false,
+                replaced: Some("stdout"),
+                summary_kind: "",
+                family: "other",
+                label,
+                argv: &owned_argv,
+                raw_bytes: 5_000,
+                shown: 500,
+            });
+            assert_eq!(
+                with_argv, expected_kind,
+                "argv classification mismatch for {argv:?}"
+            );
+            let label_only = classify_view(&ViewInput {
+                unchanged: false,
+                replaced: Some("stdout"),
+                summary_kind: "",
+                family: "other",
+                label,
+                argv: &[],
+                raw_bytes: 5_000,
+                shown: 500,
+            });
+            assert_eq!(
+                label_only, expected_kind,
+                "label-only classification mismatch for {label:?}"
+            );
+        }
     }
 }

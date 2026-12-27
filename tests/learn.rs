@@ -2122,3 +2122,108 @@ fn learn_never_quotes_keys_that_shell_errors_repeat() {
     );
     contains(&written, pnpm);
 }
+
+#[test]
+fn learn_mines_wave_27_to_29_recurring_failures_and_redacts_secrets() {
+    let lab = Lab::new();
+    lab.write("go.mod", "module example.com/app\n");
+    lab.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+    lab.write("main.tf", "resource \"null_resource\" \"x\" {}\n");
+    lab.write("package.json", "{}\n");
+    lab.write("requirements.txt", "requests==2.28.0\n");
+    lab.write("Gemfile.lock", "GEM\n");
+
+    let secret = concat!("ghp_", "9876543210zyxwvutsrqponmlkjihgfedcba");
+
+    let s1 = calls(&[
+        "go test -race ./... => 1: ==================\nWARNING: DATA RACE\nWrite at 0x00c00012a010 by goroutine 7:\n  /repo/cache/store.go:42 +0x88\n==================\n--- FAIL: TestCacheStore (0.02s)",
+        "cargo nextest run => 100:      TIMEOUT [  60.001s] demo tests::hung_rpc\n     SIGSEGV [   0.009s] (2/2) demo tests::escalates_to_segv\n   LEAK-FAIL [   0.104s] demo tests::leaked_child",
+        &format!(
+            "cargo test config::tests::loads_defaults => 101: thread 'config::tests::loads_defaults' panicked at src/config.rs:42:5:\nassertion failed: `(left == right)`\n\nDiff < left / right > :\n< secret: \"{secret}\"\n> secret: \"clean\""
+        ),
+        "trivy fs . => 1: 2026-05-01T10:00:01Z INFO Scanning\n│ openssl │ CVE-2024-3094 │ CRITICAL │",
+        "checkov -d . => 1: Check: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"\n\tFAILED for resource: aws_s3_bucket.logs",
+        "oxlint src/ => 1:   × eslint(no-unused-vars): Variable 'x' is declared but never used.",
+        "terraform validate => 1: ╷\n│ Error: Reference to undeclared input variable\n│   on main.tf line 14, in resource \"null_resource\" \"x\":\n╵",
+        "pip-audit -r requirements.txt => 1: requests  2.28.0  PYSEC-2023-74  2.31.0",
+        "bundle audit check => 1: Name: actionpack\nAdvisory: CVE-2023-22795\nCriticality: High",
+        &format!("trivy fs --token {secret} . => 1: │ curl │ CVE-2024-8888 │ HIGH │"),
+    ]);
+    let s2 = calls(&[
+        "go test -race ./... => 1: ==================\nWARNING: DATA RACE\nWrite at 0x00c00099ff20 by goroutine 42:\n  /repo/cache/store.go:42 +0x120\n==================\n--- FAIL: TestCacheStore (0.04s)",
+        "cargo nextest run => 100:      TIMEOUT [  60.214s] demo tests::hung_rpc\n     SIGSEGV [   0.015s] (1/2) demo tests::escalates_to_segv\n   LEAK-FAIL [   0.250s] demo tests::leaked_child",
+        "cargo test config::tests::loads_defaults => 101: thread 'config::tests::loads_defaults' panicked at src/config.rs:91:5:\nassertion failed: `(left == right)`\n\nDiff < left / right > :\n< port: 8080\n> port: 9090",
+        "trivy fs . => 1: 2026-05-02T11:00:01Z INFO Scanning\n│ openssl │ CVE-2024-3094 │ CRITICAL │",
+        "checkov -d . => 1: Check: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"\n\tFAILED for resource: aws_s3_bucket.logs",
+        "oxlint src/ => 1:   × eslint(no-unused-vars): Variable 'y' is declared but never used.",
+        "terraform validate => 1: ╷\n│ Error: Reference to undeclared input variable\n│   on main.tf line 29, in resource \"null_resource\" \"x\":\n╵",
+        "pip-audit -r requirements.txt => 1: requests  2.28.0  PYSEC-2023-74  2.31.0",
+        "bundle audit check => 1: Name: actionpack\nAdvisory: CVE-2023-22795\nCriticality: High",
+    ]);
+
+    lab.transcript("w1.jsonl", "w1", now_ms() - 2 * DAY, s1);
+    lab.transcript("w2.jsonl", "w2", now_ms() - DAY, s2);
+
+    let report = lab.json(&["--limit", "16"]);
+    let rules = &report["rules"];
+    for (expected_text, expected_detail) in [
+        (
+            "Recurring `go test` data race in `TestCacheStore`; guard shared state and verify with `go test -race`.",
+            "go.mod",
+        ),
+        (
+            "Recurring `cargo nextest` `TIMEOUT` in `tests::hung_rpc`; check blocking I/O or slow-timeout config.",
+            "Cargo.toml",
+        ),
+        (
+            "Recurring `cargo nextest` `SIGSEGV` in `tests::escalates_to_segv`; inspect unsafe/FFI code under a sanitizer.",
+            "Cargo.toml",
+        ),
+        (
+            "Recurring `cargo nextest` `LEAK-FAIL` in `tests::leaked_child`; close child processes and handles on exit.",
+            "Cargo.toml",
+        ),
+        (
+            "Recurring `pretty_assertions` diff in `cargo test` test `config::tests::loads_defaults`; check `< left / right >` delta.",
+            "Cargo.toml",
+        ),
+        (
+            "Recurring `trivy fs` finding `CVE-2024-3094`; remediate or document a `.trivyignore` entry.",
+            "Cargo.toml",
+        ),
+        (
+            "Recurring `checkov` policy failure `CKV_AWS_18`; fix the IaC resource or add a justified skip.",
+            "main.tf",
+        ),
+        (
+            "Recurring `oxlint` rule `eslint/no-unused-vars`; fix lint violations before rerunning checks.",
+            "package.json",
+        ),
+        (
+            "Recurring `terraform validate` error `undeclared-input-variable`; check variable declarations and provider schemas.",
+            "main.tf",
+        ),
+        (
+            "Recurring `pip-audit` advisory `PYSEC-2023-74`; upgrade or pin a patched dependency version.",
+            "requirements.txt",
+        ),
+        (
+            "Recurring `bundle-audit` advisory `CVE-2023-22795`; upgrade or pin a patched dependency version.",
+            "Gemfile.lock",
+        ),
+    ] {
+        let found = rule(rules, expected_text);
+        assert_eq!(found["class"], "recurring_failure", "{found:#}");
+        assert_eq!(found["failures"], 2, "{found:#}");
+        assert_eq!(found["sessions"], 2, "{found:#}");
+        assert_eq!(found["check"]["state"], "verified", "{found:#}");
+        assert_eq!(found["check"]["detail"], expected_detail, "{found:#}");
+    }
+    assert_eq!(report["skipped"]["credentials"], 1, "{report:#}");
+
+    let text = lab.text(&["--limit", "16"]);
+    let json_str = report.to_string();
+    assert!(!text.contains(secret), "{text}");
+    assert!(!json_str.contains(secret), "{json_str}");
+    assert!(!json_str.contains("CVE-2024-8888"), "{json_str}");
+}

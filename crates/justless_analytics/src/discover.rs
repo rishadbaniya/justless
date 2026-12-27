@@ -647,10 +647,99 @@ fn skip_helm_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
     rest
 }
 
+fn skip_trivy_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((&arg, tail)) = rest.split_first() {
+        if matches!(arg, "-c" | "--config" | "--cache-dir" | "--timeout")
+            && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            rest = &tail[1..];
+        } else if matches!(
+            arg,
+            "-q" | "--quiet" | "-d" | "--debug" | "--no-progress" | "--insecure"
+        ) || arg.starts_with("--config=")
+            || arg.starts_with("--cache-dir=")
+            || arg.starts_with("--timeout=")
+        {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn skip_terraform_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((&arg, tail)) = rest.split_first() {
+        if matches!(arg, "-chdir" | "--terragrunt-working-dir" | "--working-dir")
+            && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            rest = &tail[1..];
+        } else if arg.starts_with("-chdir=")
+            || arg.starts_with("--terragrunt-working-dir=")
+            || arg.starts_with("--working-dir=")
+        {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn skip_gcloud_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((&arg, tail)) = rest.split_first() {
+        if matches!(
+            arg,
+            "--project"
+                | "--configuration"
+                | "--account"
+                | "--impersonate-service-account"
+                | "--billing-project"
+                | "--verbosity"
+                | "--zone"
+                | "--region"
+                | "--location"
+        ) && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            rest = &tail[1..];
+        } else if matches!(arg, "-q" | "--quiet")
+            || arg.starts_with("--project=")
+            || arg.starts_with("--configuration=")
+            || arg.starts_with("--account=")
+            || arg.starts_with("--impersonate-service-account=")
+            || arg.starts_with("--billing-project=")
+            || arg.starts_with("--verbosity=")
+            || arg.starts_with("--zone=")
+            || arg.starts_with("--region=")
+            || arg.starts_with("--location=")
+        {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn skip_az_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((&arg, tail)) = rest.split_first() {
+        if arg == "--subscription" && tail.first().is_some_and(|v| !v.starts_with('-')) {
+            rest = &tail[1..];
+        } else if matches!(arg, "--only-show-errors" | "--no-wait")
+            || arg.starts_with("--subscription=")
+        {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
 /// Strictly allowlisted command family label for a single unwrapped shell stage
-/// covering Waves 10–25 multi-word, dotted, and flag-preceded CLIs without ever
+/// covering Waves 10–31 multi-word, dotted, and flag-preceded CLIs without ever
 /// exposing arguments, paths, namespaces, container names, or secrets.
-fn refine_stage_label(words: &[&str]) -> Option<String> {
+pub(crate) fn refine_stage_label(words: &[&str]) -> Option<String> {
     let unwrapped = justless_shell::wrappers::effective(words);
     let effective: Vec<&str> = match &unwrapped {
         Some(inner) => inner.iter().map(String::as_str).collect(),
@@ -752,10 +841,61 @@ fn refine_stage_label(words: &[&str]) -> Option<String> {
             }
             ["get", ..] => Some(format!("{program} get")),
             ["top", ..] => Some(format!("{program} top")),
+            ["rollout", sub @ ("history" | "status"), ..] => {
+                Some(format!("{program} rollout {sub}"))
+            }
             [
                 sub @ ("describe" | "diff" | "logs" | "rollout" | "status"),
                 ..,
             ] => Some(format!("{program} {sub}")),
+            _ => None,
+        },
+        "pip-audit" => Some("pip-audit".into()),
+        "bundle-audit" | "bundler-audit" => Some("bundle-audit".into()),
+        "bundle" | "bundler" => match rest {
+            ["audit", ..] => Some("bundle audit".into()),
+            _ => None,
+        },
+        "trivy" => match skip_trivy_flags(rest) {
+            [sub @ ("fs" | "config" | "repo"), ..] => Some(format!("trivy {sub}")),
+            _ => None,
+        },
+        "checkov" => Some("checkov".into()),
+        "detekt" => Some("detekt".into()),
+        "gitleaks" => match rest {
+            [sub @ ("detect" | "protect"), ..] => Some(format!("gitleaks {sub}")),
+            _ => None,
+        },
+        "oxlint" => Some("oxlint".into()),
+        "terraform" | "tofu" => match skip_terraform_flags(rest) {
+            ["state", "list", ..] => Some(format!("{program} state list")),
+            [sub @ ("validate" | "plan" | "init" | "fmt"), ..] => Some(format!("{program} {sub}")),
+            _ => None,
+        },
+        "terragrunt" => match skip_terraform_flags(rest) {
+            ["run-all", sub @ ("plan" | "validate" | "init"), ..] => {
+                Some(format!("terragrunt run-all {sub}"))
+            }
+            ["state", "list", ..] => Some("terragrunt state list".into()),
+            [sub @ ("validate" | "plan" | "init" | "hclfmt"), ..] => {
+                Some(format!("terragrunt {sub}"))
+            }
+            _ => None,
+        },
+        "gcloud" => match skip_gcloud_flags(rest) {
+            [
+                sub @ ("run" | "sql" | "compute" | "container" | "redis" | "functions" | "builds"
+                | "projects"),
+                ..,
+            ] => Some(format!("gcloud {sub}")),
+            _ => None,
+        },
+        "az" => match skip_az_flags(rest) {
+            [
+                sub @ ("aks" | "webapp" | "vm" | "functionapp" | "containerapp" | "container"
+                | "group" | "resource" | "network"),
+                ..,
+            ] => Some(format!("az {sub}")),
             _ => None,
         },
         "docker" | "podman" => match skip_docker_flags(rest) {
@@ -863,8 +1003,19 @@ fn has_supported_tool_prefix(command: &str, routes: &impl Fn(&str, &Exclusions) 
             "docker" | "podman" => skip_docker_flags(rest),
             "helm" => skip_helm_flags(rest),
             "bazel" | "bazelisk" => skip_bazel_flags(rest),
+            "trivy" => skip_trivy_flags(rest),
+            "terraform" | "tofu" | "terragrunt" => skip_terraform_flags(rest),
+            "gcloud" => skip_gcloud_flags(rest),
+            "az" => skip_az_flags(rest),
             _ => rest,
         };
+        if let [a, b, c, ..] = normalized_rest
+            && is_subword(a)
+            && is_subword(b)
+            && is_subword(c)
+        {
+            candidates.push(format!("{program} {a} {b} {c}"));
+        }
         if let [a, b, ..] = normalized_rest
             && is_subword(a)
             && is_subword(b)
@@ -1788,7 +1939,9 @@ pub fn discover_label(command: &str) -> String {
             | "python3"
             | "kubectl"
             | "kubectl get"
+            | "kubectl rollout"
             | "oc"
+            | "oc rollout"
             | "docker"
             | "docker compose"
             | "docker container"
@@ -1818,6 +1971,19 @@ pub fn discover_label(command: &str) -> String {
             | "git worktree"
             | "git submodule"
             | "git stash"
+            | "trivy"
+            | "gitleaks"
+            | "bundle"
+            | "bundler"
+            | "bundler-audit"
+            | "terraform"
+            | "terraform state"
+            | "tofu"
+            | "tofu state"
+            | "terragrunt"
+            | "terragrunt state"
+            | "gcloud"
+            | "az"
     );
     if !needs_refine {
         return sanitize_discover_label(base);
@@ -1837,7 +2003,9 @@ pub fn discover_label(command: &str) -> String {
                     .strip_prefix(&base)
                     .is_some_and(|rest| rest.starts_with(' '))
                 || (matches!(base.as_str(), "docker container" | "podman container")
-                    && refined == format!("{base_head} stats")))
+                    && refined == format!("{base_head} stats"))
+                || (base == "bundler-audit" && refined == "bundle-audit")
+                || (base == "bundler" && refined == "bundle audit"))
         {
             return sanitize_discover_label(refined);
         }
@@ -5240,6 +5408,12 @@ fn is_safe_plan_suggestion_label(label: &str) -> bool {
         "semgrep login",
         "semgrep logout",
         "semgrep publish",
+        "aws",
+        "gcloud",
+        "az",
+        "kubectl rollout",
+        "oc rollout",
+        "gitleaks",
     ];
     !DISALLOWED_LABELS.contains(&label)
 }
@@ -6949,7 +7123,7 @@ mod wave28_discover_tests {
             ("trivy fs /private/client/repo", "trivy fs"),
             ("checkov -d /private/infra", "checkov"),
             ("detekt --input /private/kotlin", "detekt"),
-            ("gitleaks detect --source /private/repo", "gitleaks"),
+            ("gitleaks detect --source /private/repo", "gitleaks detect"),
         ] {
             let label = discover_label(command);
             assert_eq!(label, expected_label, "command={command}");
@@ -7259,6 +7433,179 @@ mod wave28_discover_tests {
             assert!(
                 !json_str.contains(forbidden),
                 "leaked `{forbidden}` in JSON:\n{json_str}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave_27_to_31_allowlisted_labels_routing_and_passthrough_stay_strict_and_private() {
+        let none = Exclusions::default();
+
+        // 1. Strictly allowlisted Wave 27-31 labels never leak paths, secrets, namespaces, or projects.
+        for (command, expected_label) in [
+            ("pip-audit -r /private/requirements.txt", "pip-audit"),
+            ("uvx pip-audit --desc --aliases", "pip-audit"),
+            (
+                "bundle-audit check --gemfile-lock /private/Gemfile.lock",
+                "bundle-audit",
+            ),
+            ("bundler-audit check", "bundle-audit"),
+            ("bundle exec bundle-audit check", "bundle-audit"),
+            ("bundle audit check --ignore CVE-2023-0001", "bundle audit"),
+            (
+                "trivy --cache-dir /tmp/secret-cache fs /private/repo",
+                "trivy fs",
+            ),
+            ("trivy -q config infra/secret-prod", "trivy config"),
+            (
+                "trivy repo https://github.com/private-org/secret-repo",
+                "trivy repo",
+            ),
+            ("checkov -d /private/infra -o cli", "checkov"),
+            ("detekt --input /private/kotlin/src", "detekt"),
+            (
+                "gitleaks detect --source /private/repo -v",
+                "gitleaks detect",
+            ),
+            ("gitleaks protect --staged", "gitleaks protect"),
+            ("gitleaks version", "gitleaks"),
+            ("oxlint src/ --deny warnings", "oxlint"),
+            ("terraform -chdir=infra/prod validate", "terraform validate"),
+            ("tofu -chdir=env/prod validate", "tofu validate"),
+            (
+                "kubectl -n prod rollout history deployment/billing-api",
+                "kubectl rollout history",
+            ),
+            (
+                "oc --context prod -n ns rollout history deploy/billing",
+                "oc rollout history",
+            ),
+            (
+                "kubectl -n prod rollout status deploy/billing",
+                "kubectl rollout status",
+            ),
+            (
+                "kubectl -n prod rollout restart deploy/billing",
+                "kubectl rollout",
+            ),
+            ("helm -n prod history billing-release", "helm history"),
+            (
+                "docker --context prod compose -f compose.yml ps -a",
+                "docker compose ps",
+            ),
+            ("podman compose ps", "podman compose ps"),
+            (
+                "gcloud --project secret-prod sql instances list",
+                "gcloud sql",
+            ),
+            (
+                "gcloud --project secret-prod run services list --region us-central1",
+                "gcloud run",
+            ),
+            ("gcloud auth print-access-token", "gcloud"),
+            (
+                "gcloud secrets versions access latest --secret=db-pass",
+                "gcloud",
+            ),
+            ("az --subscription secret-sub aks list -o table", "az aks"),
+            ("az webapp list -g secret-rg -o table", "az webapp"),
+            ("az keyvault secret show --vault-name prod --name db", "az"),
+        ] {
+            let label = discover_label(command);
+            assert_eq!(label, expected_label, "command={command}");
+            for secret_part in [
+                "private", "secret", "billing", "prod", "db-pass", "keyvault", "auth",
+            ] {
+                assert!(
+                    !label.contains(secret_part),
+                    "leaked `{secret_part}` in label `{label}` for `{command}`"
+                );
+            }
+        }
+
+        // 2. Display-oriented Wave 27-31 commands route; machine formats pass through;
+        //    secret/mutating cloud & rollout commands stay NotSupported!
+        for supported in [
+            "pip-audit -r requirements.txt",
+            "trivy fs .",
+            "trivy config infra/",
+            "trivy repo https://github.com/org/repo",
+            "checkov -d infra",
+            "detekt --input src",
+            "gitleaks detect --source .",
+            "gitleaks protect --staged",
+            "oxlint src/",
+            "terraform validate",
+            "tofu validate",
+            "kubectl rollout history deploy/api",
+            "oc rollout history deploy/api",
+            "helm history api",
+            "docker compose ps",
+            "podman compose ps",
+            "gcloud run services list",
+        ] {
+            let label = discover_label(supported);
+            assert_eq!(
+                Route::unrouted(
+                    supported,
+                    &label,
+                    &none,
+                    true,
+                    justless_hooks::agents::would_route,
+                ),
+                Route::SupportedNotRouted,
+                "expected SupportedNotRouted for `{supported}` (label `{label}`)"
+            );
+        }
+
+        for passthrough in [
+            "pip-audit -f json",
+            "pip-audit --fix",
+            "trivy fs -f json .",
+            "checkov -o json -d infra",
+            "gitleaks detect -f sarif",
+            "oxlint --format json src/",
+            "terraform validate -json",
+            "tofu validate --json",
+            "kubectl rollout history deploy/api -o json",
+            "oc rollout history deploy/api --revision=2",
+            "gcloud --project p run services list --format json",
+        ] {
+            let label = discover_label(passthrough);
+            assert_eq!(
+                Route::unrouted(
+                    passthrough,
+                    &label,
+                    &none,
+                    true,
+                    justless_hooks::agents::would_route,
+                ),
+                Route::PassedThrough,
+                "expected PassedThrough for `{passthrough}` (label `{label}`)"
+            );
+        }
+
+        for blocked in [
+            "gcloud auth print-access-token",
+            "gcloud secrets versions access latest --secret=db",
+            "az keyvault secret show --vault-name prod --name db",
+            "kubectl rollout restart deploy/api",
+        ] {
+            let label = discover_label(blocked);
+            assert_eq!(
+                Route::unrouted(
+                    blocked,
+                    &label,
+                    &none,
+                    true,
+                    justless_hooks::agents::would_route,
+                ),
+                Route::NotSupported,
+                "expected NotSupported for `{blocked}` (label `{label}`)"
+            );
+            assert!(
+                !is_safe_plan_suggestion_label(&label),
+                "bare cloud/rollout label `{label}` must never get plan routing suggestions"
             );
         }
     }

@@ -539,62 +539,63 @@ fn key(family: &str, label: &str) -> Option<String> {
 /// Its runs mix unrelated scripts and targets. A key that selects a command
 /// profile, such as the linter `golangci-lint run`, names the work.
 fn runner(key: &str) -> bool {
-    let looks_like_runner =
-        if key.starts_with("exec ") || matches!(key, "docker compose" | "podman compose") {
-            true
-        } else {
-            match key.rsplit_once(' ') {
-                Some((_, subcommand)) => matches!(subcommand, "run" | "exec" | "dlx" | "x"),
-                None => {
-                    key.starts_with("python")
-                        || key.starts_with("pypy")
-                        || matches!(
-                            key,
-                            "sh" | "bash"
-                                | "zsh"
-                                | "dash"
-                                | "ksh"
-                                | "fish"
-                                | "pwsh"
-                                | "powershell"
-                                | "env"
-                                | "time"
-                                | "nice"
-                                | "nohup"
-                                | "timeout"
-                                | "stdbuf"
-                                | "caffeinate"
-                                | "xargs"
-                                | "sudo"
-                                | "doas"
-                                | "watch"
-                                | "ssh"
-                                | "node"
-                                | "tsx"
-                                | "ts-node"
-                                | "npx"
-                                | "bunx"
-                                | "pnpx"
-                                | "uvx"
-                                | "pipx"
-                                | "ruby"
-                                | "perl"
-                                | "php"
-                                | "lua"
-                                | "elixir"
-                                | "erl"
-                                | "java"
-                                | "julia"
-                                | "Rscript"
-                                | "osascript"
-                                | "exec"
-                                | "just"
-                                | "task"
-                        )
-                        || crate::history::label(&[key, "build"]) != key
-                }
+    let looks_like_runner = if key == "gcloud run" {
+        false
+    } else if key.starts_with("exec ") || matches!(key, "docker compose" | "podman compose") {
+        true
+    } else {
+        match key.rsplit_once(' ') {
+            Some((_, subcommand)) => matches!(subcommand, "run" | "exec" | "dlx" | "x"),
+            None => {
+                key.starts_with("python")
+                    || key.starts_with("pypy")
+                    || matches!(
+                        key,
+                        "sh" | "bash"
+                            | "zsh"
+                            | "dash"
+                            | "ksh"
+                            | "fish"
+                            | "pwsh"
+                            | "powershell"
+                            | "env"
+                            | "time"
+                            | "nice"
+                            | "nohup"
+                            | "timeout"
+                            | "stdbuf"
+                            | "caffeinate"
+                            | "xargs"
+                            | "sudo"
+                            | "doas"
+                            | "watch"
+                            | "ssh"
+                            | "node"
+                            | "tsx"
+                            | "ts-node"
+                            | "npx"
+                            | "bunx"
+                            | "pnpx"
+                            | "uvx"
+                            | "pipx"
+                            | "ruby"
+                            | "perl"
+                            | "php"
+                            | "lua"
+                            | "elixir"
+                            | "erl"
+                            | "java"
+                            | "julia"
+                            | "Rscript"
+                            | "osascript"
+                            | "exec"
+                            | "just"
+                            | "task"
+                    )
+                    || crate::history::label(&[key, "build"]) != key
             }
-        };
+        }
+    };
     if !looks_like_runner {
         return false;
     }
@@ -605,9 +606,179 @@ fn runner(key: &str) -> bool {
         .is_none()
 }
 
+fn skip_leading_flags<'a, 'b>(
+    mut rest: &'a [&'b str],
+    value_flags: &[&str],
+    bool_flags: &[&str],
+) -> &'a [&'b str] {
+    while let Some((&arg, tail)) = rest.split_first() {
+        if value_flags.contains(&arg) && tail.first().is_some_and(|v| !v.starts_with('-')) {
+            rest = &tail[1..];
+        } else if bool_flags.contains(&arg)
+            || arg
+                .split_once('=')
+                .is_some_and(|(flag, _)| value_flags.contains(&flag))
+        {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+/// Strictly allowlisted Wave 27–31 command family labels that keep distinct
+/// subcommands and flag-preceded invocations cleanly separated across adaptive
+/// preview budgets (`trivy fs`, `checkov`, `gitleaks detect`, `pip-audit`,
+/// `terraform validate`, `kubectl rollout history`, `helm history`, etc.).
+fn refined_label(words: &[&str]) -> Option<String> {
+    let owned = justless_shell::wrappers::hook_effective(words);
+    let refs: Vec<&str> = match &owned {
+        Some(unwrapped) => unwrapped.iter().map(String::as_str).collect(),
+        None => words.to_vec(),
+    };
+    let tool = justless_shell::filters::unwrap_tool(&refs);
+    let (&raw_program, rest) = tool.split_first()?;
+    let program = Path::new(raw_program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(raw_program);
+    match program {
+        "trivy" => {
+            let rest = skip_leading_flags(
+                rest,
+                &["-c", "--config", "--cache-dir", "--timeout"],
+                &[
+                    "-q",
+                    "--quiet",
+                    "-d",
+                    "--debug",
+                    "--no-progress",
+                    "--insecure",
+                ],
+            );
+            match rest {
+                [sub @ ("fs" | "config" | "repo" | "image"), ..] => Some(format!("trivy {sub}")),
+                _ => None,
+            }
+        }
+        "checkov" => Some("checkov".into()),
+        "detekt" => Some("detekt".into()),
+        "gitleaks" => match rest {
+            [sub @ ("detect" | "protect"), ..] => Some(format!("gitleaks {sub}")),
+            _ => None,
+        },
+        "oxlint" => Some("oxlint".into()),
+        "pip-audit" => Some("pip-audit".into()),
+        "bundle-audit" | "bundler-audit" => Some("bundle-audit".into()),
+        "bundle" | "bundler" => match rest {
+            ["audit", ..] => Some("bundle audit".into()),
+            _ => None,
+        },
+        "terraform" | "tofu" => {
+            let rest = skip_leading_flags(rest, &["-chdir"], &[]);
+            match rest {
+                ["state", "list", ..] => Some(format!("{program} state list")),
+                [sub @ ("validate" | "plan" | "init" | "fmt"), ..] => {
+                    Some(format!("{program} {sub}"))
+                }
+                _ => None,
+            }
+        }
+        "terragrunt" => {
+            let rest = skip_leading_flags(
+                rest,
+                &["-chdir", "--terragrunt-working-dir", "--working-dir"],
+                &[],
+            );
+            match rest {
+                ["run-all", sub @ ("plan" | "validate" | "init"), ..] => {
+                    Some(format!("terragrunt run-all {sub}"))
+                }
+                ["state", "list", ..] => Some("terragrunt state list".into()),
+                [sub @ ("validate" | "plan" | "init" | "hclfmt"), ..] => {
+                    Some(format!("terragrunt {sub}"))
+                }
+                _ => None,
+            }
+        }
+        "helm" => {
+            let rest = skip_leading_flags(rest, &["-n", "--namespace", "--kube-context"], &[]);
+            match rest {
+                [
+                    sub @ ("history" | "lint" | "list" | "status" | "template"),
+                    ..,
+                ] => Some(format!("helm {sub}")),
+                _ => None,
+            }
+        }
+        "kubectl" | "oc" => {
+            let rest = skip_leading_flags(rest, &["-n", "--namespace", "--context"], &[]);
+            match rest {
+                ["rollout", sub @ ("history" | "status"), ..] => {
+                    Some(format!("{program} rollout {sub}"))
+                }
+                _ => None,
+            }
+        }
+        "gcloud" => {
+            let rest = skip_leading_flags(
+                rest,
+                &[
+                    "--project",
+                    "--configuration",
+                    "--account",
+                    "--impersonate-service-account",
+                    "--billing-project",
+                    "--verbosity",
+                    "--zone",
+                    "--region",
+                    "--location",
+                ],
+                &["-q", "--quiet"],
+            );
+            match rest {
+                [
+                    sub @ ("run" | "sql" | "compute" | "container" | "redis" | "functions"
+                    | "builds" | "projects"),
+                    ..,
+                ] => Some(format!("gcloud {sub}")),
+                _ => None,
+            }
+        }
+        "az" => {
+            let rest = skip_leading_flags(
+                rest,
+                &["--subscription"],
+                &["--only-show-errors", "--no-wait"],
+            );
+            match rest {
+                [
+                    sub @ ("aks" | "webapp" | "vm" | "functionapp" | "containerapp" | "container"
+                    | "group" | "resource" | "network"),
+                    ..,
+                ] => Some(format!("az {sub}")),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn record_key<'a>(family: &'a str, label: &'a str, argv: &[String]) -> Option<Cow<'a, str>> {
+    if !argv.is_empty() {
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if let Some(refined) = refined_label(&refs) {
+            return key(family, &refined).map(Cow::Owned);
+        }
+    }
+    key_str(family, label).map(Cow::Borrowed)
+}
+
 fn command_key(args: &[OsString]) -> Option<String> {
     let words: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
-    key(&family(args), &crate::history::label(&words))
+    let label = refined_label(&words).unwrap_or_else(|| crate::history::label(&words));
+    key(&family(args), &label)
 }
 
 #[derive(Default)]
@@ -653,6 +824,8 @@ struct Record<'a> {
     family: Cow<'a, str>,
     #[serde(default, borrow)]
     label: Cow<'a, str>,
+    #[serde(default)]
+    argv: Vec<String>,
     #[serde(default)]
     status: i32,
     #[serde(default)]
@@ -714,7 +887,7 @@ fn brief_in(id: &str, directory: &mut PathBuf, record: &[u8]) -> Option<(String,
     if run.unchanged {
         return None;
     }
-    let key = key_str(&run.family, &run.label)?;
+    let key = record_key(&run.family, &run.label, &run.argv)?;
     directory.push("stdout");
     let stdout = fs::metadata(&*directory).ok().map(|m| m.len());
     directory.set_file_name("stderr");
@@ -729,7 +902,7 @@ fn brief_in(id: &str, directory: &mut PathBuf, record: &[u8]) -> Option<(String,
     }
     let replaced = run.replaced();
     Some((
-        key.to_owned(),
+        key.into_owned(),
         Brief {
             id: id.to_owned(),
             completed_ms: run.completed_ms,
@@ -762,7 +935,7 @@ struct Index {
 }
 
 const INDEX: &str = "budget-runs.json";
-const INDEX_VERSION: u32 = 3;
+const INDEX_VERSION: u32 = 4;
 
 /// Loads and refreshes the cached run index. An unfinished run is skipped until
 /// its record exists, and a damaged record silently: this runs before every
@@ -1279,6 +1452,8 @@ fn forget_baselines(workspace: &Workspace, key: &str) -> Result<()> {
         family: Cow<'a, str>,
         #[serde(default, borrow)]
         label: Cow<'a, str>,
+        #[serde(default)]
+        argv: Vec<String>,
     }
     let baselines = workspace.state.join("baselines");
     if !baselines.is_dir() {
@@ -1315,7 +1490,7 @@ fn forget_baselines(workspace: &Workspace, key: &str) -> Result<()> {
         let Ok(run) = serde_json::from_slice::<RecordKey<'_>>(&record_buf) else {
             continue;
         };
-        if key_str(&run.family, &run.label) == Some(key)
+        if record_key(&run.family, &run.label, &run.argv).as_deref() == Some(key)
             && let Err(error) = fs::remove_file(&path)
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -2088,7 +2263,7 @@ mod tests {
                 (Step::Hold, 0, 0)
             );
         }
-        assert_eq!(INDEX_VERSION, 3);
+        assert_eq!(INDEX_VERSION, 4);
     }
 
     #[test]
@@ -2850,5 +3025,163 @@ mod tests {
             saved["cargo clippy"].level, 1,
             "sibling family state must be preserved"
         );
+    }
+
+    #[test]
+    fn wave_27_to_31_refined_command_families_stay_cleanly_separated() {
+        let cmd = |parts: &[&str]| -> Option<String> {
+            let args: Vec<OsString> = parts.iter().map(OsString::from).collect();
+            command_key(&args)
+        };
+
+        // Distinct Wave 27-31 command families stay strictly separated (even behind flags/wrappers).
+        let cases: &[(&[&str], &str)] = &[
+            (&["trivy", "fs", "."], "trivy fs"),
+            (&["trivy", "--cache-dir", "/tmp/c", "fs", "."], "trivy fs"),
+            (&["trivy", "config", "infra/"], "trivy config"),
+            (
+                &["trivy", "-q", "repo", "https://example.com/r"],
+                "trivy repo",
+            ),
+            (&["checkov", "-d", "."], "checkov"),
+            (&["uv", "run", "checkov", "-d", "infra"], "checkov"),
+            (&["detekt", "--input", "src/"], "detekt"),
+            (&["gitleaks", "detect", "--source", "."], "gitleaks detect"),
+            (&["gitleaks", "protect", "--staged"], "gitleaks protect"),
+            (&["oxlint", "src/"], "oxlint"),
+            (&["pip-audit", "-r", "requirements.txt"], "pip-audit"),
+            (&["uvx", "pip-audit"], "pip-audit"),
+            (&["bundle-audit", "check"], "bundle-audit"),
+            (&["bundler-audit", "check"], "bundle-audit"),
+            (&["bundle", "audit", "check"], "bundle audit"),
+            (&["terraform", "validate"], "terraform validate"),
+            (
+                &["terraform", "-chdir=infra", "validate"],
+                "terraform validate",
+            ),
+            (&["terraform", "plan"], "terraform plan"),
+            (&["tofu", "validate"], "tofu validate"),
+            (&["tofu", "-chdir=env", "validate"], "tofu validate"),
+            (&["helm", "history", "api"], "helm history"),
+            (&["helm", "-n", "prod", "history", "api"], "helm history"),
+            (&["helm", "lint", "charts/api"], "helm lint"),
+            (
+                &["kubectl", "rollout", "history", "deploy/api"],
+                "kubectl rollout history",
+            ),
+            (
+                &["kubectl", "-n", "prod", "rollout", "history", "deploy/api"],
+                "kubectl rollout history",
+            ),
+            (
+                &["kubectl", "rollout", "status", "deploy/api"],
+                "kubectl rollout status",
+            ),
+            (
+                &["oc", "-n", "prod", "rollout", "history", "deploy/api"],
+                "oc rollout history",
+            ),
+            (&["gcloud", "sql", "instances", "list"], "gcloud sql"),
+            (
+                &["gcloud", "--project", "p", "run", "services", "list"],
+                "gcloud run",
+            ),
+            (&["az", "aks", "list", "-o", "table"], "az aks"),
+            (
+                &["az", "--subscription", "s", "webapp", "list", "-o", "table"],
+                "az webapp",
+            ),
+        ];
+        for &(argv, expected) in cases {
+            assert_eq!(cmd(argv).as_deref(), Some(expected), "{argv:?}");
+            assert!(
+                is_valid_state_key(expected),
+                "expected valid state key: {expected}"
+            );
+        }
+
+        // End-to-end isolation: raising `gitleaks detect`'s adaptive budget must NOT raise
+        // `gitleaks protect` or `trivy fs`, and must forget only `gitleaks detect`'s baseline!
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state_dir = root.join(".justless");
+        let runs_dir = state_dir.join("runs");
+        let baselines = state_dir.join("baselines");
+        fs::create_dir_all(&runs_dir).unwrap();
+        fs::create_dir_all(&baselines).unwrap();
+
+        let seed = |id: &str, label: &str, argv: &[&str], ms: u64, replayed: bool| {
+            let dir = runs_dir.join(id);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("stdout"), "x".repeat(9_000)).unwrap();
+            fs::write(dir.join("stderr"), "").unwrap();
+            fs::write(
+                dir.join("record.json"),
+                serde_json::json!({
+                    "id": id,
+                    "status": 0,
+                    "raw_bytes": 9_000,
+                    "preview_bytes": 2_000,
+                    "completed_ms": ms,
+                    "family": "other",
+                    "label": label,
+                    "argv": argv,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            if replayed {
+                fs::write(dir.join(REPLAYS), r#"{"stdout":1,"stderr":0}"#).unwrap();
+            }
+        };
+
+        // 5 clipped + replayed `gitleaks detect` runs (even with coarse stored label `"gitleaks"`!)
+        // and 1 `gitleaks protect` run + 1 `trivy fs` run.
+        for i in 0..5 {
+            seed(
+                &format!("run-gld{i}"),
+                "gitleaks",
+                &["gitleaks", "detect", "--source", "."],
+                1_000 + i as u64,
+                true,
+            );
+        }
+        seed(
+            "run-glp0",
+            "gitleaks",
+            &["gitleaks", "protect", "--staged"],
+            1_010,
+            false,
+        );
+        seed("run-tfs0", "trivy fs", &["trivy", "fs", "."], 1_011, false);
+        fs::write(baselines.join("gld-base"), "run-gld0\n").unwrap();
+        fs::write(baselines.join("glp-base"), "run-glp0\n").unwrap();
+        fs::write(baselines.join("tfs-base"), "run-tfs0\n").unwrap();
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: state_dir,
+            origin: root,
+        };
+        let detect_args: Vec<OsString> = ["gitleaks", "detect", "--source", "."]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let protect_args: Vec<OsString> = ["gitleaks", "protect", "--staged"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let trivy_args: Vec<OsString> = ["trivy", "fs", "."]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+
+        assert_eq!(preview_budget(&workspace, &detect_args).unwrap(), 8192);
+        assert_eq!(preview_budget(&workspace, &protect_args).unwrap(), 4096);
+        assert_eq!(preview_budget(&workspace, &trivy_args).unwrap(), 4096);
+        assert!(!baselines.join("gld-base").exists());
+        assert!(baselines.join("glp-base").exists());
+        assert!(baselines.join("tfs-base").exists());
     }
 }

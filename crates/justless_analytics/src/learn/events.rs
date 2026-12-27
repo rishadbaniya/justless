@@ -50,6 +50,10 @@ static EXIT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Exit code (\d+)$").expect("exit code pattern"));
 static RUNNING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^running (\d+) tests?$").expect("cargo running pattern"));
+static NEXTEST_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*Summary\s+\[[^\]]+\]\s+(\d+)\s+tests?\s+run:")
+        .expect("nextest summary pattern")
+});
 static FILTERED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^test result: .*\b(\d+) filtered out").expect("cargo result pattern")
 });
@@ -117,6 +121,11 @@ impl Tests {
     fn observe(&mut self, line: &str) {
         if line.starts_with("running ") {
             if let Some(captures) = RUNNING.captures(line) {
+                self.reports += 1;
+                self.ran |= captures[1].parse::<u64>().is_ok_and(|n| n > 0);
+            }
+        } else if line.contains("Summary [") && line.contains(" run:") {
+            if let Some(captures) = NEXTEST_SUMMARY.captures(line) {
                 self.reports += 1;
                 self.ran |= captures[1].parse::<u64>().is_ok_and(|n| n > 0);
             }
@@ -735,6 +744,7 @@ fn release(texts: &mut [Text], status: Status) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runner {
     Cargo,
+    Nextest,
     Pytest,
     NodeTest,
     Mocha,
@@ -748,6 +758,7 @@ pub fn runner(argv: &[String]) -> Option<Runner> {
     let program = basename(words.first()?);
     match (program, words.get(1).map(String::as_str)) {
         ("cargo", Some("test")) => Some(Runner::Cargo),
+        ("cargo", Some("nextest")) => Some(Runner::Nextest),
         ("pytest" | "py.test", _) => Some(Runner::Pytest),
         ("node", _) if words.iter().any(|w| w == "--test") => Some(Runner::NodeTest),
         ("mocha", _) => Some(Runner::Mocha),
