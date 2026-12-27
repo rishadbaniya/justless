@@ -1131,47 +1131,7 @@ fn run_rename(workspace: &Workspace, sub: &ArgMatches, root_given: bool) -> Resu
 
     if dry_run {
         if json {
-            let files: Vec<serde_json::Value> = plan
-                .files
-                .iter()
-                .map(|file| {
-                    let mut lines: Vec<usize> =
-                        file.replacements.iter().map(|span| span.line).collect();
-                    lines.sort_unstable();
-                    lines.dedup();
-                    let occurrences: Vec<serde_json::Value> = file
-                        .replacements
-                        .iter()
-                        .map(|span| {
-                            serde_json::json!({
-                                "line": span.line,
-                                "column": span.column,
-                                "start": span.bytes.start,
-                                "end": span.bytes.end,
-                                "snippet": span.snippet,
-                            })
-                        })
-                        .collect();
-                    serde_json::json!({
-                        "path": file.path,
-                        "revision": file.revision,
-                        "replacements": file.replacements.len(),
-                        "lines": lines,
-                        "occurrences": occurrences,
-                    })
-                })
-                .collect();
-            let payload = serde_json::json!({
-                "dry_run": true,
-                "symbol": plan.qualified,
-                "kind": plan.kind,
-                "definition_file": plan.definition_file,
-                "definition_line": plan.definition_line,
-                "old_name": plan.old_name,
-                "new_name": plan.new_name,
-                "files": files,
-                "total_replacements": plan.total_replacements(),
-            });
+            let payload = source::rename_plan_json(&plan, true);
             println!("{}", serde_json::to_string_pretty(&payload)?);
         } else {
             print!("{}", source::render_rename_plan(&plan, true));
@@ -1205,6 +1165,7 @@ fn run_rename(workspace: &Workspace, sub: &ArgMatches, root_given: bool) -> Resu
             "new_name": report.new_name,
             "files": files,
             "total_replacements": report.total_replacements,
+            "needs_manual_review": plan.warnings,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
@@ -1242,6 +1203,12 @@ fn run_rename(workspace: &Workspace, sub: &ArgMatches, root_given: bool) -> Resu
                 "{} · rev {} · {} {word} · {lines}",
                 file.path, file.revision, file.replacements
             );
+        }
+        if !plan.warnings.is_empty() {
+            println!("needs_manual_review ({}):", plan.warnings.len());
+            for warning in &plan.warnings {
+                println!("  {warning}");
+            }
         }
     }
     Ok(())

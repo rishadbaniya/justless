@@ -1493,16 +1493,30 @@ fn rename_polyglot_named_arg_protection_kotlin_swift_dart_e2e() {
     has(&kt_preview, "→");
     has(&kt_preview, "greet(foo = bar)");
 
-    // 2. `--dry-run --json` returns valid JSON plan for Kotlin, Swift, and Dart.
-    //    (Note: `src/main.rs::run_rename` currently builds a legacy JSON payload with `snippet`
-    //    instead of calling `justless_source::source::rename_plan_json(&plan, true)`, so `before`,
-    //    `after`, and `needs_manual_review` are omitted in the CLI binary JSON — tracked as a
-    //    cross-crate wiring bug.)
+    // 2. `--dry-run --json` uses `rename_plan_json` and returns structured `old`/`new`/
+    //    `before`/`after` previews and `needs_manual_review` for Kotlin, Swift, and Dart.
     let kt_json = sb.ok_json(&["rename", "app.kt::foo", "bar", "--dry-run", "--json"]);
     assert_eq!(kt_json["dry_run"], json!(true));
     assert_eq!(kt_json["old_name"], json!("foo"));
     assert_eq!(kt_json["new_name"], json!("bar"));
     assert_eq!(kt_json["total_replacements"], json!(3), "{kt_json:#}");
+    assert_eq!(kt_json["needs_manual_review"], json!([]), "{kt_json:#}");
+    let kt_occs = kt_json["files"][0]["occurrences"].as_array().unwrap();
+    assert!(
+        kt_occs.iter().any(|o| {
+            o["old"] == json!("foo")
+                && o["new"] == json!("bar")
+                && o["before"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("greet(foo = foo)")
+                && o["after"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("greet(foo = bar)")
+        }),
+        "expected before/after named-arg preview in rename --dry-run --json:\n{kt_json:#}"
+    );
 
     let swift_json = sb.ok_json(&["rename", "app.swift::foo", "bar", "--dry-run", "--json"]);
     assert_eq!(swift_json["dry_run"], json!(true));
@@ -1595,6 +1609,21 @@ fn rename_polyglot_named_arg_protection_kotlin_swift_dart_e2e() {
     ]);
     has(&scoped_preview, "needs_manual_review (1):");
     has(&scoped_preview, "B.kt");
+    let scoped_json = cross.ok_json(&[
+        "rename",
+        "A.kt::helper",
+        "assist",
+        "--file",
+        "A.kt",
+        "--dry-run",
+        "--json",
+    ]);
+    let scoped_review = scoped_json["needs_manual_review"].as_array().unwrap();
+    assert_eq!(scoped_review.len(), 1, "{scoped_json:#}");
+    assert!(
+        scoped_review[0].as_str().unwrap_or("").contains("B.kt"),
+        "expected B.kt in rename --dry-run --json needs_manual_review:\n{scoped_json:#}"
+    );
     assert_eq!(cross.read("A.kt"), a_orig);
 }
 
