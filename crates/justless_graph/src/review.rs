@@ -55,7 +55,7 @@ const TEST_WALK_MAX_VISITED: usize = 1024;
 /// Per-node incoming fan-out cap during test-reachability BFS.
 const TEST_WALK_FAN_OUT: usize = 256;
 
-fn clip_name(text: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
+pub(crate) fn clip_name(text: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
     truncate_utf8_cow(text, max_bytes)
 }
 
@@ -1343,7 +1343,7 @@ fn toml_string_array(table: &toml_edit::Table, key: &str) -> Vec<String> {
 /// Cached Cargo workspace metadata loaded from the root `Cargo.toml` so
 /// workspace members emit `cargo test -p <pkg>` while standalone / excluded /
 /// nested-workspace crates safely fall back to `--manifest-path`.
-struct CargoWorkspaceInfo {
+pub(crate) struct CargoWorkspaceInfo {
     is_workspace: bool,
     members: Vec<String>,
     exclude: Vec<String>,
@@ -1354,7 +1354,7 @@ struct CargoWorkspaceInfo {
 }
 
 impl CargoWorkspaceInfo {
-    fn load(workspace: &Workspace, index: &Index) -> Self {
+    pub(crate) fn load(workspace: &Workspace, index: &Index) -> Self {
         let mut info = Self {
             is_workspace: false,
             members: Vec::new(),
@@ -1495,12 +1495,25 @@ fn is_valid_rust_test_path(filter: &str) -> bool {
         })
 }
 
-fn cargo_cmd(
+/// Resolved Cargo test command prefix and filter for a single Rust test
+/// definition, shared by `review` and `affected`.
+pub(crate) struct CargoTestCmd {
+    pub(crate) nextest: bool,
+    pub(crate) prefix: String,
+    pub(crate) filter: String,
+    pub(crate) exact_safe: bool,
+    /// True when the prefix targets a workspace package (`-p <pkg>`) or an
+    /// explicit manifest (`--manifest-path <path>`), as opposed to a bare
+    /// single-package root `cargo test`.
+    pub(crate) scoped: bool,
+}
+
+pub(crate) fn cargo_test_cmd(
     workspace: &Workspace,
     index: &Index,
     ws_info: &mut CargoWorkspaceInfo,
     def: &Definition,
-) -> Option<(Runner, String, String, bool)> {
+) -> Option<CargoTestCmd> {
     let file = Path::new(&def.location.file);
     if file.extension()? != "rs" {
         return None;
@@ -1514,19 +1527,23 @@ fn cargo_cmd(
             .to_str()
             .is_some_and(|m| index.files.contains_key(m))
     })?;
-    let (runner, base) = if has_nextest_config(workspace, index, package) {
-        (Runner::Nextest, "cargo nextest run")
+    let nextest = has_nextest_config(workspace, index, package);
+    let mut cmd = if nextest {
+        "cargo nextest run"
     } else {
-        (Runner::Cargo, "cargo test")
-    };
-    let mut cmd = base.to_owned();
+        "cargo test"
+    }
+    .to_owned();
+    let mut scoped = false;
     if let Some(pkg_name) = ws_info.package_for_member(workspace, index, package) {
         cmd.push_str(&format!(" -p {}", quote(&pkg_name)));
+        scoped = true;
     } else if !package.as_os_str().is_empty() {
         cmd.push_str(&format!(
             " --manifest-path {}",
             quote(package.join("Cargo.toml").to_str()?)
         ));
+        scoped = true;
     }
     let relative = file.strip_prefix(package).ok()?;
     let stem = relative.file_stem()?.to_str()?;
@@ -1544,7 +1561,44 @@ fn cargo_cmd(
     }
     let exact_safe =
         is_valid_rust_test_path(filter) && !ws_info.is_parameterized_rust_test(workspace, def);
-    Some((runner, cmd, quote(filter), exact_safe))
+    Some(CargoTestCmd {
+        nextest,
+        prefix: cmd,
+        filter: quote(filter),
+        exact_safe,
+        scoped,
+    })
+}
+
+/// Formats a grouped `cargo test` / `cargo nextest run` command line.
+pub(crate) fn format_cargo_command(
+    nextest: bool,
+    prefix: &str,
+    filters: &[String],
+    exact: bool,
+) -> String {
+    if !nextest && exact {
+        format!("{prefix} -- {} --exact", filters.join(" "))
+    } else if filters.len() == 1 {
+        format!("{prefix} {}", filters[0])
+    } else {
+        format!("{prefix} -- {}", filters.join(" "))
+    }
+}
+
+fn cargo_cmd(
+    workspace: &Workspace,
+    index: &Index,
+    ws_info: &mut CargoWorkspaceInfo,
+    def: &Definition,
+) -> Option<(Runner, String, String, bool)> {
+    let cmd = cargo_test_cmd(workspace, index, ws_info, def)?;
+    let runner = if cmd.nextest {
+        Runner::Nextest
+    } else {
+        Runner::Cargo
+    };
+    Some((runner, cmd.prefix, cmd.filter, cmd.exact_safe))
 }
 
 fn pytest_cmd(def: &Definition) -> Option<String> {
@@ -2249,14 +2303,12 @@ fn synthesize_commands(
         left += filters.len().saturating_sub(FILTERS);
         filters.truncate(FILTERS);
         match runner {
-            Runner::Cargo if cargo_exact.get(&prefix).copied().unwrap_or(false) => {
-                commands.push(format!("{prefix} -- {} --exact", filters.join(" ")));
+            Runner::Cargo => {
+                let exact = cargo_exact.get(&prefix).copied().unwrap_or(false);
+                commands.push(format_cargo_command(false, &prefix, &filters, exact));
             }
-            Runner::Cargo | Runner::Nextest if filters.len() == 1 => {
-                commands.push(format!("{prefix} {}", filters[0]));
-            }
-            Runner::Cargo | Runner::Nextest => {
-                commands.push(format!("{prefix} -- {}", filters.join(" ")));
+            Runner::Nextest => {
+                commands.push(format_cargo_command(true, &prefix, &filters, false));
             }
             Runner::Pytest | Runner::Js | Runner::Dart | Runner::Rspec | Runner::Mix => {
                 commands.push(format!("{prefix} {}", filters.join(" ")));

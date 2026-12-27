@@ -12,12 +12,15 @@ use serde_json::{Map, json};
 use crate::context::{Change, Deletion, Since, changes, relationship};
 use crate::index::{Definition, Edge, Index};
 use crate::map::{Fill, Section, emit_measured, is_test_file, label, name, node, plural};
+use crate::review::{CargoWorkspaceInfo, cargo_test_cmd, clip_name, format_cargo_command};
 use justless_core::workspace::{Location, Workspace};
 use justless_syntax::polyglot::Grammar;
 use justless_syntax::rust_syntax::Kind;
 
 /// New dependents followed from any one symbol. Certain links sort first.
 const FAN_OUT: usize = 256;
+/// Maximum symbol name bytes in compact display lines (matches `map`/`review`).
+const NAME_BYTES: usize = 80;
 
 /// Whether `file` is `directory` or lies below it. The empty directory holds everything.
 pub fn under(file: &str, directory: &str) -> bool {
@@ -111,61 +114,91 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
         summary.insert(key.into(), json!([]));
     }
     let mut sections = Vec::new();
-    let (subject, seeds, possible) = match matches.value_of("target") {
-        Some(target) => {
-            let (subject, seeds) = resolve(&index, target)?;
-            summary.insert(
-                "target".into(),
-                match seeds.as_slice() {
-                    [id] if subject.is_none() => node(&definitions[*id]),
-                    _ => json!({"file": target.trim_start_matches("./")}),
-                },
-            );
-            (
-                subject.unwrap_or_else(|| label(&definitions[seeds[0]])),
-                seeds,
-                BTreeSet::new(),
-            )
-        }
-        None => {
-            let since = Since::resolve(
-                workspace,
-                matches.is_present("staged"),
-                matches.value_of("base"),
-            )?;
-            let (seeds, section) = changed(workspace, &index, &since)?;
-            let Seeds {
-                all: seeds,
-                possible,
-            } = seeds;
-            let seeds: Vec<usize> = seeds.into_iter().collect();
-            if section.lines.is_empty() {
-                let out = if matches.is_present("json") {
-                    summary.insert("changed".into(), json!([]));
-                    summary.insert("reached".into(), json!(0));
-                    serde_json::to_string(&summary)?
-                } else {
-                    since.nothing_changed(workspace)
-                } + "\n";
-                std::io::stdout().lock().write_all(out.as_bytes())?;
-                justless_state::history::record_graph_files(
+    let (subject, seeds, possible, ignored_scopes, extra_referenced) =
+        match matches.value_of("target") {
+            Some(target) => match resolve(&index, target)? {
+                ResolvedTarget::File { file, seeds } => {
+                    let subject = format!("{file} ({})", plural(seeds.len(), "symbol"));
+                    summary.insert("target".into(), json!({"file": file}));
+                    (subject, seeds, BTreeSet::new(), BTreeSet::new(), Vec::new())
+                }
+                ResolvedTarget::Symbol { id } => {
+                    summary.insert("target".into(), node(&definitions[id]));
+                    (
+                        label(&definitions[id]),
+                        vec![id],
+                        BTreeSet::new(),
+                        BTreeSet::new(),
+                        Vec::new(),
+                    )
+                }
+                ResolvedTarget::RustModule {
+                    id,
+                    root_file,
+                    files: module_files,
+                    seeds,
+                    member_count,
+                } => {
+                    let extra_files = module_files.len().saturating_sub(1);
+                    let scope_note = if extra_files == 0 {
+                        format!("{root_file}, {}", plural(member_count, "symbol"))
+                    } else {
+                        format!(
+                            "{root_file} +{}, {}",
+                            plural(extra_files, "file"),
+                            plural(member_count, "symbol")
+                        )
+                    };
+                    let subject = format!("{} ({scope_note})", label(&definitions[id]));
+                    let mut target_json = node(&definitions[id]);
+                    target_json["module_file"] = json!(root_file);
+                    target_json["module_symbols"] = json!(member_count);
+                    summary.insert("target".into(), target_json);
+                    let extra_ref: Vec<String> = module_files.iter().cloned().collect();
+                    (subject, seeds, BTreeSet::new(), module_files, extra_ref)
+                }
+            },
+            None => {
+                let since = Since::resolve(
                     workspace,
-                    "affected",
-                    out.len() as u64,
-                    std::iter::empty(),
-                );
-                return Ok(());
+                    matches.is_present("staged"),
+                    matches.value_of("base"),
+                )?;
+                let (seeds, section) = changed(workspace, &index, &since)?;
+                let Seeds {
+                    all: seeds,
+                    possible,
+                } = seeds;
+                let seeds: Vec<usize> = seeds.into_iter().collect();
+                if section.lines.is_empty() {
+                    let out = if matches.is_present("json") {
+                        summary.insert("changed".into(), json!([]));
+                        summary.insert("reached".into(), json!(0));
+                        serde_json::to_string(&summary)?
+                    } else {
+                        since.nothing_changed(workspace)
+                    } + "\n";
+                    std::io::stdout().lock().write_all(out.as_bytes())?;
+                    justless_state::history::record_graph_files(
+                        workspace,
+                        "affected",
+                        out.len() as u64,
+                        std::iter::empty(),
+                    );
+                    return Ok(());
+                }
+                sections.push(section);
+                (
+                    format!("changes ({})", plural(seeds.len(), "changed symbol")),
+                    seeds,
+                    possible,
+                    BTreeSet::new(),
+                    Vec::new(),
+                )
             }
-            sections.push(section);
-            (
-                format!("changes ({})", plural(seeds.len(), "changed symbol")),
-                seeds,
-                possible,
-            )
-        }
-    };
+        };
 
-    let walk = walk_from(&index, &seeds, &possible, depth);
+    let walk = walk_from_excluding(&index, &seeds, &possible, &ignored_scopes, depth);
     let reached: usize = walk.levels.iter().map(Vec::len).sum();
     let header = vec![format!(
         "Affected by {subject} · {} within {}",
@@ -206,6 +239,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
         .iter()
         .map(|&id| definitions[id].location.file.as_str())
         .collect();
+    referenced.extend(extra_referenced.iter().map(String::as_str));
     referenced.extend(
         walk.levels
             .iter()
@@ -251,7 +285,7 @@ fn distance_sections(index: &Index, walk: &Walk, several: bool) -> Vec<Section> 
                     relationship(reach.edge.kind),
                     reach.edge.location,
                     if distance > 1 || several {
-                        format!(" → {via}")
+                        format!(" → {}", clip_name(via, NAME_BYTES))
                     } else {
                         String::new()
                     }
@@ -382,8 +416,37 @@ fn distance(hops: usize) -> String {
     }
 }
 
-/// A file path selects every symbol in the file. Otherwise the target names one symbol.
-fn resolve(index: &Index, target: &str) -> Result<(Option<String>, Vec<usize>)> {
+enum ResolvedTarget {
+    File {
+        file: String,
+        seeds: Vec<usize>,
+    },
+    Symbol {
+        id: usize,
+    },
+    RustModule {
+        id: usize,
+        root_file: String,
+        files: BTreeSet<String>,
+        seeds: Vec<usize>,
+        member_count: usize,
+    },
+}
+
+#[cfg(test)]
+impl ResolvedTarget {
+    fn into_seeds(self) -> Vec<usize> {
+        match self {
+            Self::File { seeds, .. } | Self::RustModule { seeds, .. } => seeds,
+            Self::Symbol { id } => vec![id],
+        }
+    }
+}
+
+/// A file path selects every symbol in the file. A file-backed Rust `mod foo;`
+/// declaration expands to the module declaration plus its backing definitions.
+/// Otherwise the target names one symbol.
+fn resolve(index: &Index, target: &str) -> Result<ResolvedTarget> {
     let file = target.trim_start_matches("./");
     if index.files.contains_key(file) {
         let mut seeds = index.at(&Location {
@@ -397,11 +460,35 @@ fn resolve(index: &Index, target: &str) -> Result<(Option<String>, Vec<usize>)> 
             index.justless
         );
         seeds.sort_by_key(|&id| (&index.definitions[id].location, id));
-        let subject = format!("{file} ({})", plural(seeds.len(), "symbol"));
-        return Ok((Some(subject), seeds));
+        return Ok(ResolvedTarget::File {
+            file: file.to_owned(),
+            seeds,
+        });
     }
     match index.select(target) {
-        Ok(id) => Ok((None, vec![id])),
+        Ok(id) => {
+            if let Some(module_info) = index.rust_module_info(id, |_| true) {
+                let mut members = module_info.members;
+                members.sort_by_key(|&mid| (&index.definitions[mid].location, mid));
+                members.dedup();
+                let member_count = members.len();
+                let mut seeds = Vec::with_capacity(member_count + 1);
+                seeds.push(id);
+                for mid in members {
+                    if mid != id {
+                        seeds.push(mid);
+                    }
+                }
+                return Ok(ResolvedTarget::RustModule {
+                    id,
+                    root_file: module_info.root_file,
+                    files: module_info.files,
+                    seeds,
+                    member_count,
+                });
+            }
+            Ok(ResolvedTarget::Symbol { id })
+        }
         Err(error) if target.contains('/') && error.to_string().starts_with("symbol not found") => {
             bail!("{target} is not an indexed file or symbol")
         }
@@ -1253,6 +1340,18 @@ fn walk_from<'a>(
     possible: &BTreeSet<usize>,
     depth: usize,
 ) -> Walk<'a> {
+    walk_from_excluding(index, seeds, possible, &BTreeSet::new(), depth)
+}
+
+/// [`walk_from`], pre-ignoring internal file scopes (such as backing submodule
+/// files when seeding from a file-backed Rust `pub mod`).
+fn walk_from_excluding<'a>(
+    index: &'a Index,
+    seeds: &[usize],
+    possible: &BTreeSet<usize>,
+    ignored_scopes: &BTreeSet<String>,
+    depth: usize,
+) -> Walk<'a> {
     let definitions = &index.definitions;
     let dependent = |edge: &'a Edge| match edge.from {
         Some(from) => Dependent::Symbol(from),
@@ -1260,6 +1359,11 @@ fn walk_from<'a>(
     };
     let mut seen_symbols = HashSet::<usize>::with_capacity(seeds.len().max(16));
     let mut seen_scopes = HashSet::<&'a str>::new();
+    for file in ignored_scopes {
+        if let Some((key, _)) = index.files.get_key_value(file) {
+            seen_scopes.insert(key.as_str());
+        }
+    }
     let has_possible = !possible.is_empty();
     let mut frontier: Vec<(usize, bool)> = Vec::with_capacity(seeds.len());
     for &id in seeds {
@@ -1629,6 +1733,7 @@ fn tests(
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Runner {
     Cargo,
+    Nextest,
     Pytest,
     Js,
     Dart,
@@ -1656,38 +1761,64 @@ fn commands(
     tests: &[(usize, usize, bool)],
     files: &TestFiles,
 ) -> (Vec<String>, usize) {
-    let mut groups = BTreeMap::<(Runner, String), Vec<String>>::new();
-    let mut push = |(runner, prefix, filter): (Runner, String, String)| {
+    let mut ws_info = CargoWorkspaceInfo::load(workspace, index);
+    let mut groups = BTreeMap::<(Runner, String), Vec<(String, bool)>>::new();
+    let mut cargo_scoped = HashMap::<String, bool>::new();
+    let mut push = |runner: Runner, prefix: String, filter: String, exact_safe: bool| {
         let filters = groups.entry((runner, prefix)).or_default();
-        if !filters.contains(&filter) {
-            filters.push(filter);
+        if !filters.iter().any(|(existing, _)| existing == &filter) {
+            filters.push((filter, exact_safe));
         }
     };
     for &(id, _, _) in tests {
         let definition = &index.definitions[id];
-        let selected = cargo(index, definition)
-            .map(|(prefix, filter)| (Runner::Cargo, prefix, filter))
-            .or_else(|| pytest(definition).map(|filter| (Runner::Pytest, "pytest".into(), filter)))
-            .or_else(|| go(index, definition).map(|(prefix, filter)| (Runner::Go, prefix, filter)))
-            .or_else(|| file_runner_command(workspace, index, &definition.location.file));
-        if let Some(item) = selected {
-            push(item);
+        if let Some(cmd) = cargo_test_cmd(workspace, index, &mut ws_info, definition) {
+            let runner = if cmd.nextest {
+                Runner::Nextest
+            } else {
+                Runner::Cargo
+            };
+            if runner == Runner::Cargo {
+                cargo_scoped
+                    .entry(cmd.prefix.clone())
+                    .and_modify(|scoped| *scoped |= cmd.scoped)
+                    .or_insert(cmd.scoped);
+            }
+            push(runner, cmd.prefix, cmd.filter, cmd.exact_safe);
+        } else if let Some(filter) = pytest(definition) {
+            push(Runner::Pytest, "pytest".into(), filter, false);
+        } else if let Some((prefix, filter)) = go(index, definition) {
+            push(Runner::Go, prefix, filter, false);
+        } else if let Some((runner, prefix, filter)) =
+            file_runner_command(workspace, index, &definition.location.file)
+        {
+            push(runner, prefix, filter, false);
         }
     }
     for file in files.keys() {
-        if let Some(item) = file_runner_command(workspace, index, file) {
-            push(item);
+        if let Some((runner, prefix, filter)) = file_runner_command(workspace, index, file) {
+            push(runner, prefix, filter, false);
         }
     }
     let mut left = 0;
     let commands = groups
         .into_iter()
-        .map(|((runner, prefix), mut filters)| {
-            left += filters.len().saturating_sub(FILTERS);
-            filters.truncate(FILTERS);
+        .map(|((runner, prefix), mut entries)| {
+            left += entries.len().saturating_sub(FILTERS);
+            entries.truncate(FILTERS);
+            let all_exact = entries.iter().all(|(_, exact_safe)| *exact_safe);
+            let filters: Vec<String> = entries.into_iter().map(|(f, _)| f).collect();
             match runner {
-                Runner::Cargo if filters.len() == 1 => format!("{prefix} {}", filters[0]),
-                Runner::Cargo => format!("{prefix} -- {}", filters.join(" ")),
+                Runner::Cargo => {
+                    let scoped = cargo_scoped.get(&prefix).copied().unwrap_or(false);
+                    // Workspace packages (`-p <pkg>`), explicit manifests
+                    // (`--manifest-path ...`), and multi-filter commands use
+                    // `-- <filters> --exact` whenever safe; single-filter
+                    // single-package root commands keep compact `cargo test <name>`.
+                    let exact = all_exact && (scoped || filters.len() > 1);
+                    format_cargo_command(false, &prefix, &filters, exact)
+                }
+                Runner::Nextest => format_cargo_command(true, &prefix, &filters, false),
                 Runner::Pytest | Runner::Js | Runner::Dart | Runner::Rspec => {
                     format!("{prefix} {}", filters.join(" "))
                 }
@@ -1796,38 +1927,6 @@ fn rspec_command(index: &Index, file: &str) -> Option<(String, String)> {
         }
     }
     Some(("rspec".to_owned(), quote(file)))
-}
-
-/// `cargo test` with the test's path within its crate as the filter. Tests in
-/// an automatically discovered `tests/NAME.rs` target also select `--test NAME`.
-fn cargo(index: &Index, definition: &crate::index::Definition) -> Option<(String, String)> {
-    let file = Path::new(&definition.location.file);
-    if file.extension()? != "rs" {
-        return None;
-    }
-    let (target, filter) = definition.qualified.split_once("::")?;
-    if target == "crate" {
-        return None;
-    }
-    let package = file.ancestors().skip(1).find(|directory| {
-        directory
-            .join("Cargo.toml")
-            .to_str()
-            .is_some_and(|manifest| index.files.contains_key(manifest))
-    })?;
-    let mut command = "cargo test".to_owned();
-    if !package.as_os_str().is_empty() {
-        command.push_str(&format!(
-            " --manifest-path {}",
-            quote(package.join("Cargo.toml").to_str()?)
-        ));
-    }
-    let relative = file.strip_prefix(package).ok()?;
-    let stem = relative.file_stem()?.to_str()?;
-    if relative.parent() == Some(Path::new("tests")) && target.ends_with(&format!("_test_{stem}")) {
-        command.push_str(&format!(" --test {}", quote(stem)));
-    }
-    Some((command, quote(filter)))
 }
 
 /// A pytest node ID, which is the indexed qualified name, for test files that
@@ -4486,7 +4585,7 @@ mod tests {
                 ),
             ),
         ]);
-        let (_, seeds) = resolve(&index, "calcTax").unwrap();
+        let seeds = resolve(&index, "calcTax").unwrap().into_seeds();
         let walk = walk(&index, &seeds, 3);
         let (found_tests, found_files, notes) =
             tests(&workspace, &index, &seeds, &BTreeSet::new(), &walk);
@@ -4534,7 +4633,7 @@ mod tests {
                 ),
             ),
         ]);
-        let (_, seeds) = resolve(&index, "vat").unwrap();
+        let seeds = resolve(&index, "vat").unwrap().into_seeds();
         let walk = walk(&index, &seeds, 3);
         let (found_tests, found_files, _notes) =
             tests(&workspace, &index, &seeds, &BTreeSet::new(), &walk);
@@ -4570,7 +4669,9 @@ mod tests {
                 "export async function loadPlugin(name: string) {\n  return await import(`./plugins/${name}`);\n}\n",
             ),
         ]);
-        let (_, plugin_seeds) = resolve(&index, "src/plugins/billing.ts").unwrap();
+        let plugin_seeds = resolve(&index, "src/plugins/billing.ts")
+            .unwrap()
+            .into_seeds();
         let plugin_walk = walk(&index, &plugin_seeds, 3);
         let (_, _, plugin_notes) = tests(
             &workspace,
@@ -4586,7 +4687,7 @@ mod tests {
             "{plugin_notes:?}"
         );
 
-        let (_, setup_seeds) = resolve(&index, "src/custom-setup.ts").unwrap();
+        let setup_seeds = resolve(&index, "src/custom-setup.ts").unwrap().into_seeds();
         let setup_walk = walk(&index, &setup_seeds, 3);
         let (_, _, setup_notes) = tests(
             &workspace,
@@ -4641,7 +4742,9 @@ mod tests {
                 ),
             ),
         ]);
-        let (_, seeds) = resolve(&index, "Billing::Order::total").unwrap();
+        let seeds = resolve(&index, "Billing::Order::total")
+            .unwrap()
+            .into_seeds();
         let walk = walk(&index, &seeds, 3);
         let (found_tests, found_files, _notes) =
             tests(&workspace, &index, &seeds, &BTreeSet::new(), &walk);
@@ -4970,6 +5073,294 @@ mod tests {
             ),
             "computed import(expr) must still hit: {:?}",
             plugin_reach.computed_hits
+        );
+    }
+
+    #[test]
+    fn affected_cargo_commands_use_workspace_package_exact_and_keep_untruncated_names() {
+        let long_test_name = "affected_long_workspace_test_name_exceeds_eighty_bytes_for_clean_ellipsis_and_full_filter";
+        assert!(long_test_name.len() > NAME_BYTES);
+
+        let (_dir, workspace, index) = write_canonical_repo(&[
+            (
+                "Cargo.toml",
+                concat!(
+                    "[workspace]\n",
+                    "members = [\"crates/*\"]\n",
+                    "exclude = [\"excluded/standalone\"]\n",
+                    "[package]\n",
+                    "name = \"ws_root\"\n",
+                    "version = \"0.1.0\"\n",
+                    "edition = \"2021\"\n",
+                ),
+            ),
+            ("src/lib.rs", "pub fn root_calc(x: i32) -> i32 { x + 1 }\n"),
+            ("tests/suite/main.rs", "mod cases;\n"),
+            (
+                "tests/suite/cases.rs",
+                "#[test]\nfn suite_checks_root() { assert_eq!(ws_root::root_calc(2), 3); }\n",
+            ),
+            (
+                "crates/member_a/Cargo.toml",
+                "[package]\nname = \"member_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "crates/member_a/src/lib.rs",
+                &format!(
+                    concat!(
+                        "pub fn member_helper(x: i32) -> i32 {{ x * 2 }}\n",
+                        "#[cfg(test)]\n",
+                        "mod tests {{\n",
+                        "    #[test]\n",
+                        "    fn {long_test_name}() {{\n",
+                        "        assert_eq!(super::member_helper(3), 6);\n",
+                        "    }}\n",
+                        "}}\n",
+                    ),
+                    long_test_name = long_test_name,
+                ),
+            ),
+            (
+                "crates/member_b/Cargo.toml",
+                "[package]\nname = \"member_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "crates/member_b/src/lib.rs",
+                concat!(
+                    "pub fn param_helper(x: i32) -> i32 { x + 5 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[rstest]\n",
+                    "    #[case(1)]\n",
+                    "    fn param_cases(#[case] v: i32) {\n",
+                    "        assert!(super::param_helper(v) > 0);\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "excluded/standalone/Cargo.toml",
+                "[package]\nname = \"standalone\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "excluded/standalone/src/lib.rs",
+                concat!(
+                    "pub fn standalone_fn(x: i32) -> i32 { x + 10 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test]\n",
+                    "    fn standalone_works() { assert_eq!(super::standalone_fn(1), 11); }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        let run_for = |target: &str| {
+            let seeds = resolve(&index, target).unwrap().into_seeds();
+            let walk = walk(&index, &seeds, 3);
+            let (found_tests, found_files, _) =
+                tests(&workspace, &index, &seeds, &BTreeSet::new(), &walk);
+            let section = test_section(&index, &found_tests, &found_files);
+            let (cmds, _) = commands(&workspace, &index, &found_tests, &found_files);
+            (section, cmds)
+        };
+
+        // 1. Workspace member emits `-p member_a -- ... --exact`, clips display
+        //    with `…`, and preserves the FULL untruncated filter in `Run` and JSON.
+        let (sec_a, cmds_a) = run_for("member_helper");
+        let expected_a = format!("cargo test -p member_a -- tests::{long_test_name} --exact");
+        assert_eq!(cmds_a, vec![expected_a]);
+        assert!(
+            sec_a.lines.iter().any(|l| l.contains("… [test]")),
+            "expected ellipsis truncation in Tests display: {:?}",
+            sec_a.lines
+        );
+        assert_eq!(
+            sec_a.values[0]["name"].as_str(),
+            Some(format!("tests::{long_test_name}").as_str()),
+            "JSON test name must stay untruncated: {:?}",
+            sec_a.values
+        );
+
+        // 2. Directory integration test in workspace root uses `-p ws_root --test suite -- ... --exact`.
+        let (_, cmds_root) = run_for("root_calc");
+        assert_eq!(
+            cmds_root,
+            vec!["cargo test -p ws_root --test suite -- cases::suite_checks_root --exact"]
+        );
+
+        // 3. Parameterized `#[rstest]` omits `--exact` while still emitting `-p member_b`.
+        let (_, cmds_b) = run_for("param_helper");
+        assert_eq!(cmds_b, vec!["cargo test -p member_b tests::param_cases"]);
+
+        // 4. Excluded crate outside workspace falls back to `--manifest-path ... -- ... --exact`.
+        let (_, cmds_excl) = run_for("standalone_fn");
+        assert_eq!(
+            cmds_excl,
+            vec![
+                "cargo test --manifest-path excluded/standalone/Cargo.toml -- tests::standalone_works --exact"
+            ]
+        );
+
+        // 5. Single-package (non-workspace) root crate preserves compact single-test
+        //    `cargo test <filter>` while adding `--exact` for multi-test runs.
+        let (_single_dir, single_ws, single_idx) = write_canonical_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"solo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub fn one(x: i32) -> i32 { x + 1 }\n",
+                    "pub fn two(x: i32) -> i32 { x + 2 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test]\n",
+                    "    fn checks_one() { assert_eq!(super::one(1), 2); }\n",
+                    "    #[test]\n",
+                    "    fn checks_two_a() { assert_eq!(super::two(1), 3); }\n",
+                    "    #[test]\n",
+                    "    fn checks_two_b() { assert_eq!(super::two(2), 4); }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+        let one_seeds = resolve(&single_idx, "one").unwrap().into_seeds();
+        let one_walk = walk(&single_idx, &one_seeds, 3);
+        let (one_tests, one_files, _) = tests(
+            &single_ws,
+            &single_idx,
+            &one_seeds,
+            &BTreeSet::new(),
+            &one_walk,
+        );
+        let (one_cmds, _) = commands(&single_ws, &single_idx, &one_tests, &one_files);
+        assert_eq!(one_cmds, vec!["cargo test tests::checks_one"]);
+
+        let two_seeds = resolve(&single_idx, "two").unwrap().into_seeds();
+        let two_walk = walk(&single_idx, &two_seeds, 3);
+        let (two_tests, two_files, _) = tests(
+            &single_ws,
+            &single_idx,
+            &two_seeds,
+            &BTreeSet::new(),
+            &two_walk,
+        );
+        let (two_cmds, _) = commands(&single_ws, &single_idx, &two_tests, &two_files);
+        assert_eq!(
+            two_cmds,
+            vec!["cargo test -- tests::checks_two_a tests::checks_two_b --exact"]
+        );
+    }
+
+    #[test]
+    fn affected_expands_file_backed_rust_module_and_leaves_inline_mod_untouched() {
+        let (_dir, workspace, index) = write_canonical_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"mod_affected\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub mod read_gate;\n",
+                    "pub mod agents;\n",
+                    "pub mod inline_only {\n",
+                    "    pub fn inner() -> usize { 1 }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/read_gate.rs",
+                concat!(
+                    "pub fn helper() -> usize { 42 }\n",
+                    "pub fn evaluate() -> usize { helper() }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test]\n",
+                    "    fn unit_evaluate() { assert_eq!(super::evaluate(), 42); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/agents.rs",
+                concat!(
+                    "pub fn handle_read() -> usize { crate::read_gate::evaluate() }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test]\n",
+                    "    fn agent_calls_read_gate() { assert_eq!(super::handle_read(), 42); }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        let resolved = resolve(&index, "read_gate").unwrap();
+        let (seeds, module_files) = match resolved {
+            ResolvedTarget::RustModule {
+                root_file,
+                files,
+                seeds,
+                member_count,
+                ..
+            } => {
+                assert_eq!(root_file, "src/read_gate.rs");
+                assert!(member_count >= 3, "expected backing definitions");
+                (seeds, files)
+            }
+            _ => panic!("expected file-backed RustModule resolution for read_gate"),
+        };
+
+        let walk = walk_from_excluding(&index, &seeds, &BTreeSet::new(), &module_files, 3);
+        let dist1_names: Vec<&str> = walk
+            .levels
+            .first()
+            .into_iter()
+            .flatten()
+            .filter_map(|reach| match reach.dependent {
+                Dependent::Symbol(id) => Some(name(&index.definitions[id])),
+                Dependent::Scope(_) => None,
+            })
+            .collect();
+        assert!(
+            dist1_names.contains(&"agents::handle_read"),
+            "expected agents::handle_read as Distance 1 dependent: {dist1_names:?}"
+        );
+        assert!(
+            !dist1_names.iter().any(|n| n.starts_with("read_gate::")),
+            "internal module items must not appear as external dependents: {dist1_names:?}"
+        );
+
+        let (found_tests, found_files, _) =
+            tests(&workspace, &index, &seeds, &BTreeSet::new(), &walk);
+        let test_names: Vec<&str> = found_tests
+            .iter()
+            .map(|&(id, _, _)| name(&index.definitions[id]))
+            .collect();
+        assert!(
+            test_names.contains(&"read_gate::tests::unit_evaluate"),
+            "expected in-module unit test: {test_names:?}"
+        );
+        assert!(
+            test_names.contains(&"agents::tests::agent_calls_read_gate"),
+            "expected external agent test: {test_names:?}"
+        );
+        let (cmds, _) = commands(&workspace, &index, &found_tests, &found_files);
+        assert_eq!(
+            cmds,
+            vec![
+                "cargo test -- read_gate::tests::unit_evaluate agents::tests::agent_calls_read_gate --exact"
+            ]
+        );
+
+        // Inline `mod inline_only { ... }` stays a plain Symbol target.
+        assert!(
+            matches!(
+                resolve(&index, "inline_only").unwrap(),
+                ResolvedTarget::Symbol { .. }
+            ),
+            "inline Rust module must remain ResolvedTarget::Symbol"
         );
     }
 }

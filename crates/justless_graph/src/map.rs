@@ -18,9 +18,9 @@ use clap::{Arg, ArgMatches, Command};
 use serde_json::{Map, Value, json};
 
 use crate::context::{Report, Since, relationship};
-use crate::index::{Definition, Edge, Index};
+use crate::index::{Definition, Edge, Index, RustModuleInfo};
+use crate::review::clip_name;
 use justless_core::workspace::{Location, Workspace, display_path, shell_path};
-use justless_reports::summary::short;
 use justless_syntax::polyglot::Grammar;
 use justless_syntax::rust_syntax::Kind;
 
@@ -711,7 +711,7 @@ pub fn label(definition: &Definition) -> String {
     }
     format!(
         "{} [{}] {}",
-        short(name(definition), NAME_BYTES),
+        clip_name(name(definition), NAME_BYTES),
         kind(definition),
         definition.location
     )
@@ -724,7 +724,7 @@ fn spot(definition: &Definition) -> String {
     }
     format!(
         "{} {}",
-        short(name(definition), NAME_BYTES),
+        clip_name(name(definition), NAME_BYTES),
         definition.location
     )
 }
@@ -751,7 +751,7 @@ fn spot_in_file(definition: &Definition) -> String {
     }
     format!(
         "{} {}",
-        short(name(definition), NAME_BYTES),
+        clip_name(name(definition), NAME_BYTES),
         line_span(&definition.location)
     )
 }
@@ -767,7 +767,7 @@ fn spot_under_dir(definition: &Definition, dir: &str) -> String {
         if !rel.is_empty() {
             return format!(
                 "{} {}{}",
-                short(name(definition), NAME_BYTES),
+                clip_name(name(definition), NAME_BYTES),
                 display_path(rel),
                 line_span(&definition.location)
             );
@@ -787,7 +787,7 @@ fn label_under_dir(definition: &Definition, dir: &str) -> String {
         if !rel.is_empty() {
             return format!(
                 "{} [{}] {}{}",
-                short(name(definition), NAME_BYTES),
+                clip_name(name(definition), NAME_BYTES),
                 kind(definition),
                 display_path(rel),
                 line_span(&definition.location)
@@ -1123,19 +1123,29 @@ impl Degrees {
 
     /// `in 12 · out 3`, noting how many of those links are only possible.
     fn describe(&self, id: usize) -> String {
-        let part = |label: &str, all: usize, certain: usize| {
-            if all == certain {
-                format!("{label} {all}")
-            } else {
-                format!("{label} {all} ({} possible)", all - certain)
-            }
-        };
-        format!(
-            "{} · {}",
-            part("in", self.dependents[id], self.certain_dependents[id]),
-            part("out", self.dependencies[id], self.certain_dependencies[id])
+        describe_degree(
+            self.dependents[id],
+            self.certain_dependents[id],
+            self.dependencies[id],
+            self.certain_dependencies[id],
         )
     }
+}
+
+/// Formats `in N [ (P possible)] · out M [ (Q possible)]`.
+fn describe_degree(in_all: usize, in_certain: usize, out_all: usize, out_certain: usize) -> String {
+    let part = |label: &str, all: usize, certain: usize| {
+        if all == certain {
+            format!("{label} {all}")
+        } else {
+            format!("{label} {all} ({} possible)", all - certain)
+        }
+    };
+    format!(
+        "{} · {}",
+        part("in", in_all, in_certain),
+        part("out", out_all, out_certain)
+    )
 }
 
 /// Dense area mapping for all files in a `FileIndex`.
@@ -2945,7 +2955,7 @@ fn bridge_section(graph: &Graph) -> Section {
         let to_def = graph.definition(bridge.to_id);
         let origin = format!(
             "{} {}",
-            short(name(from_def), NAME_BYTES),
+            clip_name(name(from_def), NAME_BYTES),
             bridge.edge.location
         );
         let target = spot(to_def);
@@ -3091,7 +3101,7 @@ fn link_section(graph: &Graph) -> Section {
         let origin = match example.from.map(|id| graph.definition(id)) {
             Some(definition) if definition.kind != "file" => format!(
                 "{} {}",
-                short(name(definition), NAME_BYTES),
+                clip_name(name(definition), NAME_BYTES),
                 example.location
             ),
             _ => example.location.to_string(),
@@ -3183,7 +3193,11 @@ fn entry_section(graph: &Graph) -> Section {
     }
     for (id, routes) in routes_by_handler {
         let joined = routes.join(", ");
-        entries.push((1, id, format!("HTTP route {}", short(&joined, NAME_BYTES))));
+        entries.push((
+            1,
+            id,
+            format!("HTTP route {}", clip_name(&joined, NAME_BYTES)),
+        ));
     }
     let mut roots: Vec<(u8, usize)> = (0..definitions.len())
         .filter_map(|id| {
@@ -3348,19 +3362,66 @@ fn test_section(graph: &Graph) -> Section {
 // ---------------------------------------------------------------------------
 // Architectural node explainer: `justless map --explain SYMBOL`
 
+/// Maximum reverse-call hops surfaced in `map --explain`'s `Reachable tests`
+/// section, matching `Index::related_tests`.
+const EXPLAIN_TEST_HOPS: usize = 16;
+
 struct BlastRadius {
     hop1_dependents: usize,
     hop3_dependents: usize,
     reachable_tests: Vec<(usize, usize, bool)>,
 }
 
-/// Reverse BFS over incoming edges up to `max_depth` hops to compute 1-hop and
-/// 3-hop blast-radius counts plus all reachable tests within `max_depth` hops.
-fn blast_radius(index: &Index, id: usize, max_depth: usize) -> BlastRadius {
+struct ReachableTest {
+    id: usize,
+    hops: usize,
+    inferred: bool,
+    in_module: bool,
+}
+
+fn is_test_module_member(def: &Definition, module_prefix: &str) -> bool {
+    if def.test {
+        return true;
+    }
+    let rel = def
+        .qualified
+        .strip_prefix(module_prefix)
+        .unwrap_or(&def.qualified);
+    rel == "tests"
+        || rel == "test"
+        || rel.starts_with("tests::")
+        || rel.starts_with("test::")
+        || rel.contains("::tests::")
+        || rel.contains("::test::")
+        || rel.ends_with("::tests")
+        || rel.ends_with("::test")
+}
+
+fn module_export_rank(kind: &str) -> u8 {
+    match kind {
+        "function" | "struct" | "enum" | "trait" | "trait alias" | "union" | "type" | "macro" => 0,
+        "module" => 1,
+        "method" | "constructor" => 2,
+        _ => 3,
+    }
+}
+
+/// Reverse BFS over incoming edges up to `max_depth` hops from `seeds` (skipping
+/// internal `skip_ids` and internal file-scope edges in `skip_files`) to compute
+/// 1-hop and 3-hop blast-radius counts plus all reachable tests within `max_depth`
+/// hops.
+fn blast_radius_from_seeds(
+    index: &Index,
+    seeds: &[usize],
+    skip_ids: &HashSet<usize>,
+    skip_files: &BTreeSet<String>,
+    max_depth: usize,
+) -> BlastRadius {
     let mut visited = BTreeMap::<usize, (usize, bool)>::new();
     let mut file_scopes_1 = BTreeSet::<&str>::new();
     let mut file_scopes_all = BTreeSet::<&str>::new();
-    let mut queue = VecDeque::from([(id, 0usize, false)]);
+    let mut queue: VecDeque<(usize, usize, bool)> =
+        seeds.iter().map(|&seed| (seed, 0usize, false)).collect();
 
     while let Some((curr, depth, path_inferred)) = queue.pop_front() {
         if depth >= max_depth {
@@ -3371,7 +3432,7 @@ fn blast_radius(index: &Index, id: usize, max_depth: usize) -> BlastRadius {
             let next_inferred = path_inferred || edge.inferred;
             match edge.from {
                 Some(from) => {
-                    if from == id {
+                    if skip_ids.contains(&from) {
                         continue;
                     }
                     let update = match visited.get(&from) {
@@ -3388,6 +3449,9 @@ fn blast_radius(index: &Index, id: usize, max_depth: usize) -> BlastRadius {
                 }
                 None => {
                     let file = edge.location.file.as_str();
+                    if skip_files.contains(file) {
+                        continue;
+                    }
                     if next_depth == 1 {
                         file_scopes_1.insert(file);
                     }
@@ -3506,6 +3570,36 @@ fn classify_role(
     "internal"
 }
 
+#[allow(clippy::too_many_arguments)]
+fn classify_module_role(
+    deg_in: usize,
+    deg_out: usize,
+    caller_files: usize,
+    caller_areas: usize,
+    rank: usize,
+    total: usize,
+    score: f64,
+    bridges_count: usize,
+    cross_lang_bridge: bool,
+    external_comms: usize,
+) -> &'static str {
+    let is_hub = caller_areas >= 2
+        || (caller_files >= 3 && deg_in >= 5)
+        || (deg_in >= 3 && rank <= (total / 20).max(3) && score > 0.0);
+    if is_hub && !(deg_in < 5 && cross_lang_bridge && deg_out > 0) {
+        return "hub";
+    }
+    if bridges_count > 0
+        && (cross_lang_bridge || (deg_in > 0 && deg_out > 0) || external_comms >= 2)
+    {
+        return "bridge";
+    }
+    if deg_out == 0 || (deg_in == 0 && deg_out <= 1) {
+        return "leaf";
+    }
+    "internal"
+}
+
 fn edge_rank(edge: &Edge) -> (bool, u8, &Location) {
     (edge.inferred, kind_rank(edge.kind), &edge.location)
 }
@@ -3531,7 +3625,7 @@ fn edge_kind_display<'a>(
     {
         let joined = paths.join(", ");
         return (
-            Cow::Owned(format!("HTTP route {}", short(&joined, 48))),
+            Cow::Owned(format!("HTTP route {}", clip_name(&joined, 48))),
             Some(paths.as_slice()),
         );
     }
@@ -3542,25 +3636,213 @@ fn build_explain<'a>(
     index: &'a Index,
     id: usize,
     budget: usize,
-) -> (Vec<String>, Vec<Section>, Map<String, Value>) {
+) -> (
+    Vec<String>,
+    Vec<Section>,
+    Map<String, Value>,
+    Option<RustModuleInfo>,
+) {
     let graph = Graph::new(index, budget);
     let routes_by_def = route_templates_by_def(index);
     let imports = Imports::from_index(None, index, &graph.files);
-    let self_fid = graph.files.def_file[id];
-    let in_import_cycle = imports
-        .components()
-        .iter()
-        .any(|component| component.binary_search(&self_fid).is_ok());
+    let module_info = index.rust_module_info(id, |_| true);
     let def = graph.definition(id);
-    let (rank, total_symbols) = symbol_rank(&graph, id);
-    let blast = blast_radius(index, id, 3);
-    let self_meta = graph.def_meta(id);
-    let self_file = self_meta.path;
-    let self_dir_id = self_meta.dir_id;
-    let self_lang = self_meta.indexed_lang.unwrap_or("text");
-    let self_comm = graph.communities.of[id];
+    let self_fid = graph.files.def_file[id];
+    let in_import_cycle = imports.components().iter().any(|component| {
+        component.binary_search(&self_fid).is_ok()
+            || module_info.as_ref().is_some_and(|info| {
+                info.files
+                    .iter()
+                    .any(|file| component.binary_search(&graph.files.id_of(file)).is_ok())
+            })
+    });
 
-    // Cross-community & cross-language bridges incident to `id`.
+    // When explaining a file-backed Rust `pub mod`, aggregate external callers,
+    // external dependencies, cross-community bridges, blast radius, and both
+    // in-module and external tests across the module's backing definitions.
+    let module_prefix = format!("{}::", def.qualified);
+    let mut module_ids = HashSet::<usize>::new();
+    let mut prod_members = Vec::<usize>::new();
+    let mut in_module_tests = Vec::<usize>::new();
+    let mut direct_top_by_name = HashMap::<&str, usize>::new();
+    if let Some(ref info) = module_info {
+        module_ids.insert(id);
+        for &mid in &info.members {
+            module_ids.insert(mid);
+            let mdef = graph.definition(mid);
+            if mdef.test {
+                in_module_tests.push(mid);
+            } else if !is_test_module_member(mdef, &module_prefix) {
+                prod_members.push(mid);
+                if let Some(rel) = mdef.qualified.strip_prefix(&module_prefix)
+                    && !rel.contains("::")
+                {
+                    direct_top_by_name.entry(rel).or_insert(mid);
+                }
+            }
+        }
+        in_module_tests.sort_by(|&a, &b| {
+            let da = graph.definition(a);
+            let db = graph.definition(b);
+            (da.location.file.as_str(), da.location.start, a).cmp(&(
+                db.location.file.as_str(),
+                db.location.start,
+                b,
+            ))
+        });
+    } else {
+        module_ids.insert(id);
+    }
+
+    let (self_file, self_dir_id, self_lang) = if let Some(ref info) = module_info {
+        let root_fid = graph.files.id_of(&info.root_file);
+        let meta = &graph.files.files[root_fid];
+        (meta.path, meta.dir_id, meta.indexed_lang.unwrap_or("Rust"))
+    } else {
+        let self_meta = graph.def_meta(id);
+        (
+            self_meta.path,
+            self_meta.dir_id,
+            self_meta.indexed_lang.unwrap_or("text"),
+        )
+    };
+
+    let self_comm = if module_info.is_some() {
+        let mut counts = BTreeMap::<usize, usize>::new();
+        for &mid in &prod_members {
+            if central(graph.definition(mid))
+                && let Some(comm) = graph.communities.of[mid]
+            {
+                *counts.entry(comm).or_default() += 1;
+            }
+        }
+        if counts.is_empty() {
+            for &mid in &prod_members {
+                if let Some(comm) = graph.communities.of[mid] {
+                    *counts.entry(comm).or_default() += 1;
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|&(comm, count)| (count, Reverse(comm)))
+            .map(|(comm, _)| comm)
+            .or(graph.communities.of[id])
+    } else {
+        graph.communities.of[id]
+    };
+
+    let limit = graph.ranked_limit;
+    let related_limit = limit.max(64);
+    let empty_files = BTreeSet::<String>::new();
+    let blast_seeds: Vec<usize> = if module_info.is_some() {
+        let mut seeds = Vec::with_capacity(prod_members.len() + 1);
+        seeds.push(id);
+        seeds.extend(prod_members.iter().copied());
+        seeds
+    } else {
+        vec![id]
+    };
+    let skip_files = module_info
+        .as_ref()
+        .map_or(&empty_files, |info| &info.files);
+    let blast = blast_radius_from_seeds(index, &blast_seeds, &module_ids, skip_files, 3);
+
+    // Combine ≤3-hop blast-radius tests (all edge kinds) with ≤16-hop reverse-call
+    // `Index::related_tests`, plus in-module tests for file-backed Rust modules.
+    let reachable_tests: Vec<ReachableTest> = if module_info.is_some() {
+        let mut best_external = BTreeMap::<usize, (usize, bool)>::new();
+        let mut record_ext = |test_id: usize, hops: usize, inferred: bool| {
+            if module_ids.contains(&test_id) {
+                return;
+            }
+            best_external
+                .entry(test_id)
+                .and_modify(|prev| {
+                    if (hops, inferred) < *prev {
+                        *prev = (hops, inferred);
+                    }
+                })
+                .or_insert((hops, inferred));
+        };
+        for &(test_id, hops, inferred) in &blast.reachable_tests {
+            record_ext(test_id, hops, inferred);
+        }
+        for (test_id, hops, inferred) in index.related_tests_from_seeds_where(
+            &blast_seeds,
+            &[],
+            &module_ids,
+            related_limit,
+            |_| true,
+        ) {
+            record_ext(test_id, hops, inferred);
+        }
+        let mut external: Vec<ReachableTest> = best_external
+            .into_iter()
+            .map(|(test_id, (hops, inferred))| ReachableTest {
+                id: test_id,
+                hops,
+                inferred,
+                in_module: false,
+            })
+            .collect();
+        external.sort_by_key(|t| (t.hops, t.inferred, &index.definitions[t.id].location, t.id));
+        let in_mod: Vec<ReachableTest> = in_module_tests
+            .iter()
+            .map(|&tid| ReachableTest {
+                id: tid,
+                hops: 0,
+                inferred: false,
+                in_module: true,
+            })
+            .collect();
+        let mut combined = Vec::with_capacity(in_mod.len() + external.len());
+        if in_mod.len() > 8 && !external.is_empty() {
+            let mut in_iter = in_mod.into_iter();
+            let mut ext_iter = external.into_iter();
+            combined.extend(in_iter.by_ref().take(8));
+            combined.extend(ext_iter.by_ref().take(8));
+            combined.extend(in_iter);
+            combined.extend(ext_iter);
+        } else {
+            combined.extend(in_mod);
+            combined.extend(external);
+        }
+        combined
+    } else {
+        let mut best = BTreeMap::<usize, (usize, bool)>::new();
+        let mut record = |test_id: usize, hops: usize, inferred: bool| {
+            if test_id == id {
+                return;
+            }
+            best.entry(test_id)
+                .and_modify(|prev| {
+                    if (hops, inferred) < *prev {
+                        *prev = (hops, inferred);
+                    }
+                })
+                .or_insert((hops, inferred));
+        };
+        for &(test_id, hops, inferred) in &blast.reachable_tests {
+            record(test_id, hops, inferred);
+        }
+        for (test_id, hops, inferred) in index.related_tests(id, related_limit) {
+            record(test_id, hops, inferred);
+        }
+        let mut tests: Vec<ReachableTest> = best
+            .into_iter()
+            .map(|(test_id, (hops, inferred))| ReachableTest {
+                id: test_id,
+                hops,
+                inferred,
+                in_module: false,
+            })
+            .collect();
+        tests.sort_by_key(|t| (t.hops, t.inferred, &index.definitions[t.id].location, t.id));
+        tests
+    };
+
+    // Cross-community & cross-language bridges incident to `id` (or the module).
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Dir {
         Out,
@@ -3576,7 +3858,7 @@ fn build_explain<'a>(
     }
     let mut bridge_map = BTreeMap::<(Dir, usize), NodeBridge<'a>>::new();
     let mut record_bridge = |dir: Dir, other: usize, edge: &'a Edge| {
-        if other == id {
+        if module_ids.contains(&other) {
             return;
         }
         let other_def = graph.definition(other);
@@ -3613,12 +3895,27 @@ fn build_explain<'a>(
                 other_comm,
             });
     };
-    for edge in index.outgoing(id) {
-        record_bridge(Dir::Out, edge.to, edge);
-    }
-    for edge in index.incoming(id) {
-        if let Some(from) = edge.from {
-            record_bridge(Dir::In, from, edge);
+    if let Some(ref info) = module_info {
+        for &src_id in &blast_seeds {
+            for edge in index.outgoing(src_id) {
+                record_bridge(Dir::Out, edge.to, edge);
+            }
+        }
+        for target_id in std::iter::once(id).chain(info.members.iter().copied()) {
+            for edge in index.incoming(target_id) {
+                if let Some(from) = edge.from {
+                    record_bridge(Dir::In, from, edge);
+                }
+            }
+        }
+    } else {
+        for edge in index.outgoing(id) {
+            record_bridge(Dir::Out, edge.to, edge);
+        }
+        for edge in index.incoming(id) {
+            if let Some(from) = edge.from {
+                record_bridge(Dir::In, from, edge);
+            }
         }
     }
     let mut node_bridges: Vec<NodeBridge<'_>> = bridge_map.into_values().collect();
@@ -3640,43 +3937,338 @@ fn build_explain<'a>(
         .collect::<BTreeSet<_>>()
         .len();
 
-    let role = classify_role(
-        &graph,
-        id,
+    // Grouped inward callers (aggregated externally for file-backed Rust modules).
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum CallerKey<'a> {
+        Symbol(usize),
+        FileScope(&'a str),
+    }
+    struct GroupedEdge<'a> {
+        edge: &'a Edge,
+        sites: usize,
+    }
+    let mut callers_map = BTreeMap::<CallerKey<'_>, GroupedEdge<'_>>::new();
+    let mut external_ref_counts = HashMap::<usize, usize>::new();
+    let mut mod_caller_files = BTreeSet::<usize>::new();
+    let mut mod_caller_areas = BTreeSet::<usize>::new();
+    if let Some(ref info) = module_info {
+        for target_id in std::iter::once(id).chain(info.members.iter().copied()) {
+            for edge in index.incoming(target_id) {
+                let is_internal = match edge.from {
+                    Some(from) => module_ids.contains(&from),
+                    None => info.files.contains(&edge.location.file),
+                };
+                if is_internal {
+                    continue;
+                }
+                if target_id != id {
+                    *external_ref_counts.entry(target_id).or_default() += 1;
+                    if let Some(rel) = graph
+                        .definition(target_id)
+                        .qualified
+                        .strip_prefix(&module_prefix)
+                        && let Some((owner, _)) = rel.split_once("::")
+                        && let Some(&owner_id) = direct_top_by_name.get(owner)
+                        && graph.definition(owner_id).kind != "module"
+                    {
+                        *external_ref_counts.entry(owner_id).or_default() += 1;
+                    }
+                }
+                let (key, caller_fid, caller_is_test) = match edge.from {
+                    Some(from) => {
+                        let cfid = graph.files.def_file[from];
+                        let is_t = graph.definition(from).test || graph.files.files[cfid].is_test;
+                        (CallerKey::Symbol(from), cfid, is_t)
+                    }
+                    None => {
+                        let cfid = graph.files.id_of(edge.location.file.as_str());
+                        (
+                            CallerKey::FileScope(edge.location.file.as_str()),
+                            cfid,
+                            graph.files.files[cfid].is_test,
+                        )
+                    }
+                };
+                if !caller_is_test && !info.files.contains(graph.files.files[caller_fid].path) {
+                    mod_caller_files.insert(caller_fid);
+                    mod_caller_areas.insert(graph.area_map.file_area[caller_fid]);
+                }
+                callers_map
+                    .entry(key)
+                    .and_modify(|entry| {
+                        entry.sites += 1;
+                        if edge_rank(edge) < edge_rank(entry.edge) {
+                            entry.edge = edge;
+                        }
+                    })
+                    .or_insert(GroupedEdge { edge, sites: 1 });
+            }
+        }
+    } else {
+        for edge in index.incoming(id) {
+            if edge.from == Some(id) {
+                continue;
+            }
+            let key = match edge.from {
+                Some(from) => CallerKey::Symbol(from),
+                None => CallerKey::FileScope(edge.location.file.as_str()),
+            };
+            callers_map
+                .entry(key)
+                .and_modify(|entry| {
+                    entry.sites += 1;
+                    if edge_rank(edge) < edge_rank(entry.edge) {
+                        entry.edge = edge;
+                    }
+                })
+                .or_insert(GroupedEdge { edge, sites: 1 });
+        }
+    }
+    let mut callers: Vec<(CallerKey<'_>, GroupedEdge<'_>)> = callers_map.into_iter().collect();
+    callers.sort_by_key(|(key, grouped)| {
+        let is_test = match *key {
+            CallerKey::Symbol(from) => graph.definition(from).test,
+            CallerKey::FileScope(file) => is_test_file(file),
+        };
+        let central_score = match *key {
+            CallerKey::Symbol(from) => graph.centrality.rank_key[from],
+            CallerKey::FileScope(_) => 0,
+        };
+        (
+            is_test,
+            grouped.edge.inferred,
+            Reverse(central_score),
+            Reverse(grouped.sites),
+            &grouped.edge.location,
+        )
+    });
+
+    // Grouped outward dependencies (aggregated externally for file-backed Rust modules).
+    let mut deps_map = BTreeMap::<usize, GroupedEdge<'_>>::new();
+    if module_info.is_some() {
+        for &src_id in &blast_seeds {
+            for edge in index.outgoing(src_id) {
+                if module_ids.contains(&edge.to) {
+                    continue;
+                }
+                deps_map
+                    .entry(edge.to)
+                    .and_modify(|entry| {
+                        entry.sites += 1;
+                        if edge_rank(edge) < edge_rank(entry.edge) {
+                            entry.edge = edge;
+                        }
+                    })
+                    .or_insert(GroupedEdge { edge, sites: 1 });
+            }
+        }
+    } else {
+        for edge in index.outgoing(id) {
+            if edge.to == id {
+                continue;
+            }
+            deps_map
+                .entry(edge.to)
+                .and_modify(|entry| {
+                    entry.sites += 1;
+                    if edge_rank(edge) < edge_rank(entry.edge) {
+                        entry.edge = edge;
+                    }
+                })
+                .or_insert(GroupedEdge { edge, sites: 1 });
+        }
+    }
+    let mut deps: Vec<(usize, GroupedEdge<'_>)> = deps_map.into_iter().collect();
+    deps.sort_by_key(|&(target, ref grouped)| {
+        (
+            grouped.edge.inferred,
+            kind_rank(grouped.edge.kind),
+            graph.rank(target),
+        )
+    });
+
+    // Rank, degrees, centrality summary, and architectural role.
+    let (
         rank,
         total_symbols,
-        node_bridges.len(),
-        cross_lang_bridge,
-        external_comms,
-    );
+        centrality_score,
+        caller_files_count,
+        caller_areas_count,
+        deg_in,
+        certain_in,
+        deg_out,
+        certain_out,
+        role,
+    ) = if module_info.is_some() {
+        let peak_id = prod_members
+            .iter()
+            .copied()
+            .filter(|&mid| central(graph.definition(mid)))
+            .min_by_key(|&mid| graph.rank(mid))
+            .or_else(|| {
+                prod_members
+                    .iter()
+                    .copied()
+                    .min_by_key(|&mid| graph.rank(mid))
+            })
+            .unwrap_or(id);
+        let (rank, total_symbols) = symbol_rank(&graph, peak_id);
+        let score = graph.centrality.score[peak_id];
+        let deg_in = callers.len();
+        let certain_in = callers.iter().filter(|(_, g)| !g.edge.inferred).count();
+        let deg_out = deps.len();
+        let certain_out = deps.iter().filter(|(_, g)| !g.edge.inferred).count();
+        let cf = mod_caller_files.len();
+        let ca = mod_caller_areas.len();
+        let role = classify_module_role(
+            deg_in,
+            deg_out,
+            cf,
+            ca,
+            rank,
+            total_symbols,
+            score,
+            node_bridges.len(),
+            cross_lang_bridge,
+            external_comms,
+        );
+        (
+            rank,
+            total_symbols,
+            score,
+            cf,
+            ca,
+            deg_in,
+            certain_in,
+            deg_out,
+            certain_out,
+            role,
+        )
+    } else {
+        let (rank, total_symbols) = symbol_rank(&graph, id);
+        let role = classify_role(
+            &graph,
+            id,
+            rank,
+            total_symbols,
+            node_bridges.len(),
+            cross_lang_bridge,
+            external_comms,
+        );
+        (
+            rank,
+            total_symbols,
+            graph.centrality.score[id],
+            graph.centrality.caller_files[id],
+            graph.centrality.caller_areas[id],
+            graph.degrees.dependents[id],
+            graph.degrees.certain_dependents[id],
+            graph.degrees.dependencies[id],
+            graph.degrees.certain_dependencies[id],
+            role,
+        )
+    };
 
-    // Header lines: Identity & Role, Centrality & Blast Radius, Owning Community.
+    // Header lines: Identity & Role, (optional Module backing file & exports),
+    // Centrality & Blast Radius, Owning Community.
     let self_routes = routes_by_def.get(&id).map(Vec::as_slice).unwrap_or(&[]);
     let route_suffix = if self_routes.is_empty() {
         String::new()
     } else {
         format!(
             " · HTTP route {}",
-            short(&self_routes.join(", "), NAME_BYTES)
+            clip_name(&self_routes.join(", "), NAME_BYTES)
         )
     };
-    let mut header = vec![
-        format!(
-            "Explain · {} [{}] {} · role: {role}{route_suffix}",
-            def.qualified,
-            kind(def),
-            def.location
-        ),
-        format!(
-            "Centrality · rank #{} of {} · {} · blast: {} (1-hop), {} (3-hop), {}",
-            format_count(rank),
-            format_count(total_symbols),
-            graph.degrees.describe(id),
-            plural(blast.hop1_dependents, "dependent"),
-            plural(blast.hop3_dependents, "dependent"),
-            plural(blast.reachable_tests.len(), "test"),
-        ),
-    ];
+    let mut header = vec![format!(
+        "Explain · {} [{}] {} · role: {role}{route_suffix}",
+        def.qualified,
+        kind(def),
+        def.location
+    )];
+    if let Some(ref info) = module_info {
+        let extra_files = info.files.len().saturating_sub(1);
+        let file_part = if extra_files == 0 {
+            format!("file: {}", display_path(&info.root_file))
+        } else {
+            let noun = if extra_files == 1 {
+                "submodule file"
+            } else {
+                "submodule files"
+            };
+            format!(
+                "file: {} (+{extra_files} {noun})",
+                display_path(&info.root_file)
+            )
+        };
+        let counts_part = if in_module_tests.is_empty() {
+            plural(prod_members.len(), "symbol")
+        } else {
+            format!(
+                "{}, {}",
+                plural(prod_members.len(), "symbol"),
+                plural(in_module_tests.len(), "test")
+            )
+        };
+        let mut exports: Vec<(usize, &str, usize)> = prod_members
+            .iter()
+            .copied()
+            .filter_map(|mid| {
+                let rel = graph
+                    .definition(mid)
+                    .qualified
+                    .strip_prefix(&module_prefix)?;
+                if rel.contains("::") {
+                    return None;
+                }
+                let ext = external_ref_counts.get(&mid).copied().unwrap_or(0);
+                Some((mid, rel, ext))
+            })
+            .collect();
+        exports.sort_by(|&(id_a, _, ext_a), &(id_b, _, ext_b)| {
+            let da = graph.definition(id_a);
+            let db = graph.definition(id_b);
+            (
+                Reverse(ext_a > 0),
+                module_export_rank(&da.kind),
+                Reverse(ext_a),
+                da.location.file.as_str(),
+                da.location.start,
+                id_a,
+            )
+                .cmp(&(
+                    Reverse(ext_b > 0),
+                    module_export_rank(&db.kind),
+                    Reverse(ext_b),
+                    db.location.file.as_str(),
+                    db.location.start,
+                    id_b,
+                ))
+        });
+        let exports_part = if exports.is_empty() {
+            String::new()
+        } else {
+            let names = exports
+                .iter()
+                .take(3)
+                .map(|&(_, rel, _)| clip_name(rel, NAME_BYTES))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" · exports: {names}")
+        };
+        header.push(format!(
+            "Module · {file_part} · {counts_part}{exports_part}"
+        ));
+    }
+    header.push(format!(
+        "Centrality · rank #{} of {} · {} · blast: {} (1-hop), {} (3-hop), {}",
+        format_count(rank),
+        format_count(total_symbols),
+        describe_degree(deg_in, certain_in, deg_out, certain_out),
+        plural(blast.hop1_dependents, "dependent"),
+        plural(blast.hop3_dependents, "dependent"),
+        plural(reachable_tests.len(), "test"),
+    ));
 
     let cycle_suffix = if in_import_cycle {
         " · import cycle (map --cycles)"
@@ -3690,7 +4282,9 @@ fn build_explain<'a>(
                 .members
                 .iter()
                 .copied()
-                .filter(|&member| member != id && central(graph.definition(member)))
+                .filter(|&member| {
+                    !module_ids.contains(&member) && central(graph.definition(member))
+                })
                 .collect();
             peers.sort_by_key(|&member| graph.rank(member));
             peers.truncate(3);
@@ -3699,7 +4293,7 @@ fn build_explain<'a>(
             } else {
                 let names = peers
                     .iter()
-                    .map(|&peer| short(name(graph.definition(peer)), NAME_BYTES))
+                    .map(|&peer| clip_name(name(graph.definition(peer)), NAME_BYTES))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(" · peers: {names}")
@@ -3733,7 +4327,6 @@ fn build_explain<'a>(
         },
         3,
     );
-    let limit = graph.ranked_limit;
     bridges_section.unlisted = node_bridges.len().saturating_sub(limit);
     for bridge in node_bridges.iter().take(limit) {
         let other_def = graph.definition(bridge.other);
@@ -3794,52 +4387,6 @@ fn build_explain<'a>(
     }
 
     // Section 1: Grouped inward callers.
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    enum CallerKey<'a> {
-        Symbol(usize),
-        FileScope(&'a str),
-    }
-    struct GroupedEdge<'a> {
-        edge: &'a Edge,
-        sites: usize,
-    }
-    let mut callers_map = BTreeMap::<CallerKey<'_>, GroupedEdge<'_>>::new();
-    for edge in index.incoming(id) {
-        if edge.from == Some(id) {
-            continue;
-        }
-        let key = match edge.from {
-            Some(from) => CallerKey::Symbol(from),
-            None => CallerKey::FileScope(edge.location.file.as_str()),
-        };
-        callers_map
-            .entry(key)
-            .and_modify(|entry| {
-                entry.sites += 1;
-                if edge_rank(edge) < edge_rank(entry.edge) {
-                    entry.edge = edge;
-                }
-            })
-            .or_insert(GroupedEdge { edge, sites: 1 });
-    }
-    let mut callers: Vec<(CallerKey<'_>, GroupedEdge<'_>)> = callers_map.into_iter().collect();
-    callers.sort_by_key(|(key, grouped)| {
-        let is_test = match *key {
-            CallerKey::Symbol(from) => graph.definition(from).test,
-            CallerKey::FileScope(file) => is_test_file(file),
-        };
-        let central_score = match *key {
-            CallerKey::Symbol(from) => graph.centrality.rank_key[from],
-            CallerKey::FileScope(_) => 0,
-        };
-        (
-            is_test,
-            grouped.edge.inferred,
-            Reverse(central_score),
-            Reverse(grouped.sites),
-            &grouped.edge.location,
-        )
-    });
     let mut callers_section = Section::new(
         "callers",
         if callers.is_empty() {
@@ -3907,29 +4454,6 @@ fn build_explain<'a>(
     }
 
     // Section 2: Grouped outward dependencies.
-    let mut deps_map = BTreeMap::<usize, GroupedEdge<'_>>::new();
-    for edge in index.outgoing(id) {
-        if edge.to == id {
-            continue;
-        }
-        deps_map
-            .entry(edge.to)
-            .and_modify(|entry| {
-                entry.sites += 1;
-                if edge_rank(edge) < edge_rank(entry.edge) {
-                    entry.edge = edge;
-                }
-            })
-            .or_insert(GroupedEdge { edge, sites: 1 });
-    }
-    let mut deps: Vec<(usize, GroupedEdge<'_>)> = deps_map.into_iter().collect();
-    deps.sort_by_key(|&(target, ref grouped)| {
-        (
-            grouped.edge.inferred,
-            kind_rank(grouped.edge.kind),
-            graph.rank(target),
-        )
-    });
     let mut deps_section = Section::new(
         "dependencies",
         if deps.is_empty() {
@@ -3973,36 +4497,63 @@ fn build_explain<'a>(
         );
     }
 
-    // Section 3: Reachable tests (up to 3 hops).
+    // Section 3: Reachable tests (up to 16 hops, plus in-module tests for Rust modules).
     let mut tests_section = Section::new(
         "reachable_tests",
-        if blast.reachable_tests.is_empty() {
-            "Reachable tests (≤3 hops) · none".into()
+        if reachable_tests.is_empty() {
+            format!("Reachable tests (≤{EXPLAIN_TEST_HOPS} hops) · none")
         } else {
             format!(
-                "Reachable tests (≤3 hops) · {}",
-                blast.reachable_tests.len()
+                "Reachable tests (≤{EXPLAIN_TEST_HOPS} hops) · {}",
+                reachable_tests.len()
             )
         },
         3,
     );
-    tests_section.unlisted = blast.reachable_tests.len().saturating_sub(limit);
-    for &(test_id, hops, inferred) in blast.reachable_tests.iter().take(limit) {
-        let test_def = graph.definition(test_id);
-        let possible = if inferred { " (possible)" } else { "" };
-        tests_section.push(
-            format!("  {} · {}{possible}", label(test_def), plural(hops, "hop")),
-            json!({
-                "symbol": node(test_def),
-                "hops": hops,
-                "possible": inferred,
-            }),
-        );
+    tests_section.unlisted = reachable_tests.len().saturating_sub(limit);
+    for test in reachable_tests.iter().take(limit) {
+        let test_def = graph.definition(test.id);
+        if test.in_module {
+            tests_section.push(
+                format!("  {} · in module", label(test_def)),
+                json!({
+                    "symbol": node(test_def),
+                    "hops": 0,
+                    "in_module": true,
+                    "possible": false,
+                }),
+            );
+        } else {
+            let possible = if test.inferred { " (possible)" } else { "" };
+            tests_section.push(
+                format!(
+                    "  {} · {}{possible}",
+                    label(test_def),
+                    plural(test.hops, "hop")
+                ),
+                json!({
+                    "symbol": node(test_def),
+                    "hops": test.hops,
+                    "possible": test.inferred,
+                }),
+            );
+        }
     }
 
     let mut summary = Map::new();
     summary.insert("symbol".into(), node(def));
     summary.insert("role".into(), json!(role));
+    if let Some(ref info) = module_info {
+        summary.insert(
+            "module".into(),
+            json!({
+                "file": info.root_file,
+                "files": info.files.iter().collect::<Vec<_>>(),
+                "definitions": prod_members.len(),
+                "tests": in_module_tests.len(),
+            }),
+        );
+    }
     if !self_routes.is_empty() {
         summary.insert("routes".into(), json!(self_routes));
     }
@@ -4014,18 +4565,18 @@ fn build_explain<'a>(
         json!({
             "rank": rank,
             "total_symbols": total_symbols,
-            "score": (graph.centrality.score[id] * 1000.0).round() / 1000.0,
-            "caller_files": graph.centrality.caller_files[id],
-            "caller_areas": graph.centrality.caller_areas[id],
+            "score": (centrality_score * 1000.0).round() / 1000.0,
+            "caller_files": caller_files_count,
+            "caller_areas": caller_areas_count,
         }),
     );
     summary.insert(
         "degree".into(),
         json!({
-            "in": graph.degrees.dependents[id],
-            "out": graph.degrees.dependencies[id],
-            "possible_in": graph.degrees.dependents[id] - graph.degrees.certain_dependents[id],
-            "possible_out": graph.degrees.dependencies[id] - graph.degrees.certain_dependencies[id],
+            "in": deg_in,
+            "out": deg_out,
+            "possible_in": deg_in - certain_in,
+            "possible_out": deg_out - certain_out,
         }),
     );
     summary.insert(
@@ -4033,7 +4584,7 @@ fn build_explain<'a>(
         json!({
             "hop_1": blast.hop1_dependents,
             "hop_3": blast.hop3_dependents,
-            "reachable_tests": blast.reachable_tests.len(),
+            "reachable_tests": reachable_tests.len(),
         }),
     );
     summary.insert("community".into(), community_json);
@@ -4044,7 +4595,7 @@ fn build_explain<'a>(
         deps_section,
         tests_section,
     ];
-    (header, sections, summary)
+    (header, sections, summary, module_info)
 }
 
 fn explain(
@@ -4056,15 +4607,22 @@ fn explain(
 ) -> Result<()> {
     let id = index.select(symbol)?;
     let def = &index.definitions[id];
-    let (header, sections, summary) = build_explain(index, id, budget);
-    let sym_name = short(name(def), NAME_BYTES);
-    let footer = [format!(
-        "Next: {} expand {} L{}-{}, query {sym_name} or affected {sym_name}",
-        workspace.invocation().files,
-        shell_path(&def.location.file),
-        def.location.start,
-        def.location.end,
-    )];
+    let (header, sections, summary, module_info) = build_explain(index, id, budget);
+    let sym_name = name(def);
+    let footer = [match module_info.as_ref() {
+        Some(info) => format!(
+            "Next: {} read {} --outline, query {sym_name} or affected {sym_name}",
+            workspace.invocation().files,
+            shell_path(&info.root_file),
+        ),
+        None => format!(
+            "Next: {} expand {} L{}-{}, query {sym_name} or affected {sym_name}",
+            workspace.invocation().files,
+            shell_path(&def.location.file),
+            def.location.start,
+            def.location.end,
+        ),
+    }];
     let (shown_bytes, shown) = emit_measured(
         &header,
         &sections,
@@ -4076,6 +4634,11 @@ fn explain(
     )?;
     let mut files = collect_section_files(&sections, &shown);
     files.insert(def.location.file.as_str());
+    if let Some(ref info) = module_info {
+        for file in &info.files {
+            files.insert(file.as_str());
+        }
+    }
     justless_state::history::record_graph_files(workspace, "map", shown_bytes, files);
     Ok(())
 }
@@ -6315,16 +6878,24 @@ mod tests {
 
     fn render_explain(index: &Index, symbol: &str, budget: usize) -> String {
         let id = index.select(symbol).unwrap();
-        let (header, sections, _) = build_explain(index, id, budget);
+        let (header, sections, _, module_info) = build_explain(index, id, budget);
         let def = &index.definitions[id];
-        let footer = [format!(
-            "Next: justless expand {} L{}-{}, query {} or affected {}",
-            shell_path(&def.location.file),
-            def.location.start,
-            def.location.end,
-            name(def),
-            name(def),
-        )];
+        let footer = [match module_info.as_ref() {
+            Some(info) => format!(
+                "Next: justless read {} --outline, query {} or affected {}",
+                shell_path(&info.root_file),
+                name(def),
+                name(def),
+            ),
+            None => format!(
+                "Next: justless expand {} L{}-{}, query {} or affected {}",
+                shell_path(&def.location.file),
+                def.location.start,
+                def.location.end,
+                name(def),
+                name(def),
+            ),
+        }];
         let shown = fit(
             &header,
             &sections,
@@ -6809,14 +7380,14 @@ mod tests {
         assert!(explained.contains("Dependencies · "), "{explained}");
         assert!(explained.contains("query_orders"), "{explained}");
         assert!(
-            explained.contains("Reachable tests (≤3 hops) · 1"),
+            explained.contains("Reachable tests (≤16 hops) · 1"),
             "{explained}"
         );
         assert!(explained.contains("test_list_orders"), "{explained}");
 
         // Transitive 2-hop blast radius on `query_orders` reaches `test_list_orders`.
         let q_id = index.select("query_orders").unwrap();
-        let (_, _, q_summary) = build_explain(&index, q_id, 2400);
+        let (_, _, q_summary, _) = build_explain(&index, q_id, 2400);
         assert_eq!(q_summary["role"], "bridge", "{q_summary:?}");
         assert_eq!(
             q_summary["blast_radius"]["reachable_tests"], 1,
@@ -6829,11 +7400,11 @@ mod tests {
 
         // Leaf & test roles.
         let leaf_id = index.select("normalize_rows").unwrap();
-        let (_, _, leaf_summary) = build_explain(&index, leaf_id, 2400);
+        let (_, _, leaf_summary, _) = build_explain(&index, leaf_id, 2400);
         assert_eq!(leaf_summary["role"], "leaf", "{leaf_summary:?}");
 
         let test_id = index.select("test_list_orders").unwrap();
-        let (_, _, test_summary) = build_explain(&index, test_id, 2400);
+        let (_, _, test_summary, _) = build_explain(&index, test_id, 2400);
         assert_eq!(test_summary["role"], "test", "{test_summary:?}");
 
         // Tight budget stays strictly within ceiling.
@@ -7757,7 +8328,7 @@ def list_orders():
             "{explain_cycle}"
         );
         let fa_id = index.select("fa").unwrap();
-        let (_, _, fa_summary) = build_explain(&index, fa_id, 2400);
+        let (_, _, fa_summary, _) = build_explain(&index, fa_id, 2400);
         assert_eq!(fa_summary["in_import_cycle"], true);
     }
 
@@ -7878,5 +8449,294 @@ def list_orders():
         let iso_hubs = iso_sections.iter().find(|s| s.key == "hubs").unwrap();
         assert_eq!(iso_hubs.title, "Hubs · no indexed links");
         assert!(iso_hubs.values.is_empty());
+    }
+
+    #[test]
+    fn label_and_explain_clip_long_names_with_ellipsis_while_preserving_full_json() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let long_test_name = "sticky_cache_replays_identical_prefix_across_all_providers_and_verifies_sha256_integrity";
+        assert!(
+            long_test_name.len() > NAME_BYTES,
+            "fixture test name must exceed NAME_BYTES ({NAME_BYTES})"
+        );
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"clip_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "src/lib.rs",
+            &format!(
+                concat!(
+                    "pub fn compute_prefix(v: usize) -> usize {{ v + 1 }}\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {{\n",
+                    "    #[test]\n",
+                    "    fn {long_test_name}() {{\n",
+                    "        assert_eq!(super::compute_prefix(1), 2);\n",
+                    "    }}\n",
+                    "}}\n",
+                ),
+                long_test_name = long_test_name,
+            ),
+        );
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let target_id = index.select("compute_prefix").unwrap();
+        let test_id = index.select(long_test_name).unwrap();
+
+        // `map::label` clips >80-byte symbol/test names cleanly with `…`.
+        let rendered_label = label(&index.definitions[test_id]);
+        let (shown_name, _) = rendered_label
+            .split_once(" [test] ")
+            .expect("label contains [test] marker");
+        assert!(
+            shown_name.ends_with('…'),
+            "long label must end with ellipsis: {rendered_label}"
+        );
+        assert!(
+            shown_name.len() <= NAME_BYTES,
+            "clipped display name must stay within NAME_BYTES: {} ({shown_name})",
+            shown_name.len()
+        );
+
+        // `map --explain` display clips with `…`, while JSON preserves the full test name.
+        let explained = render_explain(&index, "compute_prefix", 4096);
+        assert!(
+            explained.contains("… [test]"),
+            "explain text should show ellipsis on >80-byte test name:\n{explained}"
+        );
+        let (_, sections, _, _) = build_explain(&index, target_id, 4096);
+        let tests_section = sections
+            .iter()
+            .find(|s| s.key == "reachable_tests")
+            .expect("reachable_tests section");
+        let full_expected = format!("tests::{long_test_name}");
+        assert_eq!(
+            tests_section.values[0]["symbol"]["name"].as_str(),
+            Some(full_expected.as_str()),
+            "JSON must never truncate long test names: {:?}",
+            tests_section.values
+        );
+    }
+
+    #[test]
+    fn explain_discovers_deep_reachable_tests_beyond_three_hops() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"deep_explain\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        // 9-hop call chain: step_0 <- step_1 <- ... <- step_8 <- test_reaches_deep_leaf.
+        let mut src = String::from("pub fn step_0(x: usize) -> usize { x + 1 }\n");
+        for hop in 1..=8 {
+            src.push_str(&format!(
+                "pub fn step_{hop}(x: usize) -> usize {{ step_{}(x) }}\n",
+                hop - 1
+            ));
+        }
+        src.push_str(concat!(
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn test_reaches_deep_leaf() {\n",
+            "        assert_eq!(super::step_8(1), 2);\n",
+            "    }\n",
+            "}\n",
+        ));
+        write("src/lib.rs", &src);
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let leaf_id = index.select("step_0").unwrap();
+        let (_, sections, summary, _) = build_explain(&index, leaf_id, 4096);
+        assert_eq!(summary["blast_radius"]["hop_1"], 1, "{summary:?}");
+        assert_eq!(summary["blast_radius"]["hop_3"], 3, "{summary:?}");
+        assert_eq!(summary["blast_radius"]["reachable_tests"], 1, "{summary:?}");
+
+        let tests_section = sections
+            .iter()
+            .find(|s| s.key == "reachable_tests")
+            .unwrap();
+        assert_eq!(tests_section.values.len(), 1);
+        assert_eq!(tests_section.values[0]["hops"], 9);
+        assert_eq!(
+            tests_section.values[0]["symbol"]["name"],
+            "tests::test_reaches_deep_leaf"
+        );
+
+        let rendered = render_explain(&index, "step_0", 4096);
+        assert!(
+            rendered.contains("Reachable tests (≤16 hops) · 1"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("tests::test_reaches_deep_leaf [test]")
+                && rendered.contains("· 9 hops"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn explain_expands_file_backed_rust_module_and_leaves_inline_mod_untouched() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"mod_explain\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "src/lib.rs",
+            concat!(
+                "pub mod util;\n",
+                "pub mod read_gate;\n",
+                "pub mod agents;\n",
+                "pub mod inline_only {\n",
+                "    pub fn inner_value() -> usize { 7 }\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/util.rs",
+            "pub fn digest(input: &str) -> usize { input.len() }\n",
+        );
+        write(
+            "src/read_gate.rs",
+            concat!(
+                "pub struct Decision { pub allow: bool }\n",
+                "pub fn evaluate(input: &str) -> Decision {\n",
+                "    Decision { allow: crate::util::digest(input) > 0 }\n",
+                "}\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    #[test]\n",
+                "    fn unit_evaluate_works() {\n",
+                "        assert!(super::evaluate(\"ok\").allow);\n",
+                "    }\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/agents.rs",
+            concat!(
+                "pub fn handle_read(input: &str) -> bool {\n",
+                "    let d: crate::read_gate::Decision = crate::read_gate::evaluate(input);\n",
+                "    d.allow\n",
+                "}\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    #[test]\n",
+                "    fn external_agent_test() {\n",
+                "        assert!(super::handle_read(\"hi\"));\n",
+                "    }\n",
+                "}\n",
+            ),
+        );
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        // 1. File-backed `pub mod read_gate;` expands to `src/read_gate.rs` with
+        //    external callers, external dependencies, and both in-module + external tests.
+        let rg_id = index.select("read_gate").unwrap();
+        let (_, sections, summary, mod_info) = build_explain(&index, rg_id, 4096);
+        assert!(mod_info.is_some(), "expected file-backed RustModuleInfo");
+        assert_eq!(summary["module"]["file"], "src/read_gate.rs");
+        assert!(
+            summary["degree"]["in"].as_u64().unwrap() >= 1,
+            "expected aggregated external callers: {summary:?}"
+        );
+        assert!(
+            summary["degree"]["out"].as_u64().unwrap() >= 1,
+            "expected aggregated external deps: {summary:?}"
+        );
+        assert!(
+            summary["blast_radius"]["hop_1"].as_u64().unwrap() >= 1,
+            "{summary:?}"
+        );
+        assert_eq!(summary["blast_radius"]["reachable_tests"], 2, "{summary:?}");
+
+        let callers = sections.iter().find(|s| s.key == "callers").unwrap();
+        assert!(
+            callers
+                .values
+                .iter()
+                .any(|v| v["symbol"]["name"] == "agents::handle_read"),
+            "expected external caller agents::handle_read: {:?}",
+            callers.values
+        );
+        let deps = sections.iter().find(|s| s.key == "dependencies").unwrap();
+        assert!(
+            deps.values
+                .iter()
+                .any(|v| v["symbol"]["name"] == "util::digest"),
+            "expected external dependency util::digest: {:?}",
+            deps.values
+        );
+        let tests = sections
+            .iter()
+            .find(|s| s.key == "reachable_tests")
+            .unwrap();
+        assert!(
+            tests.values.iter().any(|v| {
+                v["symbol"]["name"] == "read_gate::tests::unit_evaluate_works"
+                    && v["in_module"] == true
+            }),
+            "expected in-module test: {:?}",
+            tests.values
+        );
+        assert!(
+            tests
+                .values
+                .iter()
+                .any(|v| v["symbol"]["name"] == "agents::tests::external_agent_test"),
+            "expected external reaching test: {:?}",
+            tests.values
+        );
+
+        let rendered = render_explain(&index, "read_gate", 4096);
+        assert!(
+            rendered.contains("Module · file: src/read_gate.rs ·"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("agents::handle_read"), "{rendered}");
+        assert!(rendered.contains("util::digest"), "{rendered}");
+        assert!(rendered.contains("· in module"), "{rendered}");
+        assert!(
+            rendered.contains("agents::tests::external_agent_test"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Next: justless read src/read_gate.rs --outline"),
+            "{rendered}"
+        );
+
+        // 2. Inline `mod inline_only { ... }` and inline `mod tests { ... }` stay untouched.
+        let inline_id = index.select("inline_only").unwrap();
+        let (_, _, inline_summary, inline_mod) = build_explain(&index, inline_id, 4096);
+        assert!(inline_mod.is_none());
+        assert!(inline_summary.get("module").is_none(), "{inline_summary:?}");
+        let inline_rendered = render_explain(&index, "inline_only", 4096);
+        assert!(
+            !inline_rendered.contains("Module · file:"),
+            "{inline_rendered}"
+        );
     }
 }
