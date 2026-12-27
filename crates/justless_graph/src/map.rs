@@ -7385,7 +7385,8 @@ fn build_unused_with_graph(
                         continue;
                     }
                     if def.kind == "method"
-                        && line_in_ranges(def.location.start, &rust_facts.trait_impl_ranges)
+                        && (index.is_external_trait_impl(id)
+                            || line_in_ranges(def.location.start, &rust_facts.trait_impl_ranges))
                     {
                         continue;
                     }
@@ -7408,7 +7409,9 @@ fn build_unused_with_graph(
                 for id in ids {
                     let def = &index.definitions[id];
                     let short = short_symbol_name(def);
-                    if def.kind == "method" && is_common_rust_trait_method(short) {
+                    if def.kind == "method"
+                        && (index.is_external_trait_impl(id) || is_common_rust_trait_method(short))
+                    {
                         continue;
                     }
                     private.push(UnusedItem {

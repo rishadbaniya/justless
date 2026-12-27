@@ -58,6 +58,9 @@ pub struct ModuleFile {
 /// Maximum wrapper layers tracked in one `TypeRef` or `EvalType`.
 pub const MAX_WRAPPERS: usize = 6;
 
+/// Maximum trait bounds tracked on one `TypeRef` (e.g. `T: A + B` or `impl A + B`).
+pub const MAX_TRAIT_BOUNDS: usize = 8;
+
 /// Outer-to-inner wrapper kind around a concrete Rust type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum Wrapper {
@@ -159,6 +162,8 @@ pub struct TypeRef {
     pub key: Option<Box<TypeRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub err: Option<Box<TypeRef>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: Vec<Vec<String>>,
     #[serde(default)]
     pub is_async: bool,
 }
@@ -418,6 +423,26 @@ pub struct RustRoute {
     pub handler: RouteHandler,
 }
 
+/// Recorded Rust `impl TraitPath for TargetType` block, keeping trait impl
+/// methods distinct from inherent `impl TargetType` methods.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TraitImpl {
+    pub module: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<usize>,
+    pub trait_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_path: Vec<String>,
+    pub methods: Vec<usize>,
+}
+
+/// Recorded supertrait relationship `trait Sub: Super`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TraitSupertrait {
+    pub trait_symbol: usize,
+    pub supertrait_path: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Syntax {
     #[serde(skip)]
@@ -436,6 +461,10 @@ pub struct Syntax {
     pub passthroughs: Vec<GenericPassthrough>,
     #[serde(default)]
     pub routes: Vec<RustRoute>,
+    #[serde(default)]
+    pub trait_impls: Vec<TraitImpl>,
+    #[serde(default)]
+    pub trait_supertraits: Vec<TraitSupertrait>,
 }
 
 /// Delimiter nesting or a run of operators longer than this is reported as a
@@ -559,6 +588,8 @@ fn extract(text: &str, every_macro: bool) -> syn::Result<Syntax> {
             receivers: Vec::new(),
             passthroughs: Vec::new(),
             routes: Vec::new(),
+            trait_impls: Vec::new(),
+            trait_supertraits: Vec::new(),
         },
         locals: Vec::with_capacity(32),
         scope_starts: Vec::with_capacity(16),
@@ -655,6 +686,7 @@ impl LocalType {
                     wrappers: Vec::new(),
                     key: None,
                     err: None,
+                    bounds: Vec::new(),
                     is_async: false,
                 }),
                 steps: Vec::new(),
@@ -672,6 +704,7 @@ impl LocalType {
                     wrappers: Vec::new(),
                     key: None,
                     err: None,
+                    bounds: Vec::new(),
                     is_async: false,
                 }),
                 steps: vec![step],
@@ -695,6 +728,7 @@ impl LocalType {
                     wrappers: vec![wrapper],
                     key: None,
                     err: None,
+                    bounds: Vec::new(),
                     is_async: false,
                 }),
                 steps: Vec::new(),
@@ -715,10 +749,15 @@ impl LocalType {
     }
 
     fn from_type_ref(ty: TypeRef) -> Option<Self> {
-        if ty.path.is_empty() && ty.key.is_none() && ty.err.is_none() {
+        if ty.path.is_empty() && ty.key.is_none() && ty.err.is_none() && ty.bounds.is_empty() {
             return None;
         }
-        if ty.wrappers.is_empty() && ty.key.is_none() && ty.err.is_none() && !ty.is_async {
+        if ty.wrappers.is_empty()
+            && ty.key.is_none()
+            && ty.err.is_none()
+            && ty.bounds.is_empty()
+            && !ty.is_async
+        {
             Some(Self::Direct(ty.path))
         } else {
             Some(Self::Chain {
@@ -821,6 +860,16 @@ enum ResolvedVariant<'a> {
     Ambiguous,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GenericMode {
+    /// Ignore bare generic parameters (return types, aliases, constants).
+    Filter,
+    /// Substitute bounded generic parameters with their trait bounds, drop unbounded ones (fields).
+    FieldBounds,
+    /// Keep generic parameter path and attach its trait bounds (locals & parameters).
+    KeepWithBounds,
+}
+
 #[derive(Default)]
 struct Extractor {
     syntax: Syntax,
@@ -837,6 +886,12 @@ struct Extractor {
     generics: Vec<String>,
     /// Start index in `generics` visible to the current item.
     generics_floor: usize,
+    /// Flat stack of `(type_param, trait_path)` bounds in scope for the current item/fn.
+    generic_bounds: Vec<(String, Vec<String>)>,
+    /// Start index in `generic_bounds` visible to the current item.
+    generic_bounds_floor: usize,
+    /// Methods collected while inside a trait `impl Trait for Type` block (`None` for inherent impls).
+    trait_impl_methods: Option<Vec<usize>>,
     /// Pre-scanned module-level structs keyed by `(module_path, name)`.
     /// `None` marks a conflicting duplicate definition (e.g. `#[cfg]` variants).
     local_structs: HashMap<(Vec<String>, String), Option<LocalStructInfo>>,
@@ -998,15 +1053,65 @@ impl Extractor {
             .map(|(_, ty)| ty)
     }
 
-    fn with_generics(&mut self, generics: &syn::Generics, walk: impl FnOnce(&mut Self)) {
-        let saved = self.generics.len();
+    fn push_generics_floor(&mut self) -> (usize, usize) {
+        (
+            std::mem::replace(&mut self.generics_floor, self.generics.len()),
+            std::mem::replace(&mut self.generic_bounds_floor, self.generic_bounds.len()),
+        )
+    }
+
+    fn pop_generics_floor(&mut self, saved: (usize, usize)) {
+        self.generics_floor = saved.0;
+        self.generic_bounds_floor = saved.1;
+    }
+
+    fn push_generics(&mut self, generics: &syn::Generics) {
         for param in &generics.params {
             if let syn::GenericParam::Type(ty) = param {
-                self.generics.push(identifier(&ty.ident));
+                let name = identifier(&ty.ident);
+                self.generics.push(name.clone());
+                for bound in &ty.bounds {
+                    if let syn::TypeParamBound::Trait(tb) = bound
+                        && matches!(tb.modifier, syn::TraitBoundModifier::None)
+                        && !is_marker_trait_path(&tb.path)
+                    {
+                        self.generic_bounds
+                            .push((name.clone(), path_parts(&tb.path)));
+                    }
+                }
             }
         }
+        if let Some(where_clause) = &generics.where_clause {
+            for predicate in &where_clause.predicates {
+                if let syn::WherePredicate::Type(pred) = predicate
+                    && let Type::Path(tp) = &pred.bounded_ty
+                    && tp.qself.is_none()
+                    && let Some(ident) = tp.path.get_ident()
+                {
+                    let name = identifier(ident);
+                    if self.is_generic(&name) {
+                        for bound in &pred.bounds {
+                            if let syn::TypeParamBound::Trait(tb) = bound
+                                && matches!(tb.modifier, syn::TraitBoundModifier::None)
+                                && !is_marker_trait_path(&tb.path)
+                            {
+                                self.generic_bounds
+                                    .push((name.clone(), path_parts(&tb.path)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn with_generics(&mut self, generics: &syn::Generics, walk: impl FnOnce(&mut Self)) {
+        let saved_generics = self.generics.len();
+        let saved_bounds = self.generic_bounds.len();
+        self.push_generics(generics);
         walk(self);
-        self.generics.truncate(saved);
+        self.generics.truncate(saved_generics);
+        self.generic_bounds.truncate(saved_bounds);
     }
 
     fn with_generics_ret<R>(
@@ -1014,14 +1119,12 @@ impl Extractor {
         generics: &syn::Generics,
         walk: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let saved = self.generics.len();
-        for param in &generics.params {
-            if let syn::GenericParam::Type(ty) = param {
-                self.generics.push(identifier(&ty.ident));
-            }
-        }
+        let saved_generics = self.generics.len();
+        let saved_bounds = self.generic_bounds.len();
+        self.push_generics(generics);
         let result = walk(self);
-        self.generics.truncate(saved);
+        self.generics.truncate(saved_generics);
+        self.generic_bounds.truncate(saved_bounds);
         result
     }
 
@@ -1029,6 +1132,54 @@ impl Extractor {
         self.generics[self.generics_floor..]
             .iter()
             .any(|generic| generic == name)
+    }
+
+    fn bounds_for_generic(&self, name: &str) -> Vec<Vec<String>> {
+        let mut custom = Vec::new();
+        let mut common = Vec::new();
+        for (param, path) in &self.generic_bounds[self.generic_bounds_floor..] {
+            if param != name {
+                continue;
+            }
+            if is_common_std_trait_path(path) {
+                if !common.contains(path) {
+                    common.push(path.clone());
+                }
+            } else if !custom.contains(path) {
+                custom.push(path.clone());
+            }
+        }
+        custom.extend(common);
+        custom.truncate(MAX_TRAIT_BOUNDS);
+        custom
+    }
+
+    fn extract_trait_bounds(
+        &self,
+        bounds: &Punctuated<syn::TypeParamBound, Token![+]>,
+    ) -> Vec<Vec<String>> {
+        let mut custom = Vec::new();
+        let mut common = Vec::new();
+        for bound in bounds {
+            if let syn::TypeParamBound::Trait(tb) = bound
+                && matches!(tb.modifier, syn::TraitBoundModifier::None)
+                && !is_marker_trait_path(&tb.path)
+            {
+                let Some(path) = self.expand_self_path(&tb.path) else {
+                    continue;
+                };
+                if is_common_std_trait_path(&path) {
+                    if !common.contains(&path) {
+                        common.push(path);
+                    }
+                } else if !custom.contains(&path) {
+                    custom.push(path);
+                }
+            }
+        }
+        custom.extend(common);
+        custom.truncate(MAX_TRAIT_BOUNDS);
+        custom
     }
 
     fn expand_self_parts(&self, parts: Vec<String>) -> Option<Vec<String>> {
@@ -1052,79 +1203,105 @@ impl Extractor {
     fn extract_type_ref(
         &self,
         ty: &Type,
-        filter_generics: bool,
+        generic_mode: GenericMode,
         is_async: bool,
     ) -> Option<TypeRef> {
-        self.extract_type_ref_inner(ty, filter_generics, is_async, true, true)
+        self.extract_type_ref_with_flag(ty, generic_mode, is_async)
+            .map(|(tr, _)| tr)
+    }
+
+    fn extract_type_ref_with_flag(
+        &self,
+        ty: &Type,
+        generic_mode: GenericMode,
+        is_async: bool,
+    ) -> Option<(TypeRef, bool)> {
+        self.extract_type_ref_inner(ty, generic_mode, is_async, true, true)
     }
 
     fn extract_type_ref_inner(
         &self,
         ty: &Type,
-        filter_generics: bool,
+        generic_mode: GenericMode,
         is_async: bool,
         allow_key: bool,
         allow_err: bool,
-    ) -> Option<TypeRef> {
+    ) -> Option<(TypeRef, bool)> {
         let mut wrappers = Vec::new();
         let mut key = None;
         let mut err = None;
+        let mut bounds = Vec::new();
+        let mut from_trait_type = false;
         let path = self.extract_type_inner(
             ty,
-            filter_generics,
+            generic_mode,
             &mut wrappers,
             &mut key,
             allow_key,
             &mut err,
             allow_err,
+            &mut bounds,
+            &mut from_trait_type,
         )?;
-        Some(TypeRef {
-            path,
-            wrappers,
-            key,
-            err,
-            is_async,
-        })
+        Some((
+            TypeRef {
+                path,
+                wrappers,
+                key,
+                err,
+                bounds,
+                is_async,
+            },
+            from_trait_type,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn extract_type_inner(
         &self,
         ty: &Type,
-        filter_generics: bool,
+        generic_mode: GenericMode,
         wrappers: &mut Vec<Wrapper>,
         key_out: &mut Option<Box<TypeRef>>,
         allow_key: bool,
         err_out: &mut Option<Box<TypeRef>>,
         allow_err: bool,
+        bounds_out: &mut Vec<Vec<String>>,
+        from_trait_type: &mut bool,
     ) -> Option<Vec<String>> {
         match ty {
             Type::Reference(reference) => self.extract_type_inner(
                 &reference.elem,
-                filter_generics,
+                generic_mode,
                 wrappers,
                 key_out,
                 allow_key,
                 err_out,
                 allow_err,
+                bounds_out,
+                from_trait_type,
             ),
             Type::Paren(paren) => self.extract_type_inner(
                 &paren.elem,
-                filter_generics,
+                generic_mode,
                 wrappers,
                 key_out,
                 allow_key,
                 err_out,
                 allow_err,
+                bounds_out,
+                from_trait_type,
             ),
             Type::Group(group) => self.extract_type_inner(
                 &group.elem,
-                filter_generics,
+                generic_mode,
                 wrappers,
                 key_out,
                 allow_key,
                 err_out,
                 allow_err,
+                bounds_out,
+                from_trait_type,
             ),
             Type::Slice(slice) => {
                 if wrappers.len() >= MAX_WRAPPERS {
@@ -1133,12 +1310,14 @@ impl Extractor {
                 wrappers.push(Wrapper::Collection);
                 self.extract_type_inner(
                     &slice.elem,
-                    filter_generics,
+                    generic_mode,
                     wrappers,
                     key_out,
                     allow_key,
                     err_out,
                     false,
+                    bounds_out,
+                    from_trait_type,
                 )
             }
             Type::Array(array) => {
@@ -1148,13 +1327,43 @@ impl Extractor {
                 wrappers.push(Wrapper::Collection);
                 self.extract_type_inner(
                     &array.elem,
-                    filter_generics,
+                    generic_mode,
                     wrappers,
                     key_out,
                     allow_key,
                     err_out,
                     false,
+                    bounds_out,
+                    from_trait_type,
                 )
+            }
+            Type::TraitObject(obj) => {
+                let mut traits = self.extract_trait_bounds(&obj.bounds);
+                if traits.is_empty() {
+                    return None;
+                }
+                *from_trait_type = true;
+                let first = traits.remove(0);
+                for extra in traits {
+                    if bounds_out.len() < MAX_TRAIT_BOUNDS && !bounds_out.contains(&extra) {
+                        bounds_out.push(extra);
+                    }
+                }
+                Some(first)
+            }
+            Type::ImplTrait(imp) => {
+                let mut traits = self.extract_trait_bounds(&imp.bounds);
+                if traits.is_empty() {
+                    return None;
+                }
+                *from_trait_type = true;
+                let first = traits.remove(0);
+                for extra in traits {
+                    if bounds_out.len() < MAX_TRAIT_BOUNDS && !bounds_out.contains(&extra) {
+                        bounds_out.push(extra);
+                    }
+                }
+                Some(first)
             }
             Type::Path(path) if path.qself.is_none() => {
                 if wrappers.len() < MAX_WRAPPERS
@@ -1170,9 +1379,9 @@ impl Extractor {
                             wrappers.push(Wrapper::Map);
                             if allow_key
                                 && key_out.is_none()
-                                && let Some(k_ref) = self.extract_type_ref_inner(
+                                && let Some((k_ref, _)) = self.extract_type_ref_inner(
                                     k_ty,
-                                    filter_generics,
+                                    generic_mode,
                                     false,
                                     false,
                                     false,
@@ -1182,12 +1391,14 @@ impl Extractor {
                             }
                             if let Some(val_path) = self.extract_type_inner(
                                 v_ty,
-                                filter_generics,
+                                generic_mode,
                                 wrappers,
                                 key_out,
                                 false,
                                 err_out,
                                 false,
+                                bounds_out,
+                                from_trait_type,
                             ) {
                                 return Some(val_path);
                             }
@@ -1206,9 +1417,9 @@ impl Extractor {
                             if let Some(err_ty) = type_args.next()
                                 && allow_err
                                 && err_out.is_none()
-                                && let Some(e_ref) = self.extract_type_ref_inner(
+                                && let Some((e_ref, _)) = self.extract_type_ref_inner(
                                     err_ty,
-                                    filter_generics,
+                                    generic_mode,
                                     false,
                                     false,
                                     false,
@@ -1218,12 +1429,14 @@ impl Extractor {
                             }
                             if let Some(ok_path) = self.extract_type_inner(
                                 ok_ty,
-                                filter_generics,
+                                generic_mode,
                                 wrappers,
                                 key_out,
                                 allow_key,
                                 err_out,
                                 false,
+                                bounds_out,
+                                from_trait_type,
                             ) {
                                 return Some(ok_path);
                             }
@@ -1241,18 +1454,48 @@ impl Extractor {
                         wrappers.push(wrapper);
                         return self.extract_type_inner(
                             inner,
-                            filter_generics,
+                            generic_mode,
                             wrappers,
                             key_out,
                             allow_key,
                             err_out,
                             allow_err && wrapper.is_auto_deref(),
+                            bounds_out,
+                            from_trait_type,
                         );
                     }
                 }
                 let expanded = self.expand_self_path(&path.path)?;
-                if filter_generics && expanded.len() == 1 && self.is_generic(&expanded[0]) {
-                    return None;
+                if expanded.len() == 1 && self.is_generic(&expanded[0]) {
+                    return match generic_mode {
+                        GenericMode::Filter => None,
+                        GenericMode::FieldBounds => {
+                            let mut traits = self.bounds_for_generic(&expanded[0]);
+                            if traits.is_empty() {
+                                return None;
+                            }
+                            *from_trait_type = true;
+                            let first = traits.remove(0);
+                            for extra in traits {
+                                if bounds_out.len() < MAX_TRAIT_BOUNDS
+                                    && !bounds_out.contains(&extra)
+                                {
+                                    bounds_out.push(extra);
+                                }
+                            }
+                            Some(first)
+                        }
+                        GenericMode::KeepWithBounds => {
+                            for bound in self.bounds_for_generic(&expanded[0]) {
+                                if bounds_out.len() < MAX_TRAIT_BOUNDS
+                                    && !bounds_out.contains(&bound)
+                                {
+                                    bounds_out.push(bound);
+                                }
+                            }
+                            Some(expanded)
+                        }
+                    };
                 }
                 Some(expanded)
             }
@@ -1285,8 +1528,16 @@ impl Extractor {
                     .then_some(LocalType::Tuple(elems))
             }
             _ => {
-                let extracted = self.extract_type_ref(ty, false, false)?;
-                LocalType::from_type_ref(extracted)
+                let (extracted, from_trait_type) =
+                    self.extract_type_ref_with_flag(ty, GenericMode::KeepWithBounds, false)?;
+                if from_trait_type {
+                    Some(LocalType::Chain {
+                        root: ReceiverRoot::Type(extracted),
+                        steps: Vec::new(),
+                    })
+                } else {
+                    LocalType::from_type_ref(extracted)
+                }
             }
         }
     }
@@ -1303,36 +1554,33 @@ impl Extractor {
                 }
                 Item::Struct(value) => {
                     let name = identifier(&value.ident);
-                    let prev_floor =
-                        std::mem::replace(&mut self.generics_floor, self.generics.len());
+                    let prev_floor = self.push_generics_floor();
                     let prev_owner = self.owner.replace(vec![name.clone()]);
                     let info = self.with_generics_ret(&value.generics, |this| {
                         this.extract_local_struct_info(&value.fields)
                     });
                     self.owner = prev_owner;
-                    self.generics_floor = prev_floor;
+                    self.pop_generics_floor(prev_floor);
                     insert_unique(&mut self.local_structs, (self.module.clone(), name), info);
                 }
                 Item::Enum(value) => {
                     let name = identifier(&value.ident);
-                    let prev_floor =
-                        std::mem::replace(&mut self.generics_floor, self.generics.len());
+                    let prev_floor = self.push_generics_floor();
                     let prev_owner = self.owner.replace(vec![name.clone()]);
                     let info = self.with_generics_ret(&value.generics, |this| {
                         this.extract_local_enum_info(&value.variants)
                     });
                     self.owner = prev_owner;
-                    self.generics_floor = prev_floor;
+                    self.pop_generics_floor(prev_floor);
                     insert_unique(&mut self.local_enums, (self.module.clone(), name), info);
                 }
                 Item::Type(value) => {
                     let name = identifier(&value.ident);
-                    let prev_floor =
-                        std::mem::replace(&mut self.generics_floor, self.generics.len());
+                    let prev_floor = self.push_generics_floor();
                     let ty = self.with_generics_ret(&value.generics, |this| {
-                        this.extract_type_ref(&value.ty, true, false)
+                        this.extract_type_ref(&value.ty, GenericMode::Filter, false)
                     });
-                    self.generics_floor = prev_floor;
+                    self.pop_generics_floor(prev_floor);
                     if let Some(ty) = ty {
                         insert_unique(&mut self.local_aliases, (self.module.clone(), name), ty);
                     }
@@ -1341,12 +1589,11 @@ impl Extractor {
                     if let syn::ReturnType::Type(_, ret_ty) = &function.sig.output {
                         let name = identifier(&function.sig.ident);
                         let is_async = function.sig.asyncness.is_some();
-                        let prev_floor =
-                            std::mem::replace(&mut self.generics_floor, self.generics.len());
+                        let prev_floor = self.push_generics_floor();
                         let ty = self.with_generics_ret(&function.sig.generics, |this| {
-                            this.extract_type_ref(ret_ty, true, is_async)
+                            this.extract_type_ref(ret_ty, GenericMode::Filter, is_async)
                         });
-                        self.generics_floor = prev_floor;
+                        self.pop_generics_floor(prev_floor);
                         if let Some(ty) = ty {
                             insert_unique(
                                 &mut self.local_returns,
@@ -1359,8 +1606,7 @@ impl Extractor {
                 Item::Impl(implementation) => {
                     let owner = type_path(&implementation.self_ty);
                     let owner_name = owner.as_ref().and_then(|p| p.last()).cloned();
-                    let prev_floor =
-                        std::mem::replace(&mut self.generics_floor, self.generics.len());
+                    let prev_floor = self.push_generics_floor();
                     let prev_owner = std::mem::replace(&mut self.owner, owner);
                     self.with_generics(&implementation.generics, |this| {
                         for impl_item in &implementation.items {
@@ -1370,7 +1616,7 @@ impl Extractor {
                                 let name = identifier(&method.sig.ident);
                                 let is_async = method.sig.asyncness.is_some();
                                 let ty = this.with_generics_ret(&method.sig.generics, |this| {
-                                    this.extract_type_ref(ret_ty, true, is_async)
+                                    this.extract_type_ref(ret_ty, GenericMode::Filter, is_async)
                                 });
                                 if let (Some(owner_name), Some(ty)) = (owner_name.as_ref(), ty) {
                                     insert_unique(
@@ -1383,7 +1629,7 @@ impl Extractor {
                         }
                     });
                     self.owner = prev_owner;
-                    self.generics_floor = prev_floor;
+                    self.pop_generics_floor(prev_floor);
                 }
                 _ => {}
             }
@@ -1397,7 +1643,8 @@ impl Extractor {
             syn::Fields::Named(f) => {
                 for field in &f.named {
                     if let Some(ident) = &field.ident
-                        && let Some(ty) = self.extract_type_ref(&field.ty, true, false)
+                        && let Some(ty) =
+                            self.extract_type_ref(&field.ty, GenericMode::Filter, false)
                     {
                         named.insert(identifier(ident), ty);
                     }
@@ -1406,7 +1653,7 @@ impl Extractor {
             syn::Fields::Unnamed(f) => {
                 unnamed.reserve(f.unnamed.len());
                 for field in &f.unnamed {
-                    unnamed.push(self.extract_type_ref(&field.ty, true, false));
+                    unnamed.push(self.extract_type_ref(&field.ty, GenericMode::Filter, false));
                 }
             }
             syn::Fields::Unit => {}
@@ -1426,14 +1673,15 @@ impl Extractor {
                 syn::Fields::Unnamed(u) => LocalVariantFields::Tuple(
                     u.unnamed
                         .iter()
-                        .map(|f| self.extract_type_ref(&f.ty, true, false))
+                        .map(|f| self.extract_type_ref(&f.ty, GenericMode::Filter, false))
                         .collect(),
                 ),
                 syn::Fields::Named(n) => {
                     let mut fmap = HashMap::with_capacity(n.named.len());
                     for field in &n.named {
                         if let Some(ident) = &field.ident
-                            && let Some(ty) = self.extract_type_ref(&field.ty, true, false)
+                            && let Some(ty) =
+                                self.extract_type_ref(&field.ty, GenericMode::Filter, false)
                         {
                             fmap.insert(identifier(ident), ty);
                         }
@@ -1514,6 +1762,11 @@ impl Extractor {
                 wrappers: combined,
                 key: ty.key.or_else(|| alias_ty.key.clone()),
                 err: ty.err.or_else(|| alias_ty.err.clone()),
+                bounds: if ty.bounds.is_empty() {
+                    alias_ty.bounds.clone()
+                } else {
+                    ty.bounds
+                },
                 is_async: ty.is_async || alias_ty.is_async,
             };
         }
@@ -1643,6 +1896,7 @@ impl Extractor {
                     wrappers: Vec::new(),
                     key: None,
                     err: None,
+                    bounds: Vec::new(),
                     is_async: false,
                 }));
             }
@@ -1706,6 +1960,7 @@ impl Extractor {
                             wrappers: Vec::new(),
                             key: None,
                             err: None,
+                            bounds: Vec::new(),
                             is_async: false,
                         });
                     }
@@ -1716,6 +1971,7 @@ impl Extractor {
                         wrappers: Vec::new(),
                         key: None,
                         err: None,
+                        bounds: Vec::new(),
                         is_async: false,
                     });
                 }
@@ -1940,7 +2196,7 @@ impl Extractor {
     }
 
     fn record_symbol_type(&mut self, symbol: usize, ty: &Type, is_async: bool) -> bool {
-        if let Some(ty) = self.extract_type_ref(ty, true, is_async) {
+        if let Some(ty) = self.extract_type_ref(ty, GenericMode::Filter, is_async) {
             self.syntax.symbol_types.push(SymbolType {
                 symbol,
                 module_len: self.module.len(),
@@ -1965,14 +2221,18 @@ impl Extractor {
         let mut return_wrappers = Vec::new();
         let mut ret_key = None;
         let mut ret_err = None;
+        let mut ret_bounds = Vec::new();
+        let mut ret_trait = false;
         let Some(ret_path) = self.extract_type_inner(
             ret_ty,
-            false,
+            GenericMode::KeepWithBounds,
             &mut return_wrappers,
             &mut ret_key,
             false,
             &mut ret_err,
             false,
+            &mut ret_bounds,
+            &mut ret_trait,
         ) else {
             return;
         };
@@ -1989,14 +2249,18 @@ impl Extractor {
         let mut param_wrappers = Vec::new();
         let mut param_key = None;
         let mut param_err = None;
+        let mut param_bounds = Vec::new();
+        let mut param_trait = false;
         let Some(param_path) = self.extract_type_inner(
             &first_param.ty,
-            false,
+            GenericMode::KeepWithBounds,
             &mut param_wrappers,
             &mut param_key,
             false,
             &mut param_err,
             false,
+            &mut param_bounds,
+            &mut param_trait,
         ) else {
             return;
         };
@@ -2020,7 +2284,8 @@ impl Extractor {
             syn::Fields::Named(named) => {
                 for field in &named.named {
                     if let Some(ident) = &field.ident
-                        && let Some(ty) = self.extract_type_ref(&field.ty, true, false)
+                        && let Some(ty) =
+                            self.extract_type_ref(&field.ty, GenericMode::FieldBounds, false)
                     {
                         self.syntax.fields.push(Field {
                             owner,
@@ -2032,7 +2297,9 @@ impl Extractor {
             }
             syn::Fields::Unnamed(unnamed) => {
                 for (index, field) in unnamed.unnamed.iter().enumerate() {
-                    if let Some(ty) = self.extract_type_ref(&field.ty, true, false) {
+                    if let Some(ty) =
+                        self.extract_type_ref(&field.ty, GenericMode::FieldBounds, false)
+                    {
                         self.syntax.fields.push(Field {
                             owner,
                             name: index.to_string(),
@@ -2052,7 +2319,8 @@ impl Extractor {
                 syn::Fields::Named(named) => {
                     for field in &named.named {
                         if let Some(ident) = &field.ident
-                            && let Some(ty) = self.extract_type_ref(&field.ty, true, false)
+                            && let Some(ty) =
+                                self.extract_type_ref(&field.ty, GenericMode::FieldBounds, false)
                         {
                             self.syntax.fields.push(Field {
                                 owner,
@@ -2064,7 +2332,9 @@ impl Extractor {
                 }
                 syn::Fields::Unnamed(unnamed) => {
                     for (index, field) in unnamed.unnamed.iter().enumerate() {
-                        if let Some(ty) = self.extract_type_ref(&field.ty, true, false) {
+                        if let Some(ty) =
+                            self.extract_type_ref(&field.ty, GenericMode::FieldBounds, false)
+                        {
                             self.syntax.fields.push(Field {
                                 owner,
                                 name: format!("{variant_name}::{index}"),
@@ -2216,7 +2486,8 @@ impl Extractor {
                     return None;
                 };
                 if let Some(qself) = &path.qself {
-                    let owner = self.extract_type_ref(&qself.ty, false, false)?;
+                    let owner =
+                        self.extract_type_ref(&qself.ty, GenericMode::KeepWithBounds, false)?;
                     if !owner.wrappers.is_empty() || owner.key.is_some() {
                         return None;
                     }
@@ -2287,6 +2558,9 @@ impl Extractor {
                     root: ReceiverRoot::Call(expanded),
                     steps: Vec::new(),
                 })
+            }
+            Expr::Cast(cast) if !type_contains_infer(&cast.ty) => {
+                self.local_type_from_syn(&cast.ty)
             }
             Expr::Try(tried) => self.expr_type(&tried.expr)?.unwrap_once(),
             Expr::Await(awaited) => self
@@ -3189,8 +3463,7 @@ impl Extractor {
 impl<'ast> Visit<'ast> for Extractor {
     fn visit_item(&mut self, item: &'ast Item) {
         let previous_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
-        let previous_generics_floor =
-            std::mem::replace(&mut self.generics_floor, self.generics.len());
+        let previous_generics_floor = self.push_generics_floor();
         match item {
             Item::Fn(function) => self.with_symbol(
                 &function.sig.ident,
@@ -3231,12 +3504,32 @@ impl<'ast> Visit<'ast> for Extractor {
                 if let Some((_, path, _)) = &implementation.trait_ {
                     self.reference_path(path, Kind::Reference, path.span(), false);
                 }
+                let prev_trait_methods = std::mem::replace(
+                    &mut self.trait_impl_methods,
+                    implementation.trait_.is_some().then(Vec::new),
+                );
                 self.with_generics(&implementation.generics, |this| {
                     let previous =
                         std::mem::replace(&mut this.owner, type_path(&implementation.self_ty));
                     visit::visit_item_impl(this, implementation);
+                    if let Some((_, trait_path, _)) = &implementation.trait_ {
+                        let methods = this.trait_impl_methods.take().unwrap_or_default();
+                        let mut target_path = this.owner.clone().unwrap_or_default();
+                        // Blanket impls like `impl<T> Trait for T` have no concrete target type.
+                        if target_path.len() == 1 && this.is_generic(&target_path[0]) {
+                            target_path.clear();
+                        }
+                        this.syntax.trait_impls.push(TraitImpl {
+                            module: this.module.clone(),
+                            from: this.symbol,
+                            trait_path: path_parts(trait_path),
+                            target_path,
+                            methods,
+                        });
+                    }
                     this.owner = previous;
                 });
+                self.trait_impl_methods = prev_trait_methods;
             }
             Item::Struct(value) => {
                 self.with_symbol(&value.ident, "struct", item.span(), false, |this| {
@@ -3268,7 +3561,11 @@ impl<'ast> Visit<'ast> for Extractor {
                     this.with_generics(&value.generics, |this| {
                         for field in &value.fields.named {
                             if let Some(ident) = &field.ident
-                                && let Some(ty) = this.extract_type_ref(&field.ty, true, false)
+                                && let Some(ty) = this.extract_type_ref(
+                                    &field.ty,
+                                    GenericMode::FieldBounds,
+                                    false,
+                                )
                             {
                                 this.syntax.fields.push(Field {
                                     owner,
@@ -3283,8 +3580,15 @@ impl<'ast> Visit<'ast> for Extractor {
             }
             Item::Trait(value) => {
                 self.with_symbol(&value.ident, "trait", item.span(), false, |this| {
+                    let trait_symbol = this.symbol.unwrap();
+                    for supertrait_path in this.extract_trait_bounds(&value.supertraits) {
+                        this.syntax.trait_supertraits.push(TraitSupertrait {
+                            trait_symbol,
+                            supertrait_path,
+                        });
+                    }
                     this.with_generics(&value.generics, |this| {
-                        let trait_name = this.syntax.symbols[this.symbol.unwrap()].name.clone();
+                        let trait_name = this.syntax.symbols[trait_symbol].name.clone();
                         let previous = this.owner.replace(vec![trait_name]);
                         visit::visit_item_trait(this, value);
                         this.owner = previous;
@@ -3335,7 +3639,7 @@ impl<'ast> Visit<'ast> for Extractor {
             }
             _ => visit::visit_item(self, item),
         }
-        self.generics_floor = previous_generics_floor;
+        self.pop_generics_floor(previous_generics_floor);
         self.locals_floor = previous_floor;
     }
 
@@ -3347,6 +3651,9 @@ impl<'ast> Visit<'ast> for Extractor {
             is_test(&method.attrs),
             |this| {
                 let symbol = this.symbol.unwrap();
+                if let Some(methods) = &mut this.trait_impl_methods {
+                    methods.push(symbol);
+                }
                 this.record_attr_routes(&method.attrs, symbol);
                 this.signature(&method.sig, |this| visit::visit_impl_item_fn(this, method));
             },
@@ -3412,26 +3719,24 @@ impl<'ast> Visit<'ast> for Extractor {
                 match item {
                     Item::Struct(value) => {
                         let name = identifier(&value.ident);
-                        let prev_floor =
-                            std::mem::replace(&mut self.generics_floor, self.generics.len());
+                        let prev_floor = self.push_generics_floor();
                         let prev_owner = self.owner.replace(vec![name.clone()]);
                         let info = self.with_generics_ret(&value.generics, |this| {
                             this.extract_local_struct_info(&value.fields)
                         });
                         self.owner = prev_owner;
-                        self.generics_floor = prev_floor;
+                        self.pop_generics_floor(prev_floor);
                         self.block_structs.push((name, info));
                     }
                     Item::Enum(value) => {
                         let name = identifier(&value.ident);
-                        let prev_floor =
-                            std::mem::replace(&mut self.generics_floor, self.generics.len());
+                        let prev_floor = self.push_generics_floor();
                         let prev_owner = self.owner.replace(vec![name.clone()]);
                         let info = self.with_generics_ret(&value.generics, |this| {
                             this.extract_local_enum_info(&value.variants)
                         });
                         self.owner = prev_owner;
-                        self.generics_floor = prev_floor;
+                        self.pop_generics_floor(prev_floor);
                         self.block_enums.push((name, info));
                     }
                     _ => {}
@@ -4315,6 +4620,61 @@ fn axum_handler_path(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
+fn is_marker_trait_path(path: &syn::Path) -> bool {
+    let Some(last) = path.segments.last() else {
+        return true;
+    };
+    matches!(
+        last.ident.to_string().as_str(),
+        "Send" | "Sync" | "Sized" | "Unpin" | "Copy" | "UnwindSafe" | "RefUnwindSafe"
+    )
+}
+
+fn is_common_std_trait_path(path: &[String]) -> bool {
+    let Some(last) = path.last() else {
+        return false;
+    };
+    matches!(
+        last.as_str(),
+        "Clone"
+            | "Debug"
+            | "Display"
+            | "Default"
+            | "PartialEq"
+            | "Eq"
+            | "PartialOrd"
+            | "Ord"
+            | "Hash"
+            | "Error"
+            | "Any"
+            | "ToString"
+            | "ToOwned"
+            | "AsRef"
+            | "AsMut"
+            | "Borrow"
+            | "BorrowMut"
+            | "Deref"
+            | "DerefMut"
+            | "From"
+            | "Into"
+            | "TryFrom"
+            | "TryInto"
+            | "Iterator"
+            | "IntoIterator"
+            | "DoubleEndedIterator"
+            | "ExactSizeIterator"
+            | "Future"
+            | "Read"
+            | "Write"
+            | "Seek"
+            | "BufRead"
+            | "Fn"
+            | "FnMut"
+            | "FnOnce"
+            | "Drop"
+    )
+}
+
 fn is_test(attributes: &[syn::Attribute]) -> bool {
     attributes.iter().any(|attribute| {
         attribute.path().segments.last().is_some_and(|segment| {
@@ -4707,6 +5067,7 @@ mod tests {
                 wrappers: vec![],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: false,
             })
         );
@@ -4717,6 +5078,7 @@ mod tests {
                 wrappers: vec![Wrapper::Fallible],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: true,
             })
         );
@@ -4728,6 +5090,7 @@ mod tests {
                 wrappers: vec![],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: false,
             })
         );
@@ -4894,6 +5257,7 @@ mod tests {
                 wrappers: vec![Wrapper::Arc, Wrapper::Mutex],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: false,
             }
         );
@@ -4907,9 +5271,11 @@ mod tests {
                     wrappers: vec![],
                     key: None,
                     err: None,
+                    bounds: vec![],
                     is_async: false,
                 })),
                 err: None,
+                bounds: vec![],
                 is_async: false,
             }
         );
@@ -4920,6 +5286,7 @@ mod tests {
                 wrappers: vec![Wrapper::Fallible, Wrapper::Mutex],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: false,
             }
         );
@@ -4961,6 +5328,7 @@ mod tests {
                 wrappers: vec![Wrapper::Mutex],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: false,
             })
         );
@@ -4984,6 +5352,7 @@ mod tests {
                         wrappers: vec![],
                         key: None,
                         err: None,
+                        bounds: vec![],
                         is_async: false,
                     }),
                     steps: vec![ReceiverStep::Field("shared".into())],
@@ -5035,6 +5404,7 @@ mod tests {
                 wrappers: vec![Wrapper::Collection],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: false,
             })
         );
@@ -5104,6 +5474,7 @@ mod tests {
                 wrappers: vec![Wrapper::Box],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: false,
             })
         );
@@ -5121,6 +5492,7 @@ mod tests {
                 wrappers: vec![Wrapper::Arc, Wrapper::Mutex],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: false,
             })
         );
@@ -5142,6 +5514,7 @@ mod tests {
                 wrappers: vec![Wrapper::Box],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: false,
             })
         );
@@ -5211,6 +5584,7 @@ mod tests {
                 wrappers: vec![Wrapper::Box],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: false,
             })
         );
@@ -5286,8 +5660,10 @@ mod tests {
                     wrappers: vec![],
                     key: None,
                     err: None,
+                    bounds: vec![],
                     is_async: false,
                 })),
+                bounds: vec![],
                 is_async: false,
             }
         );
@@ -5446,6 +5822,7 @@ mod tests {
                 wrappers: vec![Wrapper::Collection],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: false,
             })
         );
@@ -5555,6 +5932,7 @@ mod tests {
                 wrappers: vec![Wrapper::Box],
                 key: None,
                 err: None,
+                bounds: vec![],
                 is_async: false,
             })
         );
@@ -5651,6 +6029,276 @@ mod tests {
         assert!(
             !syntax.receivers.iter().any(|rc| rc.reference == ambig_ref),
             "ambiguous unqualified variant with unknown scrutinee must stay unbound"
+        );
+    }
+
+    #[test]
+    fn extracts_trait_impl_metadata_supertraits_and_trait_dispatch_receivers() {
+        let src = concat!(
+            "pub trait Base {\n",
+            "    fn base(&self);\n",
+            "}\n",
+            "pub trait Scanner: Base + Send {\n",
+            "    fn scan(&self);\n",
+            "}\n",
+            "pub trait Reporter {\n",
+            "    fn report(&self);\n",
+            "}\n",
+            "pub struct Worker;\n",
+            "impl Worker {\n",
+            "    pub fn inherent_only(&self) {}\n",
+            "}\n",
+            "impl Scanner for Worker {\n",
+            "    fn scan(&self) { self.inherent_only(); }\n",
+            "}\n",
+            "impl std::fmt::Display for Worker {\n",
+            "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }\n",
+            "}\n",
+            "impl<T> Reporter for T {\n",
+            "    fn report(&self) {}\n",
+            "}\n",
+            "struct Holder<T: Scanner> {\n",
+            "    scanner: T,\n",
+            "    boxed: Box<dyn Scanner + Send>,\n",
+            "}\n",
+            "impl<T: Scanner> Holder<T> {\n",
+            "    fn run_all(&self, direct: &T) {\n",
+            "        self.scanner.scan();\n",
+            "        self.boxed.scan();\n",
+            "        direct.scan();\n",
+            "    }\n",
+            "}\n",
+            "fn via_dyn(s: &dyn Scanner, b: Box<dyn Scanner + Send + Sync>, a: std::sync::Arc<dyn Scanner>) {\n",
+            "    s.scan();\n",
+            "    b.scan();\n",
+            "    a.scan();\n",
+            "}\n",
+            "fn via_impl(s: impl Scanner + Reporter, r: &impl Scanner) {\n",
+            "    s.scan();\n",
+            "    s.report();\n",
+            "    r.scan();\n",
+            "}\n",
+            "fn via_generic<T: Send + Scanner, U>(t: &T, u: &U) where U: Reporter + Scanner {\n",
+            "    t.scan();\n",
+            "    u.report();\n",
+            "    u.scan();\n",
+            "}\n",
+            "fn make_dyn() -> Box<dyn Scanner> { todo!() }\n",
+            "fn make_impl() -> impl Scanner { Worker }\n",
+        );
+        let syntax = parse(src).unwrap();
+
+        // Supertrait `Scanner: Base + Send` skips marker `Send` and records `Base`.
+        let scanner_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.kind == "trait" && s.name == "Scanner")
+            .unwrap();
+        assert_eq!(
+            syntax.trait_supertraits,
+            vec![TraitSupertrait {
+                trait_symbol: scanner_idx,
+                supertrait_path: vec!["Base".into()],
+            }]
+        );
+
+        // `trait_impls` records trait impl blocks ONLY (never inherent `impl Worker`),
+        // and clears `target_path` for blanket `impl<T> Reporter for T`.
+        assert_eq!(syntax.trait_impls.len(), 3, "{:#?}", syntax.trait_impls);
+        let worker_scan_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.path == ["Worker", "scan"])
+            .unwrap();
+        let worker_fmt_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.path == ["Worker", "fmt"])
+            .unwrap();
+        let blanket_report_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.path == ["T", "report"])
+            .unwrap();
+        assert_eq!(
+            syntax.trait_impls[0],
+            TraitImpl {
+                module: vec![],
+                from: None,
+                trait_path: vec!["Scanner".into()],
+                target_path: vec!["Worker".into()],
+                methods: vec![worker_scan_idx],
+            }
+        );
+        assert_eq!(
+            syntax.trait_impls[1],
+            TraitImpl {
+                module: vec![],
+                from: None,
+                trait_path: vec!["std".into(), "fmt".into(), "Display".into()],
+                target_path: vec!["Worker".into()],
+                methods: vec![worker_fmt_idx],
+            }
+        );
+        assert_eq!(
+            syntax.trait_impls[2],
+            TraitImpl {
+                module: vec![],
+                from: None,
+                trait_path: vec!["Reporter".into()],
+                target_path: vec![],
+                methods: vec![blanket_report_idx],
+            }
+        );
+
+        // Struct fields `Holder.scanner` (`T: Scanner`) and `Holder.boxed` (`Box<dyn Scanner + Send>`).
+        let holder_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.kind == "struct" && s.name == "Holder")
+            .unwrap();
+        let field_ty = |name: &str| {
+            &syntax
+                .fields
+                .iter()
+                .find(|f| f.owner == holder_idx && f.name == name)
+                .unwrap()
+                .ty
+        };
+        assert_eq!(
+            field_ty("scanner"),
+            &TypeRef {
+                path: vec!["Scanner".into()],
+                wrappers: vec![],
+                key: None,
+                err: None,
+                bounds: vec![],
+                is_async: false,
+            }
+        );
+        assert_eq!(
+            field_ty("boxed"),
+            &TypeRef {
+                path: vec!["Scanner".into()],
+                wrappers: vec![Wrapper::Box],
+                key: None,
+                err: None,
+                bounds: vec![],
+                is_async: false,
+            }
+        );
+
+        // Return types `Box<dyn Scanner>` and `impl Scanner`.
+        let sym_ty = |name: &str| {
+            let idx = syntax.symbols.iter().position(|s| s.name == name).unwrap();
+            &syntax
+                .symbol_types
+                .iter()
+                .find(|st| st.symbol == idx)
+                .unwrap()
+                .ty
+        };
+        assert_eq!(
+            sym_ty("make_dyn"),
+            &TypeRef {
+                path: vec!["Scanner".into()],
+                wrappers: vec![Wrapper::Box],
+                key: None,
+                err: None,
+                bounds: vec![],
+                is_async: false,
+            }
+        );
+        assert_eq!(
+            sym_ty("make_impl"),
+            &TypeRef {
+                path: vec!["Scanner".into()],
+                wrappers: vec![],
+                key: None,
+                err: None,
+                bounds: vec![],
+                is_async: false,
+            }
+        );
+
+        // Receiver chains on `&dyn`, `Box<dyn>`, `Arc<dyn>`, `impl A + B`, `<T: Scanner>`, `where U: Reporter + Scanner`.
+        let chain_at = |line: usize, method: &str| {
+            let ref_idx = syntax
+                .references
+                .iter()
+                .position(|r| r.line == line && r.kind == Kind::Method && r.path == [method])
+                .unwrap();
+            syntax
+                .receivers
+                .iter()
+                .find(|rc| rc.reference == ref_idx)
+                .unwrap()
+        };
+        assert_eq!(
+            chain_at(35, "scan").root,
+            ReceiverRoot::Type(TypeRef {
+                path: vec!["Scanner".into()],
+                wrappers: vec![],
+                key: None,
+                err: None,
+                bounds: vec![],
+                is_async: false,
+            })
+        );
+        assert_eq!(
+            chain_at(36, "scan").root,
+            ReceiverRoot::Type(TypeRef {
+                path: vec!["Scanner".into()],
+                wrappers: vec![Wrapper::Box],
+                key: None,
+                err: None,
+                bounds: vec![],
+                is_async: false,
+            })
+        );
+        assert_eq!(
+            chain_at(37, "scan").root,
+            ReceiverRoot::Type(TypeRef {
+                path: vec!["Scanner".into()],
+                wrappers: vec![Wrapper::Arc],
+                key: None,
+                err: None,
+                bounds: vec![],
+                is_async: false,
+            })
+        );
+        assert_eq!(
+            chain_at(40, "scan").root,
+            ReceiverRoot::Type(TypeRef {
+                path: vec!["Scanner".into()],
+                wrappers: vec![],
+                key: None,
+                err: None,
+                bounds: vec![vec!["Reporter".into()]],
+                is_async: false,
+            })
+        );
+        assert_eq!(
+            chain_at(45, "scan").root,
+            ReceiverRoot::Type(TypeRef {
+                path: vec!["T".into()],
+                wrappers: vec![],
+                key: None,
+                err: None,
+                bounds: vec![vec!["Scanner".into()]],
+                is_async: false,
+            })
+        );
+        assert_eq!(
+            chain_at(46, "report").root,
+            ReceiverRoot::Type(TypeRef {
+                path: vec!["U".into()],
+                wrappers: vec![],
+                key: None,
+                err: None,
+                bounds: vec![vec!["Reporter".into()], vec!["Scanner".into()]],
+                is_async: false,
+            })
         );
     }
 }

@@ -19,7 +19,7 @@ use justless_syntax::rust_syntax::{
 };
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 27;
+const FACTS_VERSION: u32 = 28;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -160,6 +160,10 @@ pub struct Index {
     by_name: BTreeMap<String, Vec<usize>>,
     incoming: Vec<Vec<usize>>,
     outgoing: Vec<Vec<usize>>,
+    /// Methods declared in Rust external-trait `impl ExternalTrait for LocalType`
+    /// blocks, mapping `method_def_id -> target_type_def_id`. Persisted in the
+    /// fast binary graph section so warm opens match cold builds.
+    external_trait_impls: BTreeMap<usize, usize>,
     /// The parsed files behind the index, kept to rebuild it with removed
     /// definitions restored. An index built that way has none.
     source: Option<Box<Source>>,
@@ -464,8 +468,15 @@ impl Index {
             by_name: BTreeMap::new(),
             incoming: Vec::new(),
             outgoing: Vec::new(),
+            external_trait_impls: BTreeMap::new(),
             source: None,
         }
+    }
+
+    /// Whether `id` is a Rust method implementing an external trait on a local
+    /// workspace type (e.g. `impl syn::visit::Visit for Extractor`).
+    pub(crate) fn is_external_trait_impl(&self, id: usize) -> bool {
+        self.external_trait_impls.contains_key(&id)
     }
 
     pub fn open(workspace: &Workspace) -> Result<Self> {
@@ -857,6 +868,7 @@ impl Index {
             by_name: BTreeMap::new(),
             incoming: Vec::new(),
             outgoing: Vec::new(),
+            external_trait_impls: BTreeMap::new(),
             source: None,
         };
         let parsed = |file: &str| overlay.parsed(cache, file);
@@ -960,7 +972,7 @@ impl Index {
                     });
             }
         }
-        let resolver = Resolver {
+        let mut resolver = Resolver {
             aliases: imports
                 .values()
                 .flat_map(HashMap::values)
@@ -978,6 +990,8 @@ impl Index {
             def_returns,
             def_passthroughs,
             struct_fields,
+            trait_supertraits: HashMap::new(),
+            type_traits: HashMap::new(),
             targets: &targets,
             definitions: &index.definitions,
             by_name: index
@@ -993,6 +1007,162 @@ impl Index {
         let mut unit_module = Vec::new();
         let mut ref_path = Vec::new();
         let mut ref_module = Vec::new();
+        for (unit, &origin) in units.iter().zip(&origins) {
+            let syntax = &parsed(&unit.file).syntax;
+            for st in &syntax.trait_supertraits {
+                if st.trait_symbol >= syntax.symbols.len() {
+                    continue;
+                }
+                let trait_id = origin + st.trait_symbol;
+                let slices: Vec<&str> = st.supertrait_path.iter().map(String::as_str).collect();
+                if let Some(ids) = resolver.resolve_path(
+                    unit.namespace(),
+                    resolver.def_module(trait_id),
+                    None,
+                    &slices,
+                    IMPORT_HOPS,
+                    0,
+                ) {
+                    let supers: Vec<usize> = ids
+                        .iter()
+                        .copied()
+                        .filter(|&id| id != trait_id && index.definitions[id].kind == "trait")
+                        .collect();
+                    if !supers.is_empty() {
+                        let entry = resolver.trait_supertraits.entry(trait_id).or_default();
+                        for sid in supers {
+                            if !entry.contains(&sid) {
+                                entry.push(sid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (unit, &origin) in units.iter().zip(&origins) {
+            unit_module.clear();
+            unit_module.extend(unit.module.iter().map(String::as_str));
+            let syntax = &parsed(&unit.file).syntax;
+            for ti in &syntax.trait_impls {
+                let full_module = if ti.module.is_empty() {
+                    unit_module.as_slice()
+                } else {
+                    ref_module.clear();
+                    ref_module.extend_from_slice(&unit_module);
+                    ref_module.extend(ti.module.iter().map(String::as_str));
+                    ref_module.as_slice()
+                };
+                let from_id = ti
+                    .from
+                    .filter(|&id| id < syntax.symbols.len())
+                    .map(|id| origin + id);
+                let trait_slices: Vec<&str> = ti.trait_path.iter().map(String::as_str).collect();
+                let trait_ids: Vec<usize> = resolver
+                    .resolve_path(
+                        unit.namespace(),
+                        full_module,
+                        from_id,
+                        &trait_slices,
+                        IMPORT_HOPS,
+                        0,
+                    )
+                    .map(|ids| {
+                        ids.iter()
+                            .copied()
+                            .filter(|&id| index.definitions[id].kind == "trait")
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let target_type_id = (!ti.target_path.is_empty())
+                    .then(|| {
+                        let target_slices: Vec<&str> =
+                            ti.target_path.iter().map(String::as_str).collect();
+                        let [raw_id] = resolver.resolve_path(
+                            unit.namespace(),
+                            full_module,
+                            from_id,
+                            &target_slices,
+                            IMPORT_HOPS,
+                            0,
+                        )?
+                        else {
+                            return None;
+                        };
+                        match resolver.peel_aliases(EvalType::workspace(*raw_id)) {
+                            EvalType::Workspace {
+                                def_id,
+                                wrappers,
+                                is_async: false,
+                                ..
+                            } if wrappers.is_empty()
+                                && matches!(
+                                    index.definitions[def_id].kind.as_str(),
+                                    "struct" | "enum" | "union"
+                                ) =>
+                            {
+                                Some(def_id)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .flatten();
+                if !trait_ids.is_empty() {
+                    if let Some(target_id) = target_type_id {
+                        let entry = resolver.type_traits.entry(target_id).or_default();
+                        for &tid in &trait_ids {
+                            if !entry.contains(&tid) {
+                                entry.push(tid);
+                            }
+                        }
+                    }
+                    for &method_sym in &ti.methods {
+                        if method_sym >= syntax.symbols.len() {
+                            continue;
+                        }
+                        let impl_method_id = origin + method_sym;
+                        let method_name = syntax.symbols[method_sym].name.as_str();
+                        let decl_line = index.definitions[impl_method_id].declaration;
+                        for &tid in &trait_ids {
+                            if let Some(trait_method_ids) =
+                                resolver.lookup_method_on_def(tid, method_name)
+                            {
+                                for &trait_method_id in trait_method_ids {
+                                    if trait_method_id != impl_method_id
+                                        && seen.insert((
+                                            Some(trait_method_id),
+                                            impl_method_id,
+                                            unit.file.as_str(),
+                                            decl_line,
+                                            Kind::Method as u8,
+                                        ))
+                                    {
+                                        index.edges.push(Edge {
+                                            from: Some(trait_method_id),
+                                            to: impl_method_id,
+                                            kind: Kind::Method,
+                                            inferred: true,
+                                            location: Location {
+                                                file: unit.file.clone(),
+                                                start: decl_line,
+                                                end: decl_line,
+                                            },
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(target_id) = target_type_id {
+                    for &method_sym in &ti.methods {
+                        if method_sym < syntax.symbols.len() {
+                            index
+                                .external_trait_impls
+                                .insert(origin + method_sym, target_id);
+                        }
+                    }
+                }
+            }
+        }
         for (unit, origin) in units.iter().zip(&origins) {
             unit_module.clear();
             unit_module.extend(unit.module.iter().map(String::as_str));
@@ -2997,6 +3167,7 @@ impl Index {
         let mut best = HashMap::<usize, (usize, bool)>::new();
         let mut heap = BinaryHeap::<Reverse<(usize, bool, bool, usize)>>::new();
         let mut type_seeds = HashSet::<usize>::new();
+        let mut bridged_types = HashSet::<usize>::new();
 
         let push = |best: &mut HashMap<usize, (usize, bool)>,
                     heap: &mut BinaryHeap<Reverse<(usize, bool, bool, usize)>>,
@@ -3054,8 +3225,19 @@ impl Index {
                 continue;
             }
             expanded += 1;
+            // External-trait `impl` bridge: when reverse-BFS reaches a method in
+            // `impl ExternalTrait for LocalType` (never an inherent method!),
+            // bridge to `LocalType` so its direct construction/reference sites
+            // continue into the tests exercising `LocalType`.
+            if let Some(&target_type) = self.external_trait_impls.get(&node)
+                && target_type < self.definitions.len()
+                && keep(&self.definitions[target_type].location.file)
+            {
+                bridged_types.insert(target_type);
+                push(&mut best, &mut heap, target_type, hops + 1, true);
+            }
             let node_def = &self.definitions[node];
-            let allow_type_ref = type_seeds.contains(&node);
+            let allow_type_ref = type_seeds.contains(&node) || bridged_types.contains(&node);
             let in_schema = self.is_schema_file(&node_def.location.file) && node_def.kind != "file";
             for edge in self.incoming(node) {
                 let edge_ok = is_call(edge.kind)
@@ -4513,6 +4695,10 @@ struct Resolver<'a> {
     def_passthroughs: Vec<Option<&'a GenericPassthrough>>,
     /// Named/tuple fields of each Rust struct/union, indexed by struct `def_id`.
     struct_fields: HashMap<usize, HashMap<&'a str, &'a TypeRef>>,
+    /// Workspace supertraits for each local trait `def_id`.
+    trait_supertraits: HashMap<usize, Vec<usize>>,
+    /// Local workspace traits implemented by each concrete workspace type `def_id`.
+    type_traits: HashMap<usize, Vec<usize>>,
     targets: &'a [Target],
     definitions: &'a [Definition],
     by_name: HashMap<&'a str, &'a [usize]>,
@@ -4530,6 +4716,7 @@ enum LockFlavor {
 enum EvalType<'a> {
     Workspace {
         def_id: usize,
+        extra_traits: Vec<usize>,
         wrappers: Vec<Wrapper>,
         key: Option<Box<EvalType<'a>>>,
         err: Option<Box<EvalType<'a>>>,
@@ -4554,6 +4741,7 @@ impl<'a> EvalType<'a> {
     fn workspace(def_id: usize) -> Self {
         Self::Workspace {
             def_id,
+            extra_traits: Vec::new(),
             wrappers: Vec::new(),
             key: None,
             err: None,
@@ -4583,12 +4771,14 @@ impl<'a> EvalType<'a> {
         match self {
             Self::Workspace {
                 def_id,
+                extra_traits,
                 wrappers,
                 key,
                 err,
                 ..
             } => Self::Workspace {
                 def_id,
+                extra_traits,
                 wrappers,
                 key,
                 err,
@@ -4802,6 +4992,7 @@ impl<'a> Resolver<'a> {
             resolved.extend(ids.iter().map(|&id| (id, reference.kind, inferred)));
         }
         let mut parent_alias: Option<usize> = None;
+        let mut parent_trait_or_type: Option<usize> = None;
         if want_parent
             && let Some(ids) = self.lookup(
                 unit,
@@ -4814,12 +5005,12 @@ impl<'a> Resolver<'a> {
             if !found_full
                 && reference.kind == Kind::Method
                 && let [only] = ids
-                && matches!(
-                    self.definitions[*only].kind.as_str(),
-                    "type" | "associated type"
-                )
             {
-                parent_alias = Some(*only);
+                match self.definitions[*only].kind.as_str() {
+                    "type" | "associated type" => parent_alias = Some(*only),
+                    "trait" | "struct" | "enum" | "union" => parent_trait_or_type = Some(*only),
+                    _ => {}
+                }
             }
             let kind = if reference.kind == Kind::Import {
                 Kind::Import
@@ -4854,6 +5045,18 @@ impl<'a> Resolver<'a> {
                 resolved,
             );
             return;
+        }
+        if !found_full
+            && reference.kind == Kind::Method
+            && let Some(owner_id) = parent_trait_or_type
+            && let Some(name) = path.last()
+        {
+            let matches = self.lookup_method_with_traits(owner_id, &[], name.as_str());
+            if !matches.is_empty() {
+                let inferred = matches.len() > 1;
+                resolved.extend(matches.into_iter().map(|id| (id, reference.kind, inferred)));
+                return;
+            }
         }
         // A method on a declared `Box<Widget>`, `Rc<Widget>`, `Arc<Widget>` or
         // generic `T` that resolved to nothing can deref to a workspace type, so
@@ -5050,6 +5253,7 @@ impl<'a> Resolver<'a> {
                 "default" | "from" | "clone" => Some(EvalType::workspace(concrete)),
                 "try_from" | "from_str" => Some(EvalType::Workspace {
                     def_id: concrete,
+                    extra_traits: Vec::new(),
                     wrappers: vec![Wrapper::Fallible],
                     key: None,
                     err: None,
@@ -5735,16 +5939,28 @@ impl<'a> Resolver<'a> {
                     };
                 }
                 match cur {
-                    EvalType::Workspace { def_id, .. } => {
-                        if let Some(ids) = self.lookup_method_on_def(def_id, method) {
-                            return self.resolve_call_return(ids);
+                    EvalType::Workspace {
+                        def_id,
+                        extra_traits,
+                        ..
+                    } => {
+                        let matches = self.lookup_method_with_traits(def_id, &extra_traits, method);
+                        if !matches.is_empty() {
+                            return self.resolve_call_return(&matches);
                         }
                         if depth < ALIAS_HOPS
                             && let Some(next) = self.expand_alias_once(def_id)
                         {
                             return self.apply_step(unit, module, from, next, step, depth + 1);
                         }
-                        (method == "clone").then_some(EvalType::workspace(def_id))
+                        (method == "clone").then_some(EvalType::Workspace {
+                            def_id,
+                            extra_traits,
+                            wrappers: Vec::new(),
+                            key: None,
+                            err: None,
+                            is_async: false,
+                        })
                     }
                     EvalType::External {
                         namespace,
@@ -5822,10 +6038,16 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             match eval {
-                EvalType::Workspace { def_id, .. } => {
-                    if let Some(ids) = self.lookup_method_on_def(def_id, method) {
-                        let inferred = ids.len() > 1;
-                        resolved.extend(ids.iter().map(|&id| (id, reference.kind, inferred)));
+                EvalType::Workspace {
+                    def_id,
+                    extra_traits,
+                    ..
+                } => {
+                    let matches = self.lookup_method_with_traits(def_id, &extra_traits, method);
+                    if !matches.is_empty() {
+                        let inferred = matches.len() > 1;
+                        resolved
+                            .extend(matches.into_iter().map(|id| (id, reference.kind, inferred)));
                         return;
                     }
                     if let Some(next) = self.expand_alias_once(def_id) {
@@ -6003,7 +6225,32 @@ impl<'a> Resolver<'a> {
             .as_deref()
             .and_then(|e| self.resolve_type_ref(namespace, module, from, e))
             .map(Box::new);
+        let mut resolved_bounds = Vec::new();
+        for bound in &ty.bounds {
+            if bound.is_empty() {
+                continue;
+            }
+            let bslices: Vec<&'a str> = bound.iter().map(String::as_str).collect();
+            if let Some(ids) = self.resolve_path(namespace, module, from, &bslices, IMPORT_HOPS, 0)
+            {
+                for &id in ids {
+                    if self.definitions[id].kind == "trait" && !resolved_bounds.contains(&id) {
+                        resolved_bounds.push(id);
+                    }
+                }
+            }
+        }
         if ty.path.is_empty() {
+            if let Some((&first, rest)) = resolved_bounds.split_first() {
+                return Some(EvalType::Workspace {
+                    def_id: first,
+                    extra_traits: rest.to_vec(),
+                    wrappers,
+                    key,
+                    err,
+                    is_async: ty.is_async,
+                });
+            }
             return (key.is_some() || err.is_some()).then(|| EvalType::External {
                 namespace,
                 module: module.to_vec(),
@@ -6023,6 +6270,7 @@ impl<'a> Resolver<'a> {
             wrappers,
             key,
             err,
+            resolved_bounds,
             ty.is_async,
         )
     }
@@ -6037,6 +6285,7 @@ impl<'a> Resolver<'a> {
         wrappers: Vec<Wrapper>,
         key: Option<Box<EvalType<'a>>>,
         err: Option<Box<EvalType<'a>>>,
+        resolved_bounds: Vec<usize>,
         is_async: bool,
     ) -> Option<EvalType<'a>> {
         match self.resolve_path(namespace, module, from, &slices, IMPORT_HOPS, 0) {
@@ -6044,23 +6293,42 @@ impl<'a> Resolver<'a> {
                 self.definitions[*id].kind.as_str(),
                 "struct" | "enum" | "union" | "trait" | "type" | "associated type"
             )
-            .then_some(EvalType::Workspace {
-                def_id: *id,
-                wrappers,
-                key,
-                err,
-                is_async,
+            .then(|| {
+                let extra_traits = resolved_bounds
+                    .into_iter()
+                    .filter(|&tid| tid != *id)
+                    .collect();
+                EvalType::Workspace {
+                    def_id: *id,
+                    extra_traits,
+                    wrappers,
+                    key,
+                    err,
+                    is_async,
+                }
             }),
             Some(_) => None,
-            None => Some(EvalType::External {
-                namespace,
-                module: module.to_vec(),
-                path: slices,
-                wrappers,
-                key,
-                err,
-                is_async,
-            }),
+            None => {
+                if let Some((&first, rest)) = resolved_bounds.split_first() {
+                    return Some(EvalType::Workspace {
+                        def_id: first,
+                        extra_traits: rest.to_vec(),
+                        wrappers,
+                        key,
+                        err,
+                        is_async,
+                    });
+                }
+                Some(EvalType::External {
+                    namespace,
+                    module: module.to_vec(),
+                    path: slices,
+                    wrappers,
+                    key,
+                    err,
+                    is_async,
+                })
+            }
         }
     }
 
@@ -6084,6 +6352,7 @@ impl<'a> Resolver<'a> {
         for _ in 0..ALIAS_HOPS {
             let EvalType::Workspace {
                 def_id,
+                extra_traits,
                 wrappers,
                 key,
                 err,
@@ -6095,6 +6364,7 @@ impl<'a> Resolver<'a> {
             let Some(next) = self.expand_alias_once(def_id) else {
                 ty = EvalType::Workspace {
                     def_id,
+                    extra_traits,
                     wrappers,
                     key,
                     err,
@@ -6106,6 +6376,7 @@ impl<'a> Resolver<'a> {
             match next {
                 EvalType::Workspace {
                     def_id: next_id,
+                    extra_traits: mut next_traits,
                     wrappers: next_wrappers,
                     key: next_key,
                     err: next_err,
@@ -6117,8 +6388,14 @@ impl<'a> Resolver<'a> {
                             combined.push(w);
                         }
                     }
+                    for tid in extra_traits {
+                        if tid != next_id && !next_traits.contains(&tid) {
+                            next_traits.push(tid);
+                        }
+                    }
                     ty = EvalType::Workspace {
                         def_id: next_id,
+                        extra_traits: next_traits,
                         wrappers: combined,
                         key: key.or(next_key),
                         err: err.or(next_err),
@@ -6165,6 +6442,66 @@ impl<'a> Resolver<'a> {
             &self.def_path[def_id],
             &[method],
         )
+    }
+
+    /// Resolves `method` on `def_id`, checking direct members first and then
+    /// workspace traits (supertraits of `def_id`, `extra_traits`, or workspace
+    /// traits implemented by concrete type `def_id`).
+    fn lookup_method_with_traits(
+        &self,
+        def_id: usize,
+        extra_traits: &[usize],
+        method: &'a str,
+    ) -> Vec<usize> {
+        if let Some(ids) = self.lookup_method_on_def(def_id, method) {
+            return ids.to_vec();
+        }
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        if self.definitions[def_id].kind == "trait" {
+            visited.insert(def_id);
+            if let Some(supers) = self.trait_supertraits.get(&def_id) {
+                for &sid in supers {
+                    if visited.insert(sid) {
+                        queue.push_back(sid);
+                    }
+                }
+            }
+        } else if let Some(impl_traits) = self.type_traits.get(&def_id) {
+            for &tid in impl_traits {
+                if visited.insert(tid) {
+                    queue.push_back(tid);
+                }
+            }
+        }
+        for &tid in extra_traits {
+            if visited.insert(tid) {
+                queue.push_back(tid);
+            }
+        }
+        let mut matches = Vec::new();
+        let mut steps = 0usize;
+        while let Some(tid) = queue.pop_front() {
+            if steps >= 16 {
+                break;
+            }
+            steps += 1;
+            if let Some(ids) = self.lookup_method_on_def(tid, method) {
+                for &id in ids {
+                    if !matches.contains(&id) {
+                        matches.push(id);
+                    }
+                }
+            }
+            if let Some(supers) = self.trait_supertraits.get(&tid) {
+                for &sid in supers {
+                    if visited.insert(sid) {
+                        queue.push_back(sid);
+                    }
+                }
+            }
+        }
+        matches
     }
 
     fn resolve_call_return(&self, ids: &[usize]) -> Option<EvalType<'a>> {
@@ -7210,7 +7547,8 @@ fn try_fast_open(
         return None;
     }
 
-    let (definitions, edges, by_name) = binary::decode_graph(graph_bytes).ok()?;
+    let (definitions, edges, by_name, external_trait_impls) =
+        binary::decode_graph(graph_bytes).ok()?;
     let mut index_by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (id, def) in definitions.iter().enumerate() {
         index_by_file
@@ -7269,6 +7607,7 @@ fn try_fast_open(
         by_name,
         incoming,
         outgoing,
+        external_trait_impls,
         source: Some(Box::new(Source::Lazy {
             raw_bytes: sections.raw.to_vec(),
             grammars,
@@ -7359,9 +7698,10 @@ mod binary {
     use justless_syntax::idl_graph::{self, IdlLanguage};
     use justless_syntax::polyglot::{self, Grammar};
     use justless_syntax::rust_syntax::{
-        Field, GenericPassthrough, HttpMethod, Import, Kind, MAX_WRAPPERS, ModuleFile,
-        ReceiverChain, ReceiverExpr, ReceiverRoot, ReceiverStep, Reference, RouteHandler,
-        RustRoute, Symbol, SymbolType, Syntax, TypeRef, Wrapper,
+        Field, GenericPassthrough, HttpMethod, Import, Kind, MAX_TRAIT_BOUNDS, MAX_WRAPPERS,
+        ModuleFile, ReceiverChain, ReceiverExpr, ReceiverRoot, ReceiverStep, Reference,
+        RouteHandler, RustRoute, Symbol, SymbolType, Syntax, TraitImpl, TraitSupertrait, TypeRef,
+        Wrapper,
     };
 
     const MAGIC: &[u8; 4] = b"JLIX";
@@ -7626,6 +7966,15 @@ mod binary {
             }
         }
 
+        write_varint(&mut graph, index.external_trait_impls.len() as u64);
+        let mut prev_method: u64 = 0;
+        for (&method_id, &target_id) in &index.external_trait_impls {
+            let m_u64 = method_id as u64;
+            write_zigzag(&mut graph, m_u64.wrapping_sub(prev_method) as i64);
+            prev_method = m_u64;
+            write_varint(&mut graph, target_id as u64);
+        }
+
         write_varint(&mut out, interner.strings.len() as u64);
         for value in &interner.strings {
             write_raw_str(&mut out, value);
@@ -7703,7 +8052,12 @@ mod binary {
         Ok((metas, skipped_binaries, &bytes[reader.pos..]))
     }
 
-    type DecodedGraph = (Vec<Definition>, Vec<Edge>, BTreeMap<String, Vec<usize>>);
+    type DecodedGraph = (
+        Vec<Definition>,
+        Vec<Edge>,
+        BTreeMap<String, Vec<usize>>,
+        BTreeMap<usize, usize>,
+    );
 
     pub(super) fn decode_graph(bytes: &[u8]) -> Result<DecodedGraph> {
         let mut reader = Reader::new(bytes);
@@ -7829,8 +8183,24 @@ mod binary {
             by_name.insert(name, ids);
         }
 
+        let ext_trait_count = reader.read_usize()?;
+        let mut external_trait_impls = BTreeMap::new();
+        let mut prev_method: u64 = 0;
+        for _ in 0..ext_trait_count {
+            let delta = reader.read_zigzag()?;
+            let method_u64 = prev_method.wrapping_add(delta as u64);
+            prev_method = method_u64;
+            let method_id = usize::try_from(method_u64)?;
+            let target_id = reader.read_usize()?;
+            ensure!(
+                method_id < definitions.len() && target_id < definitions.len(),
+                "invalid external trait impl mapping ({method_id} -> {target_id})"
+            );
+            external_trait_impls.insert(method_id, target_id);
+        }
+
         ensure!(reader.remaining() == 0, "trailing bytes in index graph");
-        Ok((definitions, edges, by_name))
+        Ok((definitions, edges, by_name, external_trait_impls))
     }
 
     pub(super) fn encode_raw_section(
@@ -8002,7 +8372,9 @@ mod binary {
             || !parsed.syntax.fields.is_empty()
             || !parsed.syntax.receivers.is_empty()
             || !parsed.syntax.passthroughs.is_empty()
-            || !parsed.syntax.routes.is_empty();
+            || !parsed.syntax.routes.is_empty()
+            || !parsed.syntax.trait_impls.is_empty()
+            || !parsed.syntax.trait_supertraits.is_empty();
         let has_fingerprint = parsed.fingerprint.0.iter().any(|&word| word != 0);
         let mut flags = 0u8;
         if has_syntax {
@@ -8255,6 +8627,24 @@ mod binary {
                 }
             }
         }
+
+        write_varint(out, syntax.trait_impls.len() as u64);
+        for ti in &syntax.trait_impls {
+            write_opt_usize(out, ti.from);
+            write_interned_slice(out, interner, &ti.module);
+            write_interned_slice(out, interner, &ti.trait_path);
+            write_interned_slice(out, interner, &ti.target_path);
+            write_varint(out, ti.methods.len() as u64);
+            for &method in &ti.methods {
+                write_varint(out, method as u64);
+            }
+        }
+
+        write_varint(out, syntax.trait_supertraits.len() as u64);
+        for st in &syntax.trait_supertraits {
+            write_varint(out, st.trait_symbol as u64);
+            write_interned_slice(out, interner, &st.supertrait_path);
+        }
     }
 
     fn encode_wrapper(w: Wrapper) -> u8 {
@@ -8342,7 +8732,8 @@ mod binary {
     fn encode_type_ref<'a>(out: &mut Vec<u8>, interner: &mut Interner<'a>, ty: &'a TypeRef) {
         let flags = (u8::from(ty.is_async) << 7)
             | (u8::from(ty.key.is_some()) << 6)
-            | (u8::from(ty.err.is_some()) << 5);
+            | (u8::from(ty.err.is_some()) << 5)
+            | (u8::from(!ty.bounds.is_empty()) << 4);
         out.push(flags);
         encode_wrappers(out, &ty.wrappers);
         write_interned_slice(out, interner, &ty.path);
@@ -8352,6 +8743,13 @@ mod binary {
         if let Some(err) = &ty.err {
             encode_type_ref(out, interner, err);
         }
+        if !ty.bounds.is_empty() {
+            let count = ty.bounds.len().min(MAX_TRAIT_BOUNDS);
+            out.push(count as u8);
+            for bound in ty.bounds.iter().take(count) {
+                write_interned_slice(out, interner, bound);
+            }
+        }
     }
 
     fn decode_type_ref(reader: &mut Reader<'_>, strings: &[String], depth: u8) -> Result<TypeRef> {
@@ -8360,6 +8758,7 @@ mod binary {
         let is_async = flags & 0x80 != 0;
         let has_key = flags & 0x40 != 0;
         let has_err = flags & 0x20 != 0;
+        let has_bounds = flags & 0x10 != 0;
         let wrappers = decode_wrappers(reader)?;
         let path = reader.read_interned_slice(strings)?;
         let key = if has_key {
@@ -8372,11 +8771,26 @@ mod binary {
         } else {
             None
         };
+        let bounds = if has_bounds {
+            let count = usize::from(reader.read_u8()?);
+            ensure!(
+                count <= MAX_TRAIT_BOUNDS,
+                "trait bound count exceeds limit {count}"
+            );
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                out.push(reader.read_interned_slice(strings)?);
+            }
+            out
+        } else {
+            Vec::new()
+        };
         Ok(TypeRef {
             path,
             wrappers,
             key,
             err,
+            bounds,
             is_async,
         })
     }
@@ -8706,6 +9120,48 @@ mod binary {
             });
         }
 
+        let trait_impl_count = reader.read_usize()?;
+        let mut trait_impls = Vec::with_capacity(trait_impl_count.min(reader.remaining() / 5));
+        for _ in 0..trait_impl_count {
+            let from = reader.read_opt_usize()?;
+            if let Some(id) = from {
+                ensure!(id < symbols.len(), "invalid trait impl owner {id}");
+            }
+            let module = reader.read_interned_slice(strings)?;
+            let trait_path = reader.read_interned_slice(strings)?;
+            let target_path = reader.read_interned_slice(strings)?;
+            let method_count = reader.read_usize()?;
+            let mut methods = Vec::with_capacity(method_count.min(reader.remaining()));
+            for _ in 0..method_count {
+                let id = reader.read_usize()?;
+                ensure!(id < symbols.len(), "invalid trait impl method {id}");
+                methods.push(id);
+            }
+            trait_impls.push(TraitImpl {
+                module,
+                from,
+                trait_path,
+                target_path,
+                methods,
+            });
+        }
+
+        let supertrait_count = reader.read_usize()?;
+        let mut trait_supertraits =
+            Vec::with_capacity(supertrait_count.min(reader.remaining() / 2));
+        for _ in 0..supertrait_count {
+            let trait_symbol = reader.read_usize()?;
+            ensure!(
+                trait_symbol < symbols.len(),
+                "invalid trait supertrait symbol {trait_symbol}"
+            );
+            let supertrait_path = reader.read_interned_slice(strings)?;
+            trait_supertraits.push(TraitSupertrait {
+                trait_symbol,
+                supertrait_path,
+            });
+        }
+
         Ok(Syntax {
             use_ranges: Vec::new(),
             symbols,
@@ -8717,6 +9173,8 @@ mod binary {
             receivers,
             passthroughs,
             routes,
+            trait_impls,
+            trait_supertraits,
         })
     }
 
@@ -9399,6 +9857,36 @@ mod tests {
                             declaration: 13,
                             test: true,
                         },
+                        rust_syntax::Symbol {
+                            bytes: 0..0,
+                            name: "Report".into(),
+                            path: vec!["Report".into()],
+                            kind: "struct".into(),
+                            start: 20,
+                            end: 22,
+                            declaration: 20,
+                            test: false,
+                        },
+                        rust_syntax::Symbol {
+                            bytes: 0..0,
+                            name: "fmt".into(),
+                            path: vec!["Report".into(), "fmt".into()],
+                            kind: "method".into(),
+                            start: 24,
+                            end: 26,
+                            declaration: 24,
+                            test: false,
+                        },
+                        rust_syntax::Symbol {
+                            bytes: 0..0,
+                            name: "Scanner".into(),
+                            path: vec!["Scanner".into()],
+                            kind: "trait".into(),
+                            start: 28,
+                            end: 30,
+                            declaration: 28,
+                            test: false,
+                        },
                     ],
                     references: vec![
                         Reference {
@@ -9453,8 +9941,10 @@ mod tests {
                                 wrappers: Vec::new(),
                                 key: None,
                                 err: None,
+                                bounds: Vec::new(),
                                 is_async: false,
                             })),
+                            bounds: vec![vec!["Scanner".into()]],
                             is_async: true,
                         },
                     }],
@@ -9466,6 +9956,7 @@ mod tests {
                             wrappers: Vec::new(),
                             key: None,
                             err: None,
+                            bounds: Vec::new(),
                             is_async: false,
                         },
                     }],
@@ -9479,6 +9970,7 @@ mod tests {
                                     wrappers: vec![Wrapper::Mutex],
                                     key: None,
                                     err: None,
+                                    bounds: vec![vec!["Scanner".into()]],
                                     is_async: false,
                                 }),
                                 steps: Vec::new(),
@@ -9513,6 +10005,17 @@ mod tests {
                             },
                         },
                     ],
+                    trait_impls: vec![rust_syntax::TraitImpl {
+                        module: Vec::new(),
+                        from: None,
+                        trait_path: vec!["std".into(), "fmt".into(), "Display".into()],
+                        target_path: vec!["Report".into()],
+                        methods: vec![3],
+                    }],
+                    trait_supertraits: vec![rust_syntax::TraitSupertrait {
+                        trait_symbol: 4,
+                        supertrait_path: vec!["Base".into()],
+                    }],
                 },
                 error: None,
                 foreign: None,
@@ -9654,10 +10157,12 @@ mod tests {
             .map(|(k, &v)| (k.clone(), v))
             .collect();
         assert_eq!(skipped_binaries, expected_skipped);
-        let (defs, edges, by_name) = binary::decode_graph(graph_bytes).unwrap();
+        let (defs, edges, by_name, ext_trait_impls) = binary::decode_graph(graph_bytes).unwrap();
         assert_eq!(defs.len(), assembled.definitions.len());
         assert_eq!(edges.len(), assembled.edges.len());
         assert_eq!(by_name, assembled.by_name);
+        assert!(!assembled.external_trait_impls.is_empty());
+        assert_eq!(ext_trait_impls, assembled.external_trait_impls);
 
         // Corrupt-bounds checks on Section 1 skipped-binary table:
         // 1. Huge skipped_count with no remaining bytes must fail before allocating.
@@ -11733,6 +12238,8 @@ mod rust_receiver_tests {
                     }],
                     passthroughs: Vec::new(),
                     routes: Vec::new(),
+                    trait_impls: Vec::new(),
+                    trait_supertraits: Vec::new(),
                 },
                 error: None,
                 foreign: None,
@@ -13163,6 +13670,7 @@ mod related_tests_and_module_tests {
             by_name: BTreeMap::new(),
             incoming,
             outgoing,
+            external_trait_impls: BTreeMap::new(),
             source: None,
         };
 
@@ -14395,6 +14903,518 @@ mod related_tests_and_module_tests {
             .expect("corrupt idl route handler must fail decode");
         assert!(
             err.to_string().contains("invalid idl route handler"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn rust_local_trait_dispatch_resolves_dyn_impl_generic_supertraits_and_tests() {
+        let (_dir, ws) = make_workspace(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"dispatch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                r#"pub trait Base {
+    fn base_op(&self) -> u32;
+}
+
+pub trait Scanner: Base {
+    fn scan(&self) -> u32;
+    fn describe(&self) -> u32 {
+        self.scan() + self.base_op()
+    }
+}
+
+pub trait Reporter {
+    fn report(&self) -> u32;
+}
+
+pub trait UnusedLocalTrait {
+    fn never_called(&self) -> u32;
+}
+
+pub struct Worker;
+
+impl Worker {
+    fn scan_detail(&self) -> u32 {
+        42
+    }
+
+    fn base_detail(&self) -> u32 {
+        7
+    }
+}
+
+impl Base for Worker {
+    fn base_op(&self) -> u32 {
+        self.base_detail()
+    }
+}
+
+impl Scanner for Worker {
+    fn scan(&self) -> u32 {
+        self.scan_detail()
+    }
+}
+
+impl Reporter for Worker {
+    fn report(&self) -> u32 {
+        1
+    }
+}
+
+impl UnusedLocalTrait for Worker {
+    fn never_called(&self) -> u32 {
+        0
+    }
+}
+
+pub struct Holder<T: Scanner> {
+    pub inner: T,
+}
+
+impl<T: Scanner> Holder<T> {
+    pub fn run_field(&self) -> u32 {
+        self.inner.scan()
+    }
+
+    pub fn run_param(&self, extra: &T) -> u32 {
+        extra.scan()
+    }
+}
+
+pub fn via_dyn(s: &dyn Scanner) -> u32 {
+    s.scan() + s.base_op()
+}
+
+pub fn via_box_dyn(s: Box<dyn Scanner + Send>) -> u32 {
+    s.scan()
+}
+
+pub fn via_arc_dyn(s: std::sync::Arc<dyn Scanner + Send + Sync>) -> u32 {
+    s.scan()
+}
+
+pub fn via_impl_trait(s: impl Scanner + Reporter) -> u32 {
+    s.scan() + s.report()
+}
+
+pub fn via_generic<T: Send + Scanner>(s: &T) -> u32 {
+    s.scan()
+}
+
+pub fn via_where<T>(s: &T) -> u32
+where
+    T: Scanner + Reporter,
+{
+    s.scan() + s.report()
+}
+
+pub fn via_default(w: &Worker) -> u32 {
+    w.describe()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dyn_dispatch() {
+        let w = Worker;
+        assert_eq!(via_dyn(&w), 49);
+    }
+
+    #[test]
+    fn test_generic_dispatch() {
+        let w = Worker;
+        assert_eq!(via_where(&w), 43);
+    }
+
+    #[test]
+    fn test_default_method() {
+        let w = Worker;
+        assert_eq!(via_default(&w), 49);
+    }
+}
+"#,
+            ),
+        ]);
+
+        let cold = Index::open(&ws).unwrap();
+        let warm = Index::open(&ws).unwrap();
+        assert_eq!(
+            warm.refresh.parsed, 0,
+            "second open must hit warm fast path"
+        );
+
+        for (label, index) in [("cold", &cold), ("warm", &warm)] {
+            let method_edges = |caller_name: &str| -> Vec<(String, bool)> {
+                let caller = index.select(caller_name).unwrap();
+                index
+                    .outgoing(caller)
+                    .filter(|e| e.kind == Kind::Method)
+                    .map(|e| (index.definitions[e.to].qualified.clone(), e.inferred))
+                    .collect()
+            };
+
+            // Every trait-dispatch receiver resolves to the local trait method as CERTAIN (`inferred == false`).
+            for (caller, expected) in [
+                ("via_dyn", "dispatch::Scanner::scan"),
+                ("via_dyn", "dispatch::Base::base_op"),
+                ("via_box_dyn", "dispatch::Scanner::scan"),
+                ("via_arc_dyn", "dispatch::Scanner::scan"),
+                ("via_impl_trait", "dispatch::Scanner::scan"),
+                ("via_impl_trait", "dispatch::Reporter::report"),
+                ("via_generic", "dispatch::Scanner::scan"),
+                ("via_where", "dispatch::Scanner::scan"),
+                ("via_where", "dispatch::Reporter::report"),
+                ("Holder::run_field", "dispatch::Scanner::scan"),
+                ("Holder::run_param", "dispatch::Scanner::scan"),
+                ("via_default", "dispatch::Scanner::describe"),
+            ] {
+                let edges = method_edges(caller);
+                assert!(
+                    edges.iter().any(|(to, inf)| to == expected && !inf),
+                    "{label}: {caller} missed certain call to {expected}: {edges:?}"
+                );
+            }
+
+            // Trait method links to concrete impl method as possible (`inferred == true`).
+            let scan_edges = method_edges("dispatch::Scanner::scan");
+            assert!(
+                scan_edges
+                    .iter()
+                    .any(|(to, inf)| to == "dispatch::Worker::scan" && *inf),
+                "{label}: Scanner::scan must link to Worker::scan: {scan_edges:?}"
+            );
+
+            // Private helpers inside `impl Scanner for Worker` and `impl Base for Worker`
+            // trace backward through trait dispatch to the tests!
+            let scan_detail = index.select("Worker::scan_detail").unwrap();
+            let scan_tests: Vec<String> = index
+                .related_tests(scan_detail, 16)
+                .into_iter()
+                .map(|(tid, _, _)| index.definitions[tid].qualified.clone())
+                .collect();
+            for expected_test in [
+                "dispatch::tests::test_dyn_dispatch",
+                "dispatch::tests::test_generic_dispatch",
+                "dispatch::tests::test_default_method",
+            ] {
+                assert!(
+                    scan_tests.iter().any(|t| t == expected_test),
+                    "{label}: Worker::scan_detail missed {expected_test}: {scan_tests:?}"
+                );
+            }
+
+            let base_detail = index.select("Worker::base_detail").unwrap();
+            let base_tests: Vec<String> = index
+                .related_tests(base_detail, 16)
+                .into_iter()
+                .map(|(tid, _, _)| index.definitions[tid].qualified.clone())
+                .collect();
+            assert!(
+                base_tests
+                    .iter()
+                    .any(|t| t == "dispatch::tests::test_dyn_dispatch"),
+                "{label}: Worker::base_detail missed supertrait caller test_dyn_dispatch: {base_tests:?}"
+            );
+
+            // SOUNDNESS: An unused LOCAL trait impl on the SAME tested struct `Worker`
+            // is NOT bridged via `Worker` and must report 0 reachable tests!
+            let unused_local = index.select("Worker::never_called").unwrap();
+            assert!(
+                index.related_tests(unused_local, 16).is_empty(),
+                "{label}: unused local trait impl must have 0 reachable tests"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_external_trait_impl_reaches_tests_without_falsely_bridging_inherent_or_untested_types()
+    {
+        let (_dir, ws) = make_workspace(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"exttrait\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                r#"use std::fmt;
+
+pub struct Report {
+    pub count: usize,
+}
+
+impl Report {
+    pub fn new(count: usize) -> Self {
+        Self { count }
+    }
+
+    fn format_detail(&self) -> usize {
+        self.count * 2
+    }
+
+    // Inherent dead method on the SAME tested struct: must NEVER be bridged via `Report`!
+    pub fn dead_helper(&self) -> usize {
+        999
+    }
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.format_detail())
+    }
+}
+
+pub struct Rows {
+    items: Vec<u32>,
+}
+
+impl Rows {
+    pub fn from_vec(items: Vec<u32>) -> Self {
+        Self { items }
+    }
+
+    fn pop_item(&mut self) -> Option<u32> {
+        self.items.pop()
+    }
+}
+
+impl Iterator for Rows {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.pop_item()
+    }
+}
+
+// Mirrors `syn::visit::Visit` for `Extractor`: multi-hop helper chain inside an
+// external-crate trait impl invoked dynamically by `external_visitor::walk(&mut v)`.
+pub struct MyAstVisitor {
+    pub hits: usize,
+}
+
+impl MyAstVisitor {
+    fn leaf_step(&mut self) {
+        self.hits += 1;
+    }
+
+    fn resolve_step(&mut self) {
+        self.leaf_step();
+    }
+
+    fn bind_step(&mut self) {
+        self.resolve_step();
+    }
+}
+
+impl external_visitor::Visitor for MyAstVisitor {
+    fn visit_node(&mut self) {
+        self.bind_step();
+    }
+}
+
+pub fn parse_ast() -> usize {
+    let mut visitor = MyAstVisitor { hits: 0 };
+    external_visitor::walk(&mut visitor);
+    visitor.hits
+}
+
+// Untested struct with external trait impl: must STILL report 0 reachable tests!
+pub struct NeverTested {
+    pub code: u32,
+}
+
+impl NeverTested {
+    fn unused_fmt_detail(&self) -> u32 {
+        self.code
+    }
+}
+
+impl fmt::Display for NeverTested {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.unused_fmt_detail())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_display_report() {
+        let r = Report::new(3);
+        assert_eq!(format!("{r}"), "6");
+    }
+
+    #[test]
+    fn test_iter_rows() {
+        let rows = Rows::from_vec(vec![1, 2]);
+        assert_eq!(rows.count(), 2);
+    }
+
+    #[test]
+    fn test_parse_ast() {
+        let _ = parse_ast();
+    }
+}
+"#,
+            ),
+        ]);
+
+        let cold = Index::open(&ws).unwrap();
+        let warm = Index::open(&ws).unwrap();
+        assert_eq!(
+            warm.refresh.parsed, 0,
+            "second open must hit warm fast path"
+        );
+        assert_eq!(cold.external_trait_impls, warm.external_trait_impls);
+
+        for (label, index) in [("cold", &cold), ("warm", &warm)] {
+            let related = |sym: &str| -> Vec<(String, bool)> {
+                let id = index.select(sym).unwrap();
+                index
+                    .related_tests(id, 16)
+                    .into_iter()
+                    .map(|(tid, _, inf)| (index.definitions[tid].qualified.clone(), inf))
+                    .collect()
+            };
+
+            // 1. Display impl + helper called ONLY inside Display::fmt reach `test_display_report`.
+            for sym in ["Report::fmt", "Report::format_detail"] {
+                let hits = related(sym);
+                assert!(
+                    hits.iter()
+                        .any(|(t, inf)| t == "exttrait::tests::test_display_report" && *inf),
+                    "{label}: {sym} missed test_display_report: {hits:?}"
+                );
+            }
+
+            // 2. Iterator impl + helper called ONLY inside Iterator::next reach `test_iter_rows`.
+            for sym in ["Rows::next", "Rows::pop_item"] {
+                let hits = related(sym);
+                assert!(
+                    hits.iter()
+                        .any(|(t, inf)| t == "exttrait::tests::test_iter_rows" && *inf),
+                    "{label}: {sym} missed test_iter_rows: {hits:?}"
+                );
+            }
+
+            // 3. External Visitor impl + 3-hop helper chain reach `test_parse_ast`.
+            for sym in ["MyAstVisitor::visit_node", "MyAstVisitor::leaf_step"] {
+                let hits = related(sym);
+                assert!(
+                    hits.iter()
+                        .any(|(t, inf)| t == "exttrait::tests::test_parse_ast" && *inf),
+                    "{label}: {sym} missed test_parse_ast: {hits:?}"
+                );
+            }
+
+            // 4. NEGATIVE SOUNDNESS: untested inherent method on tested `Report` has 0 tests!
+            let dead = related("Report::dead_helper");
+            assert!(
+                dead.is_empty(),
+                "{label}: inherent dead_helper on tested Report must NOT be bridged: {dead:?}"
+            );
+
+            // 5. NEGATIVE SOUNDNESS: external trait impl on untested `NeverTested` has 0 tests!
+            for sym in ["NeverTested::fmt", "NeverTested::unused_fmt_detail"] {
+                let hits = related(sym);
+                assert!(
+                    hits.is_empty(),
+                    "{label}: untested NeverTested::{sym} must have 0 reachable tests: {hits:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_trait_impl_and_supertrait_indices_are_rejected_on_decode() {
+        let mut corrupt_impl = Cache {
+            version: VERSION,
+            files: BTreeMap::new(),
+            skipped_binaries: BTreeMap::new(),
+        };
+        corrupt_impl.files.insert(
+            "src/lib.rs".into(),
+            Parsed {
+                digest: "t1".into(),
+                syntax: Syntax {
+                    trait_impls: vec![rust_syntax::TraitImpl {
+                        module: Vec::new(),
+                        from: None,
+                        trait_path: vec!["Display".into()],
+                        target_path: vec!["Foo".into()],
+                        methods: vec![99],
+                    }],
+                    ..Syntax::default()
+                },
+                error: None,
+                foreign: None,
+                helm: None,
+                idl: None,
+                fingerprint: Fingerprint::default(),
+                stamp: None,
+            },
+        );
+        let (assembled, _) = Index::assemble(
+            &corrupt_impl,
+            &BTreeMap::new(),
+            &ProjectConfigs::default(),
+            Refresh::default(),
+            &Overlay::default(),
+        );
+        let enc = binary::encode(&corrupt_impl, &BTreeMap::new(), &assembled);
+        let sec = binary::split_sections(&enc).unwrap();
+        let err = binary::decode_raw_cache(sec.raw)
+            .err()
+            .expect("corrupt trait impl method index must fail decode");
+        assert!(
+            err.to_string().contains("invalid trait impl method"),
+            "unexpected error: {err:#}"
+        );
+
+        let mut corrupt_super = Cache {
+            version: VERSION,
+            files: BTreeMap::new(),
+            skipped_binaries: BTreeMap::new(),
+        };
+        corrupt_super.files.insert(
+            "src/lib.rs".into(),
+            Parsed {
+                digest: "t2".into(),
+                syntax: Syntax {
+                    trait_supertraits: vec![rust_syntax::TraitSupertrait {
+                        trait_symbol: 77,
+                        supertrait_path: vec!["Base".into()],
+                    }],
+                    ..Syntax::default()
+                },
+                error: None,
+                foreign: None,
+                helm: None,
+                idl: None,
+                fingerprint: Fingerprint::default(),
+                stamp: None,
+            },
+        );
+        let (assembled, _) = Index::assemble(
+            &corrupt_super,
+            &BTreeMap::new(),
+            &ProjectConfigs::default(),
+            Refresh::default(),
+            &Overlay::default(),
+        );
+        let enc = binary::encode(&corrupt_super, &BTreeMap::new(), &assembled);
+        let sec = binary::split_sections(&enc).unwrap();
+        let err = binary::decode_raw_cache(sec.raw)
+            .err()
+            .expect("corrupt trait supertrait index must fail decode");
+        assert!(
+            err.to_string().contains("invalid trait supertrait symbol"),
             "unexpected error: {err:#}"
         );
     }
