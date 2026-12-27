@@ -1,6 +1,6 @@
 # Justless examples
 
-Every example here runs on a fixture or on this repository, so you can reproduce it from a checkout. The earlier examples were captured at commit `5e96988` on Linux x86_64 with a release build (Rust 1.99.0-nightly, ripgrep 13.0.0), and the last four examples (exit-code-aware filters, containerized tests, cross-file MCP `expand`, and `move` with `tsconfig.json` aliases and `.vue` `<script>` blocks) were captured at HEAD (`e4eb95f`). Run IDs and thread IDs differ on every run. Revisions are hashes of the file path and content, so yours will match. Byte counts for runs that print a `Compiling` line depend on the length of the directory path, and absolute paths are shortened to `…`.
+Every example here runs on a fixture or on this repository, so you can reproduce it from a checkout. The earlier examples were captured at commit `5e96988` on Linux x86_64 with a release build (Rust 1.99.0-nightly, ripgrep 13.0.0), and the examples for exit-code-aware filters (including `justless filters list|check|test`), containerized tests, cross-file MCP `expand`, and `move` with `tsconfig.json` aliases and `.vue` `<script>` blocks were captured against the current implementation. Run IDs and thread IDs differ on every run. Revisions are hashes of the file path and content, so yours will match. Byte counts for runs that print a `Compiling` line depend on the length of the directory path, and absolute paths are shortened to `…`.
 
 Build the checkout binary and put it on your `PATH` first:
 
@@ -678,6 +678,67 @@ error: missing asset dist/icon.svg
 ```
 
 If every line is filtered out (for example a quiet script printing only `[debug]` lines), `on_empty` prints on exit `0` and is suppressed automatically on nonzero exit unless `[filters.on_failure]` configures `on_empty` explicitly.
+
+To inspect, validate, and dry-run custom or built-in filter rules without executing the command or creating `.justless/`, use `justless filters list`, `justless filters check`, and `justless filters test`:
+
+```sh
+justless filters list
+justless filters check
+printf '%s\n' \
+  '[debug] loading cache' \
+  'compile chunk 101 in 101ms' \
+  'compile chunk 102 in 102ms' \
+  'compile chunk 103 in 103ms' \
+  'step 2: bundle assets' \
+  'step 3: verify manifest' \
+  'step 4: write dist/app.js' \
+  'done in 0.4s' > sample.log
+justless filters test --input sample.log -- sh build.sh
+justless filters test --input sample.log --status 1 -- sh build.sh
+```
+
+```text
+Custom filters: 1 configured (0 user, 1 project)
+  [project #1] sh build.sh  —  omit, on_empty, dedupe=normalized, strip_empty, on_success(head, tail), on_failure(dedupe, tail)
+Sources:
+  user:    …/justless/filters.toml (0 rules)
+  project: …/.justless.toml (1 rule)
+Built-in progress filters: 50 (239 routed commands in justless_shell::known)
+Precedence: project overrides user on equal command length; longest command prefix wins; custom rules override built-in progress rules.
+
+  [user   ] absent  …/justless/filters.toml (0 rules)
+  [project] ok      …/.justless.toml (1 rule)
+Filter check passed: 1 rule validated across 2 files.
+
+Command: sh build.sh
+Match:   custom (project rule #1: sh build.sh)
+Branch:  on_success (exit status 0)
+Input:   file:sample.log (budget 4.0 KB)
+Metrics: 188 B -> 130 B (saved 58 B, 30.9%)
+Counts:  5 retained, 1 omitted, 2 duplicate, 0 transformed
+Preview:
+[5 retained lines, 1 filtered, 2 repeats]
+compile chunk 101 in 101ms
+step 2: bundle assets
+[… 2 lines omitted …]
+done in 0.4s
+
+Command: sh build.sh
+Match:   custom (project rule #1: sh build.sh)
+Branch:  on_failure (exit status 1)
+Input:   file:sample.log (budget 4.0 KB)
+Metrics: 188 B -> 161 B (saved 27 B, 14.4%)
+Counts:  7 retained, 1 omitted, 0 duplicate, 0 transformed
+Preview:
+[7 retained lines, 1 filtered, 0 repeats]
+[… 3 earlier lines omitted …]
+step 2: bundle assets
+step 3: verify manifest
+step 4: write dist/app.js
+done in 0.4s
+```
+
+You can also dry-run directly against an archived run's stream with `justless filters test --run RUN_ID --stream stdout` (or pipe sample output on stdin), and pass `--json` to any of `list`, `check`, or `test`.
 
 ## Route containerized test runs while keeping approval
 
