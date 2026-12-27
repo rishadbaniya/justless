@@ -517,6 +517,15 @@ struct Passage {
     /// Whether this passage matched at least one explicit user task term (or
     /// full code identifier) rather than only a split sub-word of an identifier.
     matched_explicit: bool,
+    /// Whether an explicit task word or path fragment matched this file's exact
+    /// name, stem, or path suffix (e.g. `README` -> `README.md`, `reference.md`).
+    exact_file_named: bool,
+    /// Whether this file is documentation/prose (Markdown, README, CHANGELOG, etc.).
+    is_doc: bool,
+    /// Whether this file is a top-level narrative summary (`CHANGELOG*` / `README*`).
+    is_narrative_doc: bool,
+    /// Whether the passage's primary line falls inside test/support code.
+    in_support: bool,
     /// The line that best matches the question.
     location: Location,
     /// Up to three distinct matching lines, in file order.
@@ -526,8 +535,141 @@ struct Passage {
 impl Passage {
     /// The rank of text that no definition encloses, on the scale of definitions.
     fn rank(&self) -> usize {
-        self.named + (self.score - self.named).min(TEXT_LIMIT)
+        self.named + self.score.saturating_sub(self.named).min(TEXT_LIMIT)
     }
+}
+
+fn file_name_and_stem(file: &str) -> (&str, &str) {
+    let name = Path::new(file)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(file);
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(name);
+    (name, stem)
+}
+
+fn is_changelog_or_readme(file: &str) -> bool {
+    let (_, stem) = file_name_and_stem(file);
+    stem.eq_ignore_ascii_case("changelog")
+        || stem.eq_ignore_ascii_case("changes")
+        || stem.eq_ignore_ascii_case("history")
+        || stem.eq_ignore_ascii_case("readme")
+}
+
+fn is_doc_file(file: &str) -> bool {
+    let (name, stem) = file_name_and_stem(file);
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("");
+    if matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "markdown" | "mdx" | "rst" | "adoc"
+    ) {
+        return true;
+    }
+    is_changelog_or_readme(file)
+        || stem.eq_ignore_ascii_case("license")
+        || stem.eq_ignore_ascii_case("copying")
+        || stem.eq_ignore_ascii_case("contributing")
+        || stem.eq_ignore_ascii_case("security")
+        || stem.eq_ignore_ascii_case("agents")
+        || stem.eq_ignore_ascii_case("claude")
+}
+
+/// Whether the task explicitly targets documentation / prose files (README,
+/// CHANGELOG, Markdown, docs, guides, benchmarks, license, etc.).
+fn mentions_docs(task: &str, explicit_words: &HashSet<String>) -> bool {
+    const DOC_WORDS: &[&str] = &[
+        "doc",
+        "docs",
+        "document",
+        "documented",
+        "documenting",
+        "documentation",
+        "readme",
+        "changelog",
+        "markdown",
+        "mdx",
+        "benchmark",
+        "benchmarks",
+        "comparison",
+        "license",
+        "contributing",
+        "guide",
+        "guides",
+        "tutorial",
+        "manual",
+        "runbook",
+        "faq",
+    ];
+    if explicit_words
+        .iter()
+        .any(|word| DOC_WORDS.contains(&word.as_str()))
+    {
+        return true;
+    }
+    task.split_whitespace().any(|piece| {
+        let clean = piece
+            .trim_matches(['\'', '"', '`', '(', ')', '[', ']', ',', ';', '?', '!', '.'])
+            .to_ascii_lowercase();
+        clean.ends_with(".md")
+            || clean.ends_with(".markdown")
+            || clean.ends_with(".mdx")
+            || clean.split('/').any(|part| matches!(part, "docs" | "doc"))
+    })
+}
+
+fn has_file_dot(fragment: &str) -> bool {
+    fragment.split_once('.').is_some_and(|(a, b)| {
+        !a.is_empty()
+            && !b.is_empty()
+            && a.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
+            && b.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+    })
+}
+
+fn fallback_preview_lines(text: &str, is_doc: bool) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    if is_doc {
+        for (i, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') && !justless_core::redact::finds_secret(line) {
+                out.push((i + 1, short(trimmed, 160)));
+                if out.len() >= 3 {
+                    return out;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        for (i, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !justless_core::redact::finds_secret(line) {
+                out.push((i + 1, short(trimmed, 160)));
+                if out.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+struct PassageQuery<'a> {
+    defined_files: &'a HashSet<&'a str>,
+    support_spans: &'a HashMap<&'a str, Vec<(usize, usize)>>,
+    words: &'a BTreeSet<String>,
+    explicit_words: &'a HashSet<String>,
+    question: &'a str,
+    wants_docs: bool,
+    wants_support: bool,
+    failure_task: bool,
 }
 
 fn fold_lowercase_into(src: &str, dst: &mut String) {
@@ -558,21 +700,20 @@ fn passages(
     workspace: &Workspace,
     cache: &mut SourceCache,
     index: &Index,
-    defined_files: &HashSet<&str>,
-    words: &BTreeSet<String>,
-    explicit_words: &HashSet<String>,
-    question: &str,
+    query: &PassageQuery<'_>,
 ) -> (Vec<Passage>, BTreeMap<String, usize>) {
-    let mut needles: Vec<Needle> = words
+    let mut needles: Vec<Needle> = query
+        .words
         .iter()
-        .map(|word| Needle::new(word.clone(), true, explicit_words.contains(word)))
+        .map(|word| Needle::new(word.clone(), true, query.explicit_words.contains(word)))
         .collect();
-    for fragment in question
+    for fragment in query
+        .question
         .split_whitespace()
         .map(|s| s.trim_matches(['\'', '"', '`', '?', '.', ',']))
     {
         if fragment.len() > 2
-            && fragment.contains(['/', '-', ':'])
+            && (fragment.contains(['/', '-', ':']) || has_file_dot(fragment))
             && !needles.iter().any(|needle| needle.word == fragment)
         {
             needles.push(Needle::new(fragment.to_owned(), false, true));
@@ -584,8 +725,8 @@ fn passages(
         .map(|needle| {
             let documents = index
                 .fingerprints
-                .values()
-                .filter(|&&print| needle.possible(print))
+                .iter()
+                .filter(|(file, print)| needle.possible(**print) || needle.names(file))
                 .count();
             (needle, documents)
         })
@@ -611,6 +752,7 @@ fn passages(
     let mut read = Vec::new();
     let mut checked = vec![0; needles.len()];
     let mut found = vec![0; needles.len()];
+    let mut named_found = vec![0; needles.len()];
     let mut folded = String::with_capacity(256);
     let mut covered: Vec<usize> = Vec::with_capacity(needles.len());
     for (_, _, file) in files.into_iter().take(96) {
@@ -624,7 +766,7 @@ fn passages(
         let text = cached.text.as_str();
         // Definitions carry the names in source files, including a file entry
         // for most languages, so only a file without any is ranked by its name.
-        let bare = !defined_files.contains(file.as_str());
+        let bare = !query.defined_files.contains(file.as_str());
         let named: Vec<usize> = if bare {
             (0..needles.len())
                 .filter(|&n| needles[n].names(file))
@@ -651,9 +793,13 @@ fn passages(
         }
         let print = index.fingerprints[file];
         for (n, needle) in needles.iter().enumerate() {
-            if needle.possible(print) {
+            let file_named = needle.names(file);
+            if file_named {
+                named_found[n] += 1;
+            }
+            if needle.possible(print) || file_named {
                 checked[n] += 1;
-                found[n] += usize::from(counts[n] > 0);
+                found[n] += usize::from(counts[n] > 0 || file_named);
             }
         }
         // A word in the file's directory is shared by every file there, as
@@ -680,7 +826,13 @@ fn passages(
         } else {
             Vec::new()
         };
-        read.push((file, named, about, lines));
+        let file_is_doc = is_doc_file(file);
+        let fallback = if lines.is_empty() && bare && !named.is_empty() {
+            fallback_preview_lines(text, file_is_doc)
+        } else {
+            Vec::new()
+        };
+        read.push((file, bare, named, about, lines, fallback));
     }
     // A term's file count is its fingerprint matches scaled by the share of
     // those that the files read confirmed. It is exact when all were read.
@@ -689,32 +841,77 @@ fn passages(
             let documents = if checked[n] == 0 {
                 possible[n]
             } else {
-                (possible[n] * found[n]).div_ceil(checked[n])
+                let confirmed = found[n].max(named_found[n]);
+                (possible[n] * confirmed).div_ceil(checked[n]).max(1)
             };
             16 * rarity(total, documents)
         })
         .collect();
+    let damp_support = !query.wants_support && !query.failure_task;
     let mut ranked = Vec::new();
-    for (file, named, about, lines) in read {
+    for (file, bare, named, about, lines, fallback) in read {
+        let file_is_doc = is_doc_file(file);
+        let file_is_narrative_doc = is_changelog_or_readme(file);
+        let file_is_support = crate::map::is_support_file(file);
+        let spans = query.support_spans.get(file.as_str());
+        let (fname, fstem) = file_name_and_stem(file);
+        let file_lower = file.to_lowercase();
+        let exact_file_named = bare
+            && named.iter().any(|&n| {
+                needles[n].explicit
+                    && (needles[n].word.eq_ignore_ascii_case(fname)
+                        || needles[n].word.eq_ignore_ascii_case(fstem)
+                        || (needles[n].word.contains('/')
+                            && file_lower.ends_with(&needles[n].word)))
+            });
         let path_score: usize = named.iter().map(|&n| weights[n]).sum();
         let path_explicit = named.iter().any(|&n| needles[n].explicit);
         let focus = about.iter().map(|&n| weights[n]).max().unwrap_or(0);
         let mut scored: Vec<_> = lines
             .into_iter()
             .map(|(line, covered, text)| {
-                let score = covered.iter().map(|&n| weights[n]).sum::<usize>() + path_score;
+                let line_support = file_is_support
+                    || spans
+                        .is_some_and(|spans| spans.iter().any(|&(s, e)| (s..=e).contains(&line)));
+                let raw_score = covered.iter().map(|&n| weights[n]).sum::<usize>() + path_score;
+                let score = if damp_support && line_support {
+                    (raw_score / 2).max(1)
+                } else {
+                    raw_score
+                };
                 let rarest = covered.iter().map(|&n| weights[n]).max().unwrap_or(0);
                 let explicit = path_explicit || covered.iter().any(|&n| needles[n].explicit);
                 let words = text
                     .split(|c: char| !c.is_alphanumeric())
                     .filter(|word| !word.is_empty())
                     .count();
-                (score, words, line, rarest, explicit, text)
+                (score, words, line, rarest, explicit, line_support, text)
             })
             .collect();
-        let Some(best) = scored.iter().map(|&(score, ..)| score).max() else {
+        if scored.is_empty() {
+            if exact_file_named && !fallback.is_empty() {
+                let primary = fallback[0].0;
+                ranked.push(Passage {
+                    score: path_score,
+                    named: path_score,
+                    focus,
+                    rarest: focus,
+                    matched_explicit: true,
+                    exact_file_named: true,
+                    is_doc: file_is_doc,
+                    is_narrative_doc: file_is_narrative_doc,
+                    in_support: file_is_support,
+                    location: Location {
+                        file: file.clone(),
+                        start: primary,
+                        end: primary,
+                    },
+                    lines: fallback,
+                });
+            }
             continue;
-        };
+        }
+        let best = scored.iter().map(|&(score, ..)| score).max().unwrap_or(0);
         // Among the lines that match about as well as the best, show the ones
         // that say the most, so a configured command outranks the bare key
         // above it. Repeated lines show once.
@@ -727,11 +924,11 @@ fn passages(
         let mut distinct: HashSet<String> = HashSet::with_capacity(scored.len());
         scored.retain(|(.., text)| distinct.insert(text.clone()));
         scored.truncate(3);
-        let (primary, rarest) = (scored[0].2, scored[0].3);
-        let matched_explicit = path_explicit || scored.iter().any(|&(_, _, _, _, exp, _)| exp);
+        let (primary, rarest, primary_support) = (scored[0].2, scored[0].3, scored[0].5);
+        let matched_explicit = path_explicit || scored.iter().any(|&(_, _, _, _, exp, _, _)| exp);
         let mut lines: Vec<_> = scored
             .into_iter()
-            .map(|(_, _, line, _, _, text)| (line, short(&text, 160)))
+            .map(|(_, _, line, _, _, _, text)| (line, short(&text, 160)))
             .collect();
         lines.sort();
         ranked.push(Passage {
@@ -740,6 +937,10 @@ fn passages(
             focus,
             rarest,
             matched_explicit,
+            exact_file_named,
+            is_doc: file_is_doc,
+            is_narrative_doc: file_is_narrative_doc,
+            in_support: primary_support,
             location: Location {
                 file: file.clone(),
                 start: primary,
@@ -748,12 +949,28 @@ fn passages(
             lines,
         });
     }
+    let has_code = !query.defined_files.is_empty();
+    let sort_score = |p: &Passage| -> usize {
+        if query.wants_docs && p.is_doc && p.exact_file_named {
+            p.score.saturating_add(200)
+        } else if !query.wants_docs && has_code {
+            if p.is_narrative_doc {
+                p.score / 4
+            } else if p.is_doc {
+                p.score / 3
+            } else {
+                p.score
+            }
+        } else {
+            p.score
+        }
+    };
     ranked.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
+        sort_score(b)
+            .cmp(&sort_score(a))
             .then_with(|| a.location.cmp(&b.location))
     });
-    ranked.truncate(8);
+    ranked.truncate(12);
     // Each task word's weight, by the stem that definition names are matched by.
     let mut by_stem = BTreeMap::<String, usize>::new();
     for (needle, &weight) in needles.iter().zip(&weights) {
@@ -947,6 +1164,487 @@ fn pack_report_with_files(
     pack_report_with_cache(workspace, &mut cache, index, task, cap, memory)
 }
 
+struct DefMeta {
+    lower: String,
+    is_code: bool,
+    single_term: bool,
+    parts: Vec<String>,
+}
+
+struct ModuleExpansion {
+    module_files: HashSet<String>,
+    expanded_decls: HashSet<(String, usize)>,
+    code_modules: Vec<(HashSet<usize>, HashSet<String>)>,
+    promoted_from_code_mod: HashSet<usize>,
+    promoted_covers: HashMap<usize, usize>,
+}
+
+fn module_kind_bonus(kind: &str) -> usize {
+    match kind {
+        "function" | "struct" | "enum" | "trait" | "trait alias" | "union" | "type" | "macro" => 12,
+        "method" | "constructor" => 6,
+        _ => 0,
+    }
+}
+
+/// Expands matched file-backed Rust `pub mod foo;` declarations into their
+/// backing module's concrete definitions, scoring members by task-term matches
+/// in names/bodies/doc comments, direct task-matching callers and tests, and
+/// external API usage.
+#[allow(clippy::too_many_arguments)]
+fn expand_rust_modules(
+    workspace: &Workspace,
+    cache: &mut SourceCache,
+    index: &Index,
+    words: &BTreeSet<String>,
+    explicit_words: &HashSet<String>,
+    names: &[DefMeta],
+    pure_name_scores: &HashMap<usize, usize>,
+    term_weights: &BTreeMap<String, usize>,
+    diagnosed: &HashSet<usize>,
+    wants_support: bool,
+    failure_task: bool,
+    ranks: &mut HashMap<usize, usize>,
+    name_scores: &mut HashMap<usize, usize>,
+    text_covers: &mut HashMap<usize, usize>,
+) -> ModuleExpansion {
+    let mut expansion = ModuleExpansion {
+        module_files: HashSet::new(),
+        expanded_decls: HashSet::new(),
+        code_modules: Vec::new(),
+        promoted_from_code_mod: HashSet::new(),
+        promoted_covers: HashMap::new(),
+    };
+    let mut matched_mods: Vec<(usize, usize)> = ranks
+        .iter()
+        .filter_map(|(&id, &score)| {
+            (score > 0 && index.definitions[id].kind == "module").then_some((id, score))
+        })
+        .collect();
+    matched_mods.sort_by(|&(id_a, score_a), &(id_b, score_b)| {
+        score_b.cmp(&score_a).then_with(|| id_a.cmp(&id_b))
+    });
+
+    let is_support = |id: usize| {
+        if wants_support || failure_task || diagnosed.contains(&id) {
+            return false;
+        }
+        !names[id].is_code && is_support_definition(&index.definitions[id])
+    };
+
+    let mut folded = String::with_capacity(256);
+    for (mod_id, mod_score) in matched_mods {
+        let Some(module_info) = index.rust_module_info(mod_id, |_| true) else {
+            continue;
+        };
+        let non_mod_members: Vec<usize> = module_info
+            .members
+            .iter()
+            .copied()
+            .filter(|&m| index.definitions[m].kind != "module")
+            .collect();
+        let eligible: Vec<usize> = if !non_mod_members.is_empty() {
+            non_mod_members
+        } else {
+            module_info
+                .members
+                .iter()
+                .copied()
+                .filter(|&m| {
+                    let def = &index.definitions[m];
+                    !is_support_definition(def) && index.rust_module_info(m, |_| true).is_none()
+                })
+                .collect()
+        };
+        if eligible.is_empty() {
+            continue;
+        }
+        let prod_members: Vec<usize> = eligible
+            .iter()
+            .copied()
+            .filter(|&m| !is_support(m))
+            .collect();
+        let candidate_ids: Vec<usize> = if !prod_members.is_empty() {
+            prod_members
+        } else {
+            eligible
+        };
+
+        let mod_def = &index.definitions[mod_id];
+        let mod_is_code = names[mod_id].is_code;
+        let mod_name = mod_def
+            .qualified
+            .rsplit("::")
+            .next()
+            .unwrap_or(&mod_def.qualified);
+        let mod_stems: HashSet<String> = terms(mod_name).into_iter().map(|t| stem(&t)).collect();
+        let mod_cover = names[mod_id]
+            .parts
+            .iter()
+            .filter_map(|part| term_weights.get(part))
+            .copied()
+            .max()
+            .unwrap_or(0);
+
+        let mut module_ids: HashSet<usize> = module_info.members.iter().copied().collect();
+        module_ids.insert(mod_id);
+        if mod_is_code || mod_score >= 32 {
+            expansion
+                .module_files
+                .extend(module_info.files.iter().cloned());
+        }
+        if mod_is_code {
+            expansion
+                .code_modules
+                .push((module_ids.clone(), mod_stems.clone()));
+        }
+
+        let other_needles: Vec<(Needle, usize)> = words
+            .iter()
+            .filter(|word| !mod_stems.contains(&stem(word)))
+            .map(|word| {
+                let weight = term_weights.get(&stem(word)).copied().unwrap_or(32);
+                (
+                    Needle::new(word.clone(), true, explicit_words.contains(word)),
+                    weight,
+                )
+            })
+            .collect();
+        let has_other_terms = !other_needles.is_empty();
+
+        let mut body_scores: HashMap<usize, usize> = HashMap::new();
+        let mut body_rarest: HashMap<usize, usize> = HashMap::new();
+        if has_other_terms {
+            let mut by_file: HashMap<&str, Vec<usize>> = HashMap::new();
+            for &m in &candidate_ids {
+                by_file
+                    .entry(index.definitions[m].location.file.as_str())
+                    .or_default()
+                    .push(m);
+            }
+            for (file, members_in_file) in by_file {
+                let Some(cached) = cache.get_or_try_read(workspace, file) else {
+                    continue;
+                };
+                let mut line_hits: Vec<(usize, Vec<usize>)> = Vec::new();
+                for (i, line) in cached.text.lines().enumerate() {
+                    fold_lowercase_into(line, &mut folded);
+                    let mut matched = Vec::new();
+                    for (idx, (needle, _)) in other_needles.iter().enumerate() {
+                        if needle.occurs(&folded, line) {
+                            matched.push(idx);
+                        }
+                    }
+                    if !matched.is_empty() {
+                        line_hits.push((i + 1, matched));
+                    }
+                }
+                if line_hits.is_empty() {
+                    continue;
+                }
+                for m in members_in_file {
+                    let span = &index.definitions[m].location;
+                    let mut seen_needles: HashSet<usize> = HashSet::new();
+                    for (line_no, matched) in &line_hits {
+                        if *line_no >= span.start && *line_no <= span.end {
+                            seen_needles.extend(matched.iter().copied());
+                        }
+                    }
+                    if !seen_needles.is_empty() {
+                        let sum: usize = seen_needles.iter().map(|&idx| other_needles[idx].1).sum();
+                        let rarest = seen_needles
+                            .iter()
+                            .map(|&idx| other_needles[idx].1)
+                            .max()
+                            .unwrap_or(0);
+                        body_scores.insert(m, sum.min(TEXT_LIMIT));
+                        body_rarest.insert(m, rarest);
+                    }
+                }
+            }
+        }
+
+        // Propagate signal from tests inside the module whose own name matches
+        // non-module task terms (e.g. `outline_retry_bypass_and_client_state_isolation`)
+        // to the production symbols those tests call or reference.
+        let mut test_signal: HashMap<usize, usize> = HashMap::new();
+        if has_other_terms {
+            for &member_id in &module_info.members {
+                if !is_support_definition(&index.definitions[member_id]) {
+                    continue;
+                }
+                let matches_other = names[member_id].is_code
+                    || names[member_id]
+                        .parts
+                        .iter()
+                        .any(|part| !mod_stems.contains(part));
+                if !matches_other {
+                    continue;
+                }
+                for edge in index.outgoing(member_id) {
+                    if module_ids.contains(&edge.to)
+                        && !is_support_definition(&index.definitions[edge.to])
+                    {
+                        let bonus = if is_call(edge.kind) { 48 } else { 24 };
+                        let entry = test_signal.entry(edge.to).or_default();
+                        *entry = (*entry).max(bonus);
+                    }
+                }
+            }
+        }
+
+        struct MemberScore {
+            id: usize,
+            own_name: usize,
+            own_non_mod_name: bool,
+            body: usize,
+            body_rarest: usize,
+            task_caller: usize,
+            test_sig: usize,
+            ext_usage: usize,
+            ext_total: usize,
+            kind_bonus: usize,
+            direct_signal: usize,
+            affinity: usize,
+        }
+
+        let mut scored: Vec<MemberScore> = Vec::with_capacity(candidate_ids.len());
+        for &m in &candidate_ids {
+            let def = &index.definitions[m];
+            let mut ext_calls = 0usize;
+            let mut ext_refs = 0usize;
+            let mut task_callers: HashSet<usize> = HashSet::new();
+            for edge in index.incoming(m) {
+                let external = match edge.from {
+                    Some(from) => !module_ids.contains(&from),
+                    None => !module_info.files.contains(&edge.location.file),
+                };
+                if !external {
+                    continue;
+                }
+                if let Some(from) = edge.from {
+                    if is_support_definition(&index.definitions[from]) {
+                        continue;
+                    }
+                    if names[from].is_code
+                        || names[from]
+                            .parts
+                            .iter()
+                            .any(|part| !mod_stems.contains(part))
+                    {
+                        task_callers.insert(from);
+                    }
+                }
+                if is_call(edge.kind) {
+                    ext_calls += 1;
+                } else {
+                    ext_refs += 1;
+                }
+            }
+            let mut body = body_scores.get(&m).copied().unwrap_or(0);
+            let mut rarest = body_rarest.get(&m).copied().unwrap_or(0);
+            // Thin public wrappers (e.g. `evaluate_workspace` -> `evaluate_workspace_inner`)
+            // inherit body relevance from internal module helpers they call.
+            if ext_calls + ext_refs > 0 {
+                for edge in index.outgoing(m) {
+                    if is_call(edge.kind)
+                        && !edge.inferred
+                        && module_ids.contains(&edge.to)
+                        && let Some(&callee_body) = body_scores.get(&edge.to)
+                    {
+                        body = body.max(callee_body * 3 / 4);
+                        if let Some(&callee_rarest) = body_rarest.get(&edge.to) {
+                            rarest = rarest.max(callee_rarest);
+                        }
+                    }
+                }
+            }
+            let own_non_mod_name =
+                names[m].is_code || names[m].parts.iter().any(|part| !mod_stems.contains(part));
+            let own_name = if own_non_mod_name {
+                pure_name_scores.get(&m).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let task_caller = task_callers.len().min(3) * 28;
+            let ext_total = ext_calls + ext_refs;
+            let test_sig = if ext_total > 0 || body > 0 || own_non_mod_name {
+                test_signal.get(&m).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let ext_usage = ext_calls.min(4) * 16 + ext_refs.min(6) * 6;
+            let kind_bonus = module_kind_bonus(&def.kind);
+            let direct_signal = own_name + body + task_caller + test_sig;
+            let affinity = direct_signal + ext_usage + kind_bonus;
+            scored.push(MemberScore {
+                id: m,
+                own_name,
+                own_non_mod_name,
+                body,
+                body_rarest: rarest,
+                task_caller,
+                test_sig,
+                ext_usage,
+                ext_total,
+                kind_bonus,
+                direct_signal,
+                affinity,
+            });
+        }
+
+        scored.sort_by(|a, b| {
+            let def_a = &index.definitions[a.id];
+            let def_b = &index.definitions[b.id];
+            (
+                Reverse(has_other_terms && a.direct_signal > 0),
+                Reverse(a.affinity),
+                Reverse(a.ext_total),
+                def_a.location.file.as_str(),
+                def_a.location.start,
+                a.id,
+            )
+                .cmp(&(
+                    Reverse(has_other_terms && b.direct_signal > 0),
+                    Reverse(b.affinity),
+                    Reverse(b.ext_total),
+                    def_b.location.file.as_str(),
+                    def_b.location.start,
+                    b.id,
+                ))
+        });
+
+        let any_direct = has_other_terms && scored.iter().any(|c| c.direct_signal > 0);
+        let mod_base = if mod_is_code {
+            mod_score.min(200)
+        } else {
+            mod_score / 2
+        };
+        let mut promoted_count = 0usize;
+        for c in &scored {
+            let selected = if any_direct {
+                (promoted_count < 4 && c.direct_signal > 0) || c.own_non_mod_name
+            } else {
+                promoted_count < 4
+            };
+            if !selected {
+                continue;
+            }
+            promoted_count += 1;
+            let module_signal = if any_direct {
+                (c.body + c.task_caller + c.test_sig + c.ext_usage / 2 + c.kind_bonus).min(120)
+            } else {
+                (c.ext_usage + c.kind_bonus).min(80)
+            };
+            let promoted_score = c.own_name + mod_base + module_signal;
+            let rank_entry = ranks.entry(c.id).or_default();
+            *rank_entry = (*rank_entry).max(promoted_score);
+            let name_entry = name_scores.entry(c.id).or_default();
+            *name_entry = (*name_entry).max(promoted_score);
+            if c.body_rarest > 0 {
+                let cov = text_covers.entry(c.id).or_default();
+                *cov = (*cov).max(c.body_rarest);
+            }
+            if mod_is_code {
+                expansion.promoted_from_code_mod.insert(c.id);
+            }
+            if mod_cover > 0 {
+                let cov = expansion.promoted_covers.entry(c.id).or_default();
+                *cov = (*cov).max(mod_cover);
+            }
+        }
+
+        expansion
+            .expanded_decls
+            .insert((mod_def.location.file.clone(), mod_def.declaration));
+        ranks.remove(&mod_id);
+        name_scores.remove(&mod_id);
+    }
+
+    expansion
+}
+
+/// Boosts production definitions that directly connect in the dependency graph
+/// to an expanded code module or to another matching symbol covering
+/// complementary task terms, so callers/callees in the real dependency cone
+/// outrank unrelated same-word symbols elsewhere in the repository.
+#[allow(clippy::too_many_arguments)]
+fn apply_cone_boost(
+    index: &Index,
+    names: &[DefMeta],
+    pure_name_scores: &HashMap<usize, usize>,
+    diagnosed: &HashSet<usize>,
+    expansion: &ModuleExpansion,
+    wants_support: bool,
+    failure_task: bool,
+    ranks: &mut HashMap<usize, usize>,
+) {
+    let is_support = |id: usize| {
+        if wants_support || failure_task || diagnosed.contains(&id) {
+            return false;
+        }
+        !names[id].is_code && is_support_definition(&index.definitions[id])
+    };
+    let mut deltas: Vec<(usize, usize)> = Vec::new();
+    for &cand_id in ranks.keys() {
+        if is_support(cand_id) {
+            continue;
+        }
+        let own_name = pure_name_scores.get(&cand_id).copied().unwrap_or(0);
+        if own_name == 0 {
+            continue;
+        }
+        let cand_parts = &names[cand_id].parts;
+        let mut boost = 0usize;
+        let adjacent = index
+            .incoming(cand_id)
+            .filter_map(|edge| (!edge.inferred).then_some(edge.from.map(|from| (from, edge))))
+            .flatten()
+            .chain(
+                index
+                    .outgoing(cand_id)
+                    .filter(|edge| !edge.inferred)
+                    .map(|edge| (edge.to, edge)),
+            );
+        for (other, edge) in adjacent {
+            if other == cand_id {
+                continue;
+            }
+            let strong_edge = is_call(edge.kind) || matches!(edge.kind, Kind::Route | Kind::Data);
+            for (mod_members, mod_stems) in &expansion.code_modules {
+                if !mod_members.contains(&cand_id)
+                    && mod_members.contains(&other)
+                    && (names[cand_id].is_code
+                        || cand_parts.iter().any(|part| !mod_stems.contains(part)))
+                {
+                    boost = boost.max(if strong_edge { 100 } else { 88 });
+                }
+            }
+            if !is_support(other)
+                && (names[other].is_code
+                    || diagnosed.contains(&other)
+                    || pure_name_scores.get(&other).copied().unwrap_or(0) > 0)
+            {
+                let other_parts = &names[other].parts;
+                let other_has_new = names[other].is_code
+                    || diagnosed.contains(&other)
+                    || other_parts.iter().any(|part| !cand_parts.contains(part));
+                let cand_has_new = names[cand_id].is_code
+                    || cand_parts.iter().any(|part| !other_parts.contains(part));
+                if other_has_new && cand_has_new {
+                    boost = boost.max(if strong_edge { 64 } else { 40 });
+                }
+            }
+        }
+        if boost > 0 {
+            deltas.push((cand_id, boost));
+        }
+    }
+    for (id, delta) in deltas {
+        *ranks.entry(id).or_default() += delta;
+    }
+}
+
 fn pack_report_with_cache(
     workspace: &Workspace,
     cache: &mut SourceCache,
@@ -958,6 +1656,7 @@ fn pack_report_with_cache(
     ensure!(!task.trim().is_empty(), "provide a task or symbol");
     let (words, explicit_words) = task_terms(task);
     let question = task.to_lowercase();
+    let wants_docs = mentions_docs(task, &explicit_words);
     let changes = changed_files(workspace);
     let failure_task = ["fail", "error", "panic", "diagnos", "regress"]
         .iter()
@@ -987,18 +1686,18 @@ fn pack_report_with_cache(
         )
     });
 
-    struct DefMeta {
-        lower: String,
-        is_code: bool,
-        single_term: bool,
-        parts: Vec<String>,
-    }
-
     let mut defined_files: HashSet<&str> = HashSet::with_capacity(index.files.len());
+    let mut support_spans: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
     let mut names: Vec<DefMeta> = Vec::with_capacity(index.definitions.len());
     let mut frequency: HashMap<String, usize> = HashMap::new();
     for def in &index.definitions {
         defined_files.insert(def.location.file.as_str());
+        if is_support_definition(def) {
+            support_spans
+                .entry(def.location.file.as_str())
+                .or_default()
+                .push((def.location.start, def.location.end));
+        }
         let name = def.qualified.rsplit("::").next().unwrap_or(&def.qualified);
         let lower = name.to_lowercase();
         let is_code = is_code_name(name, &lower);
@@ -1027,6 +1726,7 @@ fn pack_report_with_cache(
     let mut file_hits_cache: HashMap<&str, usize> = HashMap::new();
     let mut ranks: HashMap<usize, usize> = HashMap::new();
     let mut name_scores: HashMap<usize, usize> = HashMap::new();
+    let mut pure_name_scores: HashMap<usize, usize> = HashMap::new();
     for (id, (def, meta)) in index.definitions.iter().zip(&names).enumerate() {
         let container = matches!(def.kind.as_str(), "module" | "file");
         let name_stem = stem(&meta.lower);
@@ -1039,6 +1739,10 @@ fn pack_report_with_cache(
         } / if container { 2 } else { 1 };
         let covered: usize = meta.parts.iter().map(|part| 16 * weight(part)).sum();
         let breadth = 40 * meta.parts.len().saturating_sub(1);
+        let pure_name = exact + covered + breadth;
+        if pure_name > 0 {
+            pure_name_scores.insert(id, pure_name);
+        }
         let file_hits = *file_hits_cache
             .entry(def.location.file.as_str())
             .or_insert_with(|| {
@@ -1047,22 +1751,24 @@ fn pack_report_with_cache(
                     .filter(|part| stems.contains(&stem(part)))
                     .count()
             });
-        let mut score = exact + covered + breadth + file_hits * 3;
+        let mut score = pure_name + file_hits * 3;
         if score > 0 || (changes.contains(&def.location.file) && question.contains("chang")) {
             score += usize::from(changes.contains(&def.location.file)) * 4;
             ranks.insert(id, score);
             name_scores.insert(id, score);
         }
     }
-    let (passages, term_weights) = passages(
-        workspace,
-        cache,
-        index,
-        &defined_files,
-        &words,
-        &explicit_words,
-        &question,
-    );
+    let passage_query = PassageQuery {
+        defined_files: &defined_files,
+        support_spans: &support_spans,
+        words: &words,
+        explicit_words: &explicit_words,
+        question: &question,
+        wants_docs,
+        wants_support,
+        failure_task,
+    };
+    let (passages, term_weights) = passages(workspace, cache, index, &passage_query);
     // A matching line promotes the definitions around it, except the one it
     // declares, whose name has already been scored. Text that no definition
     // encloses, such as configuration or prose, ranks on the same scale as
@@ -1086,7 +1792,20 @@ fn pack_report_with_cache(
         }
     }
     // A file about a task word comes before a line that only mentions some.
-    standalone.sort_by_key(|&at| Reverse(passages[at].rank() + passages[at].focus));
+    // On an explicit docs task, explicitly named doc files lead first.
+    standalone.sort_by_key(|&at| {
+        let hit = &passages[at];
+        let doc_lead_tier = if wants_docs && hit.is_doc && hit.exact_file_named {
+            0usize
+        } else if wants_docs && hit.is_doc {
+            1
+        } else if !wants_docs && hit.is_doc {
+            3
+        } else {
+            2
+        };
+        (doc_lead_tier, Reverse(hit.rank() + hit.focus))
+    });
     let mut report = Report::new(cap);
     let mut diagnosed: HashSet<usize> = HashSet::new();
     let mut found_run = false;
@@ -1161,18 +1880,46 @@ fn pack_report_with_cache(
         found_run = true;
         break;
     }
+    let expansion = expand_rust_modules(
+        workspace,
+        cache,
+        index,
+        &words,
+        &explicit_words,
+        &names,
+        &pure_name_scores,
+        &term_weights,
+        &diagnosed,
+        wants_support,
+        failure_task,
+        &mut ranks,
+        &mut name_scores,
+        &mut text_covers,
+    );
+    apply_cone_boost(
+        index,
+        &names,
+        &pure_name_scores,
+        &diagnosed,
+        &expansion,
+        wants_support,
+        failure_task,
+        &mut ranks,
+    );
     // The rarest task word, by the files that hold it, that a definition's
     // name or the text that promoted it covers. A name the task spells as code
     // and the code a recorded failure points at are what was asked for.
     let covers = |id: usize| {
         let meta = &names[id];
-        if meta.is_code || diagnosed.contains(&id) {
+        if meta.is_code || expansion.promoted_from_code_mod.contains(&id) || diagnosed.contains(&id)
+        {
             return usize::MAX;
         }
         meta.parts
             .iter()
             .filter_map(|part| term_weights.get(part))
             .chain(text_covers.get(&id))
+            .chain(expansion.promoted_covers.get(&id))
             .copied()
             .max()
             .unwrap_or(0)
@@ -1212,18 +1959,31 @@ fn pack_report_with_cache(
 
     // Text leads definitions when it outranks the top definition, or when its
     // file is about a task word rarer than any the top definition covers.
-    // Once a strong definition leads, inferior standalone text waits until after
-    // the structural dependency cone so tight budgets pack architectural signal.
+    // On non-doc code tasks, Markdown/prose files never displace matching code
+    // definitions; on explicit docs tasks, named doc files lead first.
     let top_covered = ranked.first().map_or(0, |&(_, _, id)| covers(id));
     for &at in &standalone {
         let hit = &passages[at];
         if shown_text.len() >= 5 || report.clipped {
             break;
         }
-        let leads_top = ranked.is_empty()
-            || hit.rank() > best
-            || (top_covered < usize::MAX
-                && (hit.rank() + hit.focus > best || hit.focus > top_covered));
+        let leads_top = if ranked.is_empty() {
+            true
+        } else if hit.is_doc {
+            if !wants_docs {
+                false
+            } else if hit.exact_file_named {
+                true
+            } else if top_covered < usize::MAX {
+                hit.rank() + hit.focus + 64 > best || hit.focus > top_covered
+            } else {
+                hit.rank() > best
+            }
+        } else {
+            hit.rank() > best
+                || (top_covered < usize::MAX
+                    && (hit.rank() + hit.focus > best || hit.focus > top_covered))
+        };
         if leads_top && !shown_text.contains(&at) {
             show_text(
                 workspace,
@@ -1281,7 +2041,8 @@ fn pack_report_with_cache(
             memory.as_deref_mut(),
         );
         seen.insert(id);
-        found_exact_code_seed |= names[id].is_code;
+        found_exact_code_seed |=
+            names[id].is_code || expansion.promoted_from_code_mod.contains(&id);
         for edge in index.incoming(id) {
             if let Some(from) = edge.from {
                 seed_neighbors.insert(from);
@@ -1534,10 +2295,8 @@ fn pack_report_with_cache(
         }
     }
 
+    let mut trailing: Vec<(usize, usize, usize)> = Vec::new();
     for (at, hit) in passages.iter().enumerate() {
-        if report.clipped || shown_text.len() >= 5 {
-            break;
-        }
         // When the task explicitly named a code identifier that resolved to a
         // symbol in the dependency cone, skip incidental plain-text matches that
         // only hit a split sub-word (e.g. "order" from "purchase_orders").
@@ -1546,6 +2305,10 @@ fn pack_report_with_cache(
         }
         let file = &hit.location.file;
         if shown_text.contains(&at)
+            || (!seen.is_empty()
+                && expansion
+                    .expanded_decls
+                    .contains(&(file.clone(), hit.location.start)))
             || seen.iter().any(|&id| {
                 let d = &index.definitions[id];
                 d.location.file == *file
@@ -1553,6 +2316,44 @@ fn pack_report_with_cache(
             })
         {
             continue;
+        }
+        let in_related = referenced_files.contains(file) || expansion.module_files.contains(file);
+        if !wants_docs && !seen.is_empty() && hit.is_narrative_doc {
+            continue;
+        }
+        if !wants_support && !failure_task && !seen.is_empty() && hit.in_support && !in_related {
+            continue;
+        }
+        let path_matches_task = !hit.is_doc
+            && (hit.named > 0 || terms(file).iter().any(|part| stems.contains(&stem(part))));
+        let (tier, adj_score) = if hit.is_doc && !wants_docs && !seen.is_empty() {
+            (3usize, hit.score / 3)
+        } else if hit.in_support && !wants_support && !failure_task {
+            (2usize, hit.score)
+        } else if in_related || path_matches_task {
+            (0usize, hit.score)
+        } else {
+            (1usize, hit.score)
+        };
+        trailing.push((tier, adj_score, at));
+    }
+    trailing.sort_by(|&(tier_a, score_a, at_a), &(tier_b, score_b, at_b)| {
+        tier_a
+            .cmp(&tier_b)
+            .then_with(|| score_b.cmp(&score_a))
+            .then_with(|| passages[at_a].location.cmp(&passages[at_b].location))
+    });
+    let mut trailing_docs_shown = 0usize;
+    for (_, _, at) in trailing {
+        if report.clipped || shown_text.len() >= 5 {
+            break;
+        }
+        let hit = &passages[at];
+        if !wants_docs && !seen.is_empty() && hit.is_doc {
+            if trailing_docs_shown >= 1 {
+                continue;
+            }
+            trailing_docs_shown += 1;
         }
         show_text(
             workspace,
@@ -1966,5 +2767,386 @@ mod tests {
             "cross-language cone must precede incidental text:\n{full}"
         );
         assert!(!full.contains("docs/glossary.md"), "{full}");
+    }
+
+    #[test]
+    fn pack_expands_file_backed_rust_module_into_backing_symbols() {
+        let manifest = "[package]\nname = \"hooksdemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = "pub mod agents;\npub mod empty_mod;\npub mod read_gate;\n";
+        let read_gate = concat!(
+            "pub struct ClientProfile {\n",
+            "    pub state_dir: &'static str,\n",
+            "}\n\n",
+            "pub const CURSOR: ClientProfile = ClientProfile {\n",
+            "    state_dir: \"cursor-reads\",\n",
+            "};\n\n",
+            "pub enum Decision {\n",
+            "    Allow,\n",
+            "    Deny,\n",
+            "}\n\n",
+            "/// Evaluates a read and honors exact 1-shot retry bypass.\n",
+            "pub fn evaluate_workspace(profile: &ClientProfile) -> Decision {\n",
+            "    evaluate_workspace_inner(profile)\n",
+            "}\n\n",
+            "fn evaluate_workspace_inner(profile: &ClientProfile) -> Decision {\n",
+            "    let _ = profile.state_dir;\n",
+            "    Decision::Allow\n",
+            "}\n\n",
+            "pub fn clear_state(dir: &str) {\n",
+            "    let _ = dir;\n",
+            "}\n\n",
+            "fn pad_zero(n: usize) -> usize {\n",
+            "    n\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use super::*;\n\n",
+            "    #[test]\n",
+            "    fn outline_retry_bypass_and_client_state_isolation() {\n",
+            "        let _ = evaluate_workspace(&CURSOR);\n",
+            "        let _ = pad_zero(1);\n",
+            "    }\n",
+            "}\n",
+        );
+        let agents = concat!(
+            "use crate::read_gate::{CURSOR, Decision, clear_state, evaluate_workspace};\n\n",
+            "pub fn cursor_before_read() -> Decision {\n",
+            "    evaluate_workspace(&CURSOR)\n",
+            "}\n\n",
+            "pub fn cursor_pre_compact() {\n",
+            "    clear_state(CURSOR.state_dir);\n",
+            "}\n",
+        );
+        let (_dir, workspace) = temp_workspace(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", lib),
+            ("src/read_gate.rs", read_gate),
+            ("src/agents.rs", agents),
+            ("src/empty_mod.rs", "// intentionally empty module\n"),
+        ]);
+        let index = Index::open(&workspace).unwrap();
+
+        let out = pack_report(
+            &workspace,
+            &index,
+            "fix cursor read_gate retry isolation",
+            4000,
+            None,
+        )
+        .unwrap()
+        .0
+        .into_string();
+        assert!(
+            !out.contains("pub mod read_gate;"),
+            "file-backed pub mod stub must not waste a primary slot:\n{out}"
+        );
+        assert!(
+            !out.contains("hooksdemo::read_gate [module]"),
+            "file-backed module declaration should expand to backing symbols:\n{out}"
+        );
+        assert!(
+            out.contains("hooksdemo::read_gate::CURSOR [constant] src/read_gate.rs:"),
+            "backing module CURSOR symbol must surface:\n{out}"
+        );
+        assert!(
+            out.contains("hooksdemo::read_gate::evaluate_workspace [function] src/read_gate.rs:"),
+            "backing module evaluate_workspace symbol must surface:\n{out}"
+        );
+        assert!(
+            out.contains("hooksdemo::agents::cursor_before_read [function] src/agents.rs:"),
+            "connected caller cursor_before_read must surface:\n{out}"
+        );
+        assert!(
+            out.contains("outline_retry_bypass_and_client_state_isolation [test]"),
+            "directly covering module test must stay visible in links:\n{out}"
+        );
+        let leads: Vec<&str> = out.lines().filter(|l| !l.starts_with(' ')).collect();
+        assert!(
+            !leads.iter().any(|l| l.contains("pad_zero")),
+            "unrelated private helper must not become a top seed:\n{out}"
+        );
+
+        // Bare module name query expands to key externally-used API definitions.
+        let bare = pack_report(&workspace, &index, "read_gate", 4000, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            !bare.contains("pub mod read_gate;"),
+            "bare module pack must expand instead of emitting pub mod stub:\n{bare}"
+        );
+        assert!(
+            bare.contains("hooksdemo::read_gate::evaluate_workspace")
+                && bare.contains("hooksdemo::read_gate::Decision"),
+            "bare module pack should surface public API definitions:\n{bare}"
+        );
+
+        // Empty file-backed module gracefully retains its declaration instead of disappearing.
+        let empty = pack_report(&workspace, &index, "empty_mod", 4000, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            empty.contains("hooksdemo::empty_mod [module] src/lib.rs:"),
+            "empty module without backing definitions should fall back to module decl:\n{empty}"
+        );
+    }
+
+    #[test]
+    fn pack_demotes_docs_on_code_tasks_and_surfaces_markdown_on_docs_tasks() {
+        let manifest = "[package]\nname = \"docrank\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = "pub mod filters;\npub mod read_gate;\npub mod rollouts;\n";
+        let read_gate = concat!(
+            "pub const CURSOR: &str = \"cursor-reads\";\n\n",
+            "/// Runs read_gate with 1-shot retry isolation.\n",
+            "pub fn evaluate_workspace(client: &str) -> bool {\n",
+            "    client == CURSOR\n",
+            "}\n",
+        );
+        let rollouts = "pub fn started() -> usize {\n    1\n}\n\npub fn update() -> usize {\n    started()\n}\n";
+        let filters = "pub const FILTERS: &[&str] = &[\"cargo\"];\n\npub fn filter_output(name: &str) -> bool {\n    FILTERS.contains(&name)\n}\n";
+        let changelog = concat!(
+            "# Changelog\n\n",
+            "- Multi-client hook parity: shared `read_gate` outline + 1-shot retry isolation wired across Cursor.\n",
+        );
+        let readme = concat!(
+            "# Demo\n\n",
+            "## Install\n\n",
+            "Run the one-line installer.\n\n",
+            "## Features\n\n",
+            "| Outlines | Shared `read_gate` cursor retry isolation engine |\n",
+        );
+        let reference = concat!(
+            "# Command Reference\n\n",
+            "## Custom Filters\n\n",
+            "Configure `[[filters]]` rules in `.justless.toml` and verify them with `justless filters test`.\n",
+        );
+        let runbook = concat!(
+            "# Runbook\n\n",
+            "Follow `unique_runbook_procedure` during incident failover.\n",
+        );
+        let (_dir, workspace) = temp_workspace(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", lib),
+            ("src/read_gate.rs", read_gate),
+            ("src/rollouts.rs", rollouts),
+            ("src/filters.rs", filters),
+            ("CHANGELOG.md", changelog),
+            ("README.md", readme),
+            ("docs/reference.md", reference),
+            ("docs/runbook.md", runbook),
+        ]);
+        let index = Index::open(&workspace).unwrap();
+
+        // Code task: CHANGELOG.md and README.md must never crowd out production code.
+        let code_pack = pack_report(
+            &workspace,
+            &index,
+            "fix cursor read_gate retry isolation",
+            8000,
+            None,
+        )
+        .unwrap()
+        .0
+        .into_string();
+        assert!(
+            code_pack.starts_with("docrank::read_gate::"),
+            "code task must lead with implementation symbols:\n{code_pack}"
+        );
+        assert!(
+            !code_pack.contains("CHANGELOG.md"),
+            "code task must not surface CHANGELOG.md over matching code:\n{code_pack}"
+        );
+        assert!(
+            !code_pack.contains("README.md"),
+            "code task must not surface README.md over matching code:\n{code_pack}"
+        );
+
+        // Explicit docs task naming README leads with README.md even when body
+        // lacks "quick"/"start".
+        let readme_pack = pack_report(&workspace, &index, "update README quick start", 4000, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            readme_pack.starts_with("Text README.md:"),
+            "explicit README task must rank README.md first:\n{readme_pack}"
+        );
+
+        // Explicit docs task naming reference.md leads with docs/reference.md.
+        let ref_pack = pack_report(
+            &workspace,
+            &index,
+            "document filters in reference.md",
+            4000,
+            None,
+        )
+        .unwrap()
+        .0
+        .into_string();
+        assert!(
+            ref_pack.starts_with("Text docs/reference.md:"),
+            "explicit reference.md docs task must rank docs/reference.md first:\n{ref_pack}"
+        );
+
+        // Explicit CHANGELOG task still surfaces CHANGELOG.md first.
+        let cl_pack = pack_report(
+            &workspace,
+            &index,
+            "update CHANGELOG for read_gate release",
+            4000,
+            None,
+        )
+        .unwrap()
+        .0
+        .into_string();
+        assert!(
+            cl_pack.starts_with("Text CHANGELOG.md:"),
+            "explicit CHANGELOG task must rank CHANGELOG.md first:\n{cl_pack}"
+        );
+
+        // When no code definitions match a query, docs passages are never hidden.
+        let docs_only = pack_report(&workspace, &index, "unique_runbook_procedure", 4000, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            docs_only.starts_with("Text docs/runbook.md:"),
+            "doc passage must still surface when no code definitions match:\n{docs_only}"
+        );
+    }
+
+    #[test]
+    fn pack_prefers_dependency_cone_over_unrelated_test_string_matches() {
+        let manifest = "[package]\nname = \"conedemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = concat!(
+            "pub mod agents;\n",
+            "pub mod billing;\n",
+            "pub mod cursor;\n",
+            "pub mod find;\n",
+            "pub mod read_gate;\n",
+            "pub mod unrelated;\n",
+        );
+        let read_gate = concat!(
+            "pub const CURSOR: &str = \"cursor-reads\";\n\n",
+            "/// Evaluates read gate with 1-shot retry bypass.\n",
+            "pub fn evaluate_workspace(dir: &str) -> bool {\n",
+            "    dir == CURSOR\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use super::*;\n\n",
+            "    #[test]\n",
+            "    fn outline_retry_bypass_and_client_state_isolation() {\n",
+            "        assert!(evaluate_workspace(CURSOR));\n",
+            "    }\n",
+            "}\n",
+        );
+        let agents = concat!(
+            "use crate::read_gate::{CURSOR, evaluate_workspace};\n\n",
+            "pub fn cursor_before_read() -> bool {\n",
+            "    evaluate_workspace(CURSOR)\n",
+            "}\n",
+        );
+        let find = concat!(
+            "pub struct Cursor {\n",
+            "    pub line: usize,\n",
+            "}\n\n",
+            "pub fn next_cursor(c: &Cursor) -> usize {\n",
+            "    c.line + 1\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use super::*;\n\n",
+            "    #[test]\n",
+            "    fn paginates_search_hits() {\n",
+            "        let cursor = Cursor { line: 4 };\n",
+            "        let hit = (\"services/billing/src/retry.rs\", cursor.line, \"isolation\");\n",
+            "        assert_eq!(next_cursor(&cursor), hit.1 + 1);\n",
+            "    }\n",
+            "}\n",
+        );
+        let billing = concat!(
+            "use crate::cursor::advance_cursor;\n\n",
+            "pub fn retry_payment(pos: usize) -> usize {\n",
+            "    advance_cursor(pos)\n",
+            "}\n",
+        );
+        let cursor_mod = "pub fn advance_cursor(pos: usize) -> usize {\n    pos + 1\n}\n";
+        let unrelated = concat!(
+            "pub fn cursor_helper(pos: usize) -> usize {\n",
+            "    pos\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn stray_billing_retry_cursor_fixture() {\n",
+            "        let _ = \"billing retry cursor fixture\";\n",
+            "    }\n",
+            "}\n",
+        );
+        let (_dir, workspace) = temp_workspace(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", lib),
+            ("src/read_gate.rs", read_gate),
+            ("src/agents.rs", agents),
+            ("src/find.rs", find),
+            ("src/billing.rs", billing),
+            ("src/cursor.rs", cursor_mod),
+            ("src/unrelated.rs", unrelated),
+        ]);
+        let index = Index::open(&workspace).unwrap();
+
+        let gate_pack = pack_report(
+            &workspace,
+            &index,
+            "fix cursor read_gate retry isolation",
+            8000,
+            None,
+        )
+        .unwrap()
+        .0
+        .into_string();
+        assert!(
+            gate_pack.contains("conedemo::read_gate::CURSOR")
+                && gate_pack.contains("conedemo::read_gate::evaluate_workspace")
+                && gate_pack.contains("conedemo::agents::cursor_before_read"),
+            "production read_gate + cursor caller cone must surface:\n{gate_pack}"
+        );
+        assert!(
+            gate_pack.contains("outline_retry_bypass_and_client_state_isolation [test]"),
+            "directly covering test must still surface:\n{gate_pack}"
+        );
+        assert!(
+            !gate_pack.contains("services/billing/src/retry.rs"),
+            "unrelated #[cfg(test)] string match in find.rs must not crowd out production code:\n{gate_pack}"
+        );
+        assert!(
+            !gate_pack.contains("Text src/find.rs:"),
+            "unrelated test passage in find.rs must be suppressed when production cone matches:\n{gate_pack}"
+        );
+
+        // Multi-term non-module query prefers connected production cone over
+        // disconnected same-word helpers and unrelated test strings.
+        let cone_pack = pack_report(&workspace, &index, "fix billing retry cursor", 8000, None)
+            .unwrap()
+            .0
+            .into_string();
+        let retry_pos = cone_pack
+            .find("conedemo::billing::retry_payment [function]")
+            .expect("retry_payment must be surfaced");
+        let advance_pos = cone_pack
+            .find("conedemo::cursor::advance_cursor [function]")
+            .expect("connected advance_cursor must be surfaced");
+        assert!(
+            !cone_pack.contains("stray_billing_retry_cursor_fixture"),
+            "unrelated test fixture must not surface:\n{cone_pack}"
+        );
+        if let Some(helper_pos) = cone_pack.find("conedemo::unrelated::cursor_helper [function]") {
+            assert!(
+                retry_pos < helper_pos && advance_pos < helper_pos,
+                "connected cone must outrank disconnected cursor_helper:\n{cone_pack}"
+            );
+        }
     }
 }
