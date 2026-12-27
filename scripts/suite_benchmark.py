@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Wave 1-11 benchmark suite exercising 28 real Justless compactors.
+"""Reproducible Wave 1-12 benchmark suite exercising 30 real Justless compactors.
 
 Every byte measured here is genuinely produced by the target `justless` binary
 inside an isolated temporary workspace (never modifying the repository's own
@@ -3182,6 +3182,630 @@ def case_28_unused_and_review(binary: Path, work: Path, home: Path) -> dict[str,
     )
 
 
+# ---------------------------------------------------------------------------
+# Case 29: security_iac_lint (tflint + bandit + semgrep + helm lint + cargo deny check)
+# ---------------------------------------------------------------------------
+def case_29_security_iac_lint(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    case_dir = work / "case29"
+    bin_dir = case_dir / "bin"
+    ws = case_dir / "ws"
+    ws.mkdir(parents=True)
+    (ws / ".justless.toml").write_text("", encoding="utf-8")
+
+    # 29a: tflint default multi-line format (24 findings across 3 rules)
+    tflint_chunks = ["24 issue(s) found:\n\n"]
+    for i in range(1, 9):
+        tflint_chunks.append(
+            f'Error: Missing version constraint for provider "aws" in `required_providers` (terraform_required_providers)\n\n'
+            f"  on modules/svc_{i:02d}/versions.tf line {i}:\n"
+            f'  {i:2d}: resource "aws_instance" "web_{i:02d}" {{\n\n'
+            "Reference: https://github.com/terraform-linters/tflint-ruleset-terraform/blob/v0.5.0/docs/rules/terraform_required_providers.md\n\n"
+        )
+    for i in range(1, 13):
+        tflint_chunks.append(
+            f"Warning: `t2.bad_{i:02d}` is not a valid instance type (aws_instance_invalid_type)\n\n"
+            f"  on modules/svc_{i:02d}/main.tf line {10 + i}:\n"
+            f'  {10 + i:2d}:   instance_type = "t2.bad_{i:02d}"\n\n'
+            "Reference: https://github.com/terraform-linters/tflint-ruleset-aws/blob/v0.21.1/docs/rules/aws_instance_invalid_type.md\n\n"
+        )
+    for i in range(1, 5):
+        tflint_chunks.append(
+            f'Notice: Module source "github.com/acme/mod_{i:02d}" uses a default branch as ref (terraform_module_pinned_source)\n\n'
+            f"  on modules/svc_{i:02d}/modules.tf line {20 + i}:\n"
+            f'  {20 + i:2d}:   source = "github.com/acme/mod_{i:02d}"\n\n'
+        )
+    tflint_out = "".join(tflint_chunks)
+
+    # 29b: bandit (24 findings across High/Medium/Low severities)
+    bandit_chunks = [
+        "[main]\tINFO\tprofile include tests: None\n"
+        "[main]\tINFO\tprofile exclude tests: None\n"
+        "[main]\tINFO\tcli include tests: None\n"
+        "[main]\tINFO\tcli exclude tests: None\n"
+        "[main]\tINFO\trunning on Python 3.12.3\n"
+        "Run started:2026-11-25 12:00:00.000000\n\n"
+        "Test results:\n"
+    ]
+    for i in range(1, 9):
+        bandit_chunks.append(
+            ">> Issue: [B101:assert_used] Use of assert detected. The enclosed code will be removed when compiling to optimised byte code.\n"
+            "   Severity: Low   Confidence: High\n"
+            "   CWE: CWE-703 (https://cwe.mitre.org/data/definitions/703.html)\n"
+            f"   Location: src/billing/check_{i:02d}.py:{15 + i}:4\n"
+            "   More Info: https://bandit.readthedocs.io/en/1.7.9/plugins/b101_assert_used.html\n"
+            f"{14 + i}\tdef verify_{i:02d}(amount):\n"
+            f"{15 + i}\t    assert amount > 0\n\n"
+            "--------------------------------------------------\n"
+        )
+    for i in range(1, 11):
+        bandit_chunks.append(
+            ">> Issue: [B324:hashlib] Use of weak MD5 hash for security. Consider usedforsecurity=False\n"
+            "   Severity: Medium   Confidence: High\n"
+            "   CWE: CWE-327 (https://cwe.mitre.org/data/definitions/327.html)\n"
+            f"   Location: src/auth/digest_{i:02d}.py:{20 + i}:12\n"
+            "   More Info: https://bandit.readthedocs.io/en/1.7.9/plugins/b324_hashlib.html\n"
+            f"{19 + i}\tdef checksum_{i:02d}(payload):\n"
+            f"{20 + i}\t    return hashlib.md5(payload).hexdigest()\n\n"
+            "--------------------------------------------------\n"
+        )
+    for i in range(1, 7):
+        bandit_chunks.append(
+            ">> Issue: [B602:subprocess_popen_with_shell_equals_true] subprocess call with shell=True identified, security issue.\n"
+            "   Severity: High   Confidence: High\n"
+            "   CWE: CWE-78 (https://cwe.mitre.org/data/definitions/78.html)\n"
+            f"   Location: src/ops/deploy_{i:02d}.py:{80 + i}:8\n"
+            "   More Info: https://bandit.readthedocs.io/en/1.7.9/plugins/b602_subprocess_popen_with_shell_equals_true.html\n"
+            f"{79 + i}\tdef run_hook_{i:02d}(script):\n"
+            f"{80 + i}\t    subprocess.Popen(script, shell=True)\n\n"
+            "--------------------------------------------------\n"
+        )
+    bandit_chunks.append(
+        "\nCode scanned:\n"
+        "\tTotal lines of code: 1840\n"
+        "\tTotal lines skipped (#nosec): 2\n"
+        "\tTotal potential issues skipped due to specifically being disabled (e.g., #nosec BXXX): 0\n\n"
+        "Run metrics:\n"
+        "\tTotal issues (by severity):\n"
+        "\t\tUndefined: 0\n"
+        "\t\tLow: 8\n"
+        "\t\tMedium: 10\n"
+        "\t\tHigh: 6\n"
+        "Files skipped (0):\n"
+    )
+    bandit_out = "".join(bandit_chunks)
+
+    # 29c: semgrep scan (22 findings across 3 rules with box headers and snippets)
+    semgrep_chunks = [
+        "┌──── ○○○ ────┐\n"
+        "│ Scan Status │\n"
+        "└─────────────┘\n"
+        "  Scanning 48 files tracked by git with 128 Code rules:\n\n"
+        "┌──────────────────┐\n"
+        "│ 22 Code Findings │\n"
+        "└──────────────────┘\n\n"
+    ]
+    for i in range(1, 9):
+        semgrep_chunks.append(
+            f"    src/api/runner_{i:02d}.py\n"
+            "   ❯❯❱ python.lang.security.audit.subprocess-shell-true\n"
+            "        Found subprocess call with shell=True. Pass an argument list instead.\n"
+            "        Details: https://sg.run/1234\n\n"
+            f"         {10 + i:2d}┆ subprocess.run(cmd, shell=True)\n\n"
+        )
+    for i in range(1, 9):
+        semgrep_chunks.append(
+            f"    src/web/expr_{i:02d}.py\n"
+            "    ❯❱ python.lang.security.audit.eval-detected\n"
+            "        Detected the use of eval(). eval() can be dangerous with untrusted input.\n"
+            "        Details: https://sg.run/abcd\n\n"
+            f"         {30 + i:2d}┆ result = eval(user_input)\n\n"
+        )
+    for i in range(1, 7):
+        semgrep_chunks.append(
+            f"    src/web/views_{i:02d}.py\n"
+            "     ❱ python.flask.security.audit.xss.template-string\n"
+            "        Unescaped template string in Flask response.\n"
+            "        Details: https://sg.run/wxyz\n\n"
+            f"         {18 + i:2d}┆ return render_template_string(user_html)\n\n"
+        )
+    semgrep_chunks.append(
+        "┌──────────────┐\n"
+        "│ Scan Summary │\n"
+        "└──────────────┘\n"
+        "✅ Scan completed successfully.\n"
+        " • Findings: 22 (8 blocking)\n"
+        " • Rules run: 128\n"
+        " • Targets scanned: 48\n"
+        " • Parsed lines: ~100.0%\n"
+        "Ran 128 rules on 48 files: 22 findings.\n"
+    )
+    semgrep_out = "".join(semgrep_chunks)
+
+    # 29d: helm lint (4 charts, 28 findings across ERROR/WARNING/INFO)
+    helm_chunks: list[str] = []
+    for idx, chart in enumerate(("api", "worker", "billing", "gateway"), start=1):
+        helm_chunks.extend(
+            [
+                f"==> Linting ./charts/{chart}\n",
+                "[INFO] Chart.yaml: icon is recommended\n",
+                "[WARNING] templates/deployment.yaml: object name does not conform to Kubernetes naming requirements\n",
+                "[WARNING] templates/cronjob.yaml: object name does not conform to Kubernetes naming requirements\n",
+                "[WARNING] templates/hpa.yaml: object name does not conform to Kubernetes naming requirements\n",
+                "[WARNING] templates/pdb.yaml: object name does not conform to Kubernetes naming requirements\n",
+                f"[ERROR] templates/service.yaml: parse error at ({chart}/templates/service.yaml:{10 + idx}): unclosed action\n",
+                f'[ERROR] templates/: template: {chart}/templates/configmap.yaml:{20 + idx}:15: executing "{chart}/templates/configmap.yaml" at <.Values.db.host>: nil pointer evaluating interface {{}}.host\n\n',
+            ]
+        )
+    helm_chunks.append("4 chart(s) linted, 4 chart(s) failed\n")
+    helm_out = "".join(helm_chunks)
+
+    # 29e: cargo deny check (20 codespan findings on stderr + outcome summary)
+    deny_chunks: list[str] = []
+    for i in range(1, 9):
+        line_no = 10 + i * 4
+        deny_chunks.append(
+            "error[unlicensed]: failed to satisfy license requirements\n"
+            f"   ┌─ Cargo.toml:{line_no}:1\n"
+            "   │\n"
+            f'{line_no:2d} │ crate-{i:02d} = "1.{i}.0"\n'
+            "   │ ───────── license expression was not encountered\n"
+            "   │\n"
+            f"   = crate-{i:02d} v1.{i}.0\n"
+            "     └── platform-app v0.1.0\n\n"
+        )
+    for i in range(1, 3):
+        line_no = 800 + i * 20
+        deny_chunks.append(
+            "error[RUSTSEC-2023-0071]: Marvin Attack: potential key recovery through timing sidechannels\n"
+            f"   ┌─ Cargo.lock:{line_no}:1\n"
+            "   │\n"
+            f"{line_no} │ rsa 0.9.{i} registry+https://github.com/rust-lang/crates.io-index\n"
+            "    │ ━━━━━━━━━ security vulnerability detected\n"
+            "    │\n"
+            "    ├ ID: RUSTSEC-2023-0071\n"
+            "    ├ Advisory: https://rustsec.org/advisories/RUSTSEC-2023-0071\n\n"
+        )
+    for i in range(1, 11):
+        line_no = 200 + i * 25
+        deny_chunks.append(
+            f"warning[duplicate]: found 2 duplicate entries for crate 'dep-{i:02d}'\n"
+            f"   ┌─ Cargo.lock:{line_no}:1\n"
+            "   │\n"
+            f"{line_no} │ dep-{i:02d} 1.0.{i} registry+https://github.com/rust-lang/crates.io-index\n"
+            "    │ ━━━━━━ lock entries\n\n"
+        )
+    deny_chunks.append("advisories FAILED, bans ok, licenses FAILED, sources ok\n")
+    deny_err = "".join(deny_chunks)
+
+    write_fixture_shim(bin_dir, "tflint", case_dir, tflint_out, "", exit_code=2)
+    write_fixture_shim(bin_dir, "bandit", case_dir, bandit_out, "", exit_code=1)
+    write_fixture_shim(bin_dir, "semgrep", case_dir, semgrep_out, "", exit_code=1)
+    write_fixture_shim(bin_dir, "helm", case_dir, helm_out, "", exit_code=1)
+    write_fixture_shim(bin_dir, "cargo", case_dir, "", deny_err, exit_code=1)
+    env = clean_env(home, bin_dir)
+
+    t0 = time.monotonic()
+    raw_tf, jl_tf, rid_tf = run_hook_pair(binary, ws, env, ["tflint"])
+    raw_bd, jl_bd, rid_bd = run_hook_pair(binary, ws, env, ["bandit", "-r", "src"])
+    raw_sg, jl_sg, rid_sg = run_hook_pair(binary, ws, env, ["semgrep", "scan"])
+    raw_hm, jl_hm, rid_hm = run_hook_pair(
+        binary,
+        ws,
+        env,
+        ["helm", "lint", "./charts/api", "./charts/worker", "./charts/billing", "./charts/gateway"],
+    )
+    raw_cd, jl_cd, rid_cd = run_hook_pair(binary, ws, env, ["cargo", "deny", "check"])
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    if (
+        jl_tf.returncode != 2
+        or jl_bd.returncode != 1
+        or jl_sg.returncode != 1
+        or jl_hm.returncode != 1
+        or jl_cd.returncode != 1
+    ):
+        raise AssertionError(
+            f"[security_iac_lint] unexpected exit codes: "
+            f"tflint={jl_tf.returncode}, bandit={jl_bd.returncode}, "
+            f"semgrep={jl_sg.returncode}, helm={jl_hm.returncode}, deny={jl_cd.returncode}"
+        )
+
+    out_tf = jl_tf.stdout.decode("utf-8", errors="replace")
+    out_bd = jl_bd.stdout.decode("utf-8", errors="replace")
+    out_sg = jl_sg.stdout.decode("utf-8", errors="replace")
+    out_hm = jl_hm.stdout.decode("utf-8", errors="replace")
+    out_cd = (jl_cd.stdout + jl_cd.stderr).decode("utf-8", errors="replace")
+
+    # Verify grouped rule summaries, error/High-first ordering, and exact replays
+    assert_contains(out_tf, "tflint: 24 finding(s), 8 error(s), 16 warning(s) · 3 rule(s)", "tflint")
+    if out_tf.find("error terraform_required_providers ×8") > out_tf.find("warning aws_instance_invalid_type ×12"):
+        raise AssertionError(f"[tflint] errors must precede warnings:\n{out_tf}")
+    assert_range_replays(binary, ws, env, rid_tf, out_tf, {"stdout": tflint_out}, "tflint", "stdout")
+
+    assert_contains(out_bd, "bandit: 24 finding(s)", "bandit")
+    if out_bd.find("B602:subprocess_popen_with_shell_equals_true ×6") > out_bd.find("B324:hashlib ×10"):
+        raise AssertionError(f"[bandit] High findings must precede Medium findings:\n{out_bd}")
+    assert_range_replays(binary, ws, env, rid_bd, out_bd, {"stdout": bandit_out}, "bandit", "stdout")
+
+    assert_contains(out_sg, "semgrep scan: 22 finding(s)", "semgrep")
+    if out_sg.find("python.lang.security.audit.subprocess-shell-true ×8") > out_sg.find("python.lang.security.audit.eval-detected ×8"):
+        raise AssertionError(f"[semgrep] blocking findings must precede warnings:\n{out_sg}")
+    assert_range_replays(binary, ws, env, rid_sg, out_sg, {"stdout": semgrep_out}, "semgrep", "stdout")
+
+    assert_contains(out_hm, "helm lint: 28 finding(s), 8 error(s), 20 warning(s)", "helm_lint")
+    assert_range_replays(binary, ws, env, rid_hm, out_hm, {"stdout": helm_out}, "helm_lint", "stdout")
+
+    assert_contains(out_cd, "cargo deny: 20 finding(s), 10 error(s), 10 warning(s) · 3 rule(s)", "cargo_deny")
+    assert_contains(out_cd, "advisories FAILED, bans ok, licenses FAILED, sources ok", "cargo_deny")
+    assert_range_replays(binary, ws, env, rid_cd, out_cd, {"stderr": deny_err}, "cargo_deny", "stderr")
+
+    raw_bytes = (
+        len(raw_tf.stdout)
+        + len(raw_bd.stdout)
+        + len(raw_sg.stdout)
+        + len(raw_hm.stdout)
+        + len(raw_cd.stderr)
+    )
+    jl_bytes = (
+        len(jl_tf.stdout) + len(jl_tf.stderr)
+        + len(jl_bd.stdout) + len(jl_bd.stderr)
+        + len(jl_sg.stdout) + len(jl_sg.stderr)
+        + len(jl_hm.stdout) + len(jl_hm.stderr)
+        + len(jl_cd.stdout) + len(jl_cd.stderr)
+    )
+    raw_lines = (
+        count_lines(raw_tf.stdout)
+        + count_lines(raw_bd.stdout)
+        + count_lines(raw_sg.stdout)
+        + count_lines(raw_hm.stdout)
+        + count_lines(raw_cd.stderr)
+    )
+    jl_lines = (
+        count_lines(jl_tf.stdout) + count_lines(jl_tf.stderr)
+        + count_lines(jl_bd.stdout) + count_lines(jl_bd.stderr)
+        + count_lines(jl_sg.stdout) + count_lines(jl_sg.stderr)
+        + count_lines(jl_hm.stdout) + count_lines(jl_hm.stderr)
+        + count_lines(jl_cd.stdout) + count_lines(jl_cd.stderr)
+    )
+
+    return make_case(
+        case_id="security_iac_lint",
+        label="security + IaC lint",
+        subtitle="tflint/bandit/semgrep/helm/deny",
+        category="lint",
+        raw_bytes=raw_bytes,
+        justless_bytes=jl_bytes,
+        raw_lines=raw_lines,
+        justless_lines=jl_lines,
+        exit_code=1,
+        expected_exit=1,
+        elapsed_ms=elapsed,
+        checks=[
+            "tflint (24), bandit (24), semgrep (22), helm lint (28), cargo deny (20) grouped by rule",
+            "errors/High severity sorted first & cargo deny outcome summary preserved",
+            "exact [stdout:A-B] and [stderr:A-B] log replays verified across all 5 tools",
+        ],
+        subcases=[
+            {"id": "tflint", "raw_bytes": len(raw_tf.stdout), "justless_bytes": len(jl_tf.stdout) + len(jl_tf.stderr), "run_id": rid_tf},
+            {"id": "bandit", "raw_bytes": len(raw_bd.stdout), "justless_bytes": len(jl_bd.stdout) + len(jl_bd.stderr), "run_id": rid_bd},
+            {"id": "semgrep", "raw_bytes": len(raw_sg.stdout), "justless_bytes": len(jl_sg.stdout) + len(jl_sg.stderr), "run_id": rid_sg},
+            {"id": "helm_lint", "raw_bytes": len(raw_hm.stdout), "justless_bytes": len(jl_hm.stdout) + len(jl_hm.stderr), "run_id": rid_hm},
+            {"id": "cargo_deny", "raw_bytes": len(raw_cd.stderr), "justless_bytes": len(jl_cd.stdout) + len(jl_cd.stderr), "run_id": rid_cd},
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 30: path_and_polyglot_graph (TS/Py/Go receiver edges, mega-hub path, JSON outline)
+# ---------------------------------------------------------------------------
+def case_30_path_and_polyglot_graph(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    repo = work / "case30_repo"
+    (repo / "src/core").mkdir(parents=True)
+    (repo / "src/web").mkdir(parents=True)
+    (repo / "src/billing").mkdir(parents=True)
+    (repo / "src/service").mkdir(parents=True)
+    (repo / "config").mkdir(parents=True)
+    (repo / ".justless.toml").write_text("", encoding="utf-8")
+    env = clean_env(home)
+
+    # Shared infrastructure mega-hub (`Workspace`) referenced across 24 core helpers
+    (repo / "src/core/workspace.ts").write_text(
+        "export class Workspace {\n"
+        "  readonly root: string;\n"
+        "  constructor(root: string) {\n"
+        "    this.root = root;\n"
+        "  }\n"
+        "  resolve(rel: string): string {\n"
+        "    return `${this.root}/${rel}`;\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    helper_lines = ['import { Workspace } from "./workspace";\n']
+    for i in range(1, 25):
+        helper_lines.append(
+            f"/** Helper {i:02d} resolving workspace telemetry artifact path. */\n"
+            f"export function coreHelper{i:02d}(ws: Workspace, tag: string): string {{\n"
+            f'  return ws.resolve(`artifacts/step_{i:02d}_${{tag}}.log`);\n'
+            f"}}\n"
+        )
+    (repo / "src/core/helpers.ts").write_text("\n".join(helper_lines), encoding="utf-8")
+
+    # TypeScript: optional chaining, await, as/satisfies, Promise<T>, for..of, .map callbacks,
+    # plus a 3-hop domain chain (handleCheckout -> validateOrder -> settleInvoice -> persistReceipt)
+    # where both endpoints also reference the `Workspace` mega-hub.
+    ts_padding = "\n".join(
+        f"export function formatQuoteTier{i:02d}(cents: number): string {{\n"
+        f'  return `tier-{i:02d}:${{(cents + {i}) / 100}}`;\n'
+        f"}}\n"
+        for i in range(1, 21)
+    )
+    (repo / "src/web/checkout.ts").write_text(
+        'import { Workspace } from "../core/workspace";\n\n'
+        "export class LineItem {\n"
+        "  constructor(public readonly cents: number) {}\n"
+        "  applyTax(rate: number): number {\n"
+        "    return Math.round(this.cents * (1 + rate));\n"
+        "  }\n"
+        "}\n\n"
+        "export class CartStore {\n"
+        "  charge(amount: number): number {\n"
+        "    return amount;\n"
+        "  }\n"
+        "}\n\n"
+        "export async function loadCart(ws: Workspace): Promise<CartStore | null> {\n"
+        '  const _path = ws.resolve("cart.db");\n'
+        "  return new CartStore();\n"
+        "}\n\n"
+        "export function persistReceipt(ws: Workspace, charged: number): string {\n"
+        '  return ws.resolve(`receipts/${charged}.json`);\n'
+        "}\n\n"
+        "export async function settleInvoice(ws: Workspace, subtotal: number): Promise<string> {\n"
+        "  const store = (await loadCart(ws)) as CartStore;\n"
+        "  const charged = store?.charge(subtotal) ?? 0;\n"
+        "  return persistReceipt(ws, charged);\n"
+        "}\n\n"
+        "export async function validateOrder(ws: Workspace, items: LineItem[]): Promise<string> {\n"
+        "  let subtotal = 0;\n"
+        "  for (const item of items) {\n"
+        "    subtotal += item.applyTax(0.2);\n"
+        "  }\n"
+        "  const taxed = items.map((item) => item.applyTax(0.2));\n"
+        "  return settleInvoice(ws, subtotal + taxed.length);\n"
+        "}\n\n"
+        "export async function handleCheckout(ws: Workspace, items: LineItem[]): Promise<string> {\n"
+        '  const _audit = ws.resolve("checkout.log");\n'
+        "  return validateOrder(ws, items);\n"
+        "}\n\n"
+        f"{ts_padding}",
+        encoding="utf-8",
+    )
+
+    # Python: cls., super()., @contextmanager + with..as, Optional / T | None, typed for loops
+    py_padding = "\n".join(
+        f"def summarize_bucket_{i:02d}(values: list[int]) -> int:\n"
+        f'    """Aggregate ledger bucket {i:02d} metrics."""\n'
+        f"    return sum(v + {i} for v in values)\n"
+        for i in range(1, 21)
+    )
+    (repo / "src/billing/processor.py").write_text(
+        "from contextlib import contextmanager\n"
+        "from typing import Iterator, Optional\n\n"
+        "class Entry:\n"
+        "    def __init__(self, cents: int) -> None:\n"
+        "        self.cents = cents\n\n"
+        "    def finalize(self) -> int:\n"
+        "        return self.cents\n\n"
+        "class Ledger:\n"
+        "    def record(self, entry: Entry) -> int:\n"
+        "        return entry.finalize()\n\n"
+        "class AuditLedger(Ledger):\n"
+        "    @classmethod\n"
+        '    def build(cls) -> "AuditLedger":\n'
+        "        return cls()\n\n"
+        "    def record(self, entry: Entry) -> int:\n"
+        "        return super().record(entry)\n\n"
+        "@contextmanager\n"
+        "def open_ledger() -> Iterator[Ledger]:\n"
+        "    yield Ledger()\n\n"
+        "def run_batch(entries: list[Entry], fallback: Optional[Ledger] = None) -> int:\n"
+        "    total = 0\n"
+        "    with open_ledger() as ledger:\n"
+        "        for entry in entries:\n"
+        "            total += entry.finalize()\n"
+        "            total += ledger.record(entry)\n"
+        "    if fallback is not None:\n"
+        "        total += fallback.record(entries[0])\n"
+        "    return total\n\n"
+        f"{py_padding}",
+        encoding="utf-8",
+    )
+
+    # Go: multi-return unpacking, range loops, chained calls, and same-file struct embedding
+    (repo / "go.mod").write_text("module example.com/checkout\n\ngo 1.23\n", encoding="utf-8")
+    go_padding = "\n".join(
+        f"// ComputeShardMetric{i:02d} evaluates shard {i:02d} throughput.\n"
+        f"func ComputeShardMetric{i:02d}(count int) int {{\n"
+        f"\treturn count*{i} + {i}\n"
+        f"}}\n"
+        for i in range(1, 21)
+    )
+    (repo / "src/service/server.go").write_text(
+        "package service\n\n"
+        "type Order struct {\n"
+        "\tID int\n"
+        "}\n\n"
+        "func (o *Order) Validate() bool {\n"
+        "\treturn o.ID > 0\n"
+        "}\n\n"
+        "type Store struct{}\n\n"
+        "func (s *Store) Persist(o *Order) error {\n"
+        "\treturn nil\n"
+        "}\n\n"
+        "type Server struct {\n"
+        "\t*Store\n"
+        "}\n\n"
+        "func NewServer() (*Server, error) {\n"
+        "\treturn &Server{Store: &Store{}}, nil\n"
+        "}\n\n"
+        "func ProcessBatch(orders []*Order) error {\n"
+        "\tsrv, err := NewServer()\n"
+        "\tif err != nil {\n"
+        "\t\treturn err\n"
+        "\t}\n"
+        "\tfor _, ord := range orders {\n"
+        "\t\tif ord.Validate() {\n"
+        "\t\t\t_ = srv.Persist(ord)\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\treturn nil\n"
+        "}\n\n"
+        f"{go_padding}",
+        encoding="utf-8",
+    )
+
+    # Multi-line JSON root array exercising W11-1 bare delimiter slimming
+    json_items: list[str] = []
+    for i in range(1, 21):
+        json_items.append(
+            "  {\n"
+            f'    "name": "svc-{i:02d}",\n'
+            f'    "port": {8000 + i},\n'
+            f'    "replicas": {2 + (i % 3)},\n'
+            '    "healthCheck": "/healthz",\n'
+            f'    "owner": "team-{(i % 4) + 1}"\n'
+            "  }"
+        )
+    json_items.append('  [\n    "canary",\n    "stable"\n  ]')
+    json_items.append("  {}")
+    json_items.append('  { "retries": 3, "timeoutMs": 500 }')
+    json_items.append('  "schema-v2"')
+    services_json = "[\n" + ",\n".join(json_items) + "\n]\n"
+    json_path = repo / "config/services.json"
+    json_path.write_text(services_json, encoding="utf-8")
+
+    # Raw baseline: reading the polyglot files + JSON manifest in full
+    workspace_files = [
+        repo / "src/core/workspace.ts",
+        repo / "src/core/helpers.ts",
+        repo / "src/web/checkout.ts",
+        repo / "src/billing/processor.py",
+        repo / "src/service/server.go",
+        json_path,
+    ]
+    raw_bytes = sum(p.stat().st_size for p in workspace_files)
+    raw_lines = sum(count_lines(p.read_bytes()) for p in workspace_files)
+
+    t0 = time.monotonic()
+    q_ts = run_cmd([str(binary), "query", "CartStore::charge"], repo, env)
+    q_py = run_cmd([str(binary), "query", "Ledger::record"], repo, env)
+    q_go = run_cmd([str(binary), "query", "Store::Persist"], repo, env)
+    path_domain = run_cmd([str(binary), "path", "handleCheckout", "persistReceipt"], repo, env)
+    path_hub = run_cmd([str(binary), "path", "handleCheckout", "Workspace"], repo, env)
+    outline = run_cmd([str(binary), "read", "config/services.json", "--outline"], repo, env)
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    for name, proc in [
+        ("query CartStore::charge", q_ts),
+        ("query Ledger::record", q_py),
+        ("query Store::Persist", q_go),
+        ("path handleCheckout persistReceipt", path_domain),
+        ("path handleCheckout Workspace", path_hub),
+        ("read config/services.json --outline", outline),
+    ]:
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"[path_and_polyglot_graph] {name} failed: {proc.stderr.decode('utf-8', 'replace')}"
+            )
+
+    ts_out = q_ts.stdout.decode("utf-8")
+    py_out = q_py.stdout.decode("utf-8")
+    go_out = q_go.stdout.decode("utf-8")
+    domain_out = path_domain.stdout.decode("utf-8")
+    hub_out = path_hub.stdout.decode("utf-8")
+    outline_out = outline.stdout.decode("utf-8")
+
+    # Verify W9-1 certain polyglot receiver links (not degraded to `possible`)
+    assert_contains(ts_out, "settleInvoice", "ts_query")
+    if "possible" in ts_out:
+        raise AssertionError(f"[ts_query] expected certain CartStore::charge edge:\n{ts_out}")
+
+    assert_contains(py_out, "run_batch", "py_query")
+    assert_contains(py_out, "AuditLedger::record", "py_query")
+    if "possible" in py_out:
+        raise AssertionError(f"[py_query] expected certain Ledger::record edges:\n{py_out}")
+
+    assert_contains(go_out, "ProcessBatch", "go_query")
+    if "possible" in go_out:
+        raise AssertionError(f"[go_query] expected certain Store::Persist edge via struct embedding:\n{go_out}")
+
+    # Verify W10-1 mega-hub avoidance & explicit mega-hub endpoint preservation
+    assert_contains(domain_out, "validateOrder", "path_domain")
+    assert_contains(domain_out, "settleInvoice", "path_domain")
+    assert_contains(domain_out, "persistReceipt", "path_domain")
+    if "Workspace" in domain_out:
+        raise AssertionError(f"[path_domain] path detoured through Workspace mega-hub:\n{domain_out}")
+    assert_contains(hub_out, "Workspace", "path_hub")
+
+    # Verify W11-1 JSON bare delimiter slimming & exact expand round-trip
+    assert_contains(outline_out, "#1 L2-8 item svc-01\n", "json_outline")
+    assert_contains(outline_out, "#21 L142-145 item [20]\n", "json_outline")
+    assert_contains(outline_out, "#22 L146-146 item [21]  {},\n", "json_outline")
+    assert_contains(outline_out, '#23 L147-147 item [22]  { "retries": 3, "timeoutMs": 500 },\n', "json_outline")
+    if "  {\n" in outline_out or "  [\n" in outline_out:
+        raise AssertionError(f"[json_outline] bare opening delimiter not stripped:\n{outline_out}")
+    rev_match = re.search(r"^revision ([0-9a-f]+)", outline_out, re.MULTILINE)
+    if not rev_match:
+        raise AssertionError(f"[json_outline] missing revision:\n{outline_out}")
+    exp_proc = run_cmd([str(binary), "expand", "config/services.json", f"{rev_match.group(1)}#1"], repo, env)
+    if exp_proc.returncode != 0:
+        raise AssertionError(f"[json_expand] failed: {exp_proc.stderr.decode('utf-8', 'replace')}")
+    expected_item1 = json_items[0] + ",\n"
+    if exp_proc.stdout.decode("utf-8") != expected_item1:
+        raise AssertionError(
+            f"[json_expand] byte mismatch:\nexpected={expected_item1!r}\ngot={exp_proc.stdout.decode('utf-8')!r}"
+        )
+
+    jl_bytes = (
+        len(q_ts.stdout)
+        + len(q_py.stdout)
+        + len(q_go.stdout)
+        + len(path_domain.stdout)
+        + len(outline.stdout)
+    )
+    jl_lines = (
+        count_lines(q_ts.stdout)
+        + count_lines(q_py.stdout)
+        + count_lines(q_go.stdout)
+        + count_lines(path_domain.stdout)
+        + count_lines(outline.stdout)
+    )
+
+    return make_case(
+        case_id="path_and_polyglot_graph",
+        label="path + polyglot + JSON",
+        subtitle="TS/Py/Go edges + hub-free path",
+        category="code_graph",
+        raw_bytes=raw_bytes,
+        justless_bytes=jl_bytes,
+        raw_lines=raw_lines,
+        justless_lines=jl_lines,
+        exit_code=0,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "TS (await/as/?.), Py (with/super/Optional), Go (multi-return/struct embedding) resolve as certain",
+            "justless path avoids Workspace mega-hub detour while preserving explicit Workspace endpoints",
+            "JSON outline strips bare opening {/[ delimiters while expand returns exact bytes",
+        ],
+        subcases=[
+            {"id": "polyglot_queries", "raw_bytes": sum(p.stat().st_size for p in workspace_files[:5]), "justless_bytes": len(q_ts.stdout) + len(q_py.stdout) + len(q_go.stdout)},
+            {"id": "path_mega_hub_avoidance", "raw_bytes": (repo / "src/core/workspace.ts").stat().st_size + (repo / "src/core/helpers.ts").stat().st_size + (repo / "src/web/checkout.ts").stat().st_size, "justless_bytes": len(path_domain.stdout)},
+            {"id": "json_outline_slimming", "raw_bytes": json_path.stat().st_size, "justless_bytes": len(outline.stdout)},
+        ],
+    )
+
+
 def format_bytes(n: int) -> str:
     if n >= 1024:
         return f"{n / 1024:.1f} KB"
@@ -3258,6 +3882,8 @@ def run_suite(binary: Path) -> dict[str, Any]:
             lambda: case_26_pipfile_lock_diff(binary, work, home),
             lambda: case_27_filters_progress_eject(binary, work, home),
             lambda: case_28_unused_and_review(binary, work, home),
+            lambda: case_29_security_iac_lint(binary, work, home),
+            lambda: case_30_path_and_polyglot_graph(binary, work, home),
         ]
 
         def run_repo_cases() -> list[dict[str, Any]]:
@@ -3322,15 +3948,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify all 28 invariants, exit codes, strict compression, and exact replays",
+        help="Verify all 30 invariants, exit codes, strict compression, and exact replays",
     )
     args = parser.parse_args(argv)
 
     report = run_suite(args.binary)
 
     if args.check:
-        if len(report["cases"]) != 28:
-            raise AssertionError(f"expected 28 benchmark cases, got {len(report['cases'])}")
+        if len(report["cases"]) != 30:
+            raise AssertionError(f"expected 30 benchmark cases, got {len(report['cases'])}")
         for c in report["cases"]:
             if not c["checks"]:
                 raise AssertionError(f"[{c['id']}] recorded no invariant checks")

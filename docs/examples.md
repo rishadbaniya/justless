@@ -243,7 +243,7 @@ warning clippy::unnested_or_patterns ×1  unnested or-patterns
 [justless run-RoAAVolMv61r · 3.8 KB of 77.7 KB shown]
 ```
 
-Errors also keep the detail lines of their first occurrence, such as the expected and found types. A rerun lists the rules that appeared, changed count, changed findings at the same count or are no longer reported, and says when the same findings only moved to other lines. When the grouped report is not smaller than the ordinary preview, Justless shows the preview instead. That happened with `--all-targets` added here, which also lints the tests: Clippy printed 102,700 bytes, and the agent received a 4,028-byte preview. The [reference](reference.md#task-packs-and-run-history) lists the recognized tools.
+Errors also keep the detail lines of their first occurrence, such as the expected and found types. A rerun lists the rules that appeared, changed count, changed findings at the same count or are no longer reported, and says when the same findings only moved to other lines. When the grouped report is not smaller than the ordinary preview, Justless shows the preview instead. That happened with `--all-targets` added here, which also lints the tests: Clippy printed 102,700 bytes, and the agent received a 4,028-byte preview. The [reference](reference.md#task-packs-and-run-history) lists all 33+ recognized compilers and linters, including security/IaC/DevOps compactors (`tflint`, `bandit`, `semgrep`, `helm lint`, and `cargo deny check`), which route via `Profile::Lint` in display mode (`justless filters show -- tflint` and `justless filters show -- cargo deny check` confirm `built-in structured profile (lint)` and hook routing while bypassing `--json`, `--sarif`, `--fix`, `--autofix`, `--init`, and `-o`).
 
 ## Orient in a repository and trace a request from TypeScript to SQL
 
@@ -703,7 +703,7 @@ Custom filters: 1 configured (0 user, 1 project)
 Sources:
   user:    …/justless/filters.toml (0 rules)
   project: …/.justless.toml (1 rule)
-Built-in progress filters: 58 (239 routed commands in justless_shell::known)
+Built-in progress filters: 58 (238 routed commands in justless_shell::known)
 Precedence: project overrides user on equal command length; longest command prefix wins; custom rules override built-in progress rules.
 
   [user   ] absent  …/justless/filters.toml (0 rules)
