@@ -1,8 +1,9 @@
-//! `justless filters`: inspect (`list`), validate (`check`) and dry-run (`test`)
-//! user-global, project-local and built-in command output filters.
+//! `justless filters`: inspect (`list`, `show`), export (`eject`), validate
+//! (`check`) and dry-run (`test`) user-global, project-local and built-in
+//! command output filters.
 //!
 //! Strictly local and read-only: never makes network calls, never creates
-//! `.justless/` and never writes run records or recall logs.
+//! `.justless/` and never writes configuration, run records or recall logs.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -25,16 +26,20 @@ use justless_core::text::{
 };
 use justless_core::view_util::strip_ansi_cow;
 use justless_core::workspace::{
-    DedupeMode, OutcomeRule, Rule, Settings, Workspace, user_filters_path,
+    DedupeMode, OutcomeRule, ReplaceRule, Rule, Settings, Workspace, user_filters_path,
 };
+use justless_reports::gitview;
+use justless_reports::inventory::{self, ExtraInventory};
 use justless_shell::filters::{
-    LineFilter, Profile, Selection, diagnostic, log_dedup_key, unwrap_tool,
+    LineFilter, Profile, Selection, diagnostic, json_output, legacy_hook, log_dedup_key, profile,
+    unwrap_tool,
 };
 use justless_shell::known;
-use justless_shell::wrappers::hook_effective_slice;
+use justless_shell::search_cli;
+use justless_shell::wrappers::{hook_effective, hook_effective_slice};
 use justless_state::capture;
 
-/// Maximum TOML configuration file size read by `filters list`/`check`/`test`.
+/// Maximum TOML configuration file size read by `filters` subcommands.
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Maximum input bytes read by `filters test` (from stdin, `--input` or `--run`).
@@ -48,15 +53,59 @@ const PRECEDENCE_NOTE: &str = "project overrides user on equal command length; l
 /// Built-in progress-filtered commands in `justless_shell::known` that are not
 /// auto-routed by `known::ROUTED`.
 const EXTRA_PROGRESS_PROBES: &[&[&str]] = &[
+    &["cargo", "fetch"],
+    &["cargo", "update"],
+    &["pnpm", "update"],
+    &["pnpm", "up"],
+    &["uv", "pip", "sync"],
+    &["go", "mod", "download"],
+    &["go", "get"],
+    &["rustup", "update"],
     &["git", "push"],
     &["git", "pull"],
     &["git", "fetch"],
     &["git", "clone"],
 ];
 
+/// Machine-format, watch, or interactive flags that keep hooks from routing a
+/// command (mirroring `justless_hooks::agents::supported_command`).
+const HOOK_BLOCKED_FLAGS: &[&str] = &[
+    "--watch",
+    "--watchAll",
+    "--pdb",
+    "--trace",
+    "--interactive",
+    "--json",
+    "-json",
+    "--porcelain",
+    "--message-format",
+    "--pre",
+    "--pre-glob",
+    "--output",
+    "--name-only",
+    "--name-status",
+    "--numstat",
+    "--raw",
+    "--files",
+    "--files-with-matches",
+    "--files-without-match",
+    "-z",
+    "--null",
+    "-0",
+    "--ext-diff",
+    "--textconv",
+];
+
+/// Shell builtins and `justless` itself that hooks refuse to wrap via custom
+/// rules or `route_commands` (mirroring `justless_hooks::rewrite::Routes`).
+const DISALLOWED_ROUTE_PROGRAMS: &[&str] = &[
+    "justless", "cd", "pushd", "popd", "export", "unset", "set", "source", ".", "eval", "exec",
+    "exit", "return", "alias", "unalias", "hash", "builtin", "shift", "trap", "umask",
+];
+
 pub fn command() -> Command<'static> {
     Command::new("filters")
-        .about("List, validate, and dry-run custom and built-in output filters")
+        .about("List, inspect, eject, validate, and dry-run custom and built-in output filters")
         .arg(
             Arg::new("json")
                 .long("json")
@@ -66,6 +115,33 @@ pub fn command() -> Command<'static> {
             Command::new("list")
                 .about("List configured user-global and project [[filters]] rules and built-in progress filters")
                 .arg(Arg::new("json").long("json").help("Print a JSON report")),
+        )
+        .subcommand(
+            Command::new("show")
+                .about("Inspect the effective filter, shadowed rules, and hook routing for a command")
+                .trailing_var_arg(true)
+                .arg(Arg::new("json").long("json").help("Print a JSON report"))
+                .arg(
+                    Arg::new("command")
+                        .required(true)
+                        .multiple_values(true)
+                        .allow_hyphen_values(true)
+                        .allow_invalid_utf8(true)
+                        .value_name("CMD [ARGS]"),
+                ),
+        )
+        .subcommand(
+            Command::new("eject")
+                .about("Print a ready-to-paste [[filters]] TOML snippet for a command without modifying files")
+                .trailing_var_arg(true)
+                .arg(
+                    Arg::new("command")
+                        .required(true)
+                        .multiple_values(true)
+                        .allow_hyphen_values(true)
+                        .allow_invalid_utf8(true)
+                        .value_name("CMD [ARGS]"),
+                ),
         )
         .subcommand(
             Command::new("check")
@@ -156,6 +232,14 @@ fn run_with(
             top_json || sub.is_present("json"),
             stdout,
         ),
+        Some(("show", sub)) => run_show(
+            workspace,
+            user_path,
+            sub,
+            top_json || sub.is_present("json"),
+            stdout,
+        ),
+        Some(("eject", sub)) => run_eject(workspace, user_path, sub, stdout),
         Some(("check", sub)) => run_check(
             workspace,
             user_path,
@@ -203,12 +287,185 @@ struct LoadedFile {
     rules: Vec<Rule>,
     parse_error: Option<String>,
     max_output_bytes: Option<usize>,
+    exclude_commands: Vec<String>,
+    route_commands: Vec<String>,
 }
 
 struct TaggedRule {
     source: FilterSource,
+    path: PathBuf,
     index: usize,
     rule: Rule,
+}
+
+struct LoadedConfig {
+    tagged_rules: Vec<TaggedRule>,
+    default_budget: usize,
+    exclude_commands: Vec<String>,
+    route_commands: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReplaceSpec {
+    pattern: String,
+    with: String,
+}
+
+#[derive(Debug, Serialize)]
+struct OutcomeSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replace: Option<Vec<ReplaceSpec>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_line_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_empty: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dedupe: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tail: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strip_empty: Option<bool>,
+}
+
+impl OutcomeSpec {
+    fn from_outcome(outcome: &OutcomeRule) -> Self {
+        Self {
+            omit: outcome.omit.clone(),
+            keep: outcome.keep.clone(),
+            replace: outcome.replace.as_ref().map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| ReplaceSpec {
+                        pattern: entry.pattern.clone(),
+                        with: entry.with.clone(),
+                    })
+                    .collect()
+            }),
+            max_line_bytes: outcome.max_line_bytes,
+            on_empty: outcome.on_empty.clone(),
+            dedupe: outcome.dedupe.map(dedupe_mode_name),
+            head: outcome.head,
+            tail: outcome.tail,
+            strip_empty: outcome.strip_empty,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct CustomRuleDetail {
+    source: FilterSource,
+    path: String,
+    rule_index: usize,
+    command: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    replace: Vec<ReplaceSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_line_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_empty: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dedupe: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tail: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    strip_empty: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_success: Option<OutcomeSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_failure: Option<OutcomeSpec>,
+}
+
+impl CustomRuleDetail {
+    fn from_tagged(tagged: &TaggedRule) -> Self {
+        let rule = &tagged.rule;
+        Self {
+            source: tagged.source,
+            path: tagged.path.display().to_string(),
+            rule_index: tagged.index,
+            command: rule.command.clone(),
+            omit: rule.omit.clone(),
+            keep: rule.keep.clone(),
+            replace: rule
+                .replace
+                .iter()
+                .map(|entry| ReplaceSpec {
+                    pattern: entry.pattern.clone(),
+                    with: entry.with.clone(),
+                })
+                .collect(),
+            max_line_bytes: rule.max_line_bytes,
+            on_empty: rule.on_empty.clone(),
+            dedupe: rule
+                .dedupe
+                .filter(|mode| *mode != DedupeMode::Off)
+                .map(dedupe_mode_name),
+            head: rule.head,
+            tail: rule.tail,
+            strip_empty: rule.strip_empty,
+            on_success: rule.on_success.as_ref().map(OutcomeSpec::from_outcome),
+            on_failure: rule.on_failure.as_ref().map(OutcomeSpec::from_outcome),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ShowMatchKind {
+    CustomProject,
+    CustomUser,
+    BuiltinProgress,
+    BuiltinProfile,
+    None,
+}
+
+#[derive(Debug, Serialize)]
+struct BuiltinProgressDetail {
+    command: Vec<String>,
+    omit: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ShadowedRule {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<FilterSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule_index: Option<usize>,
+    command: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omit: Option<String>,
+    reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct ShowReport {
+    command: Vec<String>,
+    match_kind: ShowMatchKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_rule: Option<CustomRuleDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    builtin_progress: Option<BuiltinProgressDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    shadowed: Vec<ShadowedRule>,
+    routed_by_hooks: bool,
+    known_routes: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hook_route_reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -359,64 +616,46 @@ fn dedupe_mode_name(mode: DedupeMode) -> &'static str {
 }
 
 fn load_filter_file(source: FilterSource, path: &Path) -> LoadedFile {
+    let empty_with = |exists: bool, parse_error: Option<String>| LoadedFile {
+        source,
+        path: path.to_path_buf(),
+        exists,
+        rules: Vec::new(),
+        parse_error,
+        max_output_bytes: None,
+        exclude_commands: Vec::new(),
+        route_commands: Vec::new(),
+    };
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return LoadedFile {
-                source,
-                path: path.to_path_buf(),
-                exists: false,
-                rules: Vec::new(),
-                parse_error: None,
-                max_output_bytes: None,
-            };
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return empty_with(false, None),
         Err(error) => {
-            return LoadedFile {
-                source,
-                path: path.to_path_buf(),
-                exists: true,
-                rules: Vec::new(),
-                parse_error: Some(format!("read {} metadata: {error}", path.display())),
-                max_output_bytes: None,
-            };
+            return empty_with(
+                true,
+                Some(format!("read {} metadata: {error}", path.display())),
+            );
         }
     };
     if !metadata.is_file() {
-        return LoadedFile {
-            source,
-            path: path.to_path_buf(),
-            exists: true,
-            rules: Vec::new(),
-            parse_error: Some(format!("{} must be a regular file", path.display())),
-            max_output_bytes: None,
-        };
+        return empty_with(
+            true,
+            Some(format!("{} must be a regular file", path.display())),
+        );
     }
     if metadata.len() > MAX_CONFIG_BYTES {
-        return LoadedFile {
-            source,
-            path: path.to_path_buf(),
-            exists: true,
-            rules: Vec::new(),
-            parse_error: Some(format!(
+        return empty_with(
+            true,
+            Some(format!(
                 "{} exceeds {} config limit",
                 path.display(),
                 human_bytes(MAX_CONFIG_BYTES)
             )),
-            max_output_bytes: None,
-        };
+        );
     }
     let text = match read_regular_to_string_nofollow(path) {
         Ok(text) => text,
         Err(error) => {
-            return LoadedFile {
-                source,
-                path: path.to_path_buf(),
-                exists: true,
-                rules: Vec::new(),
-                parse_error: Some(format!("read {}: {error}", path.display())),
-                max_output_bytes: None,
-            };
+            return empty_with(true, Some(format!("read {}: {error}", path.display())));
         }
     };
     match source {
@@ -428,15 +667,10 @@ fn load_filter_file(source: FilterSource, path: &Path) -> LoadedFile {
                 rules: parsed.filters,
                 parse_error: None,
                 max_output_bytes: None,
+                exclude_commands: Vec::new(),
+                route_commands: Vec::new(),
             },
-            Err(error) => LoadedFile {
-                source,
-                path: path.to_path_buf(),
-                exists: true,
-                rules: Vec::new(),
-                parse_error: Some(format!("{error}")),
-                max_output_bytes: None,
-            },
+            Err(error) => empty_with(true, Some(format!("{error}"))),
         },
         FilterSource::Project => match toml_edit::de::from_str::<Settings>(&text) {
             Ok(settings) => LoadedFile {
@@ -446,17 +680,70 @@ fn load_filter_file(source: FilterSource, path: &Path) -> LoadedFile {
                 rules: settings.filters,
                 parse_error: None,
                 max_output_bytes: Some(settings.max_output_bytes),
+                exclude_commands: settings.exclude_commands,
+                route_commands: settings.route_commands,
             },
-            Err(error) => LoadedFile {
-                source,
-                path: path.to_path_buf(),
-                exists: true,
-                rules: Vec::new(),
-                parse_error: Some(format!("{error}")),
-                max_output_bytes: None,
-            },
+            Err(error) => empty_with(true, Some(format!("{error}"))),
         },
     }
+}
+
+fn load_validated_config(workspace: &Workspace, user_path: Option<&Path>) -> Result<LoadedConfig> {
+    let user_file = user_path.map(|path| load_filter_file(FilterSource::User, path));
+    let project_path = workspace.root.join(".justless.toml");
+    let project_file = load_filter_file(FilterSource::Project, &project_path);
+
+    if let Some(file) = &user_file
+        && let Some(error) = &file.parse_error
+    {
+        bail!("read {}: {error}", file.path.display());
+    }
+    if let Some(error) = &project_file.parse_error {
+        bail!("read {}: {error}", project_file.path.display());
+    }
+
+    let mut tagged_rules = Vec::new();
+    if let Some(file) = user_file {
+        let path = file.path;
+        for (index, rule) in file.rules.into_iter().enumerate() {
+            rule.compile().with_context(|| {
+                format!("invalid user filter #{} in {}", index + 1, path.display())
+            })?;
+            tagged_rules.push(TaggedRule {
+                source: FilterSource::User,
+                path: path.clone(),
+                index,
+                rule,
+            });
+        }
+    }
+    let project_file_path = project_file.path;
+    for (index, rule) in project_file.rules.into_iter().enumerate() {
+        rule.compile().with_context(|| {
+            format!(
+                "invalid project filter #{} in {}",
+                index + 1,
+                project_file_path.display()
+            )
+        })?;
+        tagged_rules.push(TaggedRule {
+            source: FilterSource::Project,
+            path: project_file_path.clone(),
+            index,
+            rule,
+        });
+    }
+
+    let default_budget = project_file
+        .max_output_bytes
+        .unwrap_or_else(|| Settings::default().max_output_bytes);
+
+    Ok(LoadedConfig {
+        tagged_rules,
+        default_budget,
+        exclude_commands: project_file.exclude_commands,
+        route_commands: project_file.route_commands,
+    })
 }
 
 /// Discover every distinct built-in progress filter prefix exposed by
@@ -984,31 +1271,40 @@ fn run_check(
     Ok(())
 }
 
-/// Mirror `Selection::for_run`'s custom-rule precedence so `filters test` can
-/// identify the exact user or project rule that matched.
-fn match_custom_rule<'a>(args: &[OsString], rules: &'a [TaggedRule]) -> Option<&'a TaggedRule> {
-    let raw: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
-    let slice = hook_effective_slice(&raw).unwrap_or(&raw);
-    fn normalize_first<'b>(input: &[&'b str]) -> Option<Vec<&'b str>> {
-        match input.first() {
-            Some(&first)
-                if first == ".." || first.as_bytes().iter().any(|&b| b == b'/' || b == b'\\') =>
-            {
-                let mut v = input.to_vec();
-                v[0] = Path::new(first)
-                    .file_name()
-                    .and_then(|part| part.to_str())
-                    .unwrap_or("");
-                Some(v)
-            }
-            _ => None,
+/// Mirror `Selection::for_run`'s normalization: strip shell wrappers and drop
+/// directory prefixes on the leading program word, returning both direct
+/// (`words`) and package-runner-unwrapped (`unwrapped`) views.
+fn normalize_command_words<'a>(raw: &'a [&'a str]) -> (Vec<&'a str>, Vec<&'a str>) {
+    let slice = hook_effective_slice(raw).unwrap_or(raw);
+    fn normalize_first<'b>(input: &[&'b str]) -> Vec<&'b str> {
+        let mut out = input.to_vec();
+        if let Some(first) = out.first_mut()
+            && (*first == ".." || first.as_bytes().iter().any(|&b| b == b'/' || b == b'\\'))
+        {
+            *first = Path::new(*first)
+                .file_name()
+                .and_then(|part| part.to_str())
+                .unwrap_or("");
         }
+        out
     }
-    let normalized_vec = normalize_first(slice);
-    let words: &[&str] = normalized_vec.as_deref().unwrap_or(slice);
-    let unwrapped_raw = unwrap_tool(words);
-    let unwrapped_vec = normalize_first(unwrapped_raw);
-    let unwrapped: &[&str] = unwrapped_vec.as_deref().unwrap_or(unwrapped_raw);
+    let words = normalize_first(slice);
+    let unwrapped = normalize_first(unwrap_tool(&words));
+    (words, unwrapped)
+}
+
+struct CustomMatch<'a> {
+    tagged: &'a TaggedRule,
+    prefix_len: usize,
+    direct: u8,
+    order: usize,
+}
+
+/// All custom rules matching `args`, sorted in descending precedence matching
+/// `Selection::for_run` so `[0]` is the active winner and `[1..]` are shadowed.
+fn matched_custom_rules<'a>(args: &[OsString], rules: &'a [TaggedRule]) -> Vec<CustomMatch<'a>> {
+    let raw: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
+    let (words, unwrapped) = normalize_command_words(&raw);
     let matches_prefix = |haystack: &[&str], prefix: &[String]| {
         haystack.len() >= prefix.len()
             && haystack
@@ -1016,20 +1312,786 @@ fn match_custom_rule<'a>(args: &[OsString], rules: &'a [TaggedRule]) -> Option<&
                 .zip(prefix)
                 .all(|(word, expected)| *word == expected.as_str())
     };
-    rules
+    let mut matches: Vec<CustomMatch<'a>> = rules
         .iter()
-        .filter_map(|tagged| {
+        .enumerate()
+        .filter_map(|(order, tagged)| {
             let prefix = &tagged.rule.command;
-            if matches_prefix(words, prefix) {
-                Some((tagged, prefix.len(), 1u8))
-            } else if unwrapped != words && matches_prefix(unwrapped, prefix) {
-                Some((tagged, prefix.len(), 0u8))
+            if matches_prefix(&words, prefix) {
+                Some(CustomMatch {
+                    tagged,
+                    prefix_len: prefix.len(),
+                    direct: 1,
+                    order,
+                })
+            } else if unwrapped != words && matches_prefix(&unwrapped, prefix) {
+                Some(CustomMatch {
+                    tagged,
+                    prefix_len: prefix.len(),
+                    direct: 0,
+                    order,
+                })
             } else {
                 None
             }
         })
-        .max_by_key(|&(_, len, direct)| (len, direct))
-        .map(|(tagged, _, _)| tagged)
+        .collect();
+    matches
+        .sort_by(|a, b| (b.prefix_len, b.direct, b.order).cmp(&(a.prefix_len, a.direct, a.order)));
+    matches
+}
+
+/// Mirror `Selection::for_run`'s custom-rule precedence so `filters test` can
+/// identify the exact user or project rule that matched.
+fn match_custom_rule<'a>(args: &[OsString], rules: &'a [TaggedRule]) -> Option<&'a TaggedRule> {
+    matched_custom_rules(args, rules)
+        .into_iter()
+        .next()
+        .map(|matched| matched.tagged)
+}
+
+fn git_subcommand_name<'a>(words: &'a [&'a str]) -> Option<&'a str> {
+    let (program, mut rest) = unwrap_tool(words).split_first()?;
+    if Path::new(program).file_name().and_then(|n| n.to_str()) != Some("git") {
+        return None;
+    }
+    while let Some((first, tail)) = rest.split_first() {
+        match *first {
+            "--no-pager"
+            | "-P"
+            | "--paginate"
+            | "--no-optional-locks"
+            | "--no-replace-objects"
+            | "--literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs" => rest = tail,
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" if !tail.is_empty() => {
+                rest = &tail[1..];
+            }
+            word if ["--git-dir=", "--work-tree=", "--namespace="]
+                .iter()
+                .any(|prefix| word.starts_with(prefix)) =>
+            {
+                rest = tail;
+            }
+            word if word.starts_with('-') => return None,
+            sub => return Some(sub),
+        }
+    }
+    None
+}
+
+fn structured_profile_label(words: &[&str], raw_words: &[&str], budget: usize) -> Option<String> {
+    if let Some(found) = profile(words) {
+        return Some(found.label().to_owned());
+    }
+    if let Some(view) = gitview::View::select(words, budget) {
+        let label = match view {
+            gitview::View::Status(_) => "git status",
+            gitview::View::Log(_) => {
+                if git_subcommand_name(words) == Some("reflog") {
+                    "git reflog"
+                } else {
+                    "git log"
+                }
+            }
+            gitview::View::Branch(_) => "git branch",
+            gitview::View::Tag(_) => "git tag",
+            gitview::View::Stash(_) => "git stash list",
+            gitview::View::Blame(_) => "git blame",
+        };
+        return Some(label.to_owned());
+    }
+    if let Some(extra) = inventory::extra_inventory_kind(words) {
+        let label = match extra {
+            ExtraInventory::Events => "kubectl get events".to_owned(),
+            ExtraInventory::HelmList => "helm list".to_owned(),
+            ExtraInventory::Images => "docker images".to_owned(),
+            ExtraInventory::Resource(_) => format!("kubectl get {}", extra.tag()),
+        };
+        return Some(label);
+    }
+    if json_output(raw_words) {
+        return Some("json".to_owned());
+    }
+    None
+}
+
+fn command_rule_matches(entry: &str, text: &str) -> bool {
+    if entry.starts_with('^') {
+        return Regex::new(entry).is_ok_and(|pattern| pattern.is_match(text));
+    }
+    let open = entry.ends_with(char::is_whitespace);
+    let entry = entry.trim_start();
+    let written = text
+        .strip_prefix(entry)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace) || open);
+    let shell_words = |input: &str| match shlex::split(input) {
+        Some(words) => words.join(" "),
+        None => input.split_whitespace().collect::<Vec<_>>().join(" "),
+    };
+    let (entry_words, text_words) = (shell_words(entry), shell_words(text));
+    written
+        || (!entry_words.is_empty()
+            && text_words
+                .strip_prefix(&entry_words)
+                .is_some_and(|rest| rest.starts_with(' ') || (rest.is_empty() && !open)))
+}
+
+fn matches_command_list(entries: &[String], raw_words: &[&str], unwrapped: &[String]) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let raw_joined = raw_words.join(" ");
+    let unwrapped_joined = unwrapped.join(" ");
+    entries.iter().any(|entry| {
+        command_rule_matches(entry, &raw_joined) || command_rule_matches(entry, &unwrapped_joined)
+    })
+}
+
+fn is_disallowed_route_program(raw_words: &[&str], unwrapped: &[String]) -> bool {
+    fn basename(word: &str) -> &str {
+        Path::new(word)
+            .file_name()
+            .and_then(|part| part.to_str())
+            .unwrap_or(word)
+    }
+    let raw_prog = raw_words.first().copied().map(basename).unwrap_or("");
+    let eff_prog = unwrapped
+        .first()
+        .map(String::as_str)
+        .map(basename)
+        .unwrap_or(raw_prog);
+    DISALLOWED_ROUTE_PROGRAMS.contains(&raw_prog) || DISALLOWED_ROUTE_PROGRAMS.contains(&eff_prog)
+}
+
+fn evaluate_hook_routing(
+    raw_words: &[&str],
+    has_custom_rule: bool,
+    exclude_commands: &[String],
+    route_commands: &[String],
+) -> (bool, bool, Option<String>) {
+    let known_routes = known::routes(raw_words);
+    let Some(unwrapped) = hook_effective(raw_words) else {
+        return (false, known_routes, None);
+    };
+    if matches_command_list(exclude_commands, raw_words, &unwrapped) {
+        return (
+            false,
+            known_routes,
+            Some("excluded by exclude_commands".to_owned()),
+        );
+    }
+    let custom_or_optin = || {
+        if is_disallowed_route_program(raw_words, &unwrapped) {
+            return None;
+        }
+        if has_custom_rule {
+            return Some((
+                true,
+                known_routes,
+                Some("custom [[filters]] rule (non-auto-approving hooks)".to_owned()),
+            ));
+        }
+        if matches_command_list(route_commands, raw_words, &unwrapped) {
+            return Some((
+                true,
+                known_routes,
+                Some("project route_commands".to_owned()),
+            ));
+        }
+        None
+    };
+    if let Some(route) = search_cli::route(raw_words) {
+        if route {
+            return (
+                true,
+                known_routes,
+                Some("built-in search/listing hook".to_owned()),
+            );
+        }
+        return custom_or_optin().unwrap_or((
+            false,
+            known_routes,
+            Some("unrouted search/listing invocation".to_owned()),
+        ));
+    }
+    if json_output(raw_words) {
+        return (
+            true,
+            known_routes,
+            Some("built-in json view (clients without post-run hook)".to_owned()),
+        );
+    }
+    let blocked_flag = unwrapped.iter().any(|word| {
+        let flag = word.split_once('=').map_or(word.as_str(), |(f, _)| f);
+        HOOK_BLOCKED_FLAGS.contains(&flag)
+    });
+    let builtin_profile = profile(raw_words).is_some();
+    let builtin_legacy = legacy_hook(raw_words);
+    if !blocked_flag {
+        if known_routes {
+            return (true, true, Some("built-in known::routes".to_owned()));
+        }
+        if builtin_profile {
+            return (true, false, Some("built-in structured profile".to_owned()));
+        }
+        if builtin_legacy {
+            return (true, false, Some("built-in hook".to_owned()));
+        }
+    }
+    if let Some(routed) = custom_or_optin() {
+        return routed;
+    }
+    if blocked_flag && (known_routes || builtin_profile || builtin_legacy) {
+        return (
+            false,
+            known_routes,
+            Some("machine-format or interactive flag keeps command unrouted".to_owned()),
+        );
+    }
+    (false, known_routes, None)
+}
+
+fn shadow_reason(winner: &CustomMatch<'_>, shadowed: &CustomMatch<'_>) -> &'static str {
+    if winner.prefix_len > shadowed.prefix_len {
+        "shorter command prefix"
+    } else if winner.direct > shadowed.direct {
+        "unwrapped runner match shadowed by direct command match"
+    } else if winner.tagged.source == FilterSource::Project
+        && shadowed.tagged.source == FilterSource::User
+    {
+        "overridden by project rule of equal length"
+    } else {
+        "overridden by later rule in same file"
+    }
+}
+
+fn build_show_report(
+    workspace: &Workspace,
+    user_path: Option<&Path>,
+    command_args: &[OsString],
+) -> Result<ShowReport> {
+    let config = load_validated_config(workspace, user_path)?;
+    let raw_words: Vec<_> = command_args
+        .iter()
+        .map(|arg| arg.to_str().unwrap_or(""))
+        .collect();
+    let (words, _) = normalize_command_words(&raw_words);
+    let custom_matches = matched_custom_rules(command_args, &config.tagged_rules);
+    let progress_hit = known::progress_match(&words);
+    let structured_profile = structured_profile_label(&words, &raw_words, config.default_budget);
+
+    let mut shadowed = Vec::new();
+    let (match_kind, custom_rule, builtin_progress) = if let Some(winner) = custom_matches.first() {
+        for other in &custom_matches[1..] {
+            shadowed.push(ShadowedRule {
+                kind: match other.tagged.source {
+                    FilterSource::Project => "custom_project",
+                    FilterSource::User => "custom_user",
+                },
+                source: Some(other.tagged.source),
+                path: Some(other.tagged.path.display().to_string()),
+                rule_index: Some(other.tagged.index),
+                command: other.tagged.rule.command.clone(),
+                omit: other.tagged.rule.omit.clone(),
+                reason: shadow_reason(winner, other),
+            });
+        }
+        if let Some((prefix, pattern)) = progress_hit {
+            shadowed.push(ShadowedRule {
+                kind: "builtin_progress",
+                source: None,
+                path: None,
+                rule_index: None,
+                command: prefix.iter().map(|w| (*w).to_owned()).collect(),
+                omit: Some(pattern.to_owned()),
+                reason: "overridden by custom rule",
+            });
+        }
+        let kind = match winner.tagged.source {
+            FilterSource::Project => ShowMatchKind::CustomProject,
+            FilterSource::User => ShowMatchKind::CustomUser,
+        };
+        (
+            kind,
+            Some(CustomRuleDetail::from_tagged(winner.tagged)),
+            None,
+        )
+    } else if let Some((prefix, pattern)) = progress_hit {
+        (
+            ShowMatchKind::BuiltinProgress,
+            None,
+            Some(BuiltinProgressDetail {
+                command: prefix.iter().map(|w| (*w).to_owned()).collect(),
+                omit: pattern.to_owned(),
+            }),
+        )
+    } else if structured_profile.is_some() {
+        (ShowMatchKind::BuiltinProfile, None, None)
+    } else {
+        (ShowMatchKind::None, None, None)
+    };
+
+    let (routed_by_hooks, known_routes, hook_route_reason) = evaluate_hook_routing(
+        &raw_words,
+        custom_rule.is_some(),
+        &config.exclude_commands,
+        &config.route_commands,
+    );
+
+    Ok(ShowReport {
+        command: command_args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect(),
+        match_kind,
+        custom_rule,
+        builtin_progress,
+        profile: structured_profile,
+        shadowed,
+        routed_by_hooks,
+        known_routes,
+        hook_route_reason,
+    })
+}
+
+fn write_outcome_detail(out: &mut String, name: &str, outcome: &OutcomeSpec) {
+    let _ = writeln!(out, "  {name}:");
+    if let Some(omit) = &outcome.omit {
+        let _ = writeln!(out, "    omit:        {omit}");
+    }
+    if let Some(keep) = &outcome.keep {
+        let _ = writeln!(out, "    keep:        {keep}");
+    }
+    if let Some(replace) = &outcome.replace {
+        if replace.is_empty() {
+            let _ = writeln!(out, "    replace:     [] (cleared)");
+        } else {
+            let _ = writeln!(out, "    replace:");
+            for entry in replace {
+                let _ = writeln!(
+                    out,
+                    "      - pattern: {} -> {:?}",
+                    entry.pattern, entry.with
+                );
+            }
+        }
+    }
+    if let Some(limit) = outcome.max_line_bytes {
+        let _ = writeln!(out, "    max_line_bytes: {limit}");
+    }
+    if let Some(on_empty) = &outcome.on_empty {
+        let _ = writeln!(out, "    on_empty:    {on_empty:?}");
+    }
+    if let Some(dedupe) = outcome.dedupe {
+        let _ = writeln!(out, "    dedupe:      {dedupe}");
+    }
+    if let Some(head) = outcome.head {
+        let _ = writeln!(out, "    head:        {head}");
+    }
+    if let Some(tail) = outcome.tail {
+        let _ = writeln!(out, "    tail:        {tail}");
+    }
+    if let Some(strip_empty) = outcome.strip_empty {
+        let _ = writeln!(out, "    strip_empty: {strip_empty}");
+    }
+}
+
+fn render_show_text(report: &ShowReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Command:         {}", format_command(&report.command));
+    match report.match_kind {
+        ShowMatchKind::CustomProject | ShowMatchKind::CustomUser => {
+            if let Some(rule) = &report.custom_rule {
+                let _ = writeln!(
+                    out,
+                    "Match:           custom {} rule #{} ({})",
+                    rule.source.label(),
+                    rule.rule_index + 1,
+                    rule.path
+                );
+                let _ = writeln!(out, "  command:       {}", toml_string_array(&rule.command));
+                if let Some(omit) = &rule.omit {
+                    let _ = writeln!(out, "  omit:          {omit}");
+                }
+                if let Some(keep) = &rule.keep {
+                    let _ = writeln!(out, "  keep:          {keep}");
+                }
+                if !rule.replace.is_empty() {
+                    let _ = writeln!(out, "  replace:");
+                    for entry in &rule.replace {
+                        let _ = writeln!(
+                            out,
+                            "    - pattern:   {} -> {:?}",
+                            entry.pattern, entry.with
+                        );
+                    }
+                }
+                if let Some(limit) = rule.max_line_bytes {
+                    let _ = writeln!(out, "  max_line_bytes: {limit}");
+                }
+                if let Some(on_empty) = &rule.on_empty {
+                    let _ = writeln!(out, "  on_empty:      {on_empty:?}");
+                }
+                if let Some(dedupe) = rule.dedupe {
+                    let _ = writeln!(out, "  dedupe:        {dedupe}");
+                }
+                if let Some(head) = rule.head {
+                    let _ = writeln!(out, "  head:          {head}");
+                }
+                if let Some(tail) = rule.tail {
+                    let _ = writeln!(out, "  tail:          {tail}");
+                }
+                if rule.strip_empty {
+                    let _ = writeln!(out, "  strip_empty:   true");
+                }
+                if let Some(on_success) = &rule.on_success {
+                    write_outcome_detail(&mut out, "on_success", on_success);
+                }
+                if let Some(on_failure) = &rule.on_failure {
+                    write_outcome_detail(&mut out, "on_failure", on_failure);
+                }
+            }
+            if let Some(profile_label) = &report.profile {
+                let _ = writeln!(
+                    out,
+                    "Profile:         {profile_label} (built-in structured profile also applies)"
+                );
+            }
+        }
+        ShowMatchKind::BuiltinProgress => {
+            if let Some(progress) = &report.builtin_progress {
+                let _ = writeln!(
+                    out,
+                    "Match:           built-in progress rule ({})",
+                    format_command(&progress.command)
+                );
+                let _ = writeln!(
+                    out,
+                    "  command:       {}",
+                    toml_string_array(&progress.command)
+                );
+                let _ = writeln!(out, "  omit:          {}", progress.omit);
+            }
+        }
+        ShowMatchKind::BuiltinProfile => {
+            let label = report.profile.as_deref().unwrap_or("structured");
+            let _ = writeln!(
+                out,
+                "Match:           built-in structured profile ({label})"
+            );
+        }
+        ShowMatchKind::None => {
+            let _ = writeln!(out, "Match:           none (ordinary preview)");
+        }
+    }
+    if report.shadowed.is_empty() {
+        let _ = writeln!(out, "Shadowed:        none");
+    } else {
+        let _ = writeln!(out, "Shadowed:");
+        for item in &report.shadowed {
+            let badge = match (item.source, item.rule_index) {
+                (Some(source), Some(index)) => format!("[{} #{}]", source.label(), index + 1),
+                _ => "[built-in progress]".to_owned(),
+            };
+            let cmd = format_command(&item.command);
+            if let Some(omit) = &item.omit
+                && item.source.is_none()
+            {
+                let _ = writeln!(out, "  - {badge} {cmd} — {} (omit: {omit})", item.reason);
+            } else {
+                let _ = writeln!(out, "  - {badge} {cmd} — {}", item.reason);
+            }
+        }
+    }
+    let yes_no = if report.routed_by_hooks { "yes" } else { "no" };
+    match &report.hook_route_reason {
+        Some(reason) => {
+            let _ = writeln!(out, "Routed by hooks: {yes_no} ({reason})");
+        }
+        None => {
+            let _ = writeln!(out, "Routed by hooks: {yes_no}");
+        }
+    }
+    out
+}
+
+fn run_show(
+    workspace: &Workspace,
+    user_path: Option<&Path>,
+    sub: &ArgMatches,
+    as_json: bool,
+    stdout: &mut impl Write,
+) -> Result<()> {
+    let command_args: Vec<OsString> = sub
+        .values_of_os("command")
+        .context("missing command")?
+        .map(OsString::from)
+        .collect();
+    let report = build_show_report(workspace, user_path, &command_args)?;
+    if as_json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        write!(stdout, "{}", render_show_text(&report))?;
+    }
+    Ok(())
+}
+
+fn sanitize_comment_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}
+
+fn toml_string(value: &str) -> String {
+    toml_edit::Value::from(value).to_string()
+}
+
+fn toml_regex(pattern: &str) -> String {
+    let literal_safe =
+        !pattern.contains('\'') && !pattern.chars().any(|c| c.is_control() && c != '\t');
+    if literal_safe && pattern.contains('\\') {
+        format!("'{pattern}'")
+    } else {
+        toml_string(pattern)
+    }
+}
+
+fn toml_string_array(items: &[String]) -> String {
+    let inner = items
+        .iter()
+        .map(|item| toml_string(item))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{inner}]")
+}
+
+fn toml_replace_array(entries: &[ReplaceRule]) -> String {
+    let inner = entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{{ pattern = {}, with = {} }}",
+                toml_regex(&entry.pattern),
+                toml_string(&entry.with)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{inner}]")
+}
+
+fn write_outcome_toml(out: &mut String, section: &str, outcome: &OutcomeRule) {
+    if outcome_active_fields(outcome).is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n[filters.{section}]");
+    if let Some(omit) = &outcome.omit {
+        let _ = writeln!(out, "omit = {}", toml_regex(omit));
+    }
+    if let Some(keep) = &outcome.keep {
+        let _ = writeln!(out, "keep = {}", toml_regex(keep));
+    }
+    if let Some(replace) = &outcome.replace {
+        let _ = writeln!(out, "replace = {}", toml_replace_array(replace));
+    }
+    if let Some(limit) = outcome.max_line_bytes {
+        let _ = writeln!(out, "max_line_bytes = {limit}");
+    }
+    if let Some(on_empty) = &outcome.on_empty {
+        let _ = writeln!(out, "on_empty = {}", toml_string(on_empty));
+    }
+    if let Some(dedupe) = outcome.dedupe {
+        let _ = writeln!(out, "dedupe = {}", toml_string(dedupe_mode_name(dedupe)));
+    }
+    if let Some(head) = outcome.head {
+        let _ = writeln!(out, "head = {head}");
+    }
+    if let Some(tail) = outcome.tail {
+        let _ = writeln!(out, "tail = {tail}");
+    }
+    if let Some(strip_empty) = outcome.strip_empty {
+        let _ = writeln!(out, "strip_empty = {strip_empty}");
+    }
+}
+
+fn render_custom_rule_toml(tagged: &TaggedRule) -> String {
+    let mut out = String::new();
+    let rule = &tagged.rule;
+    let _ = writeln!(
+        out,
+        "# Ejected from {} rule #{} in {}",
+        tagged.source.label(),
+        tagged.index + 1,
+        sanitize_comment_line(&tagged.path.display().to_string())
+    );
+    let _ = writeln!(
+        out,
+        "# Paste into .justless.toml (project) or ~/.config/justless/filters.toml (user-global)."
+    );
+    let _ = writeln!(out, "# Validate with: justless filters check");
+    out.push('\n');
+    let _ = writeln!(out, "[[filters]]");
+    let _ = writeln!(out, "command = {}", toml_string_array(&rule.command));
+    if let Some(omit) = &rule.omit {
+        let _ = writeln!(out, "omit = {}", toml_regex(omit));
+    }
+    if let Some(keep) = &rule.keep {
+        let _ = writeln!(out, "keep = {}", toml_regex(keep));
+    }
+    if !rule.replace.is_empty() {
+        let _ = writeln!(out, "replace = {}", toml_replace_array(&rule.replace));
+    }
+    if let Some(limit) = rule.max_line_bytes {
+        let _ = writeln!(out, "max_line_bytes = {limit}");
+    }
+    if let Some(on_empty) = &rule.on_empty {
+        let _ = writeln!(out, "on_empty = {}", toml_string(on_empty));
+    }
+    if let Some(dedupe) = rule.dedupe.filter(|mode| *mode != DedupeMode::Off) {
+        let _ = writeln!(out, "dedupe = {}", toml_string(dedupe_mode_name(dedupe)));
+    }
+    if let Some(head) = rule.head {
+        let _ = writeln!(out, "head = {head}");
+    }
+    if let Some(tail) = rule.tail {
+        let _ = writeln!(out, "tail = {tail}");
+    }
+    if rule.strip_empty {
+        let _ = writeln!(out, "strip_empty = true");
+    }
+    if let Some(on_success) = &rule.on_success {
+        write_outcome_toml(&mut out, "on_success", on_success);
+    }
+    if let Some(on_failure) = &rule.on_failure {
+        write_outcome_toml(&mut out, "on_failure", on_failure);
+    }
+    out
+}
+
+fn render_builtin_progress_toml(prefix: &[&str], pattern: &str) -> String {
+    let command: Vec<String> = prefix.iter().map(|word| (*word).to_owned()).collect();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# Ejected built-in progress filter for: {}",
+        sanitize_comment_line(&format_command(&command))
+    );
+    let _ = writeln!(
+        out,
+        "# Paste into .justless.toml (project) or ~/.config/justless/filters.toml (user-global)"
+    );
+    let _ = writeln!(
+        out,
+        "# to customize or override this built-in rule. Validate with: justless filters check"
+    );
+    out.push('\n');
+    let _ = writeln!(out, "[[filters]]");
+    let _ = writeln!(out, "command = {}", toml_string_array(&command));
+    let _ = writeln!(out, "omit = {}", toml_regex(pattern));
+    out.push_str(concat!(
+        "# keep = \"^(WARN|ERROR|Summary)\"\n",
+        "# replace = [{ pattern = \"^INFO: \", with = \"\" }]\n",
+        "# max_line_bytes = 240\n",
+        "# on_empty = \"ok\"\n",
+        "# dedupe = \"exact\"        # \"exact\" | \"normalized\" | \"off\"\n",
+        "# head = 20\n",
+        "# tail = 20\n",
+        "# strip_empty = true\n",
+        "#\n",
+        "# [filters.on_success]\n",
+        "# dedupe = \"normalized\"\n",
+        "# on_empty = \"ok\"\n",
+        "#\n",
+        "# [filters.on_failure]\n",
+        "# dedupe = \"off\"\n",
+        "# tail = 40\n",
+    ));
+    out
+}
+
+fn render_starter_template_toml(command: &[String], profile_label: Option<&str>) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# Starter filter template for: {}",
+        sanitize_comment_line(&format_command(command))
+    );
+    if let Some(label) = profile_label {
+        let _ = writeln!(
+            out,
+            "# Note: this command already matches built-in structured profile: {}",
+            sanitize_comment_line(label)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# Paste into .justless.toml (project) or ~/.config/justless/filters.toml (user-global)."
+    );
+    let _ = writeln!(out, "# Validate with: justless filters check");
+    out.push('\n');
+    let _ = writeln!(out, "[[filters]]");
+    let _ = writeln!(out, "command = {}", toml_string_array(command));
+    let _ = writeln!(out, "strip_empty = true");
+    out.push_str(concat!(
+        "# omit = \"^(DEBUG|TRACE) \"\n",
+        "# keep = \"^(WARN|ERROR|Summary)\"\n",
+        "# replace = [{ pattern = \"^INFO: \", with = \"\" }]\n",
+        "# max_line_bytes = 240\n",
+        "# on_empty = \"ok\"\n",
+        "# dedupe = \"exact\"        # \"exact\" | \"normalized\" | \"off\"\n",
+        "# head = 20\n",
+        "# tail = 20\n",
+        "#\n",
+        "# [filters.on_success]\n",
+        "# dedupe = \"normalized\"\n",
+        "# on_empty = \"ok\"\n",
+        "#\n",
+        "# [filters.on_failure]\n",
+        "# dedupe = \"off\"\n",
+        "# tail = 40\n",
+    ));
+    out
+}
+
+fn run_eject(
+    workspace: &Workspace,
+    user_path: Option<&Path>,
+    sub: &ArgMatches,
+    stdout: &mut impl Write,
+) -> Result<()> {
+    let command_args: Vec<OsString> = sub
+        .values_of_os("command")
+        .context("missing command")?
+        .map(OsString::from)
+        .collect();
+    let command_strings: Vec<String> = command_args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    ensure!(
+        !command_strings.is_empty() && command_strings.iter().all(|word| !word.is_empty()),
+        "eject requires a nonempty command prefix"
+    );
+
+    let config = load_validated_config(workspace, user_path)?;
+    let raw_words: Vec<_> = command_args
+        .iter()
+        .map(|arg| arg.to_str().unwrap_or(""))
+        .collect();
+    let (words, _) = normalize_command_words(&raw_words);
+
+    let toml = if let Some(matched) = match_custom_rule(&command_args, &config.tagged_rules) {
+        render_custom_rule_toml(matched)
+    } else if let Some((prefix, pattern)) = known::progress_match(&words) {
+        render_builtin_progress_toml(prefix, pattern)
+    } else {
+        let profile_label = structured_profile_label(&words, &raw_words, config.default_budget);
+        render_starter_template_toml(&command_strings, profile_label.as_deref())
+    };
+
+    write!(stdout, "{toml}")?;
+    Ok(())
 }
 
 /// Normalized deduplication key matching `justless_shell::filters::LineFilter`.
@@ -1167,58 +2229,14 @@ fn run_test(
     stdin: &mut impl Read,
     stdout: &mut impl Write,
 ) -> Result<()> {
-    let user_file = user_path.map(|path| load_filter_file(FilterSource::User, path));
-    let project_path = workspace.root.join(".justless.toml");
-    let project_file = load_filter_file(FilterSource::Project, &project_path);
-
-    if let Some(file) = &user_file
-        && let Some(error) = &file.parse_error
-    {
-        bail!("read {}: {error}", file.path.display());
-    }
-    if let Some(error) = &project_file.parse_error {
-        bail!("read {}: {error}", project_file.path.display());
-    }
-
-    let mut tagged_rules = Vec::new();
-    if let Some(file) = user_file {
-        for (index, rule) in file.rules.into_iter().enumerate() {
-            rule.compile().with_context(|| {
-                format!(
-                    "invalid user filter #{} in {}",
-                    index + 1,
-                    file.path.display()
-                )
-            })?;
-            tagged_rules.push(TaggedRule {
-                source: FilterSource::User,
-                index,
-                rule,
-            });
-        }
-    }
-    for (index, rule) in project_file.rules.into_iter().enumerate() {
-        rule.compile().with_context(|| {
-            format!(
-                "invalid project filter #{} in {}",
-                index + 1,
-                project_file.path.display()
-            )
-        })?;
-        tagged_rules.push(TaggedRule {
-            source: FilterSource::Project,
-            index,
-            rule,
-        });
-    }
+    let config = load_validated_config(workspace, user_path)?;
+    let tagged_rules = config.tagged_rules;
     let merged_rules: Vec<Rule> = tagged_rules
         .iter()
         .map(|tagged| tagged.rule.clone())
         .collect();
 
-    let default_budget = project_file
-        .max_output_bytes
-        .unwrap_or_else(|| Settings::default().max_output_bytes);
+    let default_budget = config.default_budget;
     let budget = if sub.is_present("budget") {
         let value = sub.value_of_t::<usize>("budget")?;
         ensure!(
@@ -1539,9 +2557,15 @@ mod tests {
         let missing_user = root.join("nonexistent-user-filters.toml");
 
         // Default invocation without subcommand lists rules.
+        let expected_progress = known::progress_rules().len();
+        assert_eq!(expected_progress, 58);
+        assert_eq!(builtin_progress_commands().len(), expected_progress);
         let text = exec_cli(&ws, Some(&missing_user), &[], b"").unwrap();
         assert!(text.contains("Custom filters: 0 configured"), "{text}");
-        assert!(text.contains("Built-in progress filters: 50"), "{text}");
+        assert!(
+            text.contains(&format!("Built-in progress filters: {expected_progress}")),
+            "{text}"
+        );
         assert!(
             text.contains("project overrides user on equal command length"),
             "{text}"
@@ -1557,7 +2581,7 @@ mod tests {
         assert_eq!(json["custom_rule_count"], 0);
         assert_eq!(json["user_rule_count"], 0);
         assert_eq!(json["project_rule_count"], 0);
-        assert_eq!(json["builtin_progress_count"], 50);
+        assert_eq!(json["builtin_progress_count"], expected_progress);
         assert_eq!(json["builtin_routed_count"], known::ROUTED.len());
         assert_eq!(json["rules"].as_array().unwrap().len(), 0);
         assert!(!root.join(".justless").exists());
@@ -2457,6 +3481,585 @@ on_empty = "failed with trace only"
             format!("{fifo_err:#}").contains("not a regular file"),
             "{fifo_err:#}"
         );
+        assert!(!project.join(".justless").exists());
+    }
+
+    #[test]
+    fn show_reports_custom_override_user_rule_and_shadowed_rules_in_text_and_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let user_filters = base.join("user-filters.toml");
+
+        fs::write(
+            &user_filters,
+            r#"
+[[filters]]
+command = ["pip"]
+omit = "^USER_PIP "
+
+[[filters]]
+command = ["mytool", "deploy"]
+omit = "^DEPLOY "
+dedupe = "exact"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            project.join(".justless.toml"),
+            r#"
+[[filters]]
+command = ["pip", "install"]
+omit = "^PROJECT_PIP "
+keep = "^(Successfully|ERROR)"
+replace = [{ pattern = "^INFO: ", with = "" }]
+max_line_bytes = 120
+on_empty = "all clear"
+dedupe = "normalized"
+head = 5
+tail = 3
+strip_empty = true
+
+[filters.on_success]
+on_empty = "ok"
+dedupe = "normalized"
+
+[filters.on_failure]
+dedupe = "off"
+tail = 20
+
+[[filters]]
+command = ["mytool"]
+omit = "^PROJECT_SHORT "
+"#,
+        )
+        .unwrap();
+
+        let ws = test_workspace(&project);
+        let before = snapshot_tree(&base);
+
+        // 1. Project rule for `pip install` shadows BOTH user `pip` rule AND built-in `pip install` progress rule.
+        let text = exec_cli(
+            &ws,
+            Some(&user_filters),
+            &["show", "--", "pip", "install", "requests"],
+            b"",
+        )
+        .unwrap();
+        assert!(text.contains("custom project rule #1"), "{text}");
+        assert!(text.contains("omit:          ^PROJECT_PIP "), "{text}");
+        assert!(
+            text.contains("keep:          ^(Successfully|ERROR)"),
+            "{text}"
+        );
+        assert!(text.contains("max_line_bytes: 120"), "{text}");
+        assert!(text.contains("on_empty:      \"all clear\""), "{text}");
+        assert!(text.contains("dedupe:        normalized"), "{text}");
+        assert!(text.contains("head:          5"), "{text}");
+        assert!(text.contains("tail:          3"), "{text}");
+        assert!(text.contains("strip_empty:   true"), "{text}");
+        assert!(text.contains("on_success:"), "{text}");
+        assert!(text.contains("on_failure:"), "{text}");
+        assert!(
+            text.contains("[user #1] pip — shorter command prefix"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[built-in progress] pip install — overridden by custom rule"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Routed by hooks: yes (built-in known::routes)"),
+            "{text}"
+        );
+
+        let json_raw = exec_cli(
+            &ws,
+            Some(&user_filters),
+            &["show", "--json", "--", "pip", "install", "requests"],
+            b"",
+        )
+        .unwrap();
+        let json: Value = serde_json::from_str(&json_raw).unwrap();
+        assert_eq!(json["match_kind"], "custom_project");
+        assert_eq!(json["custom_rule"]["source"], "project");
+        assert_eq!(json["custom_rule"]["rule_index"], 0);
+        assert_eq!(
+            json["custom_rule"]["command"],
+            serde_json::json!(["pip", "install"])
+        );
+        assert_eq!(json["custom_rule"]["omit"], "^PROJECT_PIP ");
+        assert_eq!(json["custom_rule"]["keep"], "^(Successfully|ERROR)");
+        assert_eq!(json["custom_rule"]["max_line_bytes"], 120);
+        assert_eq!(json["custom_rule"]["on_empty"], "all clear");
+        assert_eq!(json["custom_rule"]["dedupe"], "normalized");
+        assert_eq!(json["custom_rule"]["head"], 5);
+        assert_eq!(json["custom_rule"]["tail"], 3);
+        assert_eq!(json["custom_rule"]["strip_empty"], true);
+        assert_eq!(json["custom_rule"]["on_success"]["on_empty"], "ok");
+        assert_eq!(json["custom_rule"]["on_failure"]["dedupe"], "off");
+        assert_eq!(json["custom_rule"]["on_failure"]["tail"], 20);
+        assert_eq!(json["routed_by_hooks"], true);
+        assert_eq!(json["known_routes"], true);
+        let shadowed = json["shadowed"].as_array().unwrap();
+        assert_eq!(shadowed.len(), 2, "{json}");
+        assert_eq!(shadowed[0]["kind"], "custom_user");
+        assert_eq!(shadowed[0]["command"], serde_json::json!(["pip"]));
+        assert_eq!(shadowed[1]["kind"], "builtin_progress");
+        assert_eq!(
+            shadowed[1]["command"],
+            serde_json::json!(["pip", "install"])
+        );
+        assert!(
+            shadowed[1]["omit"]
+                .as_str()
+                .unwrap()
+                .contains("Collecting ")
+        );
+
+        // 2. Longer user prefix beats shorter project prefix, shadowing project rule.
+        let user_win_raw = exec_cli(
+            &ws,
+            Some(&user_filters),
+            &["show", "--json", "mytool", "deploy", "--prod"],
+            b"",
+        )
+        .unwrap();
+        let user_win: Value = serde_json::from_str(&user_win_raw).unwrap();
+        assert_eq!(user_win["match_kind"], "custom_user");
+        assert_eq!(user_win["custom_rule"]["source"], "user");
+        assert_eq!(user_win["custom_rule"]["rule_index"], 1);
+        assert_eq!(
+            user_win["custom_rule"]["command"],
+            serde_json::json!(["mytool", "deploy"])
+        );
+        assert_eq!(user_win["routed_by_hooks"], true);
+        assert_eq!(user_win["known_routes"], false);
+        let user_shadowed = user_win["shadowed"].as_array().unwrap();
+        assert_eq!(user_shadowed.len(), 1);
+        assert_eq!(user_shadowed[0]["kind"], "custom_project");
+        assert_eq!(user_shadowed[0]["reason"], "shorter command prefix");
+
+        // Strictly read-only: filesystem tree must be unchanged.
+        assert_eq!(snapshot_tree(&base), before);
+        assert!(!project.join(".justless").exists());
+    }
+
+    #[test]
+    fn show_reports_builtin_progress_structured_profiles_none_and_hook_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let missing_user = base.join("missing.toml");
+        let ws = test_workspace(&project);
+
+        // 1. Built-in progress rule, NOT routed by hooks (`git push origin main`).
+        let git_push_text = exec_cli(
+            &ws,
+            Some(&missing_user),
+            &["show", "--", "git", "push", "origin", "main"],
+            b"",
+        )
+        .unwrap();
+        assert!(
+            git_push_text.contains("built-in progress rule (git push)"),
+            "{git_push_text}"
+        );
+        assert!(git_push_text.contains("Unpacking"), "{git_push_text}");
+        assert!(
+            git_push_text.contains("Checking out files"),
+            "{git_push_text}"
+        );
+        assert!(
+            git_push_text.contains("Filtering content"),
+            "{git_push_text}"
+        );
+        assert!(
+            git_push_text.contains("Shadowed:        none"),
+            "{git_push_text}"
+        );
+        assert!(
+            git_push_text.contains("Routed by hooks: no"),
+            "{git_push_text}"
+        );
+
+        // 2. Built-in progress rule, routed by hooks (`docker build .`), with top-level --json too.
+        let docker_json_raw = exec_cli(
+            &ws,
+            Some(&missing_user),
+            &["--json", "show", "--", "docker", "build", "."],
+            b"",
+        )
+        .unwrap();
+        let docker_json: Value = serde_json::from_str(&docker_json_raw).unwrap();
+        assert_eq!(docker_json["match_kind"], "builtin_progress");
+        assert_eq!(
+            docker_json["builtin_progress"]["command"],
+            serde_json::json!(["docker", "build"])
+        );
+        assert!(
+            docker_json["builtin_progress"]["omit"]
+                .as_str()
+                .unwrap()
+                .contains("CACHED")
+        );
+        assert_eq!(docker_json["routed_by_hooks"], true);
+        assert_eq!(docker_json["known_routes"], true);
+        assert!(docker_json["shadowed"].as_array().unwrap().is_empty());
+
+        // 3. Built-in structured profiles (`lint`, `search`, `listing`, `git status`, `git log`, `git reflog`, `docker images`, `json`).
+        for (argv, expected_profile, expected_routed) in [
+            (
+                vec!["show", "--json", "--", "cargo", "clippy", "--all-targets"],
+                "lint",
+                true,
+            ),
+            (
+                vec!["show", "--json", "rg", "needle", "src"],
+                "search",
+                true,
+            ),
+            (vec!["show", "--json", "--", "ls", "-la"], "listing", true),
+            (vec!["show", "--json", "--", "ls"], "listing", false),
+            (
+                vec!["show", "--json", "--", "git", "status"],
+                "git status",
+                true,
+            ),
+            (
+                vec!["show", "--json", "--", "git", "log", "-n", "5"],
+                "git log",
+                true,
+            ),
+            (
+                vec!["show", "--json", "--", "git", "reflog"],
+                "git reflog",
+                true,
+            ),
+            (
+                vec!["show", "--json", "--", "docker", "images"],
+                "docker images",
+                true,
+            ),
+            (
+                vec![
+                    "show",
+                    "--json",
+                    "--",
+                    "gh",
+                    "pr",
+                    "list",
+                    "--json",
+                    "number,title",
+                ],
+                "json",
+                true,
+            ),
+        ] {
+            let raw = exec_cli(&ws, Some(&missing_user), &argv, b"").unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                parsed["match_kind"], "builtin_profile",
+                "{argv:?} => {parsed}"
+            );
+            assert_eq!(parsed["profile"], expected_profile, "{argv:?} => {parsed}");
+            assert_eq!(
+                parsed["routed_by_hooks"], expected_routed,
+                "{argv:?} => {parsed}"
+            );
+        }
+
+        // Command-owned `--json` after positional command stays part of the inspected command.
+        let gh_text = exec_cli(
+            &ws,
+            Some(&missing_user),
+            &["show", "gh", "pr", "list", "--json", "number,title"],
+            b"",
+        )
+        .unwrap();
+        assert!(
+            gh_text.contains("built-in structured profile (json)"),
+            "{gh_text}"
+        );
+
+        // Machine-format flags keep a command unrouted by hooks.
+        let clippy_json_raw = exec_cli(
+            &ws,
+            Some(&missing_user),
+            &[
+                "show",
+                "--json",
+                "--",
+                "cargo",
+                "clippy",
+                "--message-format=json",
+            ],
+            b"",
+        )
+        .unwrap();
+        let clippy_json: Value = serde_json::from_str(&clippy_json_raw).unwrap();
+        assert_eq!(clippy_json["routed_by_hooks"], false);
+
+        // 4. Unmatched command (`none (ordinary preview)`).
+        let none_text = exec_cli(
+            &ws,
+            Some(&missing_user),
+            &["show", "--", "my-custom-tool", "run"],
+            b"",
+        )
+        .unwrap();
+        assert!(
+            none_text.contains("Match:           none (ordinary preview)"),
+            "{none_text}"
+        );
+        assert!(none_text.contains("Shadowed:        none"), "{none_text}");
+        assert!(none_text.contains("Routed by hooks: no"), "{none_text}");
+
+        // 5. `exclude_commands` disables hook routing; `route_commands` enables it.
+        fs::write(
+            project.join(".justless.toml"),
+            "exclude_commands = [\"docker build\"]\nroute_commands = [\"my-custom-tool\"]\n",
+        )
+        .unwrap();
+        let excluded_raw = exec_cli(
+            &ws,
+            Some(&missing_user),
+            &["show", "--json", "--", "docker", "build", "."],
+            b"",
+        )
+        .unwrap();
+        let excluded: Value = serde_json::from_str(&excluded_raw).unwrap();
+        assert_eq!(excluded["routed_by_hooks"], false);
+        assert_eq!(excluded["known_routes"], true);
+        assert!(
+            excluded["hook_route_reason"]
+                .as_str()
+                .unwrap()
+                .contains("exclude_commands")
+        );
+
+        let optin_raw = exec_cli(
+            &ws,
+            Some(&missing_user),
+            &["show", "--json", "--", "my-custom-tool", "run"],
+            b"",
+        )
+        .unwrap();
+        let optin: Value = serde_json::from_str(&optin_raw).unwrap();
+        assert_eq!(optin["routed_by_hooks"], true);
+        assert_eq!(optin["hook_route_reason"], "project route_commands");
+        assert!(!project.join(".justless").exists());
+    }
+
+    #[test]
+    fn eject_round_trips_custom_builtin_progress_and_starter_templates_through_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let user_filters = base.join("user-filters.toml");
+
+        fs::write(
+            &user_filters,
+            r#"
+[[filters]]
+command = ["usertool", "sync"]
+omit = "^can't ignore\\s+\\d+"
+on_empty = "synced"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            project.join(".justless.toml"),
+            r##"
+[[filters]]
+command = ["mytool", "build"]
+omit = '^DEBUG\s+\d+'
+keep = '^(WARN|ERROR|Summary)'
+replace = [{ pattern = '^INFO:\s+', with = "" }, { pattern = '\d+ms', with = "#ms" }]
+max_line_bytes = 120
+on_empty = "all green"
+dedupe = "normalized"
+head = 8
+tail = 4
+strip_empty = true
+
+[filters.on_success]
+on_empty = "ok"
+dedupe = "normalized"
+strip_empty = true
+
+[filters.on_failure]
+dedupe = "off"
+tail = 30
+strip_empty = false
+replace = []
+"##,
+        )
+        .unwrap();
+
+        let ws = test_workspace(&project);
+        let before = snapshot_tree(&base);
+
+        // Helper that verifies ejected TOML validates cleanly via BOTH
+        // `load_filter_file` (Project & User) AND `filters check`.
+        let verify_round_trip = |toml_text: &str| -> Rule {
+            let check_dir = tempfile::tempdir().unwrap();
+            let check_root = check_dir.path().canonicalize().unwrap();
+            let proj_cfg = check_root.join(".justless.toml");
+            let user_cfg = check_root.join("user.toml");
+            fs::write(&proj_cfg, toml_text).unwrap();
+            fs::write(&user_cfg, toml_text).unwrap();
+
+            let loaded_proj = load_filter_file(FilterSource::Project, &proj_cfg);
+            assert!(
+                loaded_proj.parse_error.is_none(),
+                "project parse error: {:?}\n{toml_text}",
+                loaded_proj.parse_error
+            );
+            assert_eq!(loaded_proj.rules.len(), 1, "{toml_text}");
+            loaded_proj.rules[0]
+                .compile()
+                .expect("project rule compiles");
+
+            let loaded_user = load_filter_file(FilterSource::User, &user_cfg);
+            assert!(
+                loaded_user.parse_error.is_none(),
+                "user parse error: {:?}\n{toml_text}",
+                loaded_user.parse_error
+            );
+            assert_eq!(loaded_user.rules.len(), 1, "{toml_text}");
+            loaded_user.rules[0].compile().expect("user rule compiles");
+
+            let check_ws = test_workspace(&check_root);
+            let check_json_raw =
+                exec_cli(&check_ws, Some(&user_cfg), &["check", "--json"], b"").unwrap();
+            let check_json: Value = serde_json::from_str(&check_json_raw).unwrap();
+            assert_eq!(check_json["valid"], true, "{check_json}\n{toml_text}");
+            assert!(
+                check_json["errors"].as_array().unwrap().is_empty(),
+                "{check_json}"
+            );
+            loaded_proj.rules.into_iter().next().unwrap()
+        };
+
+        // 1. Eject matching custom project rule with all fields.
+        let proj_toml = exec_cli(
+            &ws,
+            Some(&user_filters),
+            &["eject", "--", "mytool", "build", "--release"],
+            b"",
+        )
+        .unwrap();
+        assert!(
+            proj_toml.contains("# Ejected from project rule #1"),
+            "{proj_toml}"
+        );
+        let proj_rule = verify_round_trip(&proj_toml);
+        assert_eq!(proj_rule.command, vec!["mytool", "build"]);
+        assert_eq!(proj_rule.omit.as_deref(), Some(r"^DEBUG\s+\d+"));
+        assert_eq!(proj_rule.keep.as_deref(), Some("^(WARN|ERROR|Summary)"));
+        assert_eq!(proj_rule.replace.len(), 2);
+        assert_eq!(proj_rule.max_line_bytes, Some(120));
+        assert_eq!(proj_rule.on_empty.as_deref(), Some("all green"));
+        assert_eq!(proj_rule.dedupe, Some(DedupeMode::Normalized));
+        assert_eq!(proj_rule.head, Some(8));
+        assert_eq!(proj_rule.tail, Some(4));
+        assert!(proj_rule.strip_empty);
+        let on_fail = proj_rule.on_failure.as_ref().unwrap();
+        assert_eq!(on_fail.dedupe, Some(DedupeMode::Off));
+        assert_eq!(on_fail.tail, Some(30));
+        assert_eq!(on_fail.strip_empty, Some(false));
+        assert_eq!(on_fail.replace.as_ref().map(Vec::len), Some(0));
+
+        // 2. Eject matching custom user rule (including a regex with a single quote!).
+        let user_toml = exec_cli(
+            &ws,
+            Some(&user_filters),
+            &["eject", "usertool", "sync"],
+            b"",
+        )
+        .unwrap();
+        assert!(
+            user_toml.contains("# Ejected from user rule #1"),
+            "{user_toml}"
+        );
+        let user_rule = verify_round_trip(&user_toml);
+        assert_eq!(user_rule.command, vec!["usertool", "sync"]);
+        assert_eq!(user_rule.omit.as_deref(), Some(r"^can't ignore\s+\d+"));
+        assert_eq!(user_rule.on_empty.as_deref(), Some("synced"));
+
+        // 3. Eject built-in progress rules (canonical prefix + exact regex) — test EVERY built-in rule!
+        let docker_toml = exec_cli(
+            &ws,
+            Some(&user_filters),
+            &["eject", "--", "docker", "build", "-t", "app:latest", "."],
+            b"",
+        )
+        .unwrap();
+        assert!(
+            docker_toml.contains("# Ejected built-in progress filter for: docker build"),
+            "{docker_toml}"
+        );
+        let docker_rule = verify_round_trip(&docker_toml);
+        assert_eq!(docker_rule.command, vec!["docker", "build"]);
+
+        for (cmd, expected_pattern) in known::progress_rules() {
+            let mut argv = vec!["eject", "--"];
+            argv.extend_from_slice(cmd);
+            let ejected = exec_cli(&ws, Some(&user_filters), &argv, b"").unwrap();
+            let parsed = verify_round_trip(&ejected);
+            let expected_cmd: Vec<String> = cmd.iter().map(|w| (*w).to_owned()).collect();
+            assert_eq!(parsed.command, expected_cmd, "{ejected}");
+            assert_eq!(
+                parsed.omit.as_deref(),
+                Some(*expected_pattern),
+                "pattern mismatch for {cmd:?}:\n{ejected}"
+            );
+        }
+
+        // 4. Eject starter template for unknown command & profiled command.
+        let starter_toml = exec_cli(
+            &ws,
+            Some(&user_filters),
+            &["eject", "--", "my-custom-tool", "run"],
+            b"",
+        )
+        .unwrap();
+        assert!(
+            starter_toml.contains("# Starter filter template for: my-custom-tool run"),
+            "{starter_toml}"
+        );
+        let starter_rule = verify_round_trip(&starter_toml);
+        assert_eq!(starter_rule.command, vec!["my-custom-tool", "run"]);
+        assert!(starter_rule.strip_empty);
+
+        let profiled_starter = exec_cli(
+            &ws,
+            Some(&user_filters),
+            &["eject", "--", "cargo", "clippy", "--all-targets"],
+            b"",
+        )
+        .unwrap();
+        assert!(
+            profiled_starter.contains("built-in structured profile: lint"),
+            "{profiled_starter}"
+        );
+        let _ = verify_round_trip(&profiled_starter);
+
+        // 5. Empty command word rejected cleanly.
+        let empty_err = exec_cli(&ws, Some(&user_filters), &["eject", "--", ""], b"").unwrap_err();
+        assert!(
+            format!("{empty_err:#}").contains("nonempty command prefix"),
+            "{empty_err:#}"
+        );
+
+        // Strictly read-only: zero files created or modified.
+        assert_eq!(snapshot_tree(&base), before);
         assert!(!project.join(".justless").exists());
     }
 }

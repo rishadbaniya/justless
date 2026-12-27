@@ -353,6 +353,25 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["glab", "release", "list"], &[]),
 ];
 
+/// Shared progress pattern for Git network transfers (`push`, `pull`, `fetch`,
+/// `clone`), including pack negotiation, unpacking, checkout, and LFS filtering
+/// while leaving ref updates, errors, warnings, and remote PR URLs untouched.
+const GIT_NETWORK_PROGRESS: &str = r"^(?-u)(?:remote:\s+)?(?:(?:Enumerating|Counting|Compressing|Writing|Receiving|Unpacking|Updating files|Checking out files|Filtering content)(?:\s+objects)?:\s*[0-9]|Delta compression using up to [0-9]+ threads|Total [0-9]+ \(delta [0-9]+\)|Resolving deltas:\s*[0-9])";
+
+/// Shared progress pattern for Cargo dependency fetching/updating that leaves
+/// version changes (`Updating foo v1 -> v2`, `Adding`, `Removing`) intact.
+const CARGO_FETCH_PROGRESS: &str = r"^(?:Updating (?:crates\.io index|git repository )|Downloading crates|Downloaded \S+ v|Locking \d+ packages? )";
+
+/// Shared progress pattern for `uv` package transfers and wheel builds.
+const UV_PROGRESS: &str =
+    r"^(?:Downloading |Building |Prepared \d+ packages?|Fetching |Unpacking )";
+
+/// Shared progress pattern for `pnpm` install/add/update progress indicators.
+const PNPM_PROGRESS: &str = r"^(Progress: resolved \d|\++$)";
+
+/// Shared progress pattern for Go module download lines.
+const GO_DOWNLOAD_PROGRESS: &str = r"^go: downloading \S+ ";
+
 /// Lines a tool prints while it works, matched against each line without its
 /// surrounding spaces. A line that looks like a failure or a warning is kept
 /// whatever matches here, and so are the four lines after it.
@@ -361,6 +380,8 @@ const PROGRESS: &[(&[&str], &str)] = &[
         &["cargo", "install"],
         r"^(Compiling|Downloaded|Downloading|Updating|Locking|Adding|Fresh|Checking) ",
     ),
+    (&["cargo", "fetch"], CARGO_FETCH_PROGRESS),
+    (&["cargo", "update"], CARGO_FETCH_PROGRESS),
     (
         &["npm", "install"],
         r"^(\d+ packages? (are|is) looking for funding|run `npm fund` for details)$",
@@ -373,9 +394,11 @@ const PROGRESS: &[(&[&str], &str)] = &[
         &["npm", "ci"],
         r"^(\d+ packages? (are|is) looking for funding|run `npm fund` for details)$",
     ),
-    (&["pnpm", "install"], r"^(Progress: resolved \d|\++$)"),
-    (&["pnpm", "i"], r"^(Progress: resolved \d|\++$)"),
-    (&["pnpm", "add"], r"^(Progress: resolved \d|\++$)"),
+    (&["pnpm", "install"], PNPM_PROGRESS),
+    (&["pnpm", "i"], PNPM_PROGRESS),
+    (&["pnpm", "add"], PNPM_PROGRESS),
+    (&["pnpm", "update"], PNPM_PROGRESS),
+    (&["pnpm", "up"], PNPM_PROGRESS),
     (
         &["pip", "install"],
         r"^(Collecting |Downloading |Using cached |Requirement already satisfied|Preparing metadata|Installing build dependencies|Getting requirements to build|Building wheel|Created wheel|Stored in directory)",
@@ -471,22 +494,11 @@ const PROGRESS: &[(&[&str], &str)] = &[
         &["docker", "compose", "build"],
         r"^(?:#\d+ (?:CACHED|DONE \d|\[internal\] |transferring |load (?:build|metadata|transfer)|sha256:[0-9a-f]|exporting (?:layers|manifest|config))|---> (?:Using cache|[0-9a-f]{12})$)",
     ),
-    (
-        &["uv", "sync"],
-        r"^(?:Downloading |Building |Prepared \d+ packages?|Fetching |Unpacking )",
-    ),
-    (
-        &["uv", "pip", "install"],
-        r"^(?:Downloading |Building |Prepared \d+ packages?|Fetching |Unpacking )",
-    ),
-    (
-        &["uv", "add"],
-        r"^(?:Downloading |Building |Prepared \d+ packages?|Fetching |Unpacking )",
-    ),
-    (
-        &["uv", "lock"],
-        r"^(?:Downloading |Building |Prepared \d+ packages?|Fetching |Unpacking )",
-    ),
+    (&["uv", "sync"], UV_PROGRESS),
+    (&["uv", "pip", "install"], UV_PROGRESS),
+    (&["uv", "pip", "sync"], UV_PROGRESS),
+    (&["uv", "add"], UV_PROGRESS),
+    (&["uv", "lock"], UV_PROGRESS),
     (
         &["yarn", "install"],
         r"^(?:\[[1-4]/4\] (?:Resolving|Fetching|Linking|Building) |info Fetching |➤ YN0000: [┌│└] (?:Resolution|Fetch|Link) step)",
@@ -523,29 +535,26 @@ const PROGRESS: &[(&[&str], &str)] = &[
         &["turbo", "run", "build"],
         r"^(?:• Packages in scope:|• Running \S+ in \d+ packages?|• Remote caching |.+: cache hit, replaying logs )",
     ),
+    (&["go", "mod", "download"], GO_DOWNLOAD_PROGRESS),
+    (&["go", "get"], GO_DOWNLOAD_PROGRESS),
     (
-        &["git", "push"],
-        r"^(?-u)(?:remote:\s+)?(?:(?:Enumerating|Counting|Compressing|Writing|Receiving|Updating files)(?:\s+objects)?:\s*[0-9]|Delta compression using up to [0-9]+ threads|Total [0-9]+ \(delta [0-9]+\)|Resolving deltas:\s*[0-9])",
+        &["rustup", "update"],
+        r"^info: (?:syncing channel updates|latest update on |downloading component |installing component |removing previous version of component )",
     ),
-    (
-        &["git", "pull"],
-        r"^(?-u)(?:remote:\s+)?(?:(?:Enumerating|Counting|Compressing|Writing|Receiving|Updating files)(?:\s+objects)?:\s*[0-9]|Delta compression using up to [0-9]+ threads|Total [0-9]+ \(delta [0-9]+\)|Resolving deltas:\s*[0-9])",
-    ),
-    (
-        &["git", "fetch"],
-        r"^(?-u)(?:remote:\s+)?(?:(?:Enumerating|Counting|Compressing|Writing|Receiving|Updating files)(?:\s+objects)?:\s*[0-9]|Delta compression using up to [0-9]+ threads|Total [0-9]+ \(delta [0-9]+\)|Resolving deltas:\s*[0-9])",
-    ),
-    (
-        &["git", "clone"],
-        r"^(?-u)(?:remote:\s+)?(?:(?:Enumerating|Counting|Compressing|Writing|Receiving|Updating files)(?:\s+objects)?:\s*[0-9]|Delta compression using up to [0-9]+ threads|Total [0-9]+ \(delta [0-9]+\)|Resolving deltas:\s*[0-9])",
-    ),
+    (&["git", "push"], GIT_NETWORK_PROGRESS),
+    (&["git", "pull"], GIT_NETWORK_PROGRESS),
+    (&["git", "fetch"], GIT_NETWORK_PROGRESS),
+    (&["git", "clone"], GIT_NETWORK_PROGRESS),
 ];
 
 /// The entry with the longest command that `words` start with, reading the
 /// program by its file name and skipping package runners, Rust toolchain
 /// selectors, JS workspace flags, safe Docker Compose global flags, and
 /// kubectl/oc namespace/context flags.
-fn longest<'a, T>(table: &'a [(&'static [&'static str], T)], words: &[&str]) -> Option<&'a T> {
+fn longest_entry<'a, T>(
+    table: &'a [(&'static [&'static str], T)],
+    words: &[&str],
+) -> Option<&'a (&'static [&'static str], T)> {
     let words = crate::filters::unwrap_tool(words);
     let (program, args) = words.split_first()?;
     let program = Path::new(program).file_name()?.to_str()?;
@@ -632,7 +641,10 @@ fn longest<'a, T>(table: &'a [(&'static [&'static str], T)], words: &[&str]) -> 
                 && args.starts_with(&command[1 + prefix.len()..])
         })
         .max_by_key(|(command, _)| command.len())
-        .map(|(_, value)| value)
+}
+
+fn longest<'a, T>(table: &'a [(&'static [&'static str], T)], words: &[&str]) -> Option<&'a T> {
+    longest_entry(table, words).map(|(_, value)| value)
 }
 
 /// Whether the hooks route this command for its preview alone.
@@ -657,7 +669,17 @@ pub fn routes(words: &[&str]) -> bool {
 
 /// The progress lines this command's preview leaves out.
 pub fn progress(words: &[&str]) -> Option<&'static str> {
-    longest(PROGRESS, words).copied()
+    progress_match(words).map(|(_, pattern)| pattern)
+}
+
+/// The matching built-in progress rule's canonical command prefix and omit regex.
+pub fn progress_match(words: &[&str]) -> Option<(&'static [&'static str], &'static str)> {
+    longest_entry(PROGRESS, words).map(|(command, pattern)| (*command, *pattern))
+}
+
+/// All built-in progress filter rules (`(command prefix, omit regex)`).
+pub fn progress_rules() -> &'static [(&'static [&'static str], &'static str)] {
+    PROGRESS
 }
 
 #[cfg(test)]
@@ -1065,6 +1087,14 @@ mod tests {
 
     #[test]
     fn every_progress_rule_compiles_and_matches_no_empty_or_failing_line() {
+        let mut sorted: Vec<_> = PROGRESS.iter().map(|(command, _)| command).collect();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            PROGRESS.len(),
+            "a progress rule is listed twice"
+        );
         for (command, pattern) in PROGRESS {
             // A tool the hooks already routed keeps the preview it had.
             assert!(
@@ -1084,6 +1114,135 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn git_network_progress_drops_unpacking_checkout_and_lfs_while_keeping_refs_pr_and_errors() {
+        for command in [
+            "git push origin main",
+            "git pull origin main",
+            "git fetch origin",
+            "git clone https://example.com/repo.git",
+        ] {
+            for dropped in [
+                "Unpacking objects: 100% (42/42), 12.3 KiB | 4.1 MiB/s, done.",
+                "Unpacking objects:  50% (21/42)",
+                "remote: Unpacking objects: 100% (42/42), done.",
+                "Checking out files: 100% (120/120), done.",
+                "Checking out files:  33% (40/120)",
+                "Filtering content: 100% (3/3), 45.20 MiB | 12.10 MiB/s, done.",
+                "Filtering content:  67% (2/3), 30.00 MiB | 10.00 MiB/s",
+                "remote: Total 10 (delta 3), reused 0 (delta 0), pack-reused 0",
+                "remote: Compressing objects: 100% (5/5), done.",
+                "remote: Counting objects: 100% (10/10), done.",
+                "remote: Enumerating objects: 10, done.",
+            ] {
+                assert!(
+                    omitted(command, dropped),
+                    "{command} should drop: {dropped}"
+                );
+            }
+            for kept in [
+                "From github.com:org/repo",
+                "To github.com:org/repo.git",
+                " * [new branch]      feat/filters -> origin/feat/filters",
+                "   a1b2c3d..e4f5g6h  main -> main",
+                "error: failed to push some refs to 'github.com:org/repo.git'",
+                "fatal: could not read from remote repository.",
+                "remote: Create a pull request for 'feat/filters' on GitHub by visiting:",
+                "remote:   https://github.com/org/repo/pull/new/feat/filters",
+                "Unpacking objects: failed to read packfile",
+            ] {
+                assert!(!omitted(command, kept), "{command} must keep: {kept}");
+            }
+        }
+    }
+
+    #[test]
+    fn modern_package_and_toolchain_progress_rules_drop_noise_and_keep_results() {
+        for (command, dropped, kept) in [
+            (
+                "cargo fetch --locked",
+                "    Updating crates.io index",
+                "error: failed to select a version for `foo`",
+            ),
+            (
+                "cargo +nightly fetch",
+                "  Downloaded syn v2.0.90 (registry `crates.io`)",
+                "warning: unused manifest key: foo",
+            ),
+            (
+                "cargo update",
+                "    Locking 12 packages to latest compatible versions",
+                "    Updating serde v1.0.214 -> v1.0.215",
+            ),
+            (
+                "cargo update -p serde",
+                "    Downloading crates ...",
+                "      Adding newcrate v0.1.0",
+            ),
+            (
+                "uv pip sync requirements.txt",
+                "Downloading httpx (76.2 KiB)",
+                "Installed 14 packages in 28ms",
+            ),
+            (
+                "uv pip sync requirements.txt",
+                "Prepared 12 packages in 420ms",
+                "Uninstalled 2 packages in 8ms",
+            ),
+            (
+                "pnpm update",
+                "Progress: resolved 412, reused 410, downloaded 2, added 2",
+                "Done in 1.8s",
+            ),
+            ("pnpm -F web up", "+++++", "+ react 19.0.0"),
+            (
+                "go mod download",
+                "go: downloading golang.org/x/sync v0.10.0",
+                "go: cannot find main module",
+            ),
+            (
+                "go get golang.org/x/sync@latest",
+                "go: downloading golang.org/x/sync v0.10.0",
+                "go: added golang.org/x/sync v0.10.0",
+            ),
+            (
+                "rustup update",
+                "info: downloading component 'rustc'",
+                "  stable-aarch64-apple-darwin updated - rustc 1.91.0 (abcd1234 2026-09-30)",
+            ),
+            (
+                "rustup update stable",
+                "info: syncing channel updates for 'stable-aarch64-apple-darwin'",
+                "  stable-aarch64-apple-darwin unchanged - rustc 1.91.0",
+            ),
+        ] {
+            assert!(
+                omitted(command, dropped),
+                "{command} should drop: {dropped}"
+            );
+            assert!(!omitted(command, kept), "{command} must keep: {kept}");
+        }
+
+        // Verify `progress_match` exposes canonical prefix + exact regex pattern.
+        assert_eq!(
+            progress_match(&["git", "push", "origin", "main"]),
+            Some((&["git", "push"][..], GIT_NETWORK_PROGRESS))
+        );
+        assert_eq!(
+            progress_match(&["cargo", "+nightly", "fetch", "--locked"]),
+            Some((&["cargo", "fetch"][..], CARGO_FETCH_PROGRESS))
+        );
+        assert_eq!(
+            progress_match(&["pnpm", "-F", "web", "up"]),
+            Some((&["pnpm", "up"][..], PNPM_PROGRESS))
+        );
+        assert_eq!(
+            progress_match(&["uv", "pip", "sync", "requirements.txt"]),
+            Some((&["uv", "pip", "sync"][..], UV_PROGRESS))
+        );
+        assert_eq!(progress_match(&["echo", "hello"]), None);
     }
 
     #[test]
