@@ -152,6 +152,40 @@ pub struct ReadEntry {
     pub to: usize,
     pub digest: String,
     pub step_idx: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ns: Option<u64>,
+}
+
+/// Stable per-file key inside `base_ws`'s read-gate state so files in nested
+/// repositories (e.g. `subrepo/src/lib.rs` vs `src/lib.rs`) never collide.
+pub fn state_file_key(base_ws: &Workspace, file_ws: &Workspace, file: &str) -> String {
+    if file_ws.root == base_ws.root {
+        return file.to_owned();
+    }
+    if let Ok(rel) = file_ws.root.strip_prefix(&base_ws.root) {
+        let joined = rel.join(file);
+        if let Some(text) = joined.to_str() {
+            return text.replace('\\', "/");
+        }
+    }
+    file.to_owned()
+}
+
+/// File modification timestamp in nanoseconds since the Unix epoch, if
+/// representable as `u64` (covers dates through 2554).
+pub fn file_mtime_ns(meta: &fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_nanos()).ok())
+}
+
+fn entry_matches_file(entry: &ReadEntry, digest: &str, size: u64, mtime_ns: Option<u64>) -> bool {
+    entry.digest == digest
+        && entry.size.is_none_or(|s| s == size)
+        && entry.mtime_ns.is_none_or(|m| mtime_ns == Some(m))
 }
 
 fn is_false(value: &bool) -> bool {
@@ -244,13 +278,17 @@ pub fn clear_state(ws: &Workspace, state_dir: &str, conv_id: Option<&str>) {
 }
 
 pub fn upsert_read(state: &mut ReadState, entry: ReadEntry) {
-    if let Some(pos) = state
-        .reads
-        .iter()
-        .position(|r| r.file == entry.file && r.from == entry.from && r.to == entry.to)
-    {
-        state.reads.remove(pos);
-    }
+    // Drop any previous record of the same exact span AND any stale entries
+    // for the same file from an older digest/size/mtime so reverted or edited
+    // files never falsely trigger a repeat-read block.
+    state.reads.retain(|r| {
+        if r.file != entry.file {
+            return true;
+        }
+        let same_version =
+            r.digest == entry.digest && r.size == entry.size && r.mtime_ns == entry.mtime_ns;
+        same_version && !(r.from == entry.from && r.to == entry.to)
+    });
     state.reads.insert(0, entry);
     state.reads.truncate(READ_MAX_ENTRIES);
 }
@@ -264,18 +302,27 @@ pub fn slice_byte_len(text: &str, first: usize, last: usize) -> usize {
         .sum()
 }
 
-/// Fail-open secret-redaction check and snapshot indexing: returns `None` if
+/// Returns `true` when `ws`'s secret redactor fails to load or matches `text`.
+fn has_secret_content(ws: &Workspace, text: &str) -> bool {
+    let Ok(redactor) = justless_core::redact::for_run(ws) else {
+        return true;
+    };
+    redactor.is_some_and(|r| matches!(r.text(text), std::borrow::Cow::Owned(_)))
+}
+
+/// Fail-open secret-path & secret-redaction check and snapshot indexing:
+/// returns `None` if `file` matches `justless_core::text::secret_path`, if
 /// `for_run(ws)` fails, if any secret matches `text`, or if indexing fails,
-/// so secrets are never leaked into outline headers or mishandled.
+/// so credential files and secrets are never outlined or mishandled.
 pub fn prepare_outline(
     ws: &Workspace,
     file: &str,
     text: &str,
 ) -> Option<justless_source::source::Snapshot> {
-    let redactor = justless_core::redact::for_run(ws).ok()?;
-    if let Some(redactor) = redactor
-        && matches!(redactor.text(text), std::borrow::Cow::Owned(_))
-    {
+    if justless_core::text::secret_path(Path::new(file)) {
+        return None;
+    }
+    if has_secret_content(ws, text) {
         return None;
     }
     let mut source = justless_source::source::Snapshot::from_text(file, text.to_owned());
@@ -299,20 +346,31 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
     if crate::global::outside(&req.base_ws.root) || crate::global::outside(&req.file_ws.root) {
         return None;
     }
+    if justless_core::text::secret_path(Path::new(req.file)) {
+        return None;
+    }
     let ws = req.file_ws;
     let settings = ws.settings().ok()?;
     if settings.lossless_only || (profile.check_agy_setting && !settings.agy_read_outline) {
         return None;
     }
     let source_path = ws.source_path(req.file).ok()?;
+    if source_path
+        .strip_prefix(&req.base_ws.root)
+        .is_ok_and(justless_core::text::secret_path)
+    {
+        return None;
+    }
     let meta = fs::metadata(&source_path).ok()?;
     if meta.len() > settings.max_file_bytes {
         return None;
     }
+    let file_mtime = file_mtime_ns(&meta);
     let bytes = justless_core::text::read_regular(&source_path).ok()?;
     if bytes.contains(&0) {
         return None;
     }
+    let file_size = bytes.len() as u64;
     let text = String::from_utf8(bytes).ok()?;
     let total_lines = text.lines().count();
     if total_lines == 0 {
@@ -348,9 +406,10 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
         Some(cap) => raw_slice_bytes.min(cap),
         None => raw_slice_bytes,
     };
+    let state_file = state_file_key(req.base_ws, ws, req.file);
     let digest = justless_core::text::source_digest(text.as_bytes());
     let denied_key = DeniedKey {
-        file: req.file.to_owned(),
+        file: state_file.clone(),
         from: first,
         to: last,
         ranged,
@@ -360,6 +419,17 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
     let state_conv = explicit_conv.unwrap_or(DEFAULT_CONV);
     let mut state = load_state(req.base_ws, profile.state_dir, state_conv);
     let mut state_dirty = false;
+
+    // Purge stale read entries for this file whenever its digest, size, or
+    // modification time has changed on disk so an edited (or later reverted)
+    // file can never falsely trigger a repeat-read block.
+    let before_len = state.reads.len();
+    state
+        .reads
+        .retain(|r| r.file != state_file || entry_matches_file(r, &digest, file_size, file_mtime));
+    if state.reads.len() != before_len {
+        state_dirty = true;
+    }
 
     // 1-shot retry bypass: exact retry immediately allows verbatim.
     if state.last_denied.as_ref() == Some(&denied_key) {
@@ -371,11 +441,13 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
             upsert_read(
                 &mut state,
                 ReadEntry {
-                    file: req.file.to_owned(),
+                    file: state_file,
                     from: first,
                     to: last,
                     digest,
                     step_idx: step,
+                    size: Some(file_size),
+                    mtime_ns: file_mtime,
                 },
             );
         }
@@ -391,10 +463,10 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
     if let (Some(conv), Some(step)) = (explicit_conv, req.step_idx)
         && slice_bytes > settings.context_budget
         && let Some(prev) = state.reads.iter().find(|r| {
-            r.file == req.file
+            r.file == state_file
                 && r.from == first
                 && r.to == last
-                && r.digest == digest
+                && entry_matches_file(r, &digest, file_size, file_mtime)
                 && step >= r.step_idx
                 && step - r.step_idx <= REPEAT_WINDOW_STEPS
         })
@@ -414,19 +486,23 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
         return Some(Decision::Deny { reason });
     }
 
-    let finish_allow = |mut state: ReadState, mut dirty: bool| -> Option<Decision> {
-        if explicit_conv.is_some()
+    let finish_allow = |mut state: ReadState, mut dirty: bool, cache: bool| -> Option<Decision> {
+        if cache
+            && explicit_conv.is_some()
             && slice_bytes > settings.context_budget
             && let Some(step) = req.step_idx
+            && !has_secret_content(ws, &text)
         {
             upsert_read(
                 &mut state,
                 ReadEntry {
-                    file: req.file.to_owned(),
+                    file: state_file.clone(),
                     from: first,
                     to: last,
                     digest: digest.clone(),
                     step_idx: step,
+                    size: Some(file_size),
+                    mtime_ns: file_mtime,
                 },
             );
             dirty = true;
@@ -442,23 +518,23 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
             || span_lines <= settings.read_outline_lines
             || slice_bytes <= settings.context_budget
         {
-            return finish_allow(state, state_dirty);
+            return finish_allow(state, state_dirty, true);
         }
         let Some(source) = prepare_outline(ws, req.file, &text) else {
-            return finish_allow(state, state_dirty);
+            return finish_allow(state, state_dirty, false);
         };
         let Some(outline) = source.window(first, last) else {
-            return finish_allow(state, state_dirty);
+            return finish_allow(state, state_dirty, true);
         };
         let Some(uncovered) = crate::agents::uncovered_code(req.file, &source) else {
-            return finish_allow(state, state_dirty);
+            return finish_allow(state, state_dirty, true);
         };
         let uncovered: Vec<usize> = uncovered
             .into_iter()
             .filter(|index| (first - 1..last).contains(index))
             .collect();
         if uncovered.len() > 20 {
-            return finish_allow(state, state_dirty);
+            return finish_allow(state, state_dirty, true);
         }
         let mut code = String::new();
         if !uncovered.is_empty() {
@@ -482,10 +558,10 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
             .map(|signatures| outline.display(signatures) + &code)
             .find(|content| content.len() <= settings.context_budget)
         else {
-            return finish_allow(state, state_dirty);
+            return finish_allow(state, state_dirty, true);
         };
         if (content.len() + hint.len()) * 2 > slice_bytes {
-            return finish_allow(state, state_dirty);
+            return finish_allow(state, state_dirty, true);
         }
         let reason = format!("{hint}{content}");
         state.last_denied = Some(denied_key);
@@ -495,23 +571,23 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
     }
 
     if text.len() <= settings.context_budget || total_lines as u64 <= settings.read_outline_lines {
-        return finish_allow(state, state_dirty);
+        return finish_allow(state, state_dirty, true);
     }
     let Some(source) = prepare_outline(ws, req.file, &text) else {
-        return finish_allow(state, state_dirty);
+        return finish_allow(state, state_dirty, false);
     };
     let symbols = source.symbols();
     if symbols.is_empty() || symbols.iter().any(|(_, kind, ..)| kind == "text") {
-        return finish_allow(state, state_dirty);
+        return finish_allow(state, state_dirty, true);
     }
     let Some(uncovered) = crate::agents::uncovered_code(req.file, &source) else {
-        return finish_allow(state, state_dirty);
+        return finish_allow(state, state_dirty, true);
     };
     if uncovered.len() > 20 {
-        return finish_allow(state, state_dirty);
+        return finish_allow(state, state_dirty, true);
     }
     let Ok(page) = source.page("", None, 40, settings.context_budget) else {
-        return finish_allow(state, state_dirty);
+        return finish_allow(state, state_dirty, true);
     };
     let mut display = page.display();
     if !uncovered.is_empty() {
@@ -522,7 +598,7 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
             code.push_str(&format!("L{}: {line}\n", index + 1));
         }
         if code.len() > settings.context_budget {
-            return finish_allow(state, state_dirty);
+            return finish_allow(state, state_dirty, true);
         }
         display.push_str(&code);
     }
@@ -540,7 +616,7 @@ fn evaluate_workspace_inner(profile: &ClientProfile, req: &WorkspaceRead<'_>) ->
         None => text.len(),
     };
     if reason.len() >= compare_len {
-        return finish_allow(state, state_dirty);
+        return finish_allow(state, state_dirty, true);
     }
     state.last_denied = Some(denied_key);
     save_state(req.base_ws, profile.state_dir, state_conv, &state);
@@ -575,6 +651,9 @@ fn evaluate_outside_inner(
     conv_id: Option<&str>,
 ) -> Option<Decision> {
     if crate::global::outside(&ws.root) {
+        return None;
+    }
+    if justless_core::text::secret_path(path) || justless_core::text::secret_path(resolved) {
         return None;
     }
     let settings = ws.settings().ok()?;
@@ -631,13 +710,7 @@ fn evaluate_outside_inner(
         state.last_denied = None;
         save_state(ws, profile.state_dir, state_conv, &state);
     }
-    if let Some(redactor) = justless_core::redact::for_run(ws).ok()?
-        && matches!(redactor.text(&text), std::borrow::Cow::Owned(_))
-    {
-        return None;
-    }
-    let mut source = justless_source::source::Snapshot::from_text(name, text.clone());
-    source.index(name).ok()?;
+    let source = prepare_outline(ws, name, &text)?;
     let symbols = source.symbols();
     if symbols.is_empty() || symbols.iter().any(|(_, kind, ..)| kind == "text") {
         return None;
@@ -872,5 +945,501 @@ mod tests {
         };
         assert_eq!(evaluate_workspace(&CURSOR, &req), Decision::Allow);
         assert!(!root.join(".justless").exists());
+    }
+
+    #[test]
+    fn secret_path_guard_fails_open_without_outlining_or_caching_state() {
+        let (_temp, ws) = temp_workspace();
+        // Large dotenv / key / config content with NO vendor secret token prefixes,
+        // so `redact::for_run` alone would NOT match — `secret_path` must reject it!
+        let mut plain_env = String::new();
+        for i in 0..700 {
+            plain_env.push_str(&format!("APP_SETTING_{i:04}=internal-value-{i:04}\n"));
+        }
+        assert!(plain_env.len() > 16_000 && plain_env.lines().count() >= 700);
+
+        let secret_files = [
+            ".env",
+            ".env.local",
+            ".env-prod",
+            ".env_staging",
+            "config/prod.env",
+            ".npmrc",
+            ".netrc",
+            "tls/server.key",
+            "certs/ca.pem",
+            ".ssh/id_rsa",
+            ".aws/credentials",
+            ".kube/config",
+            ".gnupg/secring.gpg",
+        ];
+        for rel in secret_files {
+            let full = ws.root.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, &plain_env).unwrap();
+            assert!(
+                prepare_outline(&ws, rel, &plain_env).is_none(),
+                "prepare_outline must reject secret path `{rel}`"
+            );
+            for profile in [&AGY, &CURSOR, &GEMINI, &WINDSURF, &KIRO] {
+                for (start, end, step) in [
+                    (None, None, Some(1)),
+                    (None, None, Some(2)),
+                    (Some(1), Some(650), Some(3)),
+                ] {
+                    let req = WorkspaceRead {
+                        base_ws: &ws,
+                        file_ws: &ws,
+                        file: rel,
+                        start_line: start,
+                        end_line: end,
+                        conv_id: Some("conv-secret-paths"),
+                        step_idx: step,
+                    };
+                    assert_eq!(
+                        evaluate_workspace(profile, &req),
+                        Decision::Allow,
+                        "{} must fail open on `{rel}` ({start:?}..{end:?})",
+                        profile.state_dir
+                    );
+                }
+            }
+        }
+        // Secret-path reads must NEVER create `.justless/` or cache read-gate state.
+        assert!(
+            !ws.state.exists(),
+            "secret-path reads must never create state dir"
+        );
+
+        // Outside-workspace secret paths also fail open without creating state.
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_base = outside_dir.path().canonicalize().unwrap();
+        for rel in [
+            "prod.env",
+            "server.key",
+            "keys/id_rsa",
+            "backup/.aws/credentials",
+        ] {
+            let full = outside_base.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, &plain_env).unwrap();
+            assert_eq!(
+                evaluate_outside(&AGY, &ws, &full, &full, Some("conv-outside-secret")),
+                Decision::Allow,
+                "evaluate_outside must fail open on `{rel}`"
+            );
+        }
+        assert!(!ws.state.exists());
+
+        // Secret-bearing source files fail open on BOTH initial and repeated reads.
+        let mut secret_rs = synthetic_rust(30, 21);
+        let fake_token = ["ghp_", "A7bK9mQ2xR4vL8nP1wZ6cT3yF5hJ0dS8eU2g"].concat();
+        secret_rs.push_str(&format!("pub const TOKEN: &str = \"{fake_token}\";\n"));
+        fs::write(ws.root.join("src/secret.rs"), &secret_rs).unwrap();
+        for step in [1, 2, 3] {
+            let req = WorkspaceRead {
+                base_ws: &ws,
+                file_ws: &ws,
+                file: "src/secret.rs",
+                start_line: None,
+                end_line: None,
+                conv_id: Some("conv-secret-content"),
+                step_idx: Some(step),
+            };
+            assert_eq!(
+                evaluate_workspace(&AGY, &req),
+                Decision::Allow,
+                "secret-bearing source must fail open at step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeat_read_and_ranged_retry_safety_across_edits_and_nested_repos() {
+        let (_temp, ws) = temp_workspace();
+        let v1 = synthetic_rust(36, 23); // 936 lines
+        let path = ws.root.join("src/big.rs");
+        fs::write(&path, &v1).unwrap();
+
+        let mk = |start, end, conv, step| WorkspaceRead {
+            base_ws: &ws,
+            file_ws: &ws,
+            file: "src/big.rs",
+            start_line: start,
+            end_line: end,
+            conv_id: conv,
+            step_idx: step,
+        };
+
+        // 1. Exact `REPEAT_WINDOW_STEPS` boundary (+15 triggers repeat notice; +16 does not).
+        assert!(matches!(
+            evaluate_workspace(&CURSOR, &mk(None, None, Some("c-win"), Some(1))),
+            Decision::Deny { .. }
+        ));
+        assert_eq!(
+            evaluate_workspace(&CURSOR, &mk(None, None, Some("c-win"), Some(2))),
+            Decision::Allow
+        );
+        match evaluate_workspace(
+            &CURSOR,
+            &mk(None, None, Some("c-win"), Some(2 + REPEAT_WINDOW_STEPS)),
+        ) {
+            Decision::Deny { reason } => {
+                assert!(reason.contains("unchanged since step 2"), "{reason}");
+            }
+            Decision::Allow => panic!("expected repeat-read notice at exact boundary"),
+        }
+        // Retry immediately after repeat notice succeeds cleanly.
+        assert_eq!(
+            evaluate_workspace(
+                &CURSOR,
+                &mk(None, None, Some("c-win"), Some(3 + REPEAT_WINDOW_STEPS))
+            ),
+            Decision::Allow
+        );
+        // Past `REPEAT_WINDOW_STEPS` (+16) returns normal outline, NOT repeat-read notice.
+        match evaluate_workspace(
+            &CURSOR,
+            &mk(
+                None,
+                None,
+                Some("c-win"),
+                Some(3 + REPEAT_WINDOW_STEPS + REPEAT_WINDOW_STEPS + 1),
+            ),
+        ) {
+            Decision::Deny { reason } => {
+                assert!(
+                    reason.contains("Justless outline of src/big.rs")
+                        && !reason.contains("unchanged since step"),
+                    "{reason}"
+                );
+            }
+            Decision::Allow => panic!("expected fresh outline past repeat window"),
+        }
+
+        // 2. Same-size content edit (different digest, potentially identical mtime)
+        //    must NEVER falsely return a repeat-read block.
+        assert!(matches!(
+            evaluate_workspace(&CURSOR, &mk(None, None, Some("c-mod"), Some(1))),
+            Decision::Deny { .. }
+        ));
+        assert_eq!(
+            evaluate_workspace(&CURSOR, &mk(None, None, Some("c-mod"), Some(2))),
+            Decision::Allow
+        );
+        let v2_same_len = v1.replacen("deterministic padding", "DETERMINISTIC PADDING", 1);
+        assert_eq!(v1.len(), v2_same_len.len());
+        fs::write(&path, &v2_same_len).unwrap();
+        match evaluate_workspace(&CURSOR, &mk(None, None, Some("c-mod"), Some(3))) {
+            Decision::Deny { reason } => {
+                assert!(
+                    reason.contains("Justless outline of src/big.rs")
+                        && !reason.contains("unchanged since step"),
+                    "edited file must not falsely repeat-block: {reason}"
+                );
+            }
+            Decision::Allow => panic!("expected fresh outline for edited file"),
+        }
+        assert_eq!(
+            evaluate_workspace(&CURSOR, &mk(None, None, Some("c-mod"), Some(4))),
+            Decision::Allow
+        );
+
+        // 3. Reverting back to v1 after reading v2 must NOT falsely match stale v1 entry.
+        fs::write(&path, &v1).unwrap();
+        match evaluate_workspace(&CURSOR, &mk(None, None, Some("c-mod"), Some(5))) {
+            Decision::Deny { reason } => {
+                assert!(
+                    !reason.contains("unchanged since step"),
+                    "reverted file must not falsely repeat-block: {reason}"
+                );
+            }
+            Decision::Allow => panic!("expected fresh outline for reverted file"),
+        }
+        assert_eq!(
+            evaluate_workspace(&CURSOR, &mk(None, None, Some("c-mod"), Some(6))),
+            Decision::Allow
+        );
+
+        // 4. Changing only `mtime` (same content & size) must NOT falsely repeat-block.
+        let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(bumped)
+            .unwrap();
+        match evaluate_workspace(&CURSOR, &mk(None, None, Some("c-mod"), Some(7))) {
+            Decision::Deny { reason } => {
+                assert!(
+                    !reason.contains("unchanged since step"),
+                    "touched file with new mtime must not falsely repeat-block: {reason}"
+                );
+            }
+            Decision::Allow => panic!("expected outline after mtime bump"),
+        }
+
+        // 5. Ranged reads (`StartLine`/`EndLine`) on large files: exact 1-shot retry
+        //    always succeeds cleanly and never deadlocks (both named & anonymous convs).
+        for profile in [&AGY, &CURSOR, &GEMINI, &WINDSURF, &KIRO] {
+            for (conv, start, end) in [
+                (Some("c-range"), Some(1), Some(700)),
+                (None, Some(1), Some(700)),
+                (Some("c-open-end"), Some(100), None),
+            ] {
+                let req = mk(start, end, conv, Some(1));
+                match evaluate_workspace(profile, &req) {
+                    Decision::Deny { reason } => {
+                        assert!(
+                            reason.contains("Justless outline of src/big.rs lines"),
+                            "{}: {reason}",
+                            profile.state_dir
+                        );
+                    }
+                    Decision::Allow => {
+                        panic!("{} expected ranged outline deny", profile.state_dir)
+                    }
+                }
+                let retry = mk(start, end, conv, Some(2));
+                assert_eq!(
+                    evaluate_workspace(profile, &retry),
+                    Decision::Allow,
+                    "{} ranged 1-shot retry must succeed without deadlocking",
+                    profile.state_dir
+                );
+            }
+        }
+        // Ranged repeat within window notices `file:1-700`, retry allows, edit invalidates.
+        match evaluate_workspace(&AGY, &mk(Some(1), Some(700), Some("c-range"), Some(4))) {
+            Decision::Deny { reason } => {
+                assert!(
+                    reason.contains("src/big.rs:1-700 is unchanged since step 2"),
+                    "{reason}"
+                );
+            }
+            Decision::Allow => panic!("expected ranged repeat-read notice"),
+        }
+        assert_eq!(
+            evaluate_workspace(&AGY, &mk(Some(1), Some(700), Some("c-range"), Some(5))),
+            Decision::Allow
+        );
+        // Narrow ranged read (<= READ_WINDOW_LINES = 150) always passes through even
+        // when `read_outline_lines` is set smaller.
+        fs::write(ws.root.join(".justless.toml"), "read_outline_lines = 40\n").unwrap();
+        assert_eq!(
+            evaluate_workspace(&AGY, &mk(Some(1), Some(150), Some("c-narrow"), Some(1))),
+            Decision::Allow
+        );
+
+        // 6. Nested `.git` repository file key isolation: reading `src/big.rs` in the
+        //    outer repo must not collide with an identical `src/big.rs` in a nested repo.
+        let nested_root = ws.root.join("subrepo");
+        fs::create_dir_all(nested_root.join(".git")).unwrap();
+        fs::create_dir_all(nested_root.join("src")).unwrap();
+        fs::write(nested_root.join("src/big.rs"), &v1).unwrap();
+        let nested_ws = ws.nested(nested_root);
+        assert_eq!(state_file_key(&ws, &ws, "src/big.rs"), "src/big.rs");
+        assert_eq!(
+            state_file_key(&ws, &nested_ws, "src/big.rs"),
+            "subrepo/src/big.rs"
+        );
+        let nested_req = WorkspaceRead {
+            base_ws: &ws,
+            file_ws: &nested_ws,
+            file: "src/big.rs",
+            start_line: Some(1),
+            end_line: Some(700),
+            conv_id: Some("c-range"),
+            step_idx: Some(6),
+        };
+        match evaluate_workspace(&AGY, &nested_req) {
+            Decision::Deny { reason } => {
+                assert!(
+                    !reason.contains("unchanged since step"),
+                    "nested repo read must not collide with outer repo entry: {reason}"
+                );
+            }
+            Decision::Allow => panic!("expected fresh outline for nested repo file"),
+        }
+    }
+
+    #[test]
+    fn wave28_outline_formats_outline_cleanly_and_retry_allows() {
+        let (_temp, ws) = temp_workspace();
+
+        // 1. OpenAPI 3.1 YAML (>600 lines, >8KB)
+        let mut openapi =
+            String::from("openapi: 3.1.0\ninfo:\n  title: Ledger API\n  version: 1.0.0\npaths:\n");
+        for i in 0..45 {
+            openapi.push_str(&format!(
+                "  /v1/orders/{i}:\n\
+                 \x20   get:\n\
+                 \x20     operationId: getOrder{i}\n\
+                 \x20     summary: Fetch order {i}\n\
+                 \x20     parameters:\n\
+                 \x20       - name: include_items\n\
+                 \x20         in: query\n\
+                 \x20         required: false\n\
+                 \x20         schema:\n\
+                 \x20           type: boolean\n\
+                 \x20     responses:\n\
+                 \x20       '200':\n\
+                 \x20         description: Order {i} details payload\n\
+                 \x20         content:\n\
+                 \x20           application/json:\n\
+                 \x20             schema:\n\
+                 \x20               $ref: '#/components/schemas/Order{i}'\n"
+            ));
+        }
+        openapi.push_str("components:\n  schemas:\n    Order0:\n      type: object\n");
+
+        // 2. GitLab CI `.gitlab-ci.yml` (>600 lines, >8KB)
+        let mut gitlab = String::from("stages:\n  - lint\n  - test\n  - package\n\n");
+        for i in 0..45 {
+            gitlab.push_str(&format!(
+                "job_check_{i:02}:\n\
+                 \x20 stage: test\n\
+                 \x20 image: rust:1.91-slim\n\
+                 \x20 variables:\n\
+                 \x20   CARGO_TERM_COLOR: always\n\
+                 \x20   RUST_BACKTRACE: '1'\n\
+                 \x20 before_script:\n\
+                 \x20   - rustc --version\n\
+                 \x20   - cargo --version\n\
+                 \x20 script:\n\
+                 \x20   - cargo test --package crate_{i:02} --locked\n\
+                 \x20   - cargo clippy --package crate_{i:02} --all-targets\n\
+                 \x20 rules:\n\
+                 \x20   - if: '$CI_PIPELINE_SOURCE == \"merge_request_event\"'\n\
+                 \x20   - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'\n\n"
+            ));
+        }
+
+        // 3. GitHub Actions `.github/workflows/ci.yml` (>600 lines, >8KB)
+        let mut gha = String::from(
+            "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n\njobs:\n",
+        );
+        for i in 0..35 {
+            gha.push_str(&format!(
+                "  verify_{i:02}:\n\
+                 \x20   runs-on: ubuntu-latest\n\
+                 \x20   timeout-minutes: 15\n\
+                 \x20   steps:\n\
+                 \x20     - name: Checkout repository\n\
+                 \x20       uses: actions/checkout@v4\n\
+                 \x20     - name: Install Rust toolchain\n\
+                 \x20       uses: dtolnay/rust-toolchain@stable\n\
+                 \x20     - name: Build module {i:02}\n\
+                 \x20       run: |\n\
+                 \x20         cargo check --package mod_{i:02} --locked\n\
+                 \x20         cargo clippy --package mod_{i:02} --all-targets\n\
+                 \x20     - name: Run test suite {i:02}\n\
+                 \x20       run: |\n\
+                 \x20         cargo test --package mod_{i:02} --locked\n\
+                 \x20         echo \"completed verification for module {i:02}\"\n\n"
+            ));
+        }
+
+        // 4. Justfile (>600 lines, >8KB)
+        let mut justfile = String::from("set shell := [\"sh\", \"-eu\", \"-c\"]\n\n");
+        for i in 0..45 {
+            justfile.push_str(&format!(
+                "# Verify package {i:02} build and tests\n\
+                 verify-pkg-{i:02} target=\"debug\":\n\
+                 \x20   @echo \"checking package {i:02} ({{{{target}}}})\"\n\
+                 \x20   cargo fmt --all -- --check\n\
+                 \x20   cargo check --package pkg_{i:02} --locked\n\
+                 \x20   cargo clippy --package pkg_{i:02} --all-targets -- -D warnings\n\
+                 \x20   cargo test --package pkg_{i:02} --locked\n\
+                 \x20   @echo \"package {i:02} step 1 ok\"\n\
+                 \x20   @echo \"package {i:02} step 2 ok\"\n\
+                 \x20   @echo \"package {i:02} step 3 ok\"\n\
+                 \x20   @echo \"package {i:02} step 4 ok\"\n\
+                 \x20   @echo \"package {i:02} step 5 ok\"\n\
+                 \x20   @echo \"package {i:02} step 6 ok\"\n\
+                 \x20   @echo \"package {i:02} step 7 ok\"\n\
+                 \x20   @echo \"package {i:02} done\"\n\n"
+            ));
+        }
+
+        // 5. SQL `schema.sql` (>600 lines, >8KB)
+        let mut sql = String::from("-- Core ledger schema\n\n");
+        for i in 0..45 {
+            sql.push_str(&format!(
+                "CREATE TABLE ledger_entries_{i:02} (\n\
+                 \x20   id BIGINT PRIMARY KEY,\n\
+                 \x20   account_id BIGINT NOT NULL,\n\
+                 \x20   tenant_id UUID NOT NULL,\n\
+                 \x20   currency_code CHAR(3) NOT NULL,\n\
+                 \x20   amount_cents BIGINT NOT NULL,\n\
+                 \x20   balance_after BIGINT NOT NULL,\n\
+                 \x20   reference_key TEXT NOT NULL,\n\
+                 \x20   status TEXT NOT NULL DEFAULT 'posted',\n\
+                 \x20   metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,\n\
+                 \x20   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n\
+                 \x20   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n\
+                 );\n\n\
+                 CREATE INDEX idx_ledger_entries_{i:02}_account ON ledger_entries_{i:02} (account_id, created_at);\n\n"
+            ));
+        }
+
+        let cases = [
+            ("openapi.yaml", openapi, "GET /v1/orders/0"),
+            (".gitlab-ci.yml", gitlab, "job_check_00"),
+            (".github/workflows/ci.yml", gha, "verify_00"),
+            ("Justfile", justfile, "verify-pkg-00"),
+            ("schema.sql", sql, "ledger_entries_00"),
+        ];
+
+        for (rel, content, expected_symbol) in cases {
+            assert!(
+                content.lines().count() > 600 && content.len() > 8_192,
+                "{rel} fixture must exceed default outline thresholds ({} lines, {} bytes)",
+                content.lines().count(),
+                content.len()
+            );
+            let full = ws.root.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, &content).unwrap();
+
+            let req = WorkspaceRead {
+                base_ws: &ws,
+                file_ws: &ws,
+                file: rel,
+                start_line: None,
+                end_line: None,
+                conv_id: Some("conv-wave28"),
+                step_idx: Some(1),
+            };
+            match evaluate_workspace(&CURSOR, &req) {
+                Decision::Deny { reason } => {
+                    assert!(
+                        reason.contains(&format!("Justless outline of {rel}")),
+                        "{rel}: {reason}"
+                    );
+                    assert!(
+                        reason.contains(expected_symbol),
+                        "{rel} missing `{expected_symbol}` in outline:\n{reason}"
+                    );
+                }
+                Decision::Allow => panic!("expected read_gate outline for `{rel}`"),
+            }
+            // Exact 1-shot retry immediately allows.
+            let retry = WorkspaceRead {
+                step_idx: Some(2),
+                ..req
+            };
+            assert_eq!(
+                evaluate_workspace(&CURSOR, &retry),
+                Decision::Allow,
+                "1-shot retry must allow `{rel}`"
+            );
+        }
     }
 }

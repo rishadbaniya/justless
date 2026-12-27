@@ -154,10 +154,14 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     let Some((&first, rest)) = needle.split_first() else {
         return true;
     };
+    if needle.len() > haystack.len() {
+        return false;
+    }
     let mut pos = 0;
-    while let Some(offset) = haystack[pos..].iter().position(|&b| b == first) {
+    let limit = haystack.len() - rest.len();
+    while let Some(offset) = haystack[pos..limit].iter().position(|&b| b == first) {
         let start = pos + offset + 1;
-        if haystack.get(start..start + rest.len()) == Some(rest) {
+        if &haystack[start..start + rest.len()] == rest {
             return true;
         }
         pos = start;
@@ -807,7 +811,7 @@ fn write_count(out: &mut String, n: u64, one: &str, many: &str) {
     let _ = write!(out, "{n} {}", if n == 1 { one } else { many });
 }
 
-/// Writes `850`, `41.2k` or `1.3M` into `out` without extra allocations.
+/// Writes `850`, `41.2k`, `1.3M`, or `1.2B` into `out` without extra allocations.
 fn write_short_number(out: &mut String, n: u64) {
     let write_scaled = |out: &mut String, value: f64, unit: char| {
         let start = out.len();
@@ -822,7 +826,8 @@ fn write_short_number(out: &mut String, n: u64) {
             let _ = write!(out, "{n}");
         }
         1000..999_950 => write_scaled(out, n as f64 / 1e3, 'k'),
-        _ => write_scaled(out, n as f64 / 1e6, 'M'),
+        999_950..999_950_000 => write_scaled(out, n as f64 / 1e6, 'M'),
+        _ => write_scaled(out, n as f64 / 1e9, 'B'),
     }
 }
 
@@ -1030,7 +1035,7 @@ fn record(workspace: &Workspace, digest: &str, input: &Value, output: &Value) ->
     let updated = hook.get("updatedToolOutput")?;
     let raw = payload(tool, &input["tool_response"])?;
     let context = hook["additionalContext"].as_str().map_or(0, str::len) as u64;
-    let shown = payload(tool, updated)? + context;
+    let shown = payload(tool, updated)?.saturating_add(context);
     if shown >= raw {
         return None;
     }
@@ -1125,8 +1130,11 @@ fn payload(tool: &str, value: &Value) -> Option<u64> {
         "Grep" if value["mode"] == "content" => value["content"].as_str(),
         "Grep" | "Glob" => {
             let names = value["filenames"].as_array()?;
-            let bytes: usize = names.iter().filter_map(Value::as_str).map(str::len).sum();
-            return Some((bytes + names.len().saturating_sub(1)) as u64);
+            let bytes: u64 = names
+                .iter()
+                .filter_map(Value::as_str)
+                .fold(0u64, |acc, s| acc.saturating_add(s.len() as u64));
+            return Some(bytes.saturating_add(names.len().saturating_sub(1) as u64));
         }
         _ => None,
     }?;
@@ -2417,5 +2425,123 @@ mod tests {
             record.files[".gitignore"].digest,
             justless_core::text::source_digest(after_statusline.as_bytes())
         );
+    }
+
+    #[test]
+    fn formatting_edge_cases_zero_runs_nested_workspaces_long_session_ids_and_huge_figures() {
+        // 1. Billion-scale token formatting (`B` tier) and extreme overflow immunity.
+        assert_eq!(short_number(999_949_999), "999.9M");
+        assert_eq!(short_number(999_950_000), "1B");
+        assert_eq!(short_number(1_260_000_000), "1.3B");
+        assert_eq!(short_number(10_000_000_000), "10B");
+
+        let huge_positive = Tally {
+            runs: u64::MAX,
+            run_raw: u64::MAX,
+            run_shown: 1_000,
+            reads: 500,
+            read_raw: 10_000_000_000,
+            read_shown: 100_000,
+            searches: 1_000,
+            search_raw: 5_000_000_000,
+            search_shown: 50_000,
+            proxy_results: 250,
+            proxy_raw: 5_000_000_000,
+            proxy_shown: 25_000,
+            ..Tally::default()
+        };
+        for width in [None, Some(80), Some(1)] {
+            let rendered = render(&huge_positive, width);
+            assert!(
+                !rendered.is_empty() && !rendered.contains(['\n', '\r']),
+                "{rendered:?}"
+            );
+            assert!(
+                !rendered.contains("NaN") && !rendered.contains("inf"),
+                "{rendered:?}"
+            );
+            assert!(rendered.contains("B tokens saved"), "{rendered:?}");
+        }
+
+        let huge_negative = Tally {
+            runs: 2,
+            run_raw: 10_000,
+            run_shown: 500,
+            run_replayed: u64::MAX,
+            ..Tally::default()
+        };
+        let neg_rendered = render(&huge_negative, Some(100));
+        assert!(
+            neg_rendered.contains("extra tokens")
+                && !neg_rendered.contains(['\n', '\r'])
+                && !neg_rendered.contains("NaN"),
+            "{neg_rendered:?}"
+        );
+
+        // 2. Very long session ID (64 KiB with newlines, quotes, Unicode, and fake
+        //    secrets) hashes to 24-hex digest, stays single-line, and writes nothing.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"sl-edge\"\n").unwrap();
+        let mut long_session = "sess-\n\"ghp_1234567890abcdef\"-é-".to_owned();
+        long_session.push_str(&"x".repeat(65_536));
+        let digest = session_digest(&long_session);
+        assert_eq!(digest.len(), 24);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!contains_bytes(b"short-line", long_session.as_bytes()));
+
+        // Zero runs with no `.justless/`: ready line, zero writes.
+        let zero_input = json!({
+            "session_id": long_session,
+            "cwd": root,
+            "workspace": {"current_dir": root, "project_dir": root},
+        });
+        assert_eq!(
+            line(None, &zero_input, 1_770_000_000_000, Some(60)).as_deref(),
+            Some("justless · ready")
+        );
+        assert!(!root.join(".justless").exists());
+
+        // 3. Nested workspaces cap cleanly at `MAX_NESTED_WORKSPACES` (64) and never write.
+        let now = 1_770_000_000_000u64;
+        let start = now - 5_000;
+        let sessions_dir = root.join(".justless/sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let mut roots_listing = String::new();
+        for i in 0..(MAX_NESTED_WORKSPACES + 6) {
+            let sub = root.join(format!("pkg-{i:03}"));
+            fs::create_dir_all(sub.join(".git")).unwrap();
+            let run_dir = sub.join(".justless/runs/run-1");
+            fs::create_dir_all(&run_dir).unwrap();
+            fs::write(
+                run_dir.join("record.json"),
+                json!({
+                    "completed_ms": start + 500,
+                    "raw_bytes": 10_000,
+                    "preview_bytes": 1_000,
+                    "footer_bytes": 0,
+                    "hook": true,
+                    "session": digest,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            roots_listing.push_str(&format!("{}\n", sub.display()));
+        }
+        fs::write(sessions_dir.join(format!("{digest}.roots")), &roots_listing).unwrap();
+        let nested_input = json!({
+            "session_id": long_session,
+            "cwd": root,
+            "workspace": {"current_dir": root, "project_dir": root},
+            "cost": {"total_duration_ms": 5_000},
+        });
+        let out = line(None, &nested_input, now, None).expect("nested statusline");
+        assert!(!out.contains(['\n', '\r']), "{out:?}");
+        assert!(!out.contains("ghp_"), "{out:?}");
+        assert!(
+            out.contains(&format!("{MAX_NESTED_WORKSPACES} runs")),
+            "expected cap at {MAX_NESTED_WORKSPACES} runs: {out}"
+        );
+        assert!(!root.join(".justless/setup.lock").exists());
     }
 }

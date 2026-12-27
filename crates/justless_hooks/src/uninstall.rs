@@ -1914,12 +1914,16 @@ mod tests {
             ".codex/config.toml",
             ".cline/mcp.json",
             ".roo/mcp.json",
+            ".kiro/settings/mcp.json",
+            ".kilocode/mcp.json",
         ] {
             assert!(keys.iter().any(|key| key == expected), "{expected}");
         }
         assert!(mcp_client(Agent::Windsurf).is_none());
         assert_eq!(mcp_client(Agent::Cline), Some(Client::Cline));
         assert_eq!(mcp_client(Agent::Roo), Some(Client::Roo));
+        assert_eq!(mcp_client(Agent::Kiro), Some(Client::Kiro));
+        assert_eq!(mcp_client(Agent::Kilo), Some(Client::Kilo));
         assert!(
             !keys.iter().any(|key| key == "/"),
             "agents without hooks must not add empty config entries: {keys:?}"
@@ -1936,11 +1940,15 @@ mod tests {
         assert!(is_agent_rules_file(".windsurf/rules/justless.md"));
         assert!(is_agent_rules_file(".clinerules/justless.md"));
         assert!(is_agent_rules_file(".roo/rules/justless.md"));
+        assert!(is_agent_rules_file(".kiro/steering/justless.md"));
+        assert!(is_agent_rules_file(".kilocode/rules/justless.md"));
         assert!(!is_agent_rules_file("docs/AGENTS.md"));
         assert_eq!(name(Agent::OpenCode), "opencode");
         assert_eq!(name(Agent::Windsurf), "windsurf");
         assert_eq!(name(Agent::Cline), "cline");
         assert_eq!(name(Agent::Roo), "roo");
+        assert_eq!(name(Agent::Kiro), "kiro");
+        assert_eq!(name(Agent::Kilo), "kilo");
     }
 
     #[test]
@@ -2131,5 +2139,138 @@ mod tests {
             fs::read_to_string(user_root.join(".gitignore")).unwrap(),
             user_ignore
         );
+    }
+
+    #[test]
+    fn repeated_init_and_remove_cycles_stay_clean_for_all_12_agents_and_global_strip() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+        let original_gitignore = "dist/\n";
+        fs::write(root.join(".gitignore"), original_gitignore).unwrap();
+
+        let ws = Workspace::discover_from(&root).unwrap();
+        let all = all_agents();
+        let project_mcp: BTreeSet<Client> = all.iter().filter_map(|&a| mcp_client(a)).collect();
+        let local_path = root.join(".claude/settings.local.json");
+        let local_contents = "{\n  \"statusLine\": {\n    \"command\": \"justless statusline\",\n    \"type\": \"command\"\n  }\n}\n";
+
+        let install_all = || {
+            crate::agents::init(&ws, &all, true).unwrap();
+            for file in crate::mcp::config_entries(&ws, &project_mcp).unwrap() {
+                if let Some(contents) = file.contents {
+                    remember(&ws, &file.path, &contents);
+                    if let Some(parent) = file.path.parent() {
+                        if let Some(outer) = parent.parent().filter(|d| !d.exists()) {
+                            justless_core::workspace::private_dir(outer).unwrap();
+                        }
+                        justless_core::workspace::private_dir(parent).unwrap();
+                    }
+                    write_text(&file.path, &contents).unwrap();
+                }
+            }
+            remember(&ws, &local_path, local_contents);
+            justless_core::workspace::private_dir(local_path.parent().unwrap()).unwrap();
+            write_text(&local_path, local_contents).unwrap();
+            let gi = root.join(".gitignore");
+            let current_gi = fs::read_to_string(&gi).unwrap();
+            if !current_gi
+                .lines()
+                .any(|l| l.trim() == STATUSLINE_IGNORE_LINE)
+            {
+                let next_gi = format!("{current_gi}{STATUSLINE_IGNORE_LINE}\n");
+                remember(&ws, &gi, &next_gi);
+                write_text(&gi, &next_gi).unwrap();
+            }
+        };
+
+        // Cycle 1: install all 12 agents + MCP + statusline -> non-purge remove.
+        install_all();
+        assert!(root.join(".kiro/hooks/justless.json").is_file());
+        assert!(root.join(".kiro/settings/mcp.json").is_file());
+        assert!(root.join(".kilocode/rules/justless.md").is_file());
+        assert!(root.join(".kilocode/mcp.json").is_file());
+        remove(&ws, None, false, false).unwrap();
+
+        let after_cycle1: BTreeSet<String> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            after_cycle1,
+            BTreeSet::from([
+                ".gitignore".into(),
+                ".justless".into(),
+                "package.json".into()
+            ]),
+            "non-purge cycle 1 should leave only .gitignore, .justless, package.json"
+        );
+        let mid_gi = fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert!(mid_gi.contains(IGNORE_LINE) && !mid_gi.contains(STATUSLINE_IGNORE_LINE));
+
+        // Cycle 2: re-install everything again -> full `--purge` removal restores exact state.
+        install_all();
+        assert!(root.join(".kiro/hooks/justless.json").is_file());
+        assert!(root.join(".kilocode/mcp.json").is_file());
+        assert!(local_path.is_file());
+        remove(&ws, None, false, true).unwrap();
+
+        let after_cycle2: BTreeSet<String> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            after_cycle2,
+            BTreeSet::from([".gitignore".into(), "package.json".into()]),
+            "cycle 2 purge must leave zero client files or directories"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".gitignore")).unwrap(),
+            original_gitignore
+        );
+
+        // `strip_global` cleanly strips every client in `global::CLIENTS` when created
+        // fresh (returns `None` -> delete) AND preserves user hooks when pre-existing.
+        let tmp_global = tempfile::tempdir().unwrap();
+        for agent in crate::global::CLIENTS {
+            let fresh_path = tmp_global.path().join(format!("{}-fresh", name(agent)));
+            let installed = crate::agents::merge_hooks(&fresh_path, agent, " --global")
+                .unwrap()
+                .expect("fresh global hooks");
+            let (_, left) = strip_global(agent, "fresh", &installed, None)
+                .unwrap()
+                .unwrap_or_else(|| panic!("strip_global should match fresh {agent:?}"));
+            assert_eq!(
+                left, None,
+                "fresh global file for {agent:?} should delete cleanly"
+            );
+
+            if agent == Agent::OpenCode {
+                continue;
+            }
+            let pre_existing = match agent {
+                Agent::Agy => "{\n  \"custom\": {\"PreToolUse\": []}\n}\n",
+                Agent::Cursor => {
+                    "{\n  \"version\": 1,\n  \"hooks\": {\"afterFileEdit\": [{\"command\": \"fmt\"}]}\n}\n"
+                }
+                _ => "{\n  \"hooks\": {\"Stop\": [{\"command\": \"notify\"}]}\n}\n",
+            };
+            let existing_path = tmp_global.path().join(format!("{}-existing", name(agent)));
+            fs::write(&existing_path, pre_existing).unwrap();
+            let merged = crate::agents::merge_hooks(&existing_path, agent, " --global")
+                .unwrap()
+                .expect("merged global hooks");
+            let (_, left) = strip_global(agent, "existing", &merged, Some(pre_existing))
+                .unwrap()
+                .unwrap_or_else(|| panic!("strip_global should strip merged {agent:?}"));
+            let left = left.expect("pre-existing user hooks must be preserved");
+            assert!(
+                !left.contains("justless"),
+                "{agent:?} leftover justless: {left}"
+            );
+            let parsed_left: Value = serde_json::from_str(&left).unwrap();
+            let parsed_orig: Value = serde_json::from_str(pre_existing).unwrap();
+            assert_eq!(parsed_left, parsed_orig, "{agent:?}");
+        }
     }
 }

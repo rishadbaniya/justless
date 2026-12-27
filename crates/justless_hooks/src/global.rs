@@ -628,6 +628,9 @@ pub fn hooked_at(agent: Agent, root: &Path) -> bool {
     if CLIENTS.contains(&agent) {
         return hooks_in(agent, None, &[root.to_path_buf()]);
     }
+    if !agent.has_hooks() {
+        return false;
+    }
     read_project_file(&root.join(agent.hook_file())).is_some_and(|text| {
         text.contains("justless hook-") || text.starts_with("// Managed by Justless.")
     })
@@ -1017,5 +1020,99 @@ mod tests {
             Some("before-read"),
             true
         ));
+    }
+
+    #[test]
+    fn global_hook_parity_and_hooked_at_across_all_clients() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+
+        // Hookless clients always report `hooked_at == false` without touching disk.
+        for agent in [Agent::Cline, Agent::Roo, Agent::Kilo] {
+            assert!(!hooked_at(agent, &root), "{agent:?}");
+        }
+
+        // Every client in `CLIENTS` produces valid `--global` hooks via `merge_hooks`,
+        // recognized by `handlers(..., true)` and distinct from project hooks.
+        let global_dir = tempfile::tempdir().unwrap();
+        for agent in CLIENTS {
+            let file_name = match agent {
+                Agent::Claude | Agent::Gemini => "settings.json",
+                Agent::OpenCode => "justless.js",
+                _ => "hooks.json",
+            };
+            let path = global_dir
+                .path()
+                .join(format!("{}-{file_name}", name(agent)));
+            let contents = agents::merge_hooks(&path, agent, SUFFIX)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected global hooks for {agent:?}"));
+            if agent == Agent::OpenCode {
+                assert!(contents.contains("const GLOBAL = true;"));
+            } else {
+                let parsed: Value = serde_json::from_str(&contents).unwrap();
+                assert!(
+                    handlers(&parsed, agent, None, true) > 0,
+                    "{agent:?}: {contents}"
+                );
+                assert_eq!(
+                    handlers(&parsed, agent, None, false),
+                    0,
+                    "{agent:?} global file must have zero non-global handlers"
+                );
+            }
+            assert!(!hooked_at(agent, &root), "fresh repo not hooked: {agent:?}");
+        }
+
+        // Installing project hooks for all hooked clients makes `hooked_at` true
+        // and causes global hooks to yield via `Skip::ProjectHooks`.
+        agents::init(
+            &ws,
+            &[
+                Agent::Claude,
+                Agent::Codex,
+                Agent::Agy,
+                Agent::Cursor,
+                Agent::Gemini,
+                Agent::OpenCode,
+                Agent::Windsurf,
+                Agent::Copilot,
+                Agent::Kiro,
+            ],
+            true,
+        )
+        .unwrap();
+        for agent in [
+            Agent::Claude,
+            Agent::Codex,
+            Agent::Agy,
+            Agent::Cursor,
+            Agent::Gemini,
+            Agent::OpenCode,
+            Agent::Windsurf,
+            Agent::Copilot,
+            Agent::Kiro,
+        ] {
+            assert!(hooked_at(agent, &root), "expected hooked_at for {agent:?}");
+        }
+        for agent in CLIENTS {
+            assert_eq!(
+                skip(agent, None, &root, &ws),
+                Some(Skip::ProjectHooks),
+                "{agent:?} project hooks must take precedence over global hooks"
+            );
+        }
+
+        // `global_hooks = false` opts out cleanly before checking project hooks.
+        fs::write(root.join(".justless.toml"), "global_hooks = false\n").unwrap();
+        for agent in CLIENTS {
+            assert_eq!(
+                skip(agent, None, &root, &ws),
+                Some(Skip::OptedOut),
+                "{agent:?} must honor global_hooks = false"
+            );
+        }
     }
 }

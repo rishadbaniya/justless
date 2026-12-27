@@ -883,6 +883,11 @@ fn client_start(workspace: &Workspace, agent: Agent, input: &Value) -> Option<Va
         return None;
     }
     let message = if agent == Agent::Gemini && input["source"] == "compact" {
+        crate::read_gate::clear_state(
+            workspace,
+            crate::read_gate::GEMINI.state_dir,
+            input["session_id"].as_str(),
+        );
         compact_state(workspace, input, &after_compact(&workspace.justless()))?
     } else {
         startup(workspace)?
@@ -1379,7 +1384,7 @@ fn windsurf_after_read(workspace: &Workspace, input: &Value) -> Option<()> {
     let raw = windsurf_file_path(input)?;
     let (path, resolved) = resolve_read_target(&workspace.cwd, raw)?;
     let (ws, file) = read_file(workspace, &path).or_else(|| read_file(workspace, &resolved))?;
-    if !ws.state.is_dir() {
+    if justless_core::text::secret_path(Path::new(&file)) || !ws.state.is_dir() {
         return None;
     }
     let source_path = ws.source_path(&file).ok()?;
@@ -1796,6 +1801,9 @@ pub(crate) fn claude_read(ws: &Workspace, input: &Value) -> Option<Value> {
     }
     let result = &mut response["file"];
     let path = Path::new(args["file_path"].as_str()?);
+    if justless_core::text::secret_path(path) {
+        return None;
+    }
     if path != Path::new(result["filePath"].as_str()?)
         || result["startLine"] != 1
         || result["numLines"].as_u64()? != result["totalLines"].as_u64()?
@@ -1809,6 +1817,9 @@ pub(crate) fn claude_read(ws: &Workspace, input: &Value) -> Option<Value> {
         }
         return outside_read(ws, path, response);
     };
+    if justless_core::text::secret_path(Path::new(&file)) {
+        return None;
+    }
     let ws = &ws;
     // The checkout that holds the file sets the threshold, as it sets the budget.
     let settings = ws.settings().ok()?;
@@ -1894,7 +1905,7 @@ fn read_file(ws: &Workspace, path: &Path) -> Option<(Workspace, String)> {
 /// ways back, which pass through here: any ranged Read first, then `allow_large`
 /// and `recall`, which both cost the whole result, priced in the hint.
 fn outside_read(ws: &Workspace, path: &Path, mut response: Value) -> Option<Value> {
-    if !outside_file(&ws.root, path) {
+    if justless_core::text::secret_path(path) || !outside_file(&ws.root, path) {
         return None;
     }
     let result = &mut response["file"];
@@ -2046,11 +2057,14 @@ fn claude_read_window(ws: &Workspace, args: &Value, response: &Value) -> Option<
         return None;
     }
     let path = Path::new(args["file_path"].as_str()?);
-    if path != Path::new(result["filePath"].as_str()?) {
+    if justless_core::text::secret_path(path) || path != Path::new(result["filePath"].as_str()?) {
         return None;
     }
     let native = result["content"].as_str()?;
     let (ws, file) = read_file(ws, path)?;
+    if justless_core::text::secret_path(Path::new(&file)) {
+        return None;
+    }
     let ws = &ws;
     let settings = ws.settings().ok()?;
     let budget = settings.context_budget;
@@ -2136,6 +2150,9 @@ pub(crate) fn saw_claude_read(ws: &Workspace, input: &Value, outlined: bool) -> 
     }
     let result = &input["tool_response"]["file"];
     let (ws, file) = read_file(ws, Path::new(result["filePath"].as_str()?))?;
+    if justless_core::text::secret_path(Path::new(&file)) {
+        return None;
+    }
     let ws = &ws;
     if !ws.state.is_dir() {
         return None;
@@ -2882,19 +2899,28 @@ fn agy_read(roots: impl Iterator<Item = PathBuf>, paths: &[Value], input: &Value
     let root = agy_project_root(&root, resolved.parent()?)?;
     let base_ws = Workspace::for_hook(Some(&root), None).ok()?;
     let (ws, file) = read_file(&base_ws, &path).or_else(|| read_file(&base_ws, &resolved))?;
-    if !ws.state.is_dir() {
+    if justless_core::text::secret_path(Path::new(&file)) || !ws.state.is_dir() {
         return None;
     }
     let source_path = ws.source_path(&file).ok()?;
-    let settings = ws.settings().ok()?;
-    let cap = settings.max_file_bytes;
-    if fs::metadata(&source_path).ok()?.len() > cap {
+    if source_path
+        .strip_prefix(&base_ws.root)
+        .is_ok_and(justless_core::text::secret_path)
+    {
         return None;
     }
+    let settings = ws.settings().ok()?;
+    let cap = settings.max_file_bytes;
+    let meta = fs::metadata(&source_path).ok()?;
+    if meta.len() > cap {
+        return None;
+    }
+    let file_mtime = crate::read_gate::file_mtime_ns(&meta);
     let bytes = justless_core::text::read_regular(&source_path).ok()?;
     if bytes.contains(&0) {
         return None;
     }
+    let file_size = bytes.len() as u64;
     let total = bytes.iter().filter(|&&byte| byte == b'\n').count()
         + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
     if total == 0 {
@@ -2942,11 +2968,13 @@ fn agy_read(roots: impl Iterator<Item = PathBuf>, paths: &[Value], input: &Value
         crate::read_gate::upsert_read(
             &mut state,
             crate::read_gate::ReadEntry {
-                file,
+                file: crate::read_gate::state_file_key(&base_ws, &ws, &file),
                 from,
                 to,
                 digest,
                 step_idx: step,
+                size: Some(file_size),
+                mtime_ns: file_mtime,
             },
         );
         crate::read_gate::save_state(&base_ws, crate::read_gate::AGY.state_dir, conv, &state);
@@ -5448,6 +5476,17 @@ fn supported_command(command: &str, json: bool) -> bool {
     let supported = justless_shell::filters::legacy_hook(&words)
         || justless_shell::filters::profile(&words).is_some()
         || justless_shell::known::routes(&words);
+    // `checkov` validates its own `--output` display mode (`--output cli` / `--output=cli`)
+    // in `known::is_checkov_display_args` and rejects non-CLI outputs and `--output-file-path`.
+    let is_checkov = justless_shell::filters::unwrap_tool(&inner)
+        .first()
+        .is_some_and(|program| {
+            Path::new(program)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(program)
+                == "checkov"
+        });
     supported
         && !inner.iter().any(|word| {
             let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
@@ -5464,7 +5503,6 @@ fn supported_command(command: &str, json: bool) -> bool {
                     | "--message-format"
                     | "--pre"
                     | "--pre-glob"
-                    | "--output"
                     | "--name-only"
                     | "--name-status"
                     | "--numstat"
@@ -5477,7 +5515,7 @@ fn supported_command(command: &str, json: bool) -> bool {
                     | "-0"
                     | "--ext-diff"
                     | "--textconv"
-            )
+            ) || (flag == "--output" && !is_checkov)
         })
 }
 
@@ -7379,6 +7417,441 @@ mod tests {
             )
             .is_none(),
             "excluded grep command must not queue an agy-notes tip"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave27_and_wave29_multi_client_hook_parity_and_approval_safety() {
+        use super::{Agent, Workspace, fs, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"parity\"\n").unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+
+        let call = |agent: Agent, cmd: &str| {
+            let input = match agent {
+                Agent::Claude => json!({
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "cwd": root,
+                    "permission_mode": "bypassPermissions",
+                    "tool_input": {"command": cmd}
+                }),
+                Agent::Codex => json!({
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "cwd": root,
+                    "tool_input": {"command": cmd}
+                }),
+                Agent::Agy => json!({
+                    "cwd": root,
+                    "workspacePaths": [root],
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}
+                }),
+                Agent::Cursor => json!({
+                    "tool_name": "Shell",
+                    "cwd": root,
+                    "tool_input": {"command": cmd, "working_directory": root}
+                }),
+                Agent::Gemini => json!({
+                    "hook_event_name": "BeforeTool",
+                    "tool_name": "run_shell_command",
+                    "cwd": root,
+                    "tool_input": {"command": cmd}
+                }),
+                Agent::Copilot => json!({
+                    "cwd": root,
+                    "toolName": "bash",
+                    "toolArgs": {"command": cmd}
+                }),
+                _ => json!({"cwd": root, "command": cmd}),
+            };
+            super::preview_command(&ws, agent, &input)
+        };
+
+        // 1. Read-only `oxlint src` is approvable: auto-allows on Codex, Agy Tier 1,
+        //    Cursor Tier 1, and routes cleanly on Gemini, Copilot, and Claude.
+        let oxlint = "oxlint src";
+        let expected_oxlint = "justless run --hook -- oxlint src";
+        let codex_ox = call(Agent::Codex, oxlint).expect("codex routes oxlint");
+        assert_eq!(
+            codex_ox["hookSpecificOutput"]["permissionDecision"],
+            "allow"
+        );
+        assert_eq!(
+            codex_ox["hookSpecificOutput"]["updatedInput"]["command"],
+            expected_oxlint
+        );
+        let agy_ox = call(Agent::Agy, oxlint).expect("agy tier1 routes oxlint");
+        assert_eq!(agy_ox["decision"], "allow");
+        assert_eq!(agy_ox["overwrite"]["CommandLine"], expected_oxlint);
+        let cur_ox = call(Agent::Cursor, oxlint).expect("cursor tier1 routes oxlint");
+        assert_eq!(cur_ox["permission"], "allow");
+        assert_eq!(cur_ox["updated_input"]["command"], expected_oxlint);
+        let gem_ox = call(Agent::Gemini, oxlint).expect("gemini routes oxlint");
+        assert_eq!(
+            gem_ox["hookSpecificOutput"]["tool_input"]["command"],
+            expected_oxlint
+        );
+        let cop_ox = call(Agent::Copilot, oxlint).expect("copilot routes oxlint");
+        assert_eq!(cop_ox["modifiedArgs"]["command"], expected_oxlint);
+        assert!(cop_ox.get("permissionDecision").is_none());
+        let cla_ox = call(Agent::Claude, oxlint).expect("claude routes oxlint");
+        assert_eq!(
+            cla_ox["hookSpecificOutput"]["updatedInput"]["command"],
+            expected_oxlint
+        );
+
+        // 2. Non-approvable Wave 27-7 read-only commands and Wave 29-4 secret-env
+        //    wrappers (`dotenvx run --`, `doppler run --`) MUST NEVER auto-approve
+        //    (Codex = None; Agy/Cursor = Tier 2 `ask`; Gemini/Copilot/Claude = routed).
+        let ask_only_cmds = [
+            "trivy fs .",
+            "checkov -d .",
+            "checkov -d . -o cli",
+            "checkov -d . --output=cli",
+            "detekt",
+            "gitleaks detect",
+            "terraform validate",
+            "kubectl rollout history deployment/api",
+            "dotenvx run -- pytest -q",
+            "dotenvx run -f .env.test -- oxlint src",
+            "doppler run -- cargo test",
+            "doppler run -p api -c dev -- trivy fs .",
+        ];
+        for cmd in ask_only_cmds {
+            let expected = format!("justless run --hook -- {cmd}");
+            assert_eq!(
+                call(Agent::Codex, cmd),
+                None,
+                "Codex must NEVER auto-approve `{cmd}`"
+            );
+            let agy_ans =
+                call(Agent::Agy, cmd).unwrap_or_else(|| panic!("Agy Tier 2 should route `{cmd}`"));
+            assert_eq!(
+                agy_ans["decision"], "ask",
+                "Agy must ask (never allow) for `{cmd}`: {agy_ans}"
+            );
+            assert_eq!(agy_ans["overwrite"]["CommandLine"], expected);
+
+            let cur_ans = call(Agent::Cursor, cmd)
+                .unwrap_or_else(|| panic!("Cursor Tier 2 should route `{cmd}`"));
+            assert_eq!(
+                cur_ans["permission"], "ask",
+                "Cursor must ask (never allow) for `{cmd}`: {cur_ans}"
+            );
+            assert_eq!(cur_ans["updated_input"]["command"], expected);
+
+            let gem_ans =
+                call(Agent::Gemini, cmd).unwrap_or_else(|| panic!("Gemini should route `{cmd}`"));
+            assert_eq!(
+                gem_ans["hookSpecificOutput"]["tool_input"]["command"],
+                expected
+            );
+
+            let cop_ans =
+                call(Agent::Copilot, cmd).unwrap_or_else(|| panic!("Copilot should route `{cmd}`"));
+            assert_eq!(cop_ans["modifiedArgs"]["command"], expected);
+            assert!(cop_ans.get("permissionDecision").is_none());
+
+            let cla_ans =
+                call(Agent::Claude, cmd).unwrap_or_else(|| panic!("Claude should route `{cmd}`"));
+            assert_eq!(
+                cla_ans["hookSpecificOutput"]["updatedInput"]["command"],
+                expected
+            );
+        }
+
+        // 3. Machine-format, mutating, cloud-unrouted (`aws ec2 describe-instances`),
+        //    and unsafe wrapper commands MUST stay rejected on auto-approving & ask-safe
+        //    PreToolUse hooks.
+        for unrouted in [
+            "trivy fs -f json .",
+            "checkov -d . -o json",
+            "checkov -d . --output=sarif",
+            "detekt --auto-correct",
+            "detekt --report sarif:out.sarif",
+            "gitleaks detect -f sarif",
+            "oxlint --format json src",
+            "terraform validate -json",
+            "kubectl rollout history deployment/api -o json",
+            "kubectl rollout history deployment/api --revision=2",
+            "aws ec2 describe-instances",
+            "aws ec2 describe-instances --output text",
+            "dotenvx run pytest",
+            "dotenvx run -f ../.env -- pytest",
+            "dotenvx run -f /etc/passwd -- pytest",
+            "doppler run pytest",
+            "doppler run --token dp.st.secret -- pytest",
+            "doppler run --command pytest",
+        ] {
+            for agent in [
+                Agent::Codex,
+                Agent::Agy,
+                Agent::Cursor,
+                Agent::Gemini,
+                Agent::Copilot,
+                Agent::Claude,
+            ] {
+                assert_eq!(
+                    call(agent, unrouted),
+                    None,
+                    "{agent:?} must not pre-route `{unrouted}`"
+                );
+            }
+        }
+        // `oxlint --fix src` and `dotenvx run -- cargo test --config ...` must never
+        // pass Codex, Agy, Cursor, or Copilot.
+        for unsafe_ask in [
+            "oxlint --fix src",
+            "dotenvx run -- oxlint --fix src",
+            "dotenvx run -- cargo test --config build.rustc-wrapper=/tmp/x",
+            "doppler run -- rg --hostname-bin=./evil.sh foo",
+        ] {
+            for agent in [Agent::Codex, Agent::Agy, Agent::Cursor, Agent::Copilot] {
+                assert_eq!(
+                    call(agent, unsafe_ask),
+                    None,
+                    "{agent:?} must reject `{unsafe_ask}`"
+                );
+            }
+        }
+
+        // 4. OpenCode handles `aws ec2 describe-instances` via post-run `after-tool`
+        //    compaction (never PreToolUse rewriting), and Windsurf/Kiro/Kilo have no
+        //    shell PreToolUse command rewriting.
+        for agent in [Agent::OpenCode, Agent::Windsurf, Agent::Kiro, Agent::Kilo] {
+            assert_eq!(
+                call(agent, "oxlint src"),
+                None,
+                "{agent:?} has no PreToolUse shell rewrite"
+            );
+        }
+        let ec2_items: Vec<String> = (0..120)
+            .map(|i| {
+                format!(
+                    r#"{{"InstanceId":"i-{i:08x}","State":{{"Name":"running"}},"InstanceType":"m6i.large","PrivateIpAddress":"10.0.1.{}"}}"#,
+                    i % 250
+                )
+            })
+            .collect();
+        let ec2_json = format!("[{}]\n", ec2_items.join(","));
+        let oc_reply = crate::opencode::hook(
+            &ws,
+            "after-tool",
+            &json!({
+                "cwd": root,
+                "tool": "shell",
+                "input": {"command": "aws ec2 describe-instances"},
+                "output": ec2_json,
+                "metadata": {"exit": 0}
+            }),
+        );
+        let oc_out = oc_reply["output"]
+            .as_str()
+            .expect("OpenCode after-tool should compact aws ec2 describe-instances JSON");
+        assert!(oc_out.starts_with("[JSON array as a table:"), "{oc_out}");
+        assert!(oc_out.len() < ec2_json.len());
+
+        // Windsurf and Kiro read hooks fail open on secret `.env` and outline large files.
+        let mut plain_env = String::new();
+        for i in 0..700 {
+            plain_env.push_str(&format!("KEY_{i:04}=plain-value-{i:04}\n"));
+        }
+        fs::write(root.join(".env"), &plain_env).unwrap();
+        let ws_env = json!({"tool_info": {"file_path": root.join(".env")}});
+        assert_eq!(
+            super::run_exit_hook_on(&ws, Agent::Windsurf, "before-read", &ws_env),
+            0
+        );
+        let kiro_env = json!({"tool_name": "read", "tool_input": {"path": root.join(".env")}});
+        assert_eq!(
+            super::run_exit_hook_on(&ws, Agent::Kiro, "before-read", &kiro_env),
+            0
+        );
+        assert!(!Agent::Kilo.has_hooks());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compaction_hooks_deliver_wave27_coalesced_resume_handoff_within_budget() {
+        use super::{Agent, BEFORE_COMPACT, HANDOFF_BYTES, Workspace, after_compact, fs, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"compact\"\n").unwrap();
+        let lib_src = "pub fn a() -> usize { 1 }\n".repeat(200);
+        fs::write(root.join("src/lib.rs"), &lib_src).unwrap();
+        let lib_digest = justless_core::text::source_digest(lib_src.as_bytes());
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+
+        // Record an older whole-file outline + two fresh ranges on `src/lib.rs`
+        // plus 8 stale changed files to exercise Wave 27-1's coalesced `resume`.
+        justless_state::history::saw_outline(&ws, "src/lib.rs", lib_digest.clone());
+        justless_state::history::saw_expand(&ws, "src/lib.rs", 10, 40, lib_digest.clone(), 500);
+        justless_state::history::saw_expand(&ws, "src/lib.rs", 120, 160, lib_digest, 600);
+        for i in 0..8 {
+            let rel = format!("src/stale_{i}.rs");
+            fs::write(root.join(&rel), format!("pub fn s{i}() {{}}\n")).unwrap();
+            justless_state::history::saw_expand(&ws, &rel, 1, 10, format!("old-digest-{i}"), 200);
+        }
+
+        // Seed Gemini read-gate state so we confirm `source: "compact"` clears it.
+        let gem_session = "gem-compact-wave27";
+        crate::read_gate::save_state(
+            &ws,
+            crate::read_gate::GEMINI.state_dir,
+            gem_session,
+            &crate::read_gate::ReadState {
+                last_denied: Some(crate::read_gate::DeniedKey {
+                    file: "src/lib.rs".into(),
+                    from: 1,
+                    to: 200,
+                    ranged: false,
+                    digest: "d".into(),
+                }),
+                reads: Vec::new(),
+                grep_hinted: false,
+            },
+        );
+        assert!(ws.state.join(crate::read_gate::GEMINI.state_dir).is_dir());
+
+        let pre = super::compact_state(
+            &ws,
+            &json!({"session_id": "claude-compact-1"}),
+            BEFORE_COMPACT,
+        )
+        .expect("Claude PreCompact handoff");
+        assert!(pre.len() <= HANDOFF_BYTES, "pre len {}", pre.len());
+        assert!(pre.contains("Read src/lib.rs:10-40, 120-160"), "{pre}");
+        assert!(
+            !pre.contains("Outline src/lib.rs"),
+            "subsumed whole outline should be dropped: {pre}"
+        );
+        assert!(pre.contains("… +2 earlier changed files"), "{pre}");
+
+        let post = super::compact_state(
+            &ws,
+            &json!({"session_id": "codex-compact-1"}),
+            &after_compact(&ws.justless()),
+        )
+        .expect("Claude/Codex SessionStart compact handoff");
+        assert!(post.len() <= HANDOFF_BYTES, "post len {}", post.len());
+        assert!(post.contains("Read src/lib.rs:10-40, 120-160"), "{post}");
+        assert!(post.contains("… +2 earlier changed files"), "{post}");
+
+        let gem_ans = super::client_answer(
+            &ws,
+            Agent::Gemini,
+            "session-start",
+            &json!({
+                "hook_event_name": "SessionStart",
+                "source": "compact",
+                "session_id": gem_session,
+                "cwd": root,
+            }),
+        )
+        .expect("Gemini compact SessionStart handoff");
+        let gem_ctx = gem_ans["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(gem_ctx.len() <= HANDOFF_BYTES, "gem len {}", gem_ctx.len());
+        assert!(
+            gem_ctx.contains("Read src/lib.rs:10-40, 120-160"),
+            "{gem_ctx}"
+        );
+        // Gemini read-gate state for this session must be cleared on compaction.
+        assert!(
+            crate::read_gate::load_state(&ws, crate::read_gate::GEMINI.state_dir, gem_session)
+                .last_denied
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_read_and_after_read_hooks_fail_open_on_secret_paths() {
+        use super::{
+            Workspace, agy_hook, claude_read, fs, json, saw_claude_read, windsurf_after_read,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_env = outside_dir.path().canonicalize().unwrap().join("prod.env");
+
+        let mut plain_env = String::new();
+        for i in 0..700 {
+            plain_env.push_str(&format!("SERVICE_KEY_{i:04}=secret-val-{i:04}\n"));
+        }
+        let total = plain_env.lines().count() as u64;
+        fs::write(root.join(".env"), &plain_env).unwrap();
+        fs::write(root.join(".env-prod"), &plain_env).unwrap();
+        fs::write(&outside_env, &plain_env).unwrap();
+        fs::write(root.join(".justless.toml"), "read_outline_lines = 40\n").unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+
+        let claude_whole = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Read",
+            "cwd": root,
+            "tool_input": {"file_path": root.join(".env")},
+            "tool_response": {
+                "type": "text",
+                "file": {
+                    "filePath": root.join(".env"),
+                    "content": plain_env,
+                    "startLine": 1,
+                    "numLines": total,
+                    "totalLines": total,
+                }
+            }
+        });
+        assert_eq!(claude_read(&ws, &claude_whole), None);
+
+        let claude_outside = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Read",
+            "cwd": root,
+            "tool_input": {"file_path": outside_env},
+            "tool_response": {
+                "type": "text",
+                "file": {
+                    "filePath": outside_env,
+                    "content": plain_env,
+                    "startLine": 1,
+                    "numLines": total,
+                    "totalLines": total,
+                }
+            }
+        });
+        assert_eq!(claude_read(&ws, &claude_outside), None);
+        assert!(
+            !ws.state.join("observations").exists(),
+            "outside_read must never archive secret paths"
+        );
+
+        // Even with `.justless/` present, after-read trackers skip secret paths.
+        fs::create_dir_all(&ws.state).unwrap();
+        assert_eq!(saw_claude_read(&ws, &claude_whole, false), None);
+        assert_eq!(
+            windsurf_after_read(&ws, &json!({"tool_info": {"file_path": root.join(".env")}})),
+            None
+        );
+        let _ = agy_hook(
+            &ws,
+            "after-read",
+            &json!({
+                "conversationId": "conv-after-secret",
+                "stepIdx": 1,
+                "workspacePaths": [root],
+                "toolCall": {"name": "read_file", "args": {"Path": root.join(".env")}}
+            }),
+        );
+        assert!(
+            !ws.state.join(crate::read_gate::AGY.state_dir).exists(),
+            "agy after-read must never cache secret paths in agy-reads"
         );
     }
 }
