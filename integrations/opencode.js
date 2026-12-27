@@ -28,7 +28,7 @@ const SECRET_NAMES = new Set([
   ".git-credentials", "id_rsa", "id_dsa", "id_ecdsa", "id_ecdsa_sk",
   "id_ed25519", "id_ed25519_sk",
 ]);
-const SECRET_EXTS = new Set(["pem", "key", "p12", "pfx", "jks", "keystore", "ppk"]);
+const SECRET_EXTS = new Set(["pem", "key", "p12", "pfx", "jks", "keystore", "ppk", "tfvars"]);
 
 const MAP_BLOCKED_FLAGS = new Set(["--html", "--out", "--serve", "--port", "--no-open"]);
 const FILTERS_ALLOWED_SUBCOMMANDS = new Set(["list", "show", "check"]);
@@ -77,11 +77,19 @@ function isSecretPath(rawPath) {
   const cleaned = rawPath.trim().replace(/^file:\/\//i, "").replace(/\\/g, "/");
   const parts = cleaned.split("/").filter((part) => part && part !== ".").map((part) => part.toLowerCase());
   if (!parts.length) return false;
-  const name = parts[parts.length - 1];
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    if (SECRET_DIRS.has(parts[i])) return true;
+  for (const part of parts) {
+    if (SECRET_DIRS.has(part)) return true;
   }
-  if (name === ".env" || name.startsWith(".env.") || (name.length > 4 && name.endsWith(".env"))) {
+  const name = parts[parts.length - 1];
+  if (
+    name === ".env"
+    || name.startsWith(".env.")
+    || name.startsWith(".env-")
+    || name.startsWith(".env_")
+    || (name.length > 4 && name.endsWith(".env"))
+    || name === ".tfvars"
+    || name.endsWith(".tfvars.json")
+  ) {
     return true;
   }
   if (SECRET_NAMES.has(name)) return true;
@@ -346,7 +354,11 @@ async function createV1({ directory } = {}) {
           }
         }
         const entries = locs.map(({ part }) => {
+          const tool = String(part.tool ?? "").trim().toLowerCase();
+          const toolInput = part.state.input !== undefined ? part.state.input : part.input;
+          const secretRead = toolFamily(tool) === "read" && isSecretPath(readPath(toolInput));
           const retirable = part.state.status === "completed"
+            && !secretRead
             && !part.state.attachments?.length
             && typeof part.state.output === "string"
             && !part.state.output.startsWith("[justless recall ")
@@ -354,7 +366,7 @@ async function createV1({ directory } = {}) {
           return {
             retirable,
             text: retirable ? part.state.output : "",
-            tool: String(part.tool ?? "").trim().toLowerCase(),
+            tool,
           };
         });
         if (!shouldMask(entries)) return;
@@ -523,9 +535,14 @@ async function setupV2(ctx) {
         const entries = locs.map(({ part, callId }) => {
           const call = calls.get(callId);
           const name = part.name ?? part.toolName ?? call?.name ?? call?.toolName ?? "";
+          const tool = String(name).trim().toLowerCase();
+          const callInput = call ? (call.input !== undefined ? call.input : call.args) : undefined;
+          if (toolFamily(tool) === "read" && isSecretPath(readPath(callInput))) {
+            return { retirable: false, text: "", kind: "other", tool };
+          }
           return {
             ...readV2Result(part.result, part),
-            tool: String(name).trim().toLowerCase(),
+            tool,
           };
         });
         if (!shouldMask(entries)) return;

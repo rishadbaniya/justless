@@ -1752,8 +1752,37 @@ fn opencode_plugin_hardening_secrets_surrogates_and_fail_open() {
         });
 
         const big = "SECRET_KEY=supersecretvalue1234567890\n".repeat(40);
-        // Secret files in v1 & v2 read hooks must stay raw without invoking binary.
-        for (const p of [".env", ".env.production", "deploy/prod.env", ".ssh/id_rsa", "certs/tls.pem"]) {
+        // Secret files in v1 & v2 read hooks AND mask hooks must stay raw without invoking binary.
+        const secretPaths = [
+          ".env",
+          ".env.production",
+          ".env-prod",
+          ".env_staging",
+          "config/.env-local",
+          "secrets/.env_prod",
+          "deploy/prod.env",
+          ".ssh",
+          ".aws",
+          ".kube",
+          ".gnupg",
+          ".docker",
+          ".git",
+          "/home/alice/.aws",
+          "/home/alice/.kube",
+          ".ssh/id_rsa",
+          "certs/tls.pem",
+          "C:\\Users\\alice\\.aws\\credentials",
+          "C:\\Users\\alice\\.kube\\config",
+          "C:\\Users\\alice\\.ssh",
+          "secrets\\.env-prod",
+          "secrets\\.env_staging",
+          "terraform.tfvars",
+          "infra/prod.tfvars",
+          "infra/prod.auto.tfvars",
+          "infra/prod.auto.tfvars.json",
+          "C:\\infra\\secrets.auto.tfvars",
+        ];
+        for (const p of secretPaths) {
           const out1 = { output: big, metadata: {} };
           await v1["tool.execute.after"]({ tool: "read", args: { filePath: p } }, out1);
           if (out1.output !== big) throw new Error(`v1 compacted secret ${p}`);
@@ -1766,6 +1795,32 @@ fn opencode_plugin_hardening_secrets_surrogates_and_fail_open() {
           await v2After(ev2);
           if (ev2.result.content !== big) throw new Error(`v2 compacted secret ${p}`);
         }
+        // Duplicate secret reads in v1 & v2 context masking must never spawn `hook-opencode mask`.
+        const v1SecretMsgs = [
+          { info: { role: "user", model: { providerID: "anthropic", id: "claude-sonnet-4-6" } }, parts: [] },
+          { info: { role: "assistant" }, parts: [
+            { type: "tool", callID: "sec1", tool: "read", state: { status: "completed", input: { filePath: "infra/prod.auto.tfvars" }, output: big } },
+            { type: "tool", callID: "sec2", tool: "read", state: { status: "completed", input: { filePath: "C:\\Users\\alice\\.aws\\credentials" }, output: big } },
+            { type: "tool", callID: "sec3", tool: "read", state: { status: "completed", input: { filePath: ".env-prod" }, output: big } },
+            { type: "tool", callID: "sec4", tool: "read", state: { status: "completed", input: { filePath: ".ssh" }, output: big } },
+          ] },
+        ];
+        await v1["experimental.chat.messages.transform"]({}, { messages: v1SecretMsgs });
+        const v2SecretMsgs = [
+          { role: "assistant", content: [
+            { type: "tool-call", id: "sc1", name: "read", input: { path: "infra/prod.tfvars" } },
+            { type: "tool-call", id: "sc2", name: "read", input: { path: "secrets\\.env_staging" } },
+            { type: "tool-call", id: "sc3", name: "read", input: { path: ".kube" } },
+            { type: "tool-call", id: "sc4", name: "read", input: { path: "infra/prod.auto.tfvars.json" } },
+          ] },
+          { role: "tool", content: [
+            { type: "tool-result", id: "sc1", name: "read", result: { type: "text", value: big } },
+            { type: "tool-result", id: "sc2", name: "read", result: { type: "text", value: big } },
+            { type: "tool-result", id: "sc3", name: "read", result: { type: "text", value: big } },
+            { type: "tool-result", id: "sc4", name: "read", result: { type: "text", value: big } },
+          ] },
+        ];
+        await v2Context({ model: { providerID: "anthropic", id: "claude-sonnet-4-6" }, messages: v2SecretMsgs });
 
         // Tiny bash output (<128B), binary NUL read, already-compacted footer, and v2 exitCode:null.
         const tiny = { output: "ok\n", metadata: { exit: 0 } };
@@ -1851,17 +1906,19 @@ fn opencode_plugin_hardening_secrets_surrogates_and_fail_open() {
 
         // v1 with Gemini model + a lone-surrogate sibling part: good duplicates still retire.
         const v1 = await plugin.server({ directory: process.env.PROJECT });
+        const secretBody = "DB_PASSWORD=never_cache_this_secret_payload_12345\n".repeat(30);
         const v1Msgs = [
           { info: { role: "user", model: { providerID: "google", id: "gemini-2.5-pro" } }, parts: [] },
           { info: { role: "assistant" }, parts: [
-            { type: "tool", callID: "s1", tool: "read", state: { status: "completed", output: body } },
+            { type: "tool", callID: "s0", tool: "read", state: { status: "completed", input: { filePath: "infra/prod.auto.tfvars" }, output: secretBody } },
+            { type: "tool", callID: "s1", tool: "read", state: { status: "completed", input: { filePath: "infra/main.tf" }, output: body } },
             { type: "tool", callID: "s2", tool: "read", state: { status: "completed", output: badSurrogate } },
-            { type: "tool", callID: "s3", tool: "read", state: { status: "completed", output: body } },
+            { type: "tool", callID: "s3", tool: "read", state: { status: "completed", input: { filePath: "infra/main.tf" }, output: body } },
           ] },
         ];
         await v1["experimental.chat.messages.transform"]({}, { messages: v1Msgs });
 
-        // v2 with Gemini model + cache_control protection + lone surrogate sibling + `filters` tool.
+        // v2 with Gemini model + cache_control protection + secret path protection + lone surrogate sibling + `filters` tool.
         let v2Context;
         let v2Tool;
         await plugin.setup({
@@ -1874,12 +1931,14 @@ fn opencode_plugin_hardening_secrets_surrogates_and_fail_open() {
         });
         const v2Msgs = [
           { role: "assistant", content: [
+            { type: "tool-call", id: "c0", name: "read", input: { path: "C:\\Users\\alice\\.aws\\credentials" } },
             { type: "tool-call", id: "c1", name: "run_shell_command", input: { command: "cargo test" } },
             { type: "tool-call", id: "c2", name: "read", input: { path: "cached.rs" } },
             { type: "tool-call", id: "c3", name: "read", input: { path: "bad.bin" } },
             { type: "tool-call", id: "c4", name: "run_shell_command", input: { command: "cargo test" } },
           ] },
           { role: "tool", content: [
+            { type: "tool-result", id: "c0", name: "read", result: { type: "text", value: secretBody } },
             { type: "tool-result", id: "c1", name: "run_shell_command", result: { type: "text", value: body } },
             { type: "tool-result", id: "c2", name: "read", cache_control: { type: "ephemeral" }, result: { type: "text", value: body } },
             { type: "tool-result", id: "c3", name: "read", result: { type: "text", value: badSurrogate } },
@@ -1906,13 +1965,15 @@ fn opencode_plugin_hardening_secrets_surrogates_and_fail_open() {
         await v1["experimental.chat.messages.transform"]({}, { messages: failOpenMsgs });
 
         console.log(JSON.stringify({
-          v1First: v1Msgs[1].parts[0].state.output,
-          v1Surrogate: v1Msgs[1].parts[1].state.output === badSurrogate,
-          v1Latest: v1Msgs[1].parts[2].state.output === body,
-          v2First: v2Msgs[1].content[0].result.value,
-          v2CachedKept: v2Msgs[1].content[1].result.value === body,
-          v2SurrogateKept: v2Msgs[1].content[2].result.value === badSurrogate,
-          v2LatestKept: v2Msgs[1].content[3].result.value === body,
+          v1SecretKept: v1Msgs[1].parts[0].state.output === secretBody,
+          v1First: v1Msgs[1].parts[1].state.output,
+          v1Surrogate: v1Msgs[1].parts[2].state.output === badSurrogate,
+          v1Latest: v1Msgs[1].parts[3].state.output === body,
+          v2SecretKept: v2Msgs[1].content[0].result.value === secretBody,
+          v2First: v2Msgs[1].content[1].result.value,
+          v2CachedKept: v2Msgs[1].content[2].result.value === body,
+          v2SurrogateKept: v2Msgs[1].content[3].result.value === badSurrogate,
+          v2LatestKept: v2Msgs[1].content[4].result.value === body,
           filtersProfile: filtersJson.profile,
           failOpenAfter: failOpenOut.output.length === 2000,
           failOpenMask: failOpenMsgs[1].parts[0].state.output === body,
@@ -1929,17 +1990,550 @@ fn opencode_plugin_hardening_secrets_surrogates_and_fail_open() {
         .unwrap();
     assert!(real_out.status.success(), "{}", text(&real_out.stderr));
     let real_val: Value = serde_json::from_slice(&real_out.stdout).unwrap();
+    assert_eq!(real_val["v1SecretKept"], true, "{real_val}");
     starts(real_val["v1First"].as_str().unwrap(), "[justless recall ");
     assert_eq!(real_val["v1Surrogate"], true, "{real_val}");
     assert_eq!(real_val["v1Latest"], true, "{real_val}");
+    assert_eq!(real_val["v2SecretKept"], true, "{real_val}");
     starts(real_val["v2First"].as_str().unwrap(), "[justless recall ");
     assert_eq!(real_val["v2CachedKept"], true, "{real_val}");
     assert_eq!(real_val["v2SurrogateKept"], true, "{real_val}");
     assert_eq!(real_val["v2LatestKept"], true, "{real_val}");
+    // Confirm the secret payload was NEVER written into `.justless/observations/`.
+    let obs_dir = root.join(".justless/observations");
+    if obs_dir.is_dir() {
+        for entry in fs::read_dir(&obs_dir).unwrap().flatten() {
+            if entry.path().is_file() {
+                let raw = fs::read_to_string(entry.path()).unwrap_or_default();
+                assert!(
+                    !raw.contains("never_cache_this_secret_payload_12345"),
+                    "secret file content leaked into {}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
     assert_eq!(
         real_val["filtersProfile"], "test summary (cargo)",
         "{real_val}"
     );
     assert_eq!(real_val["failOpenAfter"], true, "{real_val}");
     assert_eq!(real_val["failOpenMask"], true, "{real_val}");
+}
+
+#[test]
+fn mcp_read_kind_filter_openapi_and_rejects_flag_injection() {
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    let openapi = concat!(
+        "openapi: 3.0.3\n",
+        "info:\n",
+        "  title: Orders API\n",
+        "  version: '1.0'\n",
+        "servers:\n",
+        "  - url: /api\n",
+        "paths:\n",
+        "  /orders/{id}:\n",
+        "    get:\n",
+        "      operationId: getOrder\n",
+        "      summary: Load an order by id\n",
+        "      responses:\n",
+        "        '200':\n",
+        "          description: ok\n",
+        "          content:\n",
+        "            application/json:\n",
+        "              schema:\n",
+        "                $ref: '#/components/schemas/Order'\n",
+        "  /orders:\n",
+        "    post:\n",
+        "      operationId: createOrder\n",
+        "      summary: Create an order\n",
+        "      responses:\n",
+        "        '201':\n",
+        "          description: created\n",
+        "components:\n",
+        "  schemas:\n",
+        "    Order:\n",
+        "      type: object\n",
+        "      properties:\n",
+        "        id:\n",
+        "          type: string\n",
+        "        total_cents:\n",
+        "          type: integer\n",
+        "    Invoice:\n",
+        "      type: object\n",
+        "      properties:\n",
+        "        number:\n",
+        "          type: string\n",
+    );
+    fs::write(root.join("openapi.yaml"), openapi).unwrap();
+
+    let responses = exchange(
+        root,
+        &[
+            legacy_initialize(),
+            request("list", "tools/list", json!({})),
+            call(
+                "read-pipe",
+                "read",
+                json!({"file": "openapi.yaml", "kind": "operation|schema"}),
+            ),
+            call(
+                "read-comma-json",
+                "read",
+                json!({"file": "openapi.yaml", "kind": "operation,schema", "json": true}),
+            ),
+            call(
+                "read-ops-json",
+                "read",
+                json!({"file": "openapi.yaml", "kind": "operation", "json": true}),
+            ),
+            call(
+                "bad-flag",
+                "read",
+                json!({"file": "openapi.yaml", "kind": "--unredacted"}),
+            ),
+            call(
+                "bad-short-flag",
+                "read",
+                json!({"file": "openapi.yaml", "kind": "-x"}),
+            ),
+            call(
+                "bad-second-flag",
+                "read",
+                json!({"file": "openapi.yaml", "kind": "operation|--unredacted"}),
+            ),
+            call(
+                "bad-ws",
+                "read",
+                json!({"file": "openapi.yaml", "kind": "   "}),
+            ),
+            call(
+                "bad-ctrl",
+                "read",
+                json!({"file": "openapi.yaml", "kind": "operation\n--json"}),
+            ),
+        ],
+    );
+
+    let tools = by_id(&responses, "list")["result"]["tools"]
+        .as_array()
+        .unwrap();
+    let schema_bytes = serde_json::to_string(tools).unwrap().len();
+    assert!(
+        schema_bytes < 6_400,
+        "tools/list schema must stay < 6,400 bytes, got {schema_bytes}"
+    );
+    let read_props = &find_tool(tools, "read")["inputSchema"]["properties"];
+    assert_eq!(read_props["kind"]["type"], "string");
+
+    let text_out = succeeded(by_id(&responses, "read-pipe"));
+    has(&text_out, "getOrder");
+    has(&text_out, "createOrder");
+    has(&text_out, "Order");
+    has(&text_out, "Invoice");
+    assert!(!text_out.contains("section |"), "{text_out}");
+
+    let comma_json: Value =
+        serde_json::from_str(&succeeded(by_id(&responses, "read-comma-json"))).unwrap();
+    let comma_entries = comma_json["entries"].as_array().unwrap();
+    assert!(comma_entries.len() >= 4, "{comma_json}");
+    assert!(
+        comma_entries
+            .iter()
+            .all(|e| matches!(e["kind"].as_str(), Some("operation" | "schema"))),
+        "{comma_json}"
+    );
+
+    let ops_json: Value =
+        serde_json::from_str(&succeeded(by_id(&responses, "read-ops-json"))).unwrap();
+    let ops_entries = ops_json["entries"].as_array().unwrap();
+    assert_eq!(ops_entries.len(), 2, "{ops_json}");
+    assert!(
+        ops_entries
+            .iter()
+            .all(|e| e["kind"].as_str() == Some("operation")),
+        "{ops_json}"
+    );
+
+    for id in [
+        "bad-flag",
+        "bad-short-flag",
+        "bad-second-flag",
+        "bad-ws",
+        "bad-ctrl",
+    ] {
+        has(&failed(by_id(&responses, id)), "`kind` must be");
+    }
+}
+
+#[test]
+fn mcp_map_review_and_lookup_on_asyncapi_openapi_and_rust_trait_repo() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", text(&out.stderr));
+    };
+
+    fs::create_dir_all(root.join("spec")).unwrap();
+    fs::create_dir_all(root.join("events")).unwrap();
+    fs::create_dir_all(root.join("backend")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"poly_mcp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("spec/openapi.yaml"),
+        concat!(
+            "openapi: 3.0.3\n",
+            "info:\n",
+            "  title: Orders API\n",
+            "  version: '1.0'\n",
+            "servers:\n",
+            "  - url: /api\n",
+            "paths:\n",
+            "  /orders/{id}:\n",
+            "    get:\n",
+            "      operationId: getOrder\n",
+            "      responses:\n",
+            "        '200':\n",
+            "          description: ok\n",
+            "          content:\n",
+            "            application/json:\n",
+            "              schema:\n",
+            "                $ref: '#/components/schemas/Order'\n",
+            "components:\n",
+            "  schemas:\n",
+            "    Order:\n",
+            "      type: object\n",
+            "      properties:\n",
+            "        id:\n",
+            "          type: string\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("events/orders.yaml"),
+        concat!(
+            "asyncapi: 2.6.0\n",
+            "info:\n",
+            "  title: Orders Events\n",
+            "  version: '1.0'\n",
+            "channels:\n",
+            "  orders.created:\n",
+            "    publish:\n",
+            "      operationId: publishOrderCreated\n",
+            "      message:\n",
+            "        $ref: '#/components/messages/OrderCreated'\n",
+            "components:\n",
+            "  messages:\n",
+            "    OrderCreated:\n",
+            "      payload:\n",
+            "        $ref: '#/components/schemas/OrderPayload'\n",
+            "  schemas:\n",
+            "    OrderPayload:\n",
+            "      type: object\n",
+            "      properties:\n",
+            "        order_id:\n",
+            "          type: string\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("backend/orders.py"),
+        concat!(
+            "from fastapi import APIRouter\n\n",
+            "router = APIRouter(prefix=\"/api\")\n\n",
+            "@router.get(\"/orders/{id}\")\n",
+            "def get_order_handler(id: str):\n",
+            "    return {\"id\": id}\n",
+        ),
+    )
+    .unwrap();
+    let lib_v1 = concat!(
+        "pub mod runner;\n\n",
+        "pub trait Processor {\n",
+        "    fn process(&self) -> u32;\n",
+        "}\n\n",
+        "pub struct Worker {\n",
+        "    pub id: u32,\n",
+        "}\n\n",
+        "impl Worker {\n",
+        "    fn inner_step(&self) -> u32 {\n",
+        "        self.id + 1\n",
+        "    }\n",
+        "}\n\n",
+        "impl Processor for Worker {\n",
+        "    fn process(&self) -> u32 {\n",
+        "        self.inner_step()\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(root.join("src/lib.rs"), lib_v1).unwrap();
+    fs::write(
+        root.join("src/runner.rs"),
+        concat!(
+            "use crate::{Processor, Worker};\n\n",
+            "pub fn run_dyn(p: &dyn Processor) -> u32 {\n",
+            "    p.process()\n",
+            "}\n\n",
+            "pub fn run_generic<T: Processor>(p: &T) -> u32 {\n",
+            "    p.process()\n",
+            "}\n\n",
+            "pub fn build_worker(id: u32) -> Worker {\n",
+            "    Worker { id }\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    // Stage a change to `Worker::inner_step` so `review --staged` exercises
+    // Rust trait-dispatch blast radius (`inner_step` -> `Worker::process` -> `run_dyn`/`run_generic`).
+    fs::write(
+        root.join("src/lib.rs"),
+        lib_v1.replace("self.id + 1", "self.id + 2"),
+    )
+    .unwrap();
+    git(&["add", "src/lib.rs"]);
+
+    let responses = exchange(
+        root,
+        &[
+            legacy_initialize(),
+            call("map-text", "map", json!({"budget": 2400})),
+            call("map-json", "map", json!({"budget": 2400, "json": true})),
+            call(
+                "review-text",
+                "review",
+                json!({"staged": true, "depth": 3, "budget": 3000}),
+            ),
+            call(
+                "review-json",
+                "review",
+                json!({"staged": true, "depth": 3, "budget": 3000, "json": true}),
+            ),
+            call(
+                "lookup-asyncapi",
+                "lookup",
+                json!({"question": "publishOrderCreated OrderPayload", "json": true}),
+            ),
+            call(
+                "lookup-openapi",
+                "lookup",
+                json!({"question": "GET /api/orders getOrder", "graph": true, "json": true}),
+            ),
+            call(
+                "lookup-trait",
+                "lookup",
+                json!({"question": "Processor Worker run_dyn", "graph": true, "json": true}),
+            ),
+            call("query-asyncapi", "query", json!({"symbol": "OrderPayload"})),
+            call(
+                "read-rust-kind",
+                "read",
+                json!({"file": "src/lib.rs", "kind": "trait|struct", "json": true}),
+            ),
+            call(
+                "read-openapi-kind",
+                "read",
+                json!({"file": "spec/openapi.yaml", "kind": "operation|schema", "json": true}),
+            ),
+        ],
+    );
+
+    let map_text = succeeded(by_id(&responses, "map-text"));
+    has(&map_text, "src/");
+    let map_json: Value = serde_json::from_str(&succeeded(by_id(&responses, "map-json"))).unwrap();
+    assert!(map_json["files"].as_u64().unwrap() >= 5, "{map_json}");
+
+    let review_text = succeeded(by_id(&responses, "review-text"));
+    has(&review_text, "inner_step");
+    has(&review_text, "run_dyn");
+    let review_json: Value =
+        serde_json::from_str(&succeeded(by_id(&responses, "review-json"))).unwrap();
+    let review_s = review_json.to_string();
+    assert!(
+        review_s.contains("inner_step") && review_s.contains("run_dyn"),
+        "{review_json}"
+    );
+
+    let lookup_async: Value =
+        serde_json::from_str(&succeeded(by_id(&responses, "lookup-asyncapi"))).unwrap();
+    assert!(
+        lookup_async["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["file"].as_str() == Some("events/orders.yaml")),
+        "{lookup_async}"
+    );
+
+    let lookup_open: Value =
+        serde_json::from_str(&succeeded(by_id(&responses, "lookup-openapi"))).unwrap();
+    assert!(
+        lookup_open["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| {
+                matches!(
+                    hit["file"].as_str(),
+                    Some("spec/openapi.yaml" | "backend/orders.py")
+                )
+            }),
+        "{lookup_open}"
+    );
+    assert!(lookup_open.get("graph_paths").is_some(), "{lookup_open}");
+
+    let lookup_trait: Value =
+        serde_json::from_str(&succeeded(by_id(&responses, "lookup-trait"))).unwrap();
+    assert!(
+        lookup_trait["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| { matches!(hit["file"].as_str(), Some("src/lib.rs" | "src/runner.rs")) }),
+        "{lookup_trait}"
+    );
+
+    let query_async = succeeded(by_id(&responses, "query-asyncapi"));
+    has(&query_async, "events/orders.yaml");
+    has(&query_async, "OrderPayload");
+
+    let rust_outline: Value =
+        serde_json::from_str(&succeeded(by_id(&responses, "read-rust-kind"))).unwrap();
+    let rust_entries = rust_outline["entries"].as_array().unwrap();
+    assert_eq!(rust_entries.len(), 2, "{rust_outline}");
+    assert!(
+        rust_entries
+            .iter()
+            .all(|e| matches!(e["kind"].as_str(), Some("trait" | "struct"))),
+        "{rust_outline}"
+    );
+
+    let openapi_outline: Value =
+        serde_json::from_str(&succeeded(by_id(&responses, "read-openapi-kind"))).unwrap();
+    let openapi_entries = openapi_outline["entries"].as_array().unwrap();
+    assert_eq!(openapi_entries.len(), 2, "{openapi_outline}");
+    assert!(
+        openapi_entries
+            .iter()
+            .all(|e| matches!(e["kind"].as_str(), Some("operation" | "schema"))),
+        "{openapi_outline}"
+    );
+}
+
+#[test]
+fn doctor_json_exposes_rules_version_and_read_only_lookup_diagnostics() {
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"doc_lookup\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn billing_invoice_total(x: u64) -> u64 { x * 2 }\n",
+    )
+    .unwrap();
+
+    let run_doctor_json = || -> Value {
+        let out = Command::new(BIN)
+            .args(["--root"])
+            .arg(root)
+            .args(["doctor", "--json"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            matches!(out.status.code(), Some(0 | 1)),
+            "doctor --json unexpected exit {:?}: {}",
+            out.status.code(),
+            text(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // 1. Fresh workspace: `rules_version` present, lookup absent, ZERO `.justless/` created.
+    let fresh = run_doctor_json();
+    let rules_ver = fresh["rules_version"]
+        .as_str()
+        .expect("doctor --json must expose string rules_version");
+    assert!(!rules_ver.is_empty(), "{fresh:#}");
+    assert_eq!(fresh["state"]["lookup_bytes"], Value::Null);
+    assert_eq!(fresh["state"]["lookup_stale"], json!(false));
+    assert_eq!(fresh["state"]["lookup_corrupt"], json!(false));
+    assert!(!root.join(".justless").exists());
+
+    // 2. Verify `rules_version` matches what a real captured run records in `redaction.rules`.
+    let run_id = captured(root, "echo 'clean-run-for-rules-version'");
+    let record: Value = serde_json::from_slice(
+        &fs::read(root.join(format!(".justless/runs/{run_id}/record.json"))).unwrap(),
+    )
+    .unwrap();
+    let recorded_rules = record["redaction"]["rules"].as_str().unwrap_or("");
+    assert!(
+        recorded_rules.starts_with(&format!("r{rules_ver}-")),
+        "doctor rules_version {rules_ver:?} must match run record redaction.rules {recorded_rules:?}"
+    );
+
+    // 3. Build `.justless/lookup/` via `justless lookup`, then inspect read-only via `doctor --json`.
+    let lkp = Command::new(BIN)
+        .args(["--root"])
+        .arg(root)
+        .args(["lookup", "billing_invoice_total"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(lkp.status.success(), "{}", text(&lkp.stderr));
+
+    let manifest_path = root.join(".justless/lookup/manifest.bin");
+    assert!(manifest_path.is_file());
+    let healthy = run_doctor_json();
+    assert!(healthy["state"]["lookup_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(
+        healthy["state"]["lookup_version"],
+        healthy["state"]["expected_lookup_version"]
+    );
+    assert_eq!(healthy["state"]["lookup_stale"], json!(false));
+    assert_eq!(healthy["state"]["lookup_corrupt"], json!(false));
+
+    // 4. Stale lookup format version warns without mutating `manifest.bin`.
+    let mut stale_bytes = fs::read(&manifest_path).unwrap();
+    let cur_ver = u32::from_le_bytes(stale_bytes[4..8].try_into().unwrap());
+    stale_bytes[4..8].copy_from_slice(&cur_ver.wrapping_sub(1).to_le_bytes());
+    fs::write(&manifest_path, &stale_bytes).unwrap();
+    let stale = run_doctor_json();
+    assert_eq!(stale["state"]["lookup_stale"], json!(true), "{stale:#}");
+    assert_eq!(stale["state"]["lookup_corrupt"], json!(false), "{stale:#}");
+    assert_eq!(fs::read(&manifest_path).unwrap(), stale_bytes);
+
+    // 5. Corrupt `manifest.bin` warns without mutating it.
+    let corrupt_bytes = b"CORRUPT_MANIFEST".to_vec();
+    fs::write(&manifest_path, &corrupt_bytes).unwrap();
+    let corrupt = run_doctor_json();
+    assert_eq!(
+        corrupt["state"]["lookup_corrupt"],
+        json!(true),
+        "{corrupt:#}"
+    );
+    assert_eq!(fs::read(&manifest_path).unwrap(), corrupt_bytes);
 }

@@ -38,6 +38,8 @@ pub fn command() -> Command<'static> {
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Built-in redaction rules version, matching `justless_core::redact::RULES_VERSION`.
+const REDACT_RULES_VERSION: &str = "8";
 /// The Git commit this binary was built from, or empty outside Git. See `build.rs`.
 pub const REVISION: &str = env!("JUSTLESS_REVISION");
 /// Run records read for evidence that hooks route commands, newest first.
@@ -57,6 +59,17 @@ const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const INDEX_BIN_MAGIC: &[u8; 4] = b"JLIX";
 const INDEX_BIN_FORMAT_VERSION: u32 = 4;
 const INDEX_BIN_HEADER_BYTES: usize = 28;
+/// Lookup store header constants matching `justless_graph::lookup::store`
+/// (`JLM1` + u32 lookup version + u32 index schema version + three u64 segment
+/// generations + u32 file count; minimum valid manifest also holds u32 run count).
+const LOOKUP_MANIFEST_MAGIC: &[u8; 4] = b"JLM1";
+const LOOKUP_VERSION: u32 = 6;
+const LOOKUP_MANIFEST_HEADER_BYTES: usize = 40;
+const LOOKUP_MANIFEST_MIN_BYTES: u64 = 44;
+/// Lookup segment header constants matching `justless_graph::lookup::segment`
+/// (`JLS1` + u32 lookup version + 3×u32 counts + 6×u64 section offsets + 5×u64 sums).
+const LOOKUP_SEGMENT_MAGIC: &[u8; 4] = b"JLS1";
+const LOOKUP_SEGMENT_HEADER_BYTES: usize = 108;
 /// Prefix bytes read from legacy `.justless/index.json` to inspect its schema version.
 const INDEX_JSON_HEADER_SCAN: u64 = 512;
 /// Directories in `.justless/` that Justless creates files in.
@@ -77,6 +90,7 @@ const LOCK_FILES: &[&str] = &[
     "capture.lock",
     "edit.lock",
     "index.lock",
+    "lookup.lock",
     "setup.lock",
     "proxy/ledger.lock",
     "proxy/conversations.lock",
@@ -1823,6 +1837,40 @@ impl Doctor<'_> {
                     "No index yet. The session-start hook or the first query builds it.",
                 ),
             });
+            if let Some(bytes) = facts.lookup_bytes {
+                let saved = facts
+                    .lookup_saved
+                    .map_or_else(String::new, |s| format!(", saved {}", ago(s)));
+                checks.push(if facts.lookup_corrupt {
+                    Check::warn(format!(
+                        "Lookup index: {}{saved} has a corrupt or missing manifest/segment, so the next lookup will rebuild it",
+                        human_bytes(bytes)
+                    ))
+                } else if facts.lookup_stale {
+                    let detail = match (facts.lookup_version, facts.lookup_index_version) {
+                        (Some(ver), _) if ver != LOOKUP_VERSION => format!(
+                            "uses format v{ver} (this binary expects v{LOOKUP_VERSION})"
+                        ),
+                        (_, Some(idx)) if idx != justless_graph::index::VERSION => format!(
+                            "was built for index schema v{idx} (this binary expects v{})",
+                            justless_graph::index::VERSION
+                        ),
+                        _ => "uses an outdated segment format".to_owned(),
+                    };
+                    Check::warn(format!(
+                        "Lookup index: {}{saved} {detail}, so the next lookup will rebuild it",
+                        human_bytes(bytes)
+                    ))
+                } else {
+                    let files = facts
+                        .lookup_files
+                        .map_or_else(String::new, |n| format!(", {}", plural(n as usize, "file")));
+                    Check::ok(format!(
+                        "Lookup index: {}{files}{saved}",
+                        human_bytes(bytes)
+                    ))
+                });
+            }
             checks.push(facts.runs_check());
             let limits = match project_audit {
                 ProjectSettingsAudit::Loaded {
@@ -2255,6 +2303,7 @@ impl Doctor<'_> {
         let problems = report.count(Status::Fail);
         json!({
             "version": VERSION,
+            "rules_version": REDACT_RULES_VERSION,
             "binary": std::env::current_exe().ok().map(|exe| exe.display().to_string()),
             "project": report.project,
             "root": report.project.then(|| report.place.display().to_string()),
@@ -3178,6 +3227,13 @@ struct Facts {
     index_schema_version: Option<u32>,
     index_stale: bool,
     index_corrupt: bool,
+    lookup_bytes: Option<u64>,
+    lookup_saved: Option<u64>,
+    lookup_version: Option<u32>,
+    lookup_index_version: Option<u32>,
+    lookup_files: Option<u32>,
+    lookup_stale: bool,
+    lookup_corrupt: bool,
     /// Commands the hooks saw and passed through unchanged.
     passed_through: u64,
     /// Commands the Claude Code command hook left as written for the permission
@@ -3303,6 +3359,7 @@ impl Facts {
                 break;
             }
         }
+        facts.inspect_lookup(state);
         let activity = justless_core::text::read_regular(&state.join("activity.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Activity>(&bytes).ok())
@@ -3359,6 +3416,112 @@ impl Facts {
                 self.index_stale = true;
             }
         }
+    }
+
+    /// Read-only header inspection for `.justless/lookup/manifest.bin` (40 bytes)
+    /// and each referenced segment header (108 bytes). Never follows symlinks,
+    /// never blocks on FIFOs, never takes `lookup.lock`, and never rebuilds or
+    /// creates `.justless/`.
+    fn inspect_lookup(&mut self, state: &Path) {
+        let lookup_dir = state.join("lookup");
+        let Ok(dir_meta) = fs::symlink_metadata(&lookup_dir) else {
+            return;
+        };
+        if !dir_meta.is_dir() {
+            return;
+        }
+        let manifest_path = lookup_dir.join("manifest.bin");
+        let manifest_meta = match fs::symlink_metadata(&manifest_path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return,
+            Err(_) => {
+                self.lookup_bytes = Some(0);
+                self.lookup_corrupt = true;
+                return;
+            }
+        };
+        self.lookup_saved = manifest_meta.modified().ok().map(millis);
+        if !manifest_meta.is_file() {
+            self.lookup_bytes = Some(manifest_meta.len());
+            self.lookup_corrupt = true;
+            return;
+        }
+        let mut total_bytes = manifest_meta.len();
+        self.lookup_bytes = Some(total_bytes);
+        let Ok(file) = justless_core::text::open_regular_nofollow(&manifest_path) else {
+            self.lookup_corrupt = true;
+            return;
+        };
+        let mut hdr = Vec::with_capacity(LOOKUP_MANIFEST_HEADER_BYTES);
+        if file
+            .take(LOOKUP_MANIFEST_HEADER_BYTES as u64)
+            .read_to_end(&mut hdr)
+            .is_err()
+            || hdr.len() < LOOKUP_MANIFEST_HEADER_BYTES
+            || manifest_meta.len() < LOOKUP_MANIFEST_MIN_BYTES
+            || &hdr[0..4] != LOOKUP_MANIFEST_MAGIC
+        {
+            self.lookup_corrupt = true;
+            return;
+        }
+        let lookup_ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        let index_ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let base_gen = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
+        let delta_gen = u64::from_le_bytes(hdr[20..28].try_into().unwrap());
+        let logs_gen = u64::from_le_bytes(hdr[28..36].try_into().unwrap());
+        let file_count = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
+        self.lookup_version = Some(lookup_ver);
+        self.lookup_index_version = Some(index_ver);
+        self.lookup_files = Some(file_count);
+        if lookup_ver != LOOKUP_VERSION || index_ver != justless_graph::index::VERSION {
+            self.lookup_stale = true;
+        }
+        for (kind, generation) in [("base", base_gen), ("delta", delta_gen), ("logs", logs_gen)] {
+            if generation == 0 {
+                continue;
+            }
+            let seg_path = lookup_dir.join(format!("{kind}-{generation}.seg"));
+            let Ok(seg_meta) = fs::symlink_metadata(&seg_path) else {
+                self.lookup_corrupt = true;
+                continue;
+            };
+            if !seg_meta.is_file() {
+                self.lookup_corrupt = true;
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(seg_meta.len());
+            let Ok(seg_file) = justless_core::text::open_regular_nofollow(&seg_path) else {
+                self.lookup_corrupt = true;
+                continue;
+            };
+            let mut seg_hdr = Vec::with_capacity(LOOKUP_SEGMENT_HEADER_BYTES);
+            if seg_file
+                .take(LOOKUP_SEGMENT_HEADER_BYTES as u64)
+                .read_to_end(&mut seg_hdr)
+                .is_err()
+                || seg_hdr.len() < LOOKUP_SEGMENT_HEADER_BYTES
+                || &seg_hdr[0..4] != LOOKUP_SEGMENT_MAGIC
+            {
+                self.lookup_corrupt = true;
+                continue;
+            }
+            let seg_ver = u32::from_le_bytes(seg_hdr[4..8].try_into().unwrap());
+            if seg_ver != LOOKUP_VERSION {
+                self.lookup_stale = true;
+                continue;
+            }
+            let offsets: [u64; 6] = std::array::from_fn(|slot| {
+                let start = 20 + 8 * slot;
+                u64::from_le_bytes(seg_hdr[start..start + 8].try_into().unwrap())
+            });
+            if offsets[0] != LOOKUP_SEGMENT_HEADER_BYTES as u64
+                || !offsets.windows(2).all(|pair| pair[0] <= pair[1])
+                || offsets[5] != seg_meta.len()
+            {
+                self.lookup_corrupt = true;
+            }
+        }
+        self.lookup_bytes = Some(total_bytes);
     }
 
     /// Bounded read-only scan of recent `.justless/proxy/requests-*.jsonl` files
@@ -3621,6 +3784,14 @@ impl Facts {
             "expected_index_schema_version": justless_graph::index::VERSION,
             "index_stale": self.index_stale,
             "index_corrupt": self.index_corrupt,
+            "lookup_bytes": self.lookup_bytes,
+            "lookup_saved_ms": self.lookup_saved,
+            "lookup_version": self.lookup_version,
+            "expected_lookup_version": LOOKUP_VERSION,
+            "lookup_index_version": self.lookup_index_version,
+            "lookup_files": self.lookup_files,
+            "lookup_stale": self.lookup_stale,
+            "lookup_corrupt": self.lookup_corrupt,
             "proxy_requests": self.proxy_requests,
             "proxy_prefix_drifts": self.proxy_prefix_drifts,
             "proxy_refusals": self.proxy_refusals,
@@ -5343,5 +5514,184 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(remaining, vec!["package.json"]);
+    }
+
+    #[test]
+    fn lookup_store_health_version_freshness_and_rules_version_read_only() {
+        // 1. Fresh project: `doctor --json` exposes `"rules_version"` matching the
+        //    live redactor fingerprint prefix and never creates `.justless/`.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"lkp\"\n").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn compute_shipping_fee(cents: u64) -> u64 { cents + 500 }\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::discover_from(&root).unwrap();
+        let live_fp = justless_core::redact::for_run(&ws)
+            .unwrap()
+            .expect("default settings enable redaction")
+            .fingerprint();
+        let live_rules_version = live_fp
+            .strip_prefix('r')
+            .and_then(|rest| rest.split_once('-'))
+            .map(|(ver, _)| ver)
+            .expect("fingerprint formatted as r<VERSION>-<hex>");
+        assert_eq!(live_rules_version, REDACT_RULES_VERSION);
+
+        let doctor = Doctor {
+            workspace: &ws,
+            explicit_root: false,
+            at_root: true,
+        };
+        let fresh_report = doctor.report_with(Some(&root), false);
+        assert!(
+            !root.join(".justless").exists(),
+            "doctor must never create .justless/"
+        );
+        let fresh_json = doctor.json(&fresh_report);
+        assert_eq!(fresh_json["rules_version"], json!(REDACT_RULES_VERSION));
+        assert_eq!(fresh_json["state"]["lookup_bytes"], Value::Null);
+        assert_eq!(fresh_json["state"]["lookup_stale"], json!(false));
+        assert_eq!(fresh_json["state"]["lookup_corrupt"], json!(false));
+        assert_eq!(
+            fresh_json["state"]["expected_lookup_version"],
+            json!(LOOKUP_VERSION)
+        );
+        assert!(LOCK_FILES.contains(&"lookup.lock"));
+
+        // 2. Build a real `.justless/lookup/` store via `lookup::rank`; doctor
+        //    validates its manifest and segment headers cleanly and stays read-only.
+        let _ = justless_graph::lookup::rank(
+            &ws,
+            "compute_shipping_fee",
+            &justless_graph::lookup::Options {
+                limit: 5,
+                logs: false,
+            },
+        )
+        .unwrap();
+        let manifest_path = ws.state.join("lookup/manifest.bin");
+        assert!(manifest_path.is_file(), "expected lookup manifest.bin");
+        let original_manifest = fs::read(&manifest_path).unwrap();
+
+        let healthy = Facts::collect(&ws.state);
+        assert!(healthy.lookup_bytes.is_some_and(|b| b > 0));
+        assert_eq!(healthy.lookup_version, Some(LOOKUP_VERSION));
+        assert_eq!(
+            healthy.lookup_index_version,
+            Some(justless_graph::index::VERSION)
+        );
+        assert!(healthy.lookup_files.is_some_and(|n| n >= 1));
+        assert!(!healthy.lookup_stale);
+        assert!(!healthy.lookup_corrupt);
+        let ok_checks = doctor.state_checks(&healthy);
+        assert!(
+            ok_checks
+                .iter()
+                .any(|c| c.status == Status::Ok && c.message.starts_with("Lookup index:")),
+            "{:?}",
+            ok_checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+
+        // 3. Stale lookup format version in `manifest.bin` warns without modifying bytes.
+        let mut stale_fmt = original_manifest.clone();
+        let old_lookup = LOOKUP_VERSION.wrapping_sub(1);
+        stale_fmt[4..8].copy_from_slice(&old_lookup.to_le_bytes());
+        fs::write(&manifest_path, &stale_fmt).unwrap();
+        let stale_fmt_facts = Facts::collect(&ws.state);
+        assert!(stale_fmt_facts.lookup_stale);
+        assert!(!stale_fmt_facts.lookup_corrupt);
+        assert_eq!(stale_fmt_facts.lookup_version, Some(old_lookup));
+        let stale_fmt_checks = doctor.state_checks(&stale_fmt_facts);
+        assert!(
+            stale_fmt_checks.iter().any(|c| {
+                c.status == Status::Warn
+                    && c.message.starts_with("Lookup index:")
+                    && c.message.contains(&format!("uses format v{old_lookup}"))
+            }),
+            "{:?}",
+            stale_fmt_checks
+                .iter()
+                .map(|c| &c.message)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(fs::read(&manifest_path).unwrap(), stale_fmt);
+
+        // 4. Stale index schema version in `manifest.bin` warns without modifying bytes.
+        let mut stale_idx = original_manifest.clone();
+        let old_idx = justless_graph::index::VERSION.wrapping_sub(1);
+        stale_idx[8..12].copy_from_slice(&old_idx.to_le_bytes());
+        fs::write(&manifest_path, &stale_idx).unwrap();
+        let stale_idx_facts = Facts::collect(&ws.state);
+        assert!(stale_idx_facts.lookup_stale);
+        assert!(!stale_idx_facts.lookup_corrupt);
+        assert_eq!(stale_idx_facts.lookup_index_version, Some(old_idx));
+        let stale_idx_checks = doctor.state_checks(&stale_idx_facts);
+        assert!(
+            stale_idx_checks.iter().any(|c| {
+                c.status == Status::Warn
+                    && c.message
+                        .contains(&format!("built for index schema v{old_idx}"))
+            }),
+            "{:?}",
+            stale_idx_checks
+                .iter()
+                .map(|c| &c.message)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(fs::read(&manifest_path).unwrap(), stale_idx);
+
+        // 5. Missing/corrupt referenced segment marks `lookup_corrupt` cleanly.
+        fs::write(&manifest_path, &original_manifest).unwrap();
+        let base_gen = u64::from_le_bytes(original_manifest[12..20].try_into().unwrap());
+        assert!(base_gen > 0, "expected non-zero base segment generation");
+        let base_seg = ws.state.join(format!("lookup/base-{base_gen}.seg"));
+        let original_seg = fs::read(&base_seg).unwrap();
+        fs::write(&base_seg, b"BADSEG").unwrap();
+        let bad_seg_facts = Facts::collect(&ws.state);
+        assert!(bad_seg_facts.lookup_corrupt);
+        let bad_seg_checks = doctor.state_checks(&bad_seg_facts);
+        assert!(
+            bad_seg_checks.iter().any(|c| {
+                c.status == Status::Warn
+                    && c.message.contains("corrupt or missing manifest/segment")
+            }),
+            "{:?}",
+            bad_seg_checks
+                .iter()
+                .map(|c| &c.message)
+                .collect::<Vec<_>>()
+        );
+        fs::write(&base_seg, &original_seg).unwrap();
+
+        // 6. Truncated/corrupt `manifest.bin` warns without rewriting.
+        fs::write(&manifest_path, b"BAD!").unwrap();
+        let corrupt_facts = Facts::collect(&ws.state);
+        assert!(corrupt_facts.lookup_corrupt);
+        assert_eq!(fs::read(&manifest_path).unwrap(), b"BAD!");
+
+        // 7. FIFO and symlink at `manifest.bin` are flagged corrupt without blocking.
+        #[cfg(unix)]
+        {
+            fs::remove_file(&manifest_path).unwrap();
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&manifest_path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let fifo_facts = Facts::collect(&ws.state);
+            assert!(fifo_facts.lookup_corrupt);
+
+            fs::remove_file(&manifest_path).unwrap();
+            std::os::unix::fs::symlink(&base_seg, &manifest_path).unwrap();
+            let link_facts = Facts::collect(&ws.state);
+            assert!(link_facts.lookup_corrupt);
+        }
     }
 }

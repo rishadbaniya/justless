@@ -482,7 +482,7 @@ fn cli() -> Command<'static> {
                 ),
         )
         .subcommand(move_file::command())
-        .subcommands(source::commands())
+        .subcommands(source_commands())
         .subcommands(observations::commands())
         .subcommands(proxy_commands())
         .subcommand(
@@ -552,6 +552,28 @@ fn cli() -> Command<'static> {
                 )
             }),
         )
+}
+
+/// Wrap `source::commands()` so `read --help` explicitly documents `--filter`
+/// (alias of `--match`) and `--kind` (`a|b` or `a,b`).
+fn source_commands() -> Vec<Command<'static>> {
+    source::commands()
+        .into_iter()
+        .map(|cmd| {
+            if cmd.get_name() == "read" {
+                cmd.mut_arg("match", |arg| {
+                    arg.help(
+                        "Keep entries matching TEXT (alias --filter; use a|b for multiple terms)",
+                    )
+                })
+                .mut_arg("kind", |arg| {
+                    arg.help("Keep entries of KIND (use a|b or a,b for multiple kinds)")
+                })
+            } else {
+                cmd
+            }
+        })
+        .collect()
 }
 
 /// Build the `affected` CLI subcommand so `--base <REF>` and `--staged` imply
@@ -1637,6 +1659,68 @@ mod tests {
                 !about.trim().is_empty(),
                 "public subcommand `{}` must have a non-empty --help description",
                 sub.get_name()
+            );
+        }
+    }
+
+    #[test]
+    fn read_cli_help_documents_kind_and_filter_and_mcp_read_kind_parses_cleanly() {
+        let mut cmd = cli();
+        cmd.clone().debug_assert();
+        let read_sub = cmd
+            .find_subcommand_mut("read")
+            .expect("read subcommand exists");
+        let mut help_buf = Vec::new();
+        read_sub.write_help(&mut help_buf).unwrap();
+        let help = String::from_utf8(help_buf).unwrap();
+        assert!(
+            help.contains("--kind") && help.contains("a|b or a,b"),
+            "read --help must document --kind (a|b or a,b):\n{help}"
+        );
+        assert!(
+            help.contains("--match") && help.contains("--filter"),
+            "read --help must document --match and --filter alias:\n{help}"
+        );
+
+        let parsed = cli()
+            .try_get_matches_from([
+                "justless",
+                "read",
+                "openapi.yaml",
+                "--outline",
+                "--filter",
+                "orders",
+                "--kind",
+                "operation|schema",
+            ])
+            .unwrap();
+        let (_, sub) = parsed.subcommand().unwrap();
+        assert_eq!(sub.value_of("match"), Some("orders"));
+        assert_eq!(sub.value_of("kind"), Some("operation|schema"));
+
+        for kind in ["operation|schema", "operation,schema"] {
+            let argv = mcp::tool_argv("read", &map(json!({"file": "openapi.yaml", "kind": kind})))
+                .expect("read tool exists")
+                .unwrap();
+            let mut full = vec!["justless".to_owned()];
+            full.extend(argv);
+            let matched = cli()
+                .try_get_matches_from(&full)
+                .unwrap_or_else(|e| panic!("failed to parse {full:?}: {e}"));
+            let (_, rsub) = matched.subcommand().unwrap();
+            assert_eq!(rsub.value_of("kind"), Some(kind));
+            assert_eq!(
+                rsub.values_of("file").unwrap().collect::<Vec<_>>(),
+                ["openapi.yaml"]
+            );
+        }
+
+        for bad in ["--unredacted", "-x", "   ", "operation\n--json"] {
+            assert!(
+                mcp::tool_argv("read", &map(json!({"file": "openapi.yaml", "kind": bad})))
+                    .expect("read tool exists")
+                    .is_err(),
+                "mcp read must reject flag/malformed kind {bad:?}"
             );
         }
     }

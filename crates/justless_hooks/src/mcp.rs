@@ -717,6 +717,8 @@ enum Kind {
     ExpandTargets,
     /// `PATH:LINE` or `PATH:START-END`.
     Location,
+    /// `|` or `,`-separated outline entry kind filter (e.g. `operation|schema`).
+    EntryKinds,
     RunId,
     RecallId,
     GitRef,
@@ -923,6 +925,7 @@ const TOOLS: &[Tool] = &[
             },
             option("outline", "outline", Kind::Flag, ""),
             option("match", "match", Kind::Text, ""),
+            option("kind", "kind", Kind::EntryKinds, ""),
             option("depth", "depth", Kind::Count(1, 32), ""),
             option("limit", "limit", Kind::Count(1, MAX_LIMIT as u64), ""),
             option("after", "after", Kind::Text, ""),
@@ -1247,6 +1250,7 @@ impl Tool {
                 Kind::Text
                 | Kind::File
                 | Kind::Location
+                | Kind::EntryKinds
                 | Kind::RunId
                 | Kind::RecallId
                 | Kind::GitRef => {
@@ -1458,6 +1462,21 @@ fn validate(param: &Param, value: &Value) -> Result<String, String> {
         Kind::GitRef => (!text.starts_with('-')
             && !text.chars().any(|c| c.is_control() || c.is_whitespace()))
         .then(|| text.to_owned()),
+        Kind::EntryKinds => {
+            let trimmed = text.trim();
+            let valid = !trimmed.is_empty()
+                && !text.chars().any(char::is_control)
+                && !trimmed.starts_with('-')
+                && trimmed.split(['|', ',']).all(|part| {
+                    let part = part.trim();
+                    !part.is_empty()
+                        && !part.starts_with('-')
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                });
+            valid.then(|| trimmed.to_owned())
+        }
         Kind::Choice(values) => values.contains(&text).then(|| text.to_owned()),
         _ => Some(text.to_owned()),
     };
@@ -1481,6 +1500,9 @@ fn validate(param: &Param, value: &Value) -> Result<String, String> {
         Kind::RunId => format!("`{name}` must be a run ID such as run-1a2b3c"),
         Kind::RecallId => format!("`{name}` must be a recall ID or a tool_use ID"),
         Kind::GitRef => format!("`{name}` must be a Git ref such as main or HEAD~1"),
+        Kind::EntryKinds => format!(
+            "`{name}` must be one or more entry kinds separated by `|` or `,` (such as operation|schema)"
+        ),
         Kind::Choice(values) => format!("`{name}` must be one of {}", values.join(", ")),
         _ => format!("invalid `{name}`"),
     })
@@ -2087,6 +2109,7 @@ mod tests {
         assert_eq!(read["properties"]["file"]["type"], "string");
         assert_eq!(read["properties"]["files"]["type"], "array");
         assert_eq!(read["properties"]["files"]["items"]["type"], "string");
+        assert_eq!(read["properties"]["kind"]["type"], "string");
 
         let ctx = &by_name("context")["inputSchema"]["properties"];
         assert_eq!(ctx["symbol"]["type"], "string");
@@ -2859,6 +2882,61 @@ mod tests {
                 .unwrap(),
             ["read", "--depth=2", "--", "src"]
         );
+        assert_eq!(
+            tool("read")
+                .argv(&map(
+                    json!({"file": "openapi.yaml", "kind": "operation|schema"})
+                ))
+                .unwrap(),
+            ["read", "--kind=operation|schema", "--", "openapi.yaml"]
+        );
+        assert_eq!(
+            tool("read")
+                .argv(&map(json!({
+                    "files": ["openapi.yaml", "asyncapi.yaml"],
+                    "kind": "operation, schema",
+                    "json": true
+                })))
+                .unwrap(),
+            [
+                "read",
+                "--kind=operation, schema",
+                "--json",
+                "--",
+                "openapi.yaml",
+                "asyncapi.yaml"
+            ]
+        );
+        assert_eq!(
+            tool("read")
+                .argv(&map(json!({"file": "src/a.rs", "kind": "use_extension"})))
+                .unwrap(),
+            ["read", "--kind=use_extension", "--", "src/a.rs"]
+        );
+        for bad_kind in [
+            "--unredacted",
+            "-x",
+            "  --unredacted",
+            "operation|--unredacted",
+            "operation,-x",
+            "",
+            "   ",
+            "operation\n--json",
+            "operation\tschema",
+            "|",
+            ",",
+            "operation|",
+            "|schema",
+            "operation schema",
+            "operation;rm",
+        ] {
+            assert!(
+                tool("read")
+                    .argv(&map(json!({"file": "openapi.yaml", "kind": bad_kind})))
+                    .is_err(),
+                "read must reject invalid kind {bad_kind:?}"
+            );
+        }
         assert!(
             tool("read")
                 .argv(&map(json!({"file": "src", "depth": 0})))
