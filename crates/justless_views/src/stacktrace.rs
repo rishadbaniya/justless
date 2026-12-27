@@ -1,16 +1,18 @@
 //! Workspace-aware stack-trace frame collapsing across Node/V8/Deno/Bun,
-//! Python, Java/Kotlin/Scala, Go, Rust, and Dart/Flutter.
+//! Python, Java/Kotlin/Scala, Go, Rust, Dart/Flutter, .NET/C#, Ruby/Rails,
+//! PHP/Laravel/Symfony, and Elixir/OTP.
 //!
 //! Keeps 100% of error/panic/exception headers, the immediate throw-site frame
-//! (top-most for Node/Java/Go/Rust/Dart, bottom-most for Python), 100% of
-//! workspace frames, and any frame containing a redaction marker. Contiguous
-//! runs of 3 or more non-kept external/runtime frames collapse into a single
-//! summary line naming the top 1–2 external packages and the exact 1-based
-//! archive line range, only when strictly smaller than the frames it replaces.
+//! (top-most for Node/Java/Go/Rust/Dart/.NET/Ruby/PHP/Elixir, bottom-most for
+//! Python), 100% of workspace frames, and any frame containing a redaction
+//! marker. Contiguous runs of 3 or more non-kept external/runtime frames
+//! collapse into a single summary line naming the top 1–2 external packages and
+//! the exact 1-based archive line range, only when strictly smaller than the
+//! frames it replaces.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -57,6 +59,10 @@ pub enum Runtime {
     Go,
     Rust,
     Dart,
+    DotNet,
+    Ruby,
+    Php,
+    Elixir,
 }
 
 /// One line emitted by [`StreamCollapser`], with the 1-based archive line range
@@ -94,12 +100,41 @@ pub fn normalize_summary_for_dedup(line: &str) -> Option<String> {
 
 /// Whether `line` (ANSI-stripped, no newline) is a single-line inline stack
 /// frame (Node/V8/Deno/Bun `at ...`, Java/Kotlin/Scala `\tat ...(...)`,
-/// Dart/Flutter `#N  Sym (package:...)`, or JVM `... N more`).
+/// .NET/C# `   at ...(...)`, Dart/Flutter `#N  Sym (package:...)`,
+/// PHP `#N path(line): ...` / `{main}`, Ruby `\tfrom path:line:in '...'`,
+/// Elixir `    (app ver) ...`, or JVM `... N more`).
 pub fn is_inline_frame(line: &str) -> bool {
     parse_java_frame(line).is_some()
         || parse_node_frame(line).is_some()
+        || parse_dotnet_frame(line).is_some()
         || parse_dart_frame(line).is_some()
+        || parse_php_frame(line).is_some()
+        || parse_ruby_frame(line).is_some()
+        || parse_elixir_frame(line).is_some()
         || is_java_elided_line(line)
+        || is_php_main_boundary(line)
+        || is_dotnet_trace_divider(line)
+}
+
+fn is_php_main_boundary(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let after = &rest[digits..];
+    let after_ws = after.trim_start_matches([' ', '\t']);
+    after_ws.len() < after.len() && after_ws == "{main}"
+}
+
+fn is_dotnet_trace_divider(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("--- End of ")
+        && trimmed.ends_with("---")
+        && trimmed.contains("stack trace")
 }
 
 fn is_java_elided_line(line: &str) -> bool {
@@ -224,11 +259,13 @@ pub fn collapse_numbered(
 #[derive(Clone, Debug)]
 struct Classifier {
     roots: Vec<String>,
+    workspace_dir: Option<PathBuf>,
 }
 
 impl Classifier {
     fn new(workspace_root: Option<&Path>) -> Self {
         let mut roots = Vec::new();
+        let mut workspace_dir = None;
         if let Some(root) = workspace_root {
             let norm = normalize_path(&root.to_string_lossy()).into_owned();
             if !norm.is_empty() {
@@ -239,9 +276,17 @@ impl Classifier {
                 if !canon_norm.is_empty() && !roots.contains(&canon_norm) {
                     roots.push(canon_norm);
                 }
+                if canon.is_dir() {
+                    workspace_dir = Some(canon);
+                }
+            } else if root.is_dir() {
+                workspace_dir = Some(root.to_path_buf());
             }
         }
-        Self { roots }
+        Self {
+            roots,
+            workspace_dir,
+        }
     }
 
     /// Relative path inside workspace if `norm_path` is absolute and resolves
@@ -429,6 +474,159 @@ impl Classifier {
         }
         self.classify_norm_path(&norm, |_| false, external_dir_pkg)
     }
+
+    fn classify_dotnet(&self, symbol: &str, source_path: Option<&str>) -> (bool, String) {
+        if let Some(raw_path) = source_path {
+            let norm = normalize_path(raw_path);
+            if is_absolute_path(&norm) {
+                if let Some(rel) = self.strip_workspace_root(&norm) {
+                    if is_dotnet_external_path(rel) || has_dep_segment(rel) {
+                        return (false, dotnet_pkg_label(symbol, Some(&norm)));
+                    }
+                    return (true, String::new());
+                }
+                if is_dotnet_external_path(&norm)
+                    || has_dep_segment(&norm)
+                    || is_dotnet_external_namespace(symbol)
+                    || is_system_or_runtime_path(&norm)
+                    || !self.roots.is_empty()
+                {
+                    return (false, dotnet_pkg_label(symbol, Some(&norm)));
+                }
+                return (true, String::new());
+            }
+            if is_dotnet_external_path(&norm)
+                || has_dep_segment(&norm)
+                || is_dotnet_external_namespace(symbol)
+            {
+                return (false, dotnet_pkg_label(symbol, Some(&norm)));
+            }
+            return (true, String::new());
+        }
+        if is_dotnet_external_namespace(symbol) {
+            (false, dotnet_pkg_label(symbol, None))
+        } else {
+            (true, String::new())
+        }
+    }
+
+    fn classify_ruby(&self, raw_path: &str) -> (bool, String) {
+        let trimmed = raw_path.trim();
+        if trimmed.starts_with("<internal:") || trimmed.starts_with("(eval") {
+            return (false, "ruby".to_owned());
+        }
+        let norm = normalize_path(trimmed);
+        if is_absolute_path(&norm) {
+            if let Some(rel) = self.strip_workspace_root(&norm) {
+                if is_ruby_bundle_path(rel) {
+                    return (
+                        false,
+                        ruby_gem_pkg(rel).unwrap_or_else(|| "ruby".to_owned()),
+                    );
+                }
+                return (true, String::new());
+            }
+            if let Some(pkg) = ruby_gem_pkg(&norm) {
+                return (false, pkg);
+            }
+            if is_ruby_bundle_path(&norm)
+                || is_ruby_runtime_path(&norm)
+                || is_system_or_runtime_path(&norm)
+                || !self.roots.is_empty()
+            {
+                return (false, "ruby".to_owned());
+            }
+            return (true, String::new());
+        }
+        if is_ruby_bundle_path(&norm) {
+            return (
+                false,
+                ruby_gem_pkg(&norm).unwrap_or_else(|| "ruby".to_owned()),
+            );
+        }
+        if let Some(pkg) = ruby_gem_pkg(&norm) {
+            return (false, pkg);
+        }
+        if is_ruby_runtime_path(&norm) {
+            return (false, "ruby".to_owned());
+        }
+        (true, String::new())
+    }
+
+    fn classify_php(&self, raw_path: &str) -> (bool, String) {
+        if raw_path == "[internal function]" {
+            return (false, "php".to_owned());
+        }
+        if let Some(after_phar) = raw_path.strip_prefix("phar://") {
+            let norm = normalize_path(after_phar);
+            let pkg = php_vendor_pkg(&norm)
+                .or_else(|| php_phar_pkg(&norm))
+                .unwrap_or_else(|| "phar".to_owned());
+            return (false, pkg);
+        }
+        let norm = normalize_path(raw_path.trim());
+        if is_absolute_path(&norm) {
+            if let Some(rel) = self.strip_workspace_root(&norm) {
+                if let Some(pkg) = php_vendor_pkg(rel) {
+                    return (false, pkg);
+                }
+                return (true, String::new());
+            }
+            if let Some(pkg) = php_vendor_pkg(&norm) {
+                return (false, pkg);
+            }
+            if is_php_system_path(&norm)
+                || is_system_or_runtime_path(&norm)
+                || !self.roots.is_empty()
+            {
+                return (false, "php".to_owned());
+            }
+            return (true, String::new());
+        }
+        if let Some(pkg) = php_vendor_pkg(&norm) {
+            return (false, pkg);
+        }
+        (true, String::new())
+    }
+
+    fn classify_elixir(&self, app: &str, raw_path: Option<&str>) -> (bool, String) {
+        if let Some(raw_path) = raw_path {
+            let norm = normalize_path(raw_path.trim());
+            if is_absolute_path(&norm) {
+                if let Some(rel) = self.strip_workspace_root(&norm) {
+                    if is_elixir_dep_path(rel) {
+                        return (false, app.to_owned());
+                    }
+                    return (true, String::new());
+                }
+                if is_elixir_dep_path(&norm)
+                    || is_elixir_external_app(app)
+                    || is_system_or_runtime_path(&norm)
+                    || !self.roots.is_empty()
+                {
+                    return (false, app.to_owned());
+                }
+                return (true, String::new());
+            }
+            if is_elixir_dep_path(&norm) {
+                return (false, app.to_owned());
+            }
+            if let Some(dir) = &self.workspace_dir
+                && dir.join(norm.as_ref()).is_file()
+            {
+                return (true, String::new());
+            }
+            if is_elixir_external_app(app) {
+                return (false, app.to_owned());
+            }
+            return (true, String::new());
+        }
+        if is_elixir_external_app(app) {
+            (false, app.to_owned())
+        } else {
+            (true, String::new())
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -552,7 +750,7 @@ impl StreamCollapser {
                         && !plain.trim_start().starts_with("File \"")
                         && !plain.trim_start().starts_with("Traceback")
                     {
-                        has_redacted |= plain.contains("[redacted:");
+                        has_redacted |= has_redaction_marker(plain);
                         lines.push((line_no, raw.to_owned(), marked));
                         self.pending = Some(Pending::Python {
                             lines,
@@ -566,7 +764,7 @@ impl StreamCollapser {
                         return;
                     }
                     if saw_source && lines.len() == 2 && is_python_caret_line(plain, indent) {
-                        has_redacted |= plain.contains("[redacted:");
+                        has_redacted |= has_redaction_marker(plain);
                         lines.push((line_no, raw.to_owned(), marked));
                         self.emit_frame(
                             Runtime::Python,
@@ -601,7 +799,7 @@ impl StreamCollapser {
                     had_leading_space,
                 } => {
                     if let Some(path) = parse_rust_at(plain) {
-                        has_redacted |= plain.contains("[redacted:");
+                        has_redacted |= has_redaction_marker(plain);
                         let (is_workspace, pkg) =
                             self.classifier.classify_rust(&symbol, Some(path));
                         self.last_rust_index = Some(index);
@@ -647,7 +845,7 @@ impl StreamCollapser {
                     mut has_redacted,
                 } => {
                     if let Some(path) = parse_go_location(plain) {
-                        has_redacted |= plain.contains("[redacted:");
+                        has_redacted |= has_redaction_marker(plain);
                         let (is_workspace, pkg) = self.classifier.classify_go(&func, path);
                         self.emit_frame(
                             Runtime::Go,
@@ -708,13 +906,14 @@ impl StreamCollapser {
                 indent_str: leading_ws(plain).to_owned(),
                 is_workspace,
                 pkg,
-                has_redacted: plain.contains("[redacted:"),
+                has_redacted: has_redaction_marker(plain),
                 saw_source: false,
             });
             return;
         }
 
-        // 2-4. Single-line frames: Java/Kotlin/Scala, Node/V8/Deno/Bun, Dart/Flutter.
+        // 2-8. Single-line frames: Java/Kotlin/Scala, Node/V8/Deno/Bun, .NET/C#,
+        // Dart/Flutter, PHP/Laravel/Symfony, Ruby/Rails, and Elixir/OTP.
         let single = parse_java_frame(plain)
             .map(|(sym, src)| (Runtime::Java, self.classifier.classify_java(sym, src)))
             .or_else(|| {
@@ -722,8 +921,26 @@ impl StreamCollapser {
                     .map(|loc| (Runtime::Node, self.classifier.classify_node(loc)))
             })
             .or_else(|| {
+                parse_dotnet_frame(plain).map(|(sym, path)| {
+                    (Runtime::DotNet, self.classifier.classify_dotnet(sym, path))
+                })
+            })
+            .or_else(|| {
                 parse_dart_frame(plain)
                     .map(|loc| (Runtime::Dart, self.classifier.classify_dart(loc)))
+            })
+            .or_else(|| {
+                parse_php_frame(plain)
+                    .map(|path| (Runtime::Php, self.classifier.classify_php(path)))
+            })
+            .or_else(|| {
+                parse_ruby_frame(plain)
+                    .map(|path| (Runtime::Ruby, self.classifier.classify_ruby(path)))
+            })
+            .or_else(|| {
+                parse_elixir_frame(plain).map(|(app, path)| {
+                    (Runtime::Elixir, self.classifier.classify_elixir(app, path))
+                })
             });
         if let Some((runtime, (is_workspace, pkg))) = single {
             self.saw_rust_header = false;
@@ -733,7 +950,7 @@ impl StreamCollapser {
                 Frame {
                     lines: vec![(line_no, raw.to_owned(), marked)],
                     is_workspace,
-                    has_redacted: plain.contains("[redacted:"),
+                    has_redacted: has_redaction_marker(plain),
                     pkg,
                     indent: leading_ws(plain).to_owned(),
                 },
@@ -742,7 +959,7 @@ impl StreamCollapser {
             return;
         }
 
-        // 5. Rust backtrace frame candidate (`   0: symbol`)
+        // 9. Rust backtrace frame candidate (`   0: symbol`)
         if let Some((indent_str, index, symbol)) = parse_rust_frame(plain) {
             if self.run_runtime.is_some_and(|rt| rt != Runtime::Rust) {
                 self.flush_run(out, true);
@@ -755,13 +972,13 @@ impl StreamCollapser {
                 marked,
                 symbol: symbol.to_owned(),
                 indent_str: indent_str.to_owned(),
-                has_redacted: plain.contains("[redacted:"),
+                has_redacted: has_redaction_marker(plain),
                 had_leading_space: !indent_str.is_empty(),
             });
             return;
         }
 
-        // 5. Go frame candidate (`pkg.fn(...)` or `created by ...`)
+        // 10. Go frame candidate (`pkg.fn(...)` or `created by ...`)
         if is_go_func_line(plain) {
             self.saw_rust_header = false;
             self.last_rust_index = None;
@@ -775,7 +992,7 @@ impl StreamCollapser {
                 marked,
                 func: trimmed.to_owned(),
                 indent_str: leading_ws(plain).to_owned(),
-                has_redacted: plain.contains("[redacted:"),
+                has_redacted: has_redaction_marker(plain),
             });
             return;
         }
@@ -1241,6 +1458,410 @@ fn parse_go_location(plain: &str) -> Option<&str> {
     }
     let caps = GO_LOC.captures(plain)?;
     Some(caps.get(1)?.as_str())
+}
+
+/// Zero-regex parser for .NET / C# stack frames:
+/// `   at System.Net.Http.HttpClient.<SendAsync>g__Core|83_0(...)`
+/// `   at Microsoft.AspNetCore.Routing.EndpointMiddleware.Invoke(HttpContext httpContext)`
+/// `   at MyApp.Services.OrderService.Create(Order order) in /workspace/src/OrderService.cs:line 42`
+/// `   at MyApp.Api.OrdersController.Post() in C:\repo\src\OrdersController.cs:line 18`
+fn parse_dotnet_frame(plain: &str) -> Option<(&str, Option<&str>)> {
+    if !plain.starts_with([' ', '\t']) {
+        return None;
+    }
+    let trimmed = plain.trim_start();
+    let rest = trimmed
+        .strip_prefix("at ")
+        .or_else(|| trimmed.strip_prefix("at\t"))?
+        .trim_end();
+    if rest.is_empty() {
+        return None;
+    }
+
+    // Optional ` in <path>:line <N>` suffix after the parameter list `)`.
+    let (sig_no_close, source_path) = if let Some((before_line, line_digits)) =
+        rest.rsplit_once(":line ")
+        && !line_digits.is_empty()
+        && line_digits.bytes().all(|b| b.is_ascii_digit())
+        && let Some((sig, path)) = before_line.split_once(") in ")
+        && !path.trim().is_empty()
+    {
+        (sig, Some(path.trim()))
+    } else if let Some(sig) = rest.strip_suffix(')') {
+        (sig, None)
+    } else {
+        return None;
+    };
+
+    let (symbol, params) = sig_no_close.split_once('(')?;
+    // Node uses `at fn (location)` with a space before `(`; .NET never puts
+    // whitespace between the method name and `(`.
+    if symbol.is_empty() || symbol.ends_with([' ', '\t']) || !looks_like_dotnet_symbol(symbol) {
+        return None;
+    }
+    // Never misclassify Java (`App.java:10`, `Native Method`, `Unknown Source`)
+    // or Node (`node:net:1495:16`, `/app/index.js:10:5`, `<anonymous>`).
+    if source_path.is_none() && (is_java_source(params) || looks_like_node_location(params)) {
+        return None;
+    }
+    if !looks_like_dotnet_params(params) {
+        return None;
+    }
+    Some((symbol, source_path))
+}
+
+fn looks_like_dotnet_symbol(symbol: &str) -> bool {
+    let Some(first) = symbol.as_bytes().first().copied() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'<') {
+        return false;
+    }
+    if symbol.ends_with('.') || symbol.split('.').filter(|s| !s.is_empty()).count() < 2 {
+        return false;
+    }
+    let mut bracket_depth = 0usize;
+    let mut angle_depth = 0usize;
+    for b in symbol.bytes() {
+        match b {
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    return false;
+                }
+                bracket_depth -= 1;
+            }
+            b'<' => angle_depth += 1,
+            b'>' => {
+                if angle_depth == 0 {
+                    return false;
+                }
+                angle_depth -= 1;
+            }
+            b' ' | b'\t' if bracket_depth > 0 || angle_depth > 0 => {}
+            b'/' | b'\\' | b':' | b'"' | b'\'' | b'(' | b')' | b';' | b' ' | b'\t' => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    bracket_depth == 0 && angle_depth == 0
+}
+
+fn looks_like_dotnet_params(params: &str) -> bool {
+    let trimmed = params.trim();
+    if trimmed.is_empty() || trimmed == "..." {
+        return true;
+    }
+    if trimmed.contains("://") || trimmed.contains(['"', '\'', '\r', '\n', ';']) {
+        return false;
+    }
+    // Split on top-level commas (outside `<>`, `[]`, `()`) and require each
+    // parameter declaration to look like `[mod] Type [name]` (1..=4 tokens).
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, b) in trimmed.bytes().enumerate() {
+        match b {
+            b'<' | b'[' | b'(' => depth += 1,
+            b'>' | b']' | b')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                if !looks_like_dotnet_param_item(trimmed[start..idx].trim()) {
+                    return false;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && looks_like_dotnet_param_item(trimmed[start..].trim())
+}
+
+fn looks_like_dotnet_param_item(item: &str) -> bool {
+    if item.is_empty() {
+        return false;
+    }
+    if item == "..." {
+        return true;
+    }
+    // Count top-level whitespace-separated words (outside `<>`, `[]`, `()`).
+    let mut words = 0usize;
+    let mut in_word = false;
+    let mut depth = 0usize;
+    for b in item.bytes() {
+        match b {
+            b'<' | b'[' | b'(' => {
+                if !in_word {
+                    words += 1;
+                    in_word = true;
+                }
+                depth += 1;
+            }
+            b'>' | b']' | b')' => {
+                depth = depth.saturating_sub(1);
+            }
+            b' ' | b'\t' if depth == 0 => {
+                in_word = false;
+            }
+            _ => {
+                if !in_word {
+                    words += 1;
+                    in_word = true;
+                }
+            }
+        }
+    }
+    (1..=4).contains(&words)
+}
+
+/// Zero-regex parser for Ruby / Rails backtrace frames:
+/// `\tfrom /usr/local/bundle/gems/activerecord-7.1.3/lib/.../abstract_adapter.rb:1028:in \`with_raw_connection'`
+/// `    /Users/dev/.rbenv/versions/3.3.0/lib/ruby/gems/3.3.0/gems/actionpack-7.1.3/lib/.../executor.rb:14:in 'call'`
+fn parse_ruby_frame(plain: &str) -> Option<&str> {
+    let trimmed = plain.trim_start();
+    let body = trimmed.trim_end();
+    if !body.ends_with('\'') {
+        return None;
+    }
+    let (before_in, method_quoted) = body.rsplit_once(":in ")?;
+    // Support both classic backtick `` `method' `` and Ruby 3.4 single-quoted `'method'`.
+    let method = method_quoted
+        .strip_prefix('`')
+        .or_else(|| method_quoted.strip_prefix('\''))?
+        .strip_suffix('\'')?;
+    if method.is_empty() || method.contains('\'') {
+        return None;
+    }
+    // Split `<path>:<line>` from the right so Windows drives (`C:/...`),
+    // `<internal:...>` and `(eval at path:line)` keep their colons intact.
+    let (raw_head, line_digits) = before_in.rsplit_once(':')?;
+    if line_digits.is_empty() || !line_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let had_indent = trimmed.len() < plain.len();
+    let (path, had_from) = if let Some(after_from) = raw_head.strip_prefix("from ") {
+        (after_from, true)
+    } else {
+        (raw_head, false)
+    };
+    if path.is_empty() || !looks_like_ruby_path(path, had_indent || had_from) {
+        return None;
+    }
+    Some(path)
+}
+
+fn looks_like_ruby_path(path: &str, indented_or_from: bool) -> bool {
+    if (path.starts_with("<internal:") && path.ends_with('>'))
+        || (path.starts_with("(eval") && path.ends_with(')'))
+    {
+        return true;
+    }
+    let has_space = path.contains([' ', '\t']);
+    if [".rb", ".rake", ".ru", ".erb", ".gemspec"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+    {
+        if !has_space {
+            return true;
+        }
+        return indented_or_from
+            && (is_absolute_path(&normalize_path(path))
+                || path.starts_with("./")
+                || path.starts_with("../"));
+    }
+    // Extensionless Ruby binstubs such as `/usr/local/bundle/bin/rake` or `bin/rails`.
+    indented_or_from && !has_space && (path.contains('/') || path.contains('\\'))
+}
+
+/// Zero-regex parser for PHP / Laravel / Symfony stack frames:
+/// `#0 /workspace/vendor/laravel/framework/src/Illuminate/Pipeline/Pipeline.php(183): ...`
+/// `#2 [internal function]: ...`
+/// `#3 /workspace/app/Services/OrderService.php(42): App\Services\OrderService->create(...)`
+fn parse_php_frame(plain: &str) -> Option<&str> {
+    let trimmed = plain.trim_start();
+    let rest = trimmed.strip_prefix('#')?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let after_num = &rest[digits..];
+    let after_ws = after_num.trim_start_matches([' ', '\t']);
+    if after_ws.len() == after_num.len() || after_ws.is_empty() {
+        return None;
+    }
+    if after_ws.starts_with("[internal function]: ") {
+        return Some("[internal function]");
+    }
+    let (head, call) = after_ws.split_once("): ")?;
+    if call.trim().is_empty() {
+        return None;
+    }
+    let (raw_path, line_digits) = head.rsplit_once('(')?;
+    if line_digits.is_empty() || !line_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Unwrap `...file.php(58) : eval()'d code` suffix if present.
+    let path = if let Some(before_eval) = raw_path
+        .strip_suffix(" : eval()'d code")
+        .or_else(|| raw_path.strip_suffix(" : runtime-created function"))
+        && let Some(inner) = before_eval.strip_suffix(')')
+        && let Some((file_part, inner_line)) = inner.rsplit_once('(')
+        && !inner_line.is_empty()
+        && inner_line.bytes().all(|b| b.is_ascii_digit())
+    {
+        file_part
+    } else {
+        raw_path
+    };
+    if path.is_empty() || path.ends_with([' ', '\t']) || !looks_like_php_path(path) {
+        return None;
+    }
+    Some(path)
+}
+
+fn looks_like_php_path(path: &str) -> bool {
+    if path.starts_with("phar://") {
+        return true;
+    }
+    if [".php", ".phtml", ".inc", ".phar"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+    {
+        return true;
+    }
+    // Extensionless PHP entrypoints such as `/workspace/artisan` or `/workspace/bin/console`.
+    (path.contains('/') || path.contains('\\')) && !path.contains([' ', '\t'])
+}
+
+/// Zero-regex parser for Elixir / OTP stack frames:
+/// `    (plug 1.16.1) lib/plug/router.ex:246: Plug.Router.dispatch/2`
+/// `    (stdlib 5.2) :gen_server.call/3`
+/// `    (elixir 1.16.2) lib/enum.ex:987: Enum."-each/2-lists^foreach/1-0-"/2`
+/// `    (my_app 0.1.0) lib/my_app/orders.ex:42: MyApp.Orders.create/1`
+fn parse_elixir_frame(plain: &str) -> Option<(&str, Option<&str>)> {
+    if !plain.starts_with([' ', '\t']) {
+        return None;
+    }
+    let trimmed = plain.trim_start();
+    let after_open = trimmed.strip_prefix('(')?;
+    let (app_spec, after_app) = after_open.split_once(") ")?;
+    let app = parse_elixir_app_spec(app_spec)?;
+    let rest = after_app.trim_end();
+    if rest.is_empty() {
+        return None;
+    }
+
+    // Form A: `<path>:<line>: <call>`
+    if let Some((file_line, call)) = rest.split_once(": ")
+        && let Some((path, line_digits)) = file_line.rsplit_once(':')
+        && !path.is_empty()
+        && !line_digits.is_empty()
+        && line_digits.bytes().all(|b| b.is_ascii_digit())
+        && looks_like_elixir_path(path)
+        && looks_like_elixir_call(call.trim())
+    {
+        return Some((app, Some(path)));
+    }
+
+    // Form B: bare MFA without file:line, e.g. `:gen_server.call/3` or `Enum.map/2`.
+    if looks_like_elixir_bare_mfa(rest) {
+        return Some((app, None));
+    }
+    None
+}
+
+fn parse_elixir_app_spec(spec: &str) -> Option<&str> {
+    let (app, ver) = match spec.split_once(' ') {
+        Some((a, v)) => (a, Some(v)),
+        None => (spec, None),
+    };
+    let mut app_bytes = app.bytes();
+    if !app_bytes.next().is_some_and(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    if !app_bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        return None;
+    }
+    if let Some(v) = ver
+        && (v.is_empty()
+            || !v.as_bytes()[0].is_ascii_digit()
+            || !v
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_')))
+    {
+        return None;
+    }
+    Some(app)
+}
+
+fn looks_like_elixir_path(path: &str) -> bool {
+    if path.contains([' ', '\t']) && !is_absolute_path(&normalize_path(path)) {
+        return false;
+    }
+    [
+        ".ex", ".exs", ".erl", ".hrl", ".yrl", ".xrl", ".eex", ".heex", ".leex", ".sface",
+    ]
+    .iter()
+    .any(|ext| path.ends_with(ext))
+        || path.starts_with("deps/")
+        || path.contains("/deps/")
+        || path.starts_with("lib/")
+}
+
+fn looks_like_elixir_call(call: &str) -> bool {
+    if matches!(call, "(test)" | "(module)" | "(file)") || has_elixir_arity(call) {
+        return true;
+    }
+    if let Some(after) = call.strip_prefix("anonymous fn/") {
+        return after.bytes().take_while(u8::is_ascii_digit).count() > 0;
+    }
+    // Elixir frames may also print concrete call arguments (`Mod.fun(arg1, arg2)`).
+    looks_like_elixir_args_call(call)
+}
+
+fn has_elixir_arity(s: &str) -> bool {
+    let Some((head, arity)) = s.rsplit_once('/') else {
+        return false;
+    };
+    !head.is_empty() && !arity.is_empty() && arity.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn looks_like_elixir_args_call(s: &str) -> bool {
+    let Some((head, _)) = s.split_once('(') else {
+        return false;
+    };
+    s.ends_with(')') && is_elixir_mfa_head(head)
+}
+
+fn looks_like_elixir_bare_mfa(s: &str) -> bool {
+    if has_elixir_arity(s)
+        && let Some((head, _)) = s.rsplit_once('/')
+    {
+        return is_elixir_mfa_head(head);
+    }
+    looks_like_elixir_args_call(s)
+}
+
+fn is_elixir_mfa_head(head: &str) -> bool {
+    let Some(first) = head.as_bytes().first().copied() else {
+        return false;
+    };
+    if !(first == b':' || first.is_ascii_uppercase()) || !head.contains('.') {
+        return false;
+    }
+    let mut in_quotes = false;
+    for b in head.bytes() {
+        if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && matches!(b, b' ' | b'\t') {
+            return false;
+        }
+    }
+    !in_quotes
 }
 
 // --- Path & Symbol Classification Helpers ---
@@ -1834,6 +2455,229 @@ fn dart_file_pkg(norm: &str) -> Option<String> {
     None
 }
 
+fn is_dotnet_external_path(norm: &str) -> bool {
+    norm.starts_with("/usr/share/dotnet/")
+        || norm.starts_with("/usr/lib/dotnet/")
+        || norm.starts_with("/opt/dotnet/")
+        || norm.starts_with("/_/")
+        || norm.contains("/dotnet/shared/")
+        || norm.contains("/dotnet/packs/")
+        || norm
+            .split('/')
+            .any(|seg| matches!(seg, ".nuget" | "packages" | "obj" | ".dotnet"))
+}
+
+fn is_dotnet_external_namespace(symbol: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "System.",
+        "Microsoft.",
+        "Newtonsoft.",
+        "Npgsql.",
+        "StackExchange.",
+        "Grpc.",
+        "MediatR.",
+        "Serilog.",
+        "AutoMapper.",
+        "FluentValidation.",
+        "Polly.",
+        "Dapper.",
+        "EntityFramework",
+        "Xunit.",
+        "NUnit.",
+        "Moq.",
+        "Castle.",
+        "runtime.",
+    ];
+    PREFIXES.iter().any(|p| symbol.starts_with(p))
+}
+
+fn dotnet_pkg_label(symbol: &str, norm_path: Option<&str>) -> String {
+    let mut parts: Vec<&str> = symbol.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 3 {
+        // Drop the method name (last segment).
+        parts.pop();
+        // Drop compiler-generated nested types such as `<CreateAsync>d__4` or `<>c`.
+        while parts.len() > 1 && parts.last().is_some_and(|s| s.starts_with('<')) {
+            parts.pop();
+        }
+        // A generic arity marker (`` ` ``) or nested-type `+` marks the enclosing type,
+        // so the namespace ends right before it.
+        if let Some(idx) = parts
+            .iter()
+            .position(|s| s.contains('`') || s.contains('+') || s.contains('<'))
+        {
+            if idx > 0 {
+                parts.truncate(idx);
+            }
+        } else if parts.len() > 1 {
+            // Drop the enclosing type name.
+            parts.pop();
+        }
+    } else if parts.len() == 2 {
+        parts.pop();
+    }
+    match parts.as_slice() {
+        [a, b, ..] => format!("{a}.{b}"),
+        [a] => (*a).to_owned(),
+        [] => {
+            if let Some(norm) = norm_path
+                && let Some((_, after)) = norm.rsplit_once(".nuget/packages/")
+                && let Some(pkg) = after.split('/').find(|s| !s.is_empty())
+            {
+                return pkg.to_owned();
+            }
+            "dotnet".to_owned()
+        }
+    }
+}
+
+fn is_ruby_bundle_path(norm: &str) -> bool {
+    norm.starts_with("vendor/bundle/")
+        || norm.contains("/vendor/bundle/")
+        || norm.starts_with(".bundle/")
+        || norm.contains("/.bundle/")
+        || norm.starts_with("/usr/local/bundle/")
+}
+
+fn is_ruby_runtime_path(norm: &str) -> bool {
+    norm.contains("/ruby/gems/")
+        || norm.contains("/.rbenv/")
+        || norm.contains("/.rvm/")
+        || norm.contains("/.asdf/")
+        || norm.contains("/.local/share/mise/")
+        || norm.contains("/.mise/")
+        || norm.starts_with("/usr/lib/ruby/")
+        || norm.starts_with("/usr/local/lib/ruby/")
+        || norm.contains("/lib/ruby/")
+        || norm.contains("/site_ruby/")
+        || norm.contains("/vendor_ruby/")
+        || norm.contains("/opt/rubies/")
+        || norm.contains("/Library/Ruby/")
+}
+
+fn ruby_gem_pkg(norm: &str) -> Option<String> {
+    let (_, after) = norm.rsplit_once("/gems/")?;
+    let seg = after.split('/').find(|s| !s.is_empty())?;
+    let name = strip_crate_version(seg);
+    if name.len() < seg.len()
+        || norm.contains("/ruby/gems/")
+        || norm.contains("/bundle/gems/")
+        || norm.contains("/bundler/gems/")
+        || norm.contains("/.rbenv/")
+        || norm.contains("/.rvm/")
+        || norm.contains("/.asdf/")
+        || norm.contains("/.local/share/mise/")
+        || norm.contains("/vendor/bundle/")
+    {
+        Some(name.to_owned())
+    } else {
+        None
+    }
+}
+
+fn php_vendor_pkg(norm: &str) -> Option<String> {
+    let after = norm
+        .rsplit_once("/vendor/")
+        .map(|(_, rest)| rest)
+        .or_else(|| norm.strip_prefix("vendor/"))?;
+    let mut parts = after.split('/').filter(|s| !s.is_empty());
+    let vendor = parts.next()?;
+    if let Some(pkg) = parts.next()
+        && !pkg.ends_with(".php")
+    {
+        return Some(format!("{vendor}/{pkg}"));
+    }
+    Some(vendor.strip_suffix(".php").unwrap_or(vendor).to_owned())
+}
+
+fn php_phar_pkg(norm: &str) -> Option<String> {
+    for seg in norm.split('/') {
+        if let Some(name) = seg.strip_suffix(".phar")
+            && !name.is_empty()
+        {
+            return Some(name.to_owned());
+        }
+    }
+    if norm.contains("/phpunit/") {
+        return Some("phpunit".to_owned());
+    }
+    None
+}
+
+fn is_php_system_path(norm: &str) -> bool {
+    norm.starts_with("/usr/share/php/")
+        || norm.starts_with("/usr/lib/php/")
+        || norm.starts_with("/usr/local/lib/php/")
+        || norm.contains("/pear/")
+}
+
+fn is_elixir_dep_path(norm: &str) -> bool {
+    norm.starts_with("deps/")
+        || norm.contains("/deps/")
+        || norm.starts_with("_build/")
+        || norm.contains("/_build/")
+}
+
+fn is_elixir_external_app(app: &str) -> bool {
+    const APPS: &[&str] = &[
+        "stdlib",
+        "kernel",
+        "elixir",
+        "erts",
+        "logger",
+        "crypto",
+        "ssl",
+        "inets",
+        "eex",
+        "ex_unit",
+        "mix",
+        "iex",
+        "public_key",
+        "asn1",
+        "plug",
+        "plug_cowboy",
+        "bandit",
+        "thousand_island",
+        "cowboy",
+        "cowlib",
+        "ranch",
+        "phoenix",
+        "phoenix_live_view",
+        "phoenix_pubsub",
+        "phoenix_html",
+        "phoenix_template",
+        "phoenix_ecto",
+        "ecto",
+        "ecto_sql",
+        "postgrex",
+        "myxql",
+        "db_connection",
+        "telemetry",
+        "jason",
+        "finch",
+        "mint",
+        "req",
+        "tesla",
+        "oban",
+        "absinthe",
+        "swoosh",
+        "nimble_pool",
+    ];
+    APPS.contains(&app)
+}
+
+fn has_redaction_marker(plain: &str) -> bool {
+    if !plain.contains('[') {
+        return false;
+    }
+    plain.contains("[redacted:")
+        || plain.contains("[REDACTED:")
+        || plain
+            .as_bytes()
+            .windows(10)
+            .any(|w| w.eq_ignore_ascii_case(b"[redacted:"))
+}
+
 fn leading_ws(line: &str) -> &str {
     let trimmed = line.trim_start();
     &line[..line.len() - trimmed.len()]
@@ -2284,5 +3128,616 @@ mod tests {
         assert!(out.contains("   8: clap_cli::parse_args\n"), "{out}");
         assert!(!out.contains("tokio_util::task::TaskTracker"), "{out}");
         assert!(!out.contains("axum_core::extract::from_request"), "{out}");
+    }
+
+    #[test]
+    fn dotnet_aspnet_stack_trace_collapses_framework_preserves_workspace_and_dividers() {
+        let trace = concat!(
+            "System.InvalidOperationException: Order creation failed\n",
+            "   at System.Net.Http.HttpClient.<SendAsync>g__Core|83_0(HttpRequestMessage request, CancellationToken cancellationToken)\n",
+            "   at System.Net.Http.HttpClient.SendAsync(HttpRequestMessage request)\n",
+            "   at System.Net.Http.HttpMessageInvoker.SendAsync(HttpRequestMessage request)\n",
+            "   at System.Runtime.CompilerServices.TaskAwaiter.ThrowForNonSuccess(Task task)\n",
+            "   at System.Runtime.CompilerServices.TaskAwaiter.HandleNonSuccessAndDebuggerNotification(Task task)\n",
+            "   at MyApp.Services.OrderService.Create(Order order) in /workspace/src/OrderService.cs:line 42\n",
+            "--- End of stack trace from previous location ---\n",
+            "   at System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw()\n",
+            "   at Microsoft.AspNetCore.Mvc.Infrastructure.ActionMethodExecutor.TaskOfIActionResultExecutor.Execute(ActionContext actionContext)\n",
+            "   at Microsoft.AspNetCore.Routing.EndpointMiddleware.Invoke(HttpContext httpContext)\n",
+            "   at Microsoft.AspNetCore.Diagnostics.DeveloperExceptionPageMiddlewareImpl.Invoke(HttpContext context)\n",
+            "   at Microsoft.AspNetCore.Server.Kestrel.Core.Internal.Http.HttpProtocol.ProcessRequests[TContext](IHttpApplication`1 application)\n",
+            "   at Npgsql.NpgsqlConnector.<ReadMessageLong>d__234.MoveNext() in /home/dev/.nuget/packages/npgsql/8.0.3/src/Npgsql/NpgsqlConnector.cs:line 123\n",
+            "   at Xunit.Assert.Equal(Object expected, Object actual) in /workspace/packages/xunit.assert/Assert.cs:line 99\n",
+            "   at MyApp.Generated.Router.Dispatch() in /workspace/obj/Debug/net8.0/Router.g.cs:line 14\n",
+            "   at MyApp.Api.OrdersController.Post() in /workspace/src/OrdersController.cs:line 18\n",
+        );
+        let out = collapse(trace, Some(Path::new("/workspace")), Some("stderr"))
+            .expect(".NET ASP.NET trace should collapse framework runs");
+        assert!(
+            out.len() * 2 < trace.len(),
+            "raw={}, out={}\n{out}",
+            trace.len(),
+            out.len()
+        );
+
+        // Header, throw-site, divider, and workspace frames stay verbatim.
+        assert!(
+            out.contains("System.InvalidOperationException: Order creation failed\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("   at System.Net.Http.HttpClient.<SendAsync>g__Core|83_0("),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "   at MyApp.Services.OrderService.Create(Order order) in /workspace/src/OrderService.cs:line 42\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("--- End of stack trace from previous location ---\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "   at MyApp.Api.OrdersController.Post() in /workspace/src/OrdersController.cs:line 18\n"
+            ),
+            "{out}"
+        );
+
+        // External framework runs collapse with top-2 namespace labels and exact line ranges.
+        assert!(
+            out.contains(
+                "   [… 4 runtime/dependency frames (System.Net, System.Runtime) in stderr:3-6]\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "   [… 7 runtime/dependency frames (Microsoft.AspNetCore, Npgsql) in stderr:10-16]\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .filter(|l| is_summary_line(l))
+                .all(|l| normalize_summary_for_dedup(l).is_some()),
+            "{out}"
+        );
+
+        // Windows workspace paths (`C:\repo\src\...`) stay pinned verbatim while Xunit / .NET SDK collapse.
+        let win_trace = concat!(
+            "Xunit.Sdk.EqualException: Assert.Equal() Failure\n",
+            "   at Xunit.Assert.Equal(Int32 expected, Int32 actual)\n",
+            "   at Xunit.Assert.Equal(Object expected, Object actual)\n",
+            "   at Xunit.Assert.True(Boolean condition)\n",
+            "   at System.Runtime.CompilerServices.TaskAwaiter.GetResult() in /usr/share/dotnet/shared/Microsoft.NETCore.App/8.0.0/TaskAwaiter.cs:line 10\n",
+            "   at MyApp.Api.OrdersController.Post() in C:\\repo\\src\\OrdersController.cs:line 18\n",
+        );
+        let win_out = collapse(win_trace, Some(Path::new(r"C:\repo")), Some("stderr"))
+            .expect("Windows .NET trace should collapse Xunit frames");
+        assert!(
+            win_out.contains("   at MyApp.Api.OrdersController.Post() in C:\\repo\\src\\OrdersController.cs:line 18\n"),
+            "{win_out}"
+        );
+        assert!(
+            win_out.contains(
+                "   [… 3 runtime/dependency frames (Xunit, System.Runtime) in stderr:3-5]\n"
+            ),
+            "{win_out}"
+        );
+
+        // Disambiguation: never confuse Java or Node frames with .NET!
+        assert!(parse_dotnet_frame("\tat com.example.App.main(App.java:10)").is_none());
+        assert!(parse_dotnet_frame("\tat com.example.App.main(Unknown Source)").is_none());
+        assert!(
+            parse_dotnet_frame(
+                "\tat java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke0(Native Method)"
+            )
+            .is_none()
+        );
+        assert!(parse_dotnet_frame("    at foo (/app/index.js:10:5)").is_none());
+        assert!(parse_dotnet_frame("    at Object.<anonymous> (/app/src/index.js:10:5)").is_none());
+        assert!(
+            parse_dotnet_frame("    at TCPConnectWrap.afterConnect (node:net:1495:16)").is_none()
+        );
+        assert!(
+            parse_java_frame(
+                "   at Microsoft.AspNetCore.Routing.EndpointMiddleware.Invoke(HttpContext httpContext)"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_node_frame(
+                "   at Microsoft.AspNetCore.Routing.EndpointMiddleware.Invoke(HttpContext httpContext)"
+            )
+            .is_none()
+        );
+        assert!(is_inline_frame(
+            "   at MyApp.Services.OrderService.Create(Order order) in /workspace/src/OrderService.cs:line 42"
+        ));
+    }
+
+    #[test]
+    fn ruby_rails_backtrace_collapses_gems_and_stdlib_preserves_workspace_both_quote_styles() {
+        let trace = concat!(
+            "/workspace/app/services/order_service.rb:42:in `create': PG::UniqueViolation (ActiveRecord::RecordNotUnique)\n",
+            "\tfrom /workspace/app/services/order_service.rb:42:in `create'\n",
+            "\tfrom /usr/local/bundle/gems/activerecord-7.1.3/lib/active_record/connection_adapters/abstract_adapter.rb:1028:in `with_raw_connection'\n",
+            "\tfrom /usr/local/bundle/gems/activerecord-7.1.3/lib/active_record/connection_adapters/postgresql_adapter.rb:894:in 'exec_params'\n",
+            "\tfrom /usr/local/bundle/gems/activerecord-7.1.3/lib/active_record/persistence.rb:102:in `save!'\n",
+            "    /Users/dev/.rbenv/versions/3.3.0/lib/ruby/gems/3.3.0/gems/actionpack-7.1.3/lib/action_dispatch/middleware/executor.rb:14:in `call'\n",
+            "    /Users/dev/.rbenv/versions/3.3.0/lib/ruby/gems/3.3.0/gems/actionpack-7.1.3/lib/action_dispatch/middleware/static.rb:25:in 'ActionDispatch::Static#call'\n",
+            "\tfrom /workspace/app/controllers/orders_controller.rb:18:in 'OrdersController#create'\n",
+            "\tfrom /workspace/vendor/bundle/ruby/3.3.0/gems/rack-3.0.10/lib/rack/head.rb:15:in `call'\n",
+            "\tfrom /usr/local/bundle/gems/rspec-core-3.13.0/lib/rspec/core/example.rb:263:in `instance_exec'\n",
+            "\tfrom /Users/dev/.local/share/mise/installs/ruby/3.3.0/lib/ruby/3.3.0/tsort.rb:228:in `tsort_each'\n",
+            "\tfrom <internal:kernel>:187:in `loop'\n",
+            "\tfrom /usr/lib/ruby/3.3.0/net/http.rb:1520:in `transport_request'\n",
+            "\tfrom /workspace/gems/billing/lib/billing.rb:12:in `charge'\n",
+        );
+        let out = collapse(trace, Some(Path::new("/workspace")), Some("stderr"))
+            .expect("Ruby/Rails backtrace should collapse gem and stdlib runs");
+        assert!(
+            out.len() * 2 < trace.len(),
+            "raw={}, out={}\n{out}",
+            trace.len(),
+            out.len()
+        );
+
+        // Exception header and ALL workspace frames (including Ruby 3.4 single-quoted and monorepo `gems/`) stay verbatim.
+        assert!(
+            out.contains(
+                "/workspace/app/services/order_service.rb:42:in `create': PG::UniqueViolation (ActiveRecord::RecordNotUnique)\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("\tfrom /workspace/app/services/order_service.rb:42:in `create'\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "\tfrom /workspace/app/controllers/orders_controller.rb:18:in 'OrdersController#create'\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("\tfrom /workspace/gems/billing/lib/billing.rb:12:in `charge'\n"),
+            "{out}"
+        );
+
+        // Collapsed runs report exact gem names (`activerecord`, `actionpack`, `ruby`, `rack`) and line ranges.
+        assert!(
+            out.contains(
+                "\t[… 5 runtime/dependency frames (activerecord, actionpack) in stderr:3-7]\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("\t[… 5 runtime/dependency frames (ruby, rack) in stderr:9-13]\n"),
+            "{out}"
+        );
+        assert!(is_inline_frame(
+            "\tfrom /usr/local/bundle/gems/rspec-core-3.13.0/lib/rspec/core/example.rb:263:in 'RSpec::Core::Example#instance_exec'"
+        ));
+        assert!(!is_inline_frame(
+            "/workspace/app/services/order_service.rb:42:in `create': PG::UniqueViolation (ActiveRecord::RecordNotUnique)"
+        ));
+    }
+
+    #[test]
+    fn php_laravel_symfony_stack_trace_collapses_vendor_and_internal_preserves_workspace_and_main()
+    {
+        let trace = concat!(
+            "PHP Fatal error:  Uncaught RuntimeException: Order failed in /workspace/app/Services/OrderService.php:42\n",
+            "Stack trace:\n",
+            "#0 /workspace/app/Services/OrderService.php(42): App\\Services\\OrderService->create(Object(App\\Models\\Order))\n",
+            "#1 /workspace/vendor/laravel/framework/src/Illuminate/Pipeline/Pipeline.php(183): Illuminate\\Pipeline\\Pipeline->Illuminate\\Pipeline\\{closure}(Object(Illuminate\\Http\\Request))\n",
+            "#2 /workspace/vendor/laravel/framework/src/Illuminate/Routing/Pipeline.php(33): Illuminate\\Pipeline\\Pipeline->Illuminate\\Pipeline\\{closure}(Object(Illuminate\\Http\\Request))\n",
+            "#3 /workspace/vendor/symfony/http-kernel/HttpKernel.php(166): Symfony\\Component\\HttpKernel\\HttpKernel->handleRaw(Object(Illuminate\\Http\\Request), 1)\n",
+            "#4 [internal function]: Illuminate\\Routing\\Controller->callAction('store', Array)\n",
+            "#5 phar:///usr/local/bin/phpunit.phar/phpunit/Framework/TestCase.php(1548): PHPUnit\\Framework\\TestCase->runTest()\n",
+            "#6 /workspace/app/Http/Controllers/OrderController.php(29): App\\Http\\Controllers\\OrderController->store(Object(Illuminate\\Http\\Request))\n",
+            "#7 /workspace/vendor/phpunit/phpunit/src/Framework/TestCase.php(1120): PHPUnit\\Framework\\TestCase->runBare()\n",
+            "#8 /workspace/vendor/phpunit/phpunit/src/Framework/TestResult.php(728): PHPUnit\\Framework\\TestCase->run(Object(PHPUnit\\Framework\\TestResult))\n",
+            "#9 /usr/share/php/PHPUnit/TextUI/Command.php(101): PHPUnit\\TextUI\\Command->run(Array, true)\n",
+            "#10 {main}\n",
+            "  thrown in /workspace/app/Services/OrderService.php on line 42\n",
+        );
+        let out = collapse(trace, Some(Path::new("/workspace")), Some("stderr"))
+            .expect("PHP/Laravel/Symfony trace should collapse vendor/internal runs");
+        assert!(
+            out.len() * 2 < trace.len(),
+            "raw={}, out={}\n{out}",
+            trace.len(),
+            out.len()
+        );
+
+        // Header, workspace frames, `{main}` boundary, and `thrown in` footer stay verbatim.
+        assert!(
+            out.contains("PHP Fatal error:  Uncaught RuntimeException"),
+            "{out}"
+        );
+        assert!(
+            out.contains("#0 /workspace/app/Services/OrderService.php(42): "),
+            "{out}"
+        );
+        assert!(
+            out.contains("#6 /workspace/app/Http/Controllers/OrderController.php(29): "),
+            "{out}"
+        );
+        assert!(out.contains("#10 {main}\n"), "{out}");
+        assert!(
+            out.contains("  thrown in /workspace/app/Services/OrderService.php on line 42\n"),
+            "{out}"
+        );
+
+        // Vendor packages (`laravel/framework`, `symfony/http-kernel`, `phpunit/phpunit`) collapse with exact ranges.
+        assert!(
+            out.contains(
+                "[… 5 runtime/dependency frames (laravel/framework, symfony/http-kernel) in stderr:4-8]\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "[… 3 runtime/dependency frames (phpunit/phpunit, php) in stderr:10-12]\n"
+            ),
+            "{out}"
+        );
+
+        // Disambiguation from Dart & Rust.
+        assert!(parse_php_frame("#0  AuthService.login (package:app/auth.dart:42:5)").is_none());
+        assert!(
+            parse_dart_frame(
+                "#0 /workspace/vendor/laravel/framework/src/Illuminate/Pipeline/Pipeline.php(183): Illuminate\\Pipeline\\Pipeline->run()"
+            )
+            .is_none()
+        );
+        assert!(parse_php_frame("   0: std::panicking::begin_panic_handler").is_none());
+        assert!(is_inline_frame("#2 [internal function]: Foo::bar()"));
+        assert!(is_inline_frame("#10 {main}"));
+    }
+
+    #[test]
+    fn elixir_otp_stack_trace_collapses_framework_and_deps_preserves_workspace_and_disk_check() {
+        let trace = concat!(
+            "** (Postgrex.Error) ERROR 23505 (unique_violation)\n",
+            "    (ecto_sql 3.11.1) lib/ecto/adapters/sql.ex:1054: Ecto.Adapters.SQL.raise_sql_call_error/1\n",
+            "    (ecto_sql 3.11.1) lib/ecto/adapters/sql.ex:952: Ecto.Adapters.SQL.execute/6\n",
+            "    (ecto 3.11.2) lib/ecto/repo/schema.ex:778: Ecto.Repo.Schema.apply/4\n",
+            "    (stdlib 5.2) :gen_server.call/3\n",
+            "    (elixir 1.16.2) lib/enum.ex:987: Enum.\"-each/2-lists^foreach/1-0-\"/2\n",
+            "    (my_app 0.1.0) lib/my_app/orders.ex:42: MyApp.Orders.create/1\n",
+            "    (phoenix 1.7.14) lib/phoenix/router.ex:484: Phoenix.Router.__call__/5\n",
+            "    (plug 1.16.1) lib/plug/router.ex:246: Plug.Router.dispatch/2\n",
+            "    (plug 1.16.1) lib/plug/router.ex:222: Plug.Router.call/2\n",
+            "    (custom_dep 0.4.0) deps/custom_dep/lib/middleware.ex:19: CustomDep.Middleware.call/2\n",
+            "    (cowboy 2.12.0) /workspace/deps/cowboy/src/cowboy_handler.erl:37: :cowboy_handler.execute/2\n",
+        );
+        let out = collapse(trace, Some(Path::new("/workspace")), Some("stderr"))
+            .expect("Elixir/OTP stack trace should collapse framework and deps runs");
+        assert!(
+            out.len() * 2 < trace.len(),
+            "raw={}, out={}\n{out}",
+            trace.len(),
+            out.len()
+        );
+
+        // Exception header, top throw-site frame, and workspace frame stay verbatim.
+        assert!(
+            out.contains("** (Postgrex.Error) ERROR 23505 (unique_violation)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "    (ecto_sql 3.11.1) lib/ecto/adapters/sql.ex:1054: Ecto.Adapters.SQL.raise_sql_call_error/1\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("    (my_app 0.1.0) lib/my_app/orders.ex:42: MyApp.Orders.create/1\n"),
+            "{out}"
+        );
+
+        // OTP/Hex external frames and `deps/` frames collapse with OTP app labels and exact line ranges.
+        assert!(
+            out.contains("    [… 4 runtime/dependency frames (ecto_sql, ecto) in stderr:3-6]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("    [… 5 runtime/dependency frames (plug, phoenix) in stderr:8-12]\n"),
+            "{out}"
+        );
+        assert!(is_inline_frame("    (stdlib 5.2) :gen_server.call/3"));
+        assert!(is_inline_frame(
+            "    (elixir 1.16.2) lib/enum.ex:987: Enum.\"-each/2-lists^foreach/1-0-\"/2"
+        ));
+
+        // When developing `plug` itself on disk (`<root>/lib/plug/router.ex` exists),
+        // `(plug ...)` frames pointing to that workspace file stay pinned verbatim!
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("justless_elixir_ws_{}", std::process::id())),
+        );
+        std::fs::create_dir_all(dir.0.join("lib/plug")).unwrap();
+        std::fs::write(
+            dir.0.join("lib/plug/router.ex"),
+            "defmodule Plug.Router do end\n",
+        )
+        .unwrap();
+        let self_dev = concat!(
+            "** (RuntimeError) bad route\n",
+            "    (plug 1.16.1) lib/plug/router.ex:246: Plug.Router.dispatch/2\n",
+            "    (stdlib 5.2) :gen_server.call/3\n",
+            "    (stdlib 5.2) :lists.foldl/3\n",
+            "    (kernel 9.2) :application_controller.call/2\n",
+            "    (plug 1.16.1) lib/plug/router.ex:222: Plug.Router.call/2\n",
+        );
+        let self_out = collapse(self_dev, Some(&dir.0), Some("stderr"))
+            .expect("stdlib/kernel run should collapse while on-disk plug file stays pinned");
+        assert!(
+            self_out.contains("    (plug 1.16.1) lib/plug/router.ex:222: Plug.Router.call/2\n"),
+            "{self_out}"
+        );
+        assert!(
+            self_out
+                .contains("    [… 3 runtime/dependency frames (stdlib, kernel) in stderr:3-5]\n"),
+            "{self_out}"
+        );
+    }
+
+    #[test]
+    fn new_runtimes_redaction_safety_and_fail_closed_negatives() {
+        // 1. `[REDACTED:...]` and `[redacted:...]` markers inside external runs are NEVER collapsed.
+        let dotnet_redacted = concat!(
+            "System.Exception: auth\n",
+            "   at System.Net.Http.HttpClient.SendAsync()\n",
+            "   at Microsoft.AspNetCore.Routing.EndpointMiddleware.Invoke(HttpContext ctx)\n",
+            "   at Microsoft.AspNetCore.Routing.Router.Route(HttpContext ctx) in /home/[REDACTED:user:4f1c]/.nuget/packages/a/Router.cs:line 10\n",
+            "   at Microsoft.AspNetCore.Server.Kestrel.Run()\n",
+            "   at Microsoft.AspNetCore.Server.Kestrel.Listen()\n",
+        );
+        assert_eq!(
+            collapse(
+                dotnet_redacted,
+                Some(Path::new("/workspace")),
+                Some("stderr")
+            ),
+            None
+        );
+
+        let ruby_redacted = concat!(
+            "RuntimeError: auth\n",
+            "\tfrom /workspace/app/auth.rb:10:in `check'\n",
+            "\tfrom /usr/local/bundle/gems/rack-3.0.10/lib/rack/a.rb:1:in `call'\n",
+            "\tfrom /usr/local/bundle/gems/rack-3.0.10/lib/rack/b.rb:2:in `call' [REDACTED:secret:abcd]\n",
+            "\tfrom /usr/local/bundle/gems/rack-3.0.10/lib/rack/c.rb:3:in `call'\n",
+            "\tfrom /usr/local/bundle/gems/rack-3.0.10/lib/rack/d.rb:4:in `call'\n",
+        );
+        assert_eq!(
+            collapse(ruby_redacted, Some(Path::new("/workspace")), Some("stderr")),
+            None
+        );
+
+        let php_redacted = concat!(
+            "RuntimeException: db auth\n",
+            "#0 /workspace/app/Db.php(12): App\\Db::connect()\n",
+            "#1 /workspace/vendor/laravel/framework/src/A.php(1): A::b()\n",
+            "#2 /workspace/vendor/laravel/framework/src/B.php(2): PDO->__construct('pgsql', 'app', '[REDACTED:password:9f12]')\n",
+            "#3 /workspace/vendor/laravel/framework/src/C.php(3): C::d()\n",
+            "#4 /workspace/vendor/laravel/framework/src/D.php(4): D::e()\n",
+        );
+        assert_eq!(
+            collapse(php_redacted, Some(Path::new("/workspace")), Some("stderr")),
+            None
+        );
+
+        let elixir_redacted = concat!(
+            "** (RuntimeError) auth\n",
+            "    (my_app 0.1.0) lib/my_app/db.ex:10: MyApp.Db.connect/0\n",
+            "    (postgrex 0.17.5) lib/postgrex/a.ex:1: Postgrex.A.run/1\n",
+            "    (postgrex 0.17.5) lib/postgrex/protocol.ex:120: Postgrex.Protocol.auth(\"[REDACTED:password:9f12]\")\n",
+            "    (postgrex 0.17.5) lib/postgrex/c.ex:3: Postgrex.C.run/1\n",
+            "    (postgrex 0.17.5) lib/postgrex/d.ex:4: Postgrex.D.run/1\n",
+        );
+        assert_eq!(
+            collapse(
+                elixir_redacted,
+                Some(Path::new("/workspace")),
+                Some("stderr")
+            ),
+            None
+        );
+
+        // 2. Fail-closed on normal prose, markdown headings, and numbered/parenthesized lists.
+        let non_traces = [
+            "1. First item in list",
+            "2. Second item in list",
+            "#1 Heading (notes)",
+            "#1 item (2): description",
+            "#1 item(2): description",
+            "#42 fix login bug (WIP)",
+            "    (1) first step in checklist",
+            "    (note 1.0) please check the config before deploying",
+            "    (step 2) do something/1",
+            "  at example.com (see documentation)",
+            "  at step.1(please check the logs right now because it failed)",
+            "  See /foo/bar.rb:12:in 'notes'",
+        ];
+        for line in non_traces {
+            assert!(
+                !is_inline_frame(line),
+                "non-stacktrace line falsely matched is_inline_frame: {line:?}"
+            );
+        }
+        let prose_doc = non_traces.join("\n") + "\n";
+        assert_eq!(
+            collapse(&prose_doc, Some(Path::new("/workspace")), Some("stdout")),
+            None
+        );
+
+        // 3. Fewer than MIN_COLLAPSE_FRAMES (3) external frames stay untouched.
+        let short_elixir = concat!(
+            "** (RuntimeError) boom\n",
+            "    (my_app 0.1.0) lib/my_app/orders.ex:42: MyApp.Orders.create/1\n",
+            "    (plug 1.16.1) lib/plug/router.ex:246: Plug.Router.dispatch/2\n",
+            "    (phoenix 1.7.14) lib/phoenix/router.ex:484: Phoenix.Router.__call__/5\n",
+        );
+        assert_eq!(
+            collapse(short_elixir, Some(Path::new("/workspace")), Some("stderr")),
+            None
+        );
+    }
+
+    #[test]
+    fn deep_dotnet_ruby_php_elixir_traces_achieve_high_collapse_ratios() {
+        let root = Some(Path::new("/workspace"));
+
+        // 1. 40-frame .NET ASP.NET / MediatR / EF Core / runtime trace (including `(...)` params).
+        let mut dotnet = String::from("System.TimeoutException: Upstream payment timed out\n");
+        dotnet.push_str("   at System.Net.Http.HttpClient.<SendAsync>g__Core|83_0(...)\n");
+        for i in 0..18 {
+            dotnet.push_str(&format!(
+                "   at Microsoft.AspNetCore.Routing.EndpointMiddleware.InvokeStep{i}(HttpContext httpContext)\n"
+            ));
+        }
+        dotnet.push_str(
+            "   at MyApp.Services.OrderService.Create(Order order) in /workspace/src/OrderService.cs:line 42\n",
+        );
+        for i in 0..15 {
+            dotnet.push_str(&format!(
+                "   at MediatR.Pipeline.RequestExceptionProcessorBehavior`2.HandleStep{i}(TRequest request)\n"
+            ));
+        }
+        dotnet.push_str("   at EntityFrameworkCore.Proxies.ProxyFactory.Create()\n");
+        dotnet.push_str("   at Dapper.SqlMapper.Query(IDbConnection cnn)\n");
+        dotnet.push_str("   at runtime.Worker.Dispatch()\n");
+        let dotnet_out = collapse(&dotnet, root, Some("stderr")).unwrap();
+        assert!(
+            dotnet_out.len() * 5 < dotnet.len(),
+            ".NET reduction <80%: raw={}, out={}\n{dotnet_out}",
+            dotnet.len(),
+            dotnet_out.len()
+        );
+        assert!(
+            dotnet_out.contains("/workspace/src/OrderService.cs:line 42"),
+            "{dotnet_out}"
+        );
+
+        // 2. 40-frame Ruby / Rails trace covering `.rvm`, `.asdf`, `.bundle`, and gems.
+        let mut ruby = String::from(
+            "/workspace/app/services/order_service.rb:42:in `create': timeout (Net::ReadTimeout)\n",
+        );
+        ruby.push_str("\tfrom /workspace/app/services/order_service.rb:42:in `create'\n");
+        for i in 0..32 {
+            ruby.push_str(&format!(
+                "\tfrom /usr/local/bundle/gems/activerecord-7.1.3/lib/active_record/connection_adapters/abstract_adapter.rb:{}:in `with_raw_connection'\n",
+                1000 + i
+            ));
+        }
+        ruby.push_str(
+            "\tfrom /Users/dev/.rvm/rubies/ruby-3.3.0/lib/ruby/3.3.0/net/http.rb:120:in 'request'\n",
+        );
+        ruby.push_str(
+            "\tfrom /Users/dev/.asdf/installs/ruby/3.3.0/lib/ruby/3.3.0/timeout.rb:99:in 'timeout'\n",
+        );
+        ruby.push_str("\tfrom /workspace/.bundle/plugin/hook.rb:12:in `run'\n");
+        ruby.push_str("\tfrom /workspace/app/controllers/orders_controller.rb:18:in 'create'\n");
+        let ruby_out = collapse(&ruby, root, Some("stderr")).unwrap();
+        assert!(
+            ruby_out.len() * 5 < ruby.len(),
+            "Ruby reduction <80%: raw={}, out={}\n{ruby_out}",
+            ruby.len(),
+            ruby_out.len()
+        );
+        assert!(
+            ruby_out.contains("orders_controller.rb:18:in 'create'"),
+            "{ruby_out}"
+        );
+
+        // 3. 40-frame PHP / Laravel / Symfony trace including `eval()'d code`.
+        let mut php = String::from(
+            "PHP Fatal error:  Uncaught RuntimeException: Order failed in /workspace/app/Services/OrderService.php:42\nStack trace:\n",
+        );
+        php.push_str(
+            "#0 /workspace/app/Services/OrderService.php(42): App\\Services\\OrderService->create()\n",
+        );
+        for i in 1..=34 {
+            php.push_str(&format!(
+                "#{i} /workspace/vendor/laravel/framework/src/Illuminate/Pipeline/Pipeline.php({}): Illuminate\\Pipeline\\Pipeline->Illuminate\\Pipeline\\{{closure}}(Object(Illuminate\\Http\\Request))\n",
+                150 + i
+            ));
+        }
+        php.push_str(
+            "#35 /workspace/vendor/laravel/framework/src/Illuminate/View/Engines/PhpEngine.php(58) : eval()'d code(12): Illuminate\\View\\Engines\\PhpEngine->evaluatePath()\n",
+        );
+        php.push_str(
+            "#36 /workspace/public/index.php(51): Illuminate\\Foundation\\Http\\Kernel->handle()\n",
+        );
+        php.push_str("#37 {main}\n");
+        let php_out = collapse(&php, root, Some("stderr")).unwrap();
+        assert!(
+            php_out.len() * 5 < php.len(),
+            "PHP reduction <80%: raw={}, out={}\n{php_out}",
+            php.len(),
+            php_out.len()
+        );
+        assert!(
+            php_out.contains("#36 /workspace/public/index.php(51)"),
+            "{php_out}"
+        );
+        assert!(php_out.contains("#37 {main}\n"), "{php_out}");
+
+        // 4. 40-frame Elixir / Phoenix / Bandit / Oban trace + `collapse_numbered` parity.
+        let mut elixir = String::from("** (RuntimeError) checkout failed\n");
+        elixir.push_str("    (my_app 0.1.0) lib/my_app/orders.ex:42: MyApp.Orders.create/1\n");
+        for i in 0..20 {
+            elixir.push_str(&format!(
+                "    (phoenix 1.7.14) lib/phoenix/router.ex:{}: Phoenix.Router.__call__/5\n",
+                400 + i
+            ));
+        }
+        for i in 0..14 {
+            elixir.push_str(&format!(
+                "    (bandit 1.5.5) lib/bandit/pipeline.ex:{}: Bandit.Pipeline.call/4\n",
+                100 + i
+            ));
+        }
+        elixir.push_str(
+            "    (oban 2.18.0) lib/oban/queue/executor.ex:120: Oban.Queue.Executor.perform/1\n",
+        );
+        elixir.push_str(
+            "    (telemetry 1.2.1) deps/telemetry/src/telemetry.erl:321: :telemetry.span/3\n",
+        );
+        elixir.push_str("    (my_app 0.1.0) lib/my_app_web/controllers/order_controller.ex:19: MyAppWeb.OrderController.create/2\n");
+        let elixir_out = collapse(&elixir, root, Some("stderr")).unwrap();
+        assert!(
+            elixir_out.len() * 5 < elixir.len(),
+            "Elixir reduction <80%: raw={}, out={}\n{elixir_out}",
+            elixir.len(),
+            elixir_out.len()
+        );
+        assert!(
+            elixir_out.contains("lib/my_app_web/controllers/order_controller.ex:19"),
+            "{elixir_out}"
+        );
+        let numbered: Vec<(usize, String)> = elixir
+            .split_inclusive('\n')
+            .enumerate()
+            .map(|(i, s)| (i + 101, s.to_owned()))
+            .collect();
+        let numbered_out = collapse_numbered(&numbered, root, Some("stderr")).unwrap();
+        assert!(
+            numbered_out.contains("in stderr:103-138]"),
+            "{numbered_out}"
+        );
     }
 }
