@@ -34,6 +34,7 @@ use justless_core::workspace::{Location, Settings, Workspace, display_path};
 use justless_reports::lockdiff::{
     SVG_FOLD_CHANGED_LINES, is_generated_path, is_lockfile_path, is_svg_path,
 };
+use justless_syntax::idl_graph::{self, IdlLanguage};
 use justless_syntax::polyglot::{Grammar, Parsers};
 use justless_syntax::rust_syntax::Kind;
 
@@ -180,6 +181,14 @@ impl FileCategory {
     }
 }
 
+fn is_idl_file(file: &str) -> bool {
+    IdlLanguage::for_file(file).is_some()
+}
+
+fn is_schema_file(file: &str) -> bool {
+    is_idl_file(file) || Grammar::for_file(file) == Some(Grammar::Sql)
+}
+
 fn is_review_test_file(file: &str) -> bool {
     is_any_test_file(file) || is_polyglot_test_file(file) || is_dart_test_path(file)
 }
@@ -192,7 +201,7 @@ fn classify_file(index: &Index, path: &str, churn: usize) -> FileCategory {
         FileCategory::Generated
     } else if is_review_test_file(path) {
         FileCategory::Test
-    } else if language(path).is_some() || index.grammar(path).is_some() {
+    } else if language(path).is_some() || index.grammar(path).is_some() || is_schema_file(path) {
         FileCategory::Source
     } else {
         FileCategory::Other
@@ -915,17 +924,21 @@ impl<'a> ReviewGraph<'a> {
             }
         };
 
-        let structural =
-            |edge: &Edge| !edge.inferred || matches!(edge.kind, Kind::Route | Kind::Data);
+        let self_is_idl = is_idl_file(self_meta.path);
+        let structural = |edge: &Edge, other: usize| {
+            !edge.inferred
+                || matches!(edge.kind, Kind::Route | Kind::Data)
+                || self_is_idl != is_idl_file(self.files.files[self.files.def_file[other]].path)
+        };
         for edge in index.incoming(id) {
-            if structural(edge)
-                && let Some(from) = edge.from
+            if let Some(from) = edge.from
+                && structural(edge, from)
             {
                 inspect(from, true);
             }
         }
         for edge in index.outgoing(id) {
-            if structural(edge) {
+            if structural(edge, edge.to) {
                 inspect(edge.to, false);
             }
         }
@@ -961,6 +974,19 @@ fn is_entrypoint_main(def: &Definition) -> bool {
     is_callable(def) && matches!(name(def).rsplit("::").next(), Some("main" | "Main"))
 }
 
+/// Whether a changed symbol with zero reachable tests represents a genuine
+/// unit-test coverage gap. Declarative IDL/SQL schema files (`.proto`,
+/// `.graphql`/`.gql`, `.prisma`, `.sql`) define data contracts and DDL rather
+/// than host-language unit-tested functions, so they never emit false coverage
+/// gaps while still surfacing any downstream tests reached through callers.
+fn is_coverage_gap_candidate(def: &Definition) -> bool {
+    !def.test
+        && !is_review_test_file(&def.location.file)
+        && !is_schema_file(&def.location.file)
+        && is_callable(def)
+        && !is_entrypoint_main(def)
+}
+
 #[derive(Clone)]
 struct TestFileHit {
     hops: usize,
@@ -987,11 +1013,7 @@ pub(crate) fn changed_symbol_coverage(
     let (sym_tests, sym_files, _) = tests_for_symbol(index, id, TEST_WALK);
     let def = &index.definitions[id];
     let has_tests = !sym_tests.is_empty() || !sym_files.is_empty();
-    let is_gap = !has_tests
-        && !def.test
-        && !is_review_test_file(&def.location.file)
-        && is_callable(def)
-        && !is_entrypoint_main(def);
+    let is_gap = !has_tests && is_coverage_gap_candidate(def);
     (sym_tests, is_gap)
 }
 
@@ -2773,7 +2795,9 @@ fn detect_deleted_symbols(
             continue;
         }
         let is_rust = diff.path.ends_with(".rs");
+        let idl_lang = IdlLanguage::for_file(&diff.path);
         if !is_rust
+            && idl_lang.is_none()
             && index.grammar(&diff.path).is_none()
             && Grammar::for_file(&diff.path).is_none()
         {
@@ -2819,6 +2843,12 @@ fn detect_deleted_symbols(
             for sym in syntax.symbols {
                 old_syms.push((sym.path.join("::"), sym.kind.clone(), sym.start, sym.end));
                 parsed_removed.push((sym.start, sym.end, Removed::Rust(sym)));
+            }
+        } else if let Some(idl_lang) = idl_lang {
+            let facts = idl_graph::parse(idl_lang, &text);
+            for def in facts.definitions {
+                old_syms.push((def.path.clone(), def.kind.clone(), def.start, def.end));
+                parsed_removed.push((def.start, def.end, Removed::Foreign(def)));
             }
         } else if let Some(grammar) = Grammar::detect(&diff.path, &text) {
             let p = parsers.get_or_insert_with(Parsers::default);
@@ -3770,11 +3800,7 @@ fn render_review_with_files(
         .iter()
         .filter(|info| {
             let def = &index.definitions[info.id];
-            info.reachable_tests == 0
-                && !def.test
-                && !is_review_test_file(&def.location.file)
-                && is_callable(def)
-                && !is_entrypoint_main(def)
+            info.reachable_tests == 0 && is_coverage_gap_candidate(def)
         })
         .collect();
 
@@ -3869,13 +3895,16 @@ fn render_review_with_files(
             "possible external dependent",
         ));
     }
+    let has_reachable_tests = !sorted_tests.is_empty() || !aggregate_test_files.is_empty();
     if risk_reasons.is_empty() {
         if source_files == 0 && test_files > 0 {
             risk_reasons.push("test-only".into());
         } else if semantic_added == 0 && semantic_deleted == 0 {
             risk_reasons.push("no semantic code edits".into());
-        } else {
+        } else if has_reachable_tests {
             risk_reasons.push("isolated & tested".into());
+        } else {
+            risk_reasons.push("isolated".into());
         }
     }
 
@@ -6319,5 +6348,496 @@ mod tests {
                 .any(|t| t["name"] == "tests::test_top_layer" && t["hops"] == 7),
             "expected test_top_layer at 7 hops: {tests:#?}"
         );
+    }
+
+    #[test]
+    fn review_traces_idl_and_sql_schema_blast_radius_without_false_coverage_gaps() {
+        let (_dir, root) = init_git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"schemarev\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", "pub mod proto_orders;\n"),
+            (
+                "src/proto_orders.rs",
+                concat!(
+                    "pub fn build_order(req: CreateOrderRequest) -> i64 {\n",
+                    "    let _ = req;\n",
+                    "    100\n",
+                    "}\n\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    use super::*;\n",
+                    "    #[test]\n",
+                    "    fn test_build_order() {\n",
+                    "        let _ = build_order;\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "proto/common.proto",
+                concat!(
+                    "syntax = \"proto3\";\n",
+                    "package shop.v1;\n\n",
+                    "message Money {\n",
+                    "  int64 units = 1;\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "proto/orders.proto",
+                concat!(
+                    "syntax = \"proto3\";\n",
+                    "package shop.v1;\n\n",
+                    "import \"common.proto\";\n\n",
+                    "message CreateOrderRequest {\n",
+                    "  string customer_id = 1;\n",
+                    "  Money total = 2;\n",
+                    "}\n\n",
+                    "message ProtoOrder {\n",
+                    "  string id = 1;\n",
+                    "}\n\n",
+                    "message UnusedProtoNote {\n",
+                    "  string note = 1;\n",
+                    "}\n\n",
+                    "service OrderService {\n",
+                    "  rpc CreateOrder(CreateOrderRequest) returns (ProtoOrder);\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "schema/api.graphql",
+                concat!(
+                    "type GraphqlOrder {\n",
+                    "  id: ID!\n",
+                    "  total: Int!\n",
+                    "}\n\n",
+                    "input CreateGraphqlOrderInput {\n",
+                    "  total: Int!\n",
+                    "}\n\n",
+                    "type Mutation {\n",
+                    "  createGraphqlOrder(input: CreateGraphqlOrderInput!): GraphqlOrder!\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "prisma/schema.prisma",
+                concat!(
+                    "datasource db {\n",
+                    "  provider = \"postgresql\"\n",
+                    "}\n\n",
+                    "model PrismaOrder {\n",
+                    "  id Int @id\n",
+                    "  total Int\n",
+                    "}\n\n",
+                    "enum PrismaOrderStatus {\n",
+                    "  OPEN\n",
+                    "  CLOSED\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "db/schema.sql",
+                concat!(
+                    "CREATE TABLE purchase_orders (\n",
+                    "  id INTEGER PRIMARY KEY,\n",
+                    "  total INTEGER NOT NULL\n",
+                    ");\n\n",
+                    "CREATE FUNCTION compute_sql_fee(amount INTEGER) RETURNS INTEGER AS $$\n",
+                    "BEGIN\n",
+                    "  RETURN amount / 10;\n",
+                    "END;\n",
+                    "$$ LANGUAGE plpgsql;\n",
+                ),
+            ),
+            ("package.json", r#"{"devDependencies":{"vitest":"^1.0.0"}}"#),
+            (
+                "src/orders.ts",
+                concat!(
+                    "import type { PrismaOrder } from '@prisma/client';\n\n",
+                    "export function renderPrismaOrder(order: PrismaOrder): number {\n",
+                    "  return order.total;\n",
+                    "}\n\n",
+                    "export function formatGraphqlOrder(order: GraphqlOrder): number {\n",
+                    "  return order.total;\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/orders.test.ts",
+                concat!(
+                    "import { renderPrismaOrder, formatGraphqlOrder } from './orders';\n\n",
+                    "test('renders schema orders', () => {\n",
+                    "  expect(renderPrismaOrder({ id: 1, total: 10 })).toBe(10);\n",
+                    "  expect(formatGraphqlOrder({ id: '1', total: 20 })).toBe(20);\n",
+                    "});\n",
+                ),
+            ),
+            (
+                "backend/orders.py",
+                concat!(
+                    "def list_purchase_orders():\n",
+                    "    return db.execute('SELECT id, total FROM purchase_orders')\n",
+                ),
+            ),
+        ]);
+
+        // 1. Committed branch edit modifying Protobuf `CreateOrderRequest` + `UnusedProtoNote`.
+        git(&root, &["checkout", "-b", "feat/proto-currency"]);
+        fs::write(
+            root.join("proto/orders.proto"),
+            concat!(
+                "syntax = \"proto3\";\n",
+                "package shop.v1;\n\n",
+                "import \"common.proto\";\n\n",
+                "message CreateOrderRequest {\n",
+                "  string customer_id = 1;\n",
+                "  Money total = 2;\n",
+                "  string currency = 3;\n",
+                "}\n\n",
+                "message ProtoOrder {\n",
+                "  string id = 1;\n",
+                "}\n\n",
+                "message UnusedProtoNote {\n",
+                "  string note = 1;\n",
+                "  string author = 2;\n",
+                "}\n\n",
+                "service OrderService {\n",
+                "  rpc CreateOrder(CreateOrderRequest) returns (ProtoOrder);\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        git(&root, &["commit", "-am", "add currency field to proto"]);
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let since_main = Since::resolve(&ws, false, Some("main")).unwrap();
+        let proto_text = render_review(&ws, &index, &since_main, 2, 8192, false).unwrap();
+        let proto_json: Value =
+            serde_json::from_str(&render_review(&ws, &index, &since_main, 2, 8192, true).unwrap())
+                .unwrap();
+
+        assert_eq!(proto_json["files"]["source"], 1, "{proto_json:#}");
+        assert_eq!(proto_json["files"]["other"], 0, "{proto_json:#}");
+        assert_eq!(
+            proto_json["diff_summary"][0]["category"], "source",
+            "{proto_json:#}"
+        );
+        assert_eq!(proto_json["risk"], "medium", "{proto_text}\n{proto_json:#}");
+        assert!(
+            proto_json["untested_symbols"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "declarative proto messages must never trigger Coverage gaps:\n{proto_text}\n{proto_json:#}"
+        );
+        assert!(!proto_text.contains("Coverage gaps"), "{proto_text}");
+
+        let proto_req = proto_json["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "CreateOrderRequest")
+            .unwrap_or_else(|| panic!("missing CreateOrderRequest:\n{proto_text}\n{proto_json:#}"));
+        assert_eq!(proto_req["kind"], "message");
+        assert_eq!(proto_req["bridge"], true, "{proto_req:#}");
+        assert_eq!(proto_req["cross_language_bridge"], true, "{proto_req:#}");
+        assert_eq!(proto_req["bridge_detail"], "Protobuf↔Rust", "{proto_req:#}");
+
+        let proto_blast = proto_json["blast_radius"].as_array().unwrap();
+        assert!(
+            proto_blast.iter().any(|b| b["hop"] == 1
+                && b["dependent"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with("build_order"))),
+            "cross-language Rust caller must appear in blast_radius:\n{proto_text}\n{proto_blast:#?}"
+        );
+        let proto_tests = proto_json["tests"].as_array().unwrap();
+        assert!(
+            proto_tests.iter().any(|t| t["name"]
+                .as_str()
+                .is_some_and(|n| n.ends_with("test_build_order"))),
+            "downstream Rust test must surface in Tests:\n{proto_text}\n{proto_tests:#?}"
+        );
+        assert!(
+            proto_json["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str().is_some_and(|s| s.contains("cargo test"))),
+            "Run section must synthesize cargo test command:\n{proto_text}\n{proto_json:#}"
+        );
+
+        // 2. GraphQL + Prisma + SQL (including SQL CREATE FUNCTION) edit on main.
+        git(&root, &["checkout", "main"]);
+        fs::write(
+            root.join("schema/api.graphql"),
+            concat!(
+                "type GraphqlOrder {\n",
+                "  id: ID!\n",
+                "  total: Int!\n",
+                "  currency: String!\n",
+                "}\n\n",
+                "input CreateGraphqlOrderInput {\n",
+                "  total: Int!\n",
+                "}\n\n",
+                "type Mutation {\n",
+                "  createGraphqlOrder(input: CreateGraphqlOrderInput!): GraphqlOrder!\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("prisma/schema.prisma"),
+            concat!(
+                "datasource db {\n",
+                "  provider = \"postgresql\"\n",
+                "}\n\n",
+                "model PrismaOrder {\n",
+                "  id Int @id\n",
+                "  total Int\n",
+                "  currency String\n",
+                "}\n\n",
+                "enum PrismaOrderStatus {\n",
+                "  OPEN\n",
+                "  CLOSED\n",
+                "  REFUNDED\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("db/schema.sql"),
+            concat!(
+                "CREATE TABLE purchase_orders (\n",
+                "  id INTEGER PRIMARY KEY,\n",
+                "  total INTEGER NOT NULL,\n",
+                "  currency TEXT NOT NULL\n",
+                ");\n\n",
+                "CREATE FUNCTION compute_sql_fee(amount INTEGER) RETURNS INTEGER AS $$\n",
+                "BEGIN\n",
+                "  RETURN amount / 8;\n",
+                "END;\n",
+                "$$ LANGUAGE plpgsql;\n",
+            ),
+        )
+        .unwrap();
+
+        let (schema_json, schema_text) = review_json_and_text(&root, 2);
+        assert_eq!(schema_json["files"]["source"], 3, "{schema_json:#}");
+        assert_eq!(schema_json["files"]["other"], 0, "{schema_json:#}");
+        assert_eq!(
+            schema_json["risk"], "medium",
+            "{schema_text}\n{schema_json:#}"
+        );
+        assert!(
+            schema_json["untested_symbols"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "GraphQL/Prisma/SQL schema definitions (including SQL functions) must not emit Coverage gaps:\n{schema_text}\n{schema_json:#}"
+        );
+        assert!(!schema_text.contains("Coverage gaps"), "{schema_text}");
+
+        let changed = schema_json["changed_symbols"].as_array().unwrap();
+        for (sym, expected_bridge) in [
+            ("GraphqlOrder", "GraphQL↔TypeScript"),
+            ("PrismaOrder", "Prisma↔TypeScript"),
+            ("purchase_orders", "SQL↔Python"),
+        ] {
+            let entry = changed
+                .iter()
+                .find(|s| s["name"] == sym)
+                .unwrap_or_else(|| panic!("missing {sym}:\n{schema_text}\n{changed:#?}"));
+            assert_eq!(entry["bridge"], true, "{entry:#}");
+            assert_eq!(entry["bridge_detail"], expected_bridge, "{entry:#}");
+        }
+        let blast = schema_json["blast_radius"].as_array().unwrap();
+        for caller in [
+            "formatGraphqlOrder",
+            "renderPrismaOrder",
+            "list_purchase_orders",
+        ] {
+            assert!(
+                blast.iter().any(|b| b["dependent"]["name"] == caller),
+                "expected cross-language caller {caller} in blast_radius:\n{schema_text}\n{blast:#?}"
+            );
+        }
+        assert!(
+            schema_json["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str() == Some("npx vitest run src/orders.test.ts")),
+            "expected vitest command from Prisma/GraphQL -> TS -> test reachability:\n{schema_text}\n{schema_json:#}"
+        );
+
+        // 3. Deleting a referenced Protobuf message reports the deletion and external caller,
+        //    while editing an isolated schema type stays low risk with honest `isolated` reason.
+        git(&root, &["checkout", "--", "."]);
+        fs::write(
+            root.join("proto/orders.proto"),
+            concat!(
+                "syntax = \"proto3\";\n",
+                "package shop.v1;\n\n",
+                "import \"common.proto\";\n\n",
+                "message ProtoOrder {\n",
+                "  string id = 1;\n",
+                "}\n\n",
+                "message UnusedProtoNote {\n",
+                "  string note = 1;\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let (del_json, del_text) = review_json_and_text(&root, 2);
+        let del_sym = del_json["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "CreateOrderRequest" && s["status"] == "deleted")
+            .unwrap_or_else(|| {
+                panic!("deleted proto message should be reported:\n{del_text}\n{del_json:#}")
+            });
+        assert!(
+            del_sym["external_refs"].as_u64().unwrap() >= 1,
+            "deleted proto message must report external Rust caller:\n{del_text}\n{del_sym:#}"
+        );
+        assert!(
+            del_json["blast_radius"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| {
+                    b["dependent"]["name"]
+                        .as_str()
+                        .is_some_and(|n| n.ends_with("build_order"))
+                }),
+            "blast radius must surface caller of deleted proto message:\n{del_text}\n{del_json:#}"
+        );
+        assert_ne!(
+            del_json["risk"], "low",
+            "deleting a referenced proto message must elevate risk:\n{del_text}\n{del_json:#}"
+        );
+
+        git(&root, &["checkout", "--", "."]);
+        fs::write(
+            root.join("proto/orders.proto"),
+            concat!(
+                "syntax = \"proto3\";\n",
+                "package shop.v1;\n\n",
+                "import \"common.proto\";\n\n",
+                "message CreateOrderRequest {\n",
+                "  string customer_id = 1;\n",
+                "  Money total = 2;\n",
+                "}\n\n",
+                "message ProtoOrder {\n",
+                "  string id = 1;\n",
+                "}\n\n",
+                "message UnusedProtoNote {\n",
+                "  string note = 1;\n",
+                "  string detail = 2;\n",
+                "}\n\n",
+                "service OrderService {\n",
+                "  rpc CreateOrder(CreateOrderRequest) returns (ProtoOrder);\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let (iso_json, iso_text) = review_json_and_text(&root, 2);
+        assert_eq!(iso_json["risk"], "low", "{iso_text}\n{iso_json:#}");
+        assert!(
+            iso_json["untested_symbols"].as_array().unwrap().is_empty(),
+            "{iso_text}\n{iso_json:#}"
+        );
+        assert_eq!(
+            iso_json["risk_reasons"],
+            json!(["isolated"]),
+            "isolated untested schema change should say 'isolated', not 'isolated & tested':\n{iso_text}"
+        );
+
+        // 4. Multi-hop `.proto` import blast radius (`common.proto::Money` -> `orders.proto::CreateOrderRequest`
+        //    -> `src/proto_orders.rs::build_order` -> `test_build_order`), `.gql` classification, and
+        //    `changed_symbol_coverage` parity across all four schema languages.
+        git(&root, &["checkout", "--", "."]);
+        fs::write(
+            root.join("proto/common.proto"),
+            concat!(
+                "syntax = \"proto3\";\n",
+                "package shop.v1;\n\n",
+                "message Money {\n",
+                "  int64 units = 1;\n",
+                "  string currency = 2;\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let (money_json, money_text) = review_json_and_text(&root, 2);
+        let money_blast = money_json["blast_radius"].as_array().unwrap();
+        assert!(
+            money_blast
+                .iter()
+                .any(|b| b["hop"] == 1 && b["dependent"]["name"] == "CreateOrderRequest"),
+            "1-hop imported proto dependent must appear:\n{money_text}\n{money_blast:#?}"
+        );
+        assert!(
+            money_blast.iter().any(|b| b["hop"] == 2
+                && b["dependent"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with("build_order"))),
+            "2-hop cross-language Rust caller must appear:\n{money_text}\n{money_blast:#?}"
+        );
+        assert!(
+            money_json["tests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with("test_build_order"))
+                    && t["hops"] == 3),
+            "3-hop Rust test must be reached from imported proto message:\n{money_text}\n{money_json:#}"
+        );
+        assert!(
+            money_json["untested_symbols"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{money_text}\n{money_json:#}"
+        );
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let idx = Index::open(&ws).unwrap();
+        for schema_path in [
+            "proto/orders.proto",
+            "schema/api.graphql",
+            "schema/ops.gql",
+            "prisma/schema.prisma",
+            "db/schema.sql",
+        ] {
+            assert_eq!(
+                classify_file(&idx, schema_path, 5),
+                FileCategory::Source,
+                "{schema_path} must classify as Source"
+            );
+        }
+        for sym in [
+            "UnusedProtoNote",
+            "OrderService::CreateOrder",
+            "GraphqlOrder",
+            "Mutation::createGraphqlOrder",
+            "PrismaOrder",
+            "purchase_orders",
+            "compute_sql_fee",
+        ] {
+            let id = idx.select(sym).unwrap();
+            let (_, is_gap) = changed_symbol_coverage(&idx, id);
+            assert!(
+                !is_gap,
+                "schema symbol {sym} must not be reported as a coverage gap"
+            );
+        }
     }
 }

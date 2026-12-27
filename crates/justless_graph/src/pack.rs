@@ -14,6 +14,8 @@ use justless_core::workspace::{Location, Workspace, display_path};
 use justless_reports::summary::short;
 use justless_state::history;
 use justless_state::seen::Memory;
+use justless_syntax::idl_graph::IdlLanguage;
+use justless_syntax::polyglot::Grammar;
 use justless_syntax::rust_syntax::Kind;
 
 fn is_stopword(lower: &str) -> bool {
@@ -551,7 +553,28 @@ fn file_name_and_stem(file: &str) -> (&str, &str) {
     (name, stem)
 }
 
+fn is_idl_file(file: &str) -> bool {
+    IdlLanguage::for_file(file).is_some()
+}
+
+fn is_schema_file(file: &str) -> bool {
+    is_idl_file(file) || Grammar::for_file(file) == Some(Grammar::Sql)
+}
+
+fn schema_language_aliases(file: &str) -> &'static [&'static str] {
+    match IdlLanguage::for_file(file) {
+        Some(IdlLanguage::Protobuf) => &["proto", "protobuf", "grpc"],
+        Some(IdlLanguage::GraphQl) => &["graphql", "gql"],
+        Some(IdlLanguage::Prisma) => &["prisma"],
+        None if Grammar::for_file(file) == Some(Grammar::Sql) => &["sql"],
+        None => &[],
+    }
+}
+
 fn is_changelog_or_readme(file: &str) -> bool {
+    if crate::map::language(file).is_some() {
+        return false;
+    }
     let (_, stem) = file_name_and_stem(file);
     stem.eq_ignore_ascii_case("changelog")
         || stem.eq_ignore_ascii_case("changes")
@@ -560,6 +583,9 @@ fn is_changelog_or_readme(file: &str) -> bool {
 }
 
 fn is_doc_file(file: &str) -> bool {
+    if crate::map::language(file).is_some() {
+        return false;
+    }
     let (name, stem) = file_name_and_stem(file);
     let ext = Path::new(name)
         .extension()
@@ -1095,8 +1121,15 @@ fn is_cross_language(index: &Index, left_file: &str, right_file: &str) -> bool {
     if left_file == right_file {
         return false;
     }
-    (left_file.ends_with(".rs"), index.grammar(left_file))
-        != (right_file.ends_with(".rs"), index.grammar(right_file))
+    (
+        left_file.ends_with(".rs"),
+        index.grammar(left_file),
+        IdlLanguage::for_file(left_file),
+    ) != (
+        right_file.ends_with(".rs"),
+        index.grammar(right_file),
+        IdlLanguage::for_file(right_file),
+    )
 }
 
 /// Priority tier for dependency-cone BFS edges so direct structural calls and
@@ -1176,7 +1209,18 @@ struct ModuleExpansion {
     expanded_decls: HashSet<(String, usize)>,
     code_modules: Vec<(HashSet<usize>, HashSet<String>)>,
     promoted_from_code_mod: HashSet<usize>,
+    promoted_schema_defs: HashSet<usize>,
     promoted_covers: HashMap<usize, usize>,
+}
+
+fn schema_kind_bonus(kind: &str) -> usize {
+    match kind {
+        "service" | "message" | "model" | "type" | "interface" | "input" | "union" | "table"
+        | "view" => 12,
+        "rpc" | "mutation" | "query" | "subscription" | "enum" | "scalar" | "fragment"
+        | "trigger" | "function" | "procedure" => 8,
+        _ => 0,
+    }
 }
 
 fn module_kind_bonus(kind: &str) -> usize {
@@ -1213,6 +1257,7 @@ fn expand_rust_modules(
         expanded_decls: HashSet::new(),
         code_modules: Vec::new(),
         promoted_from_code_mod: HashSet::new(),
+        promoted_schema_defs: HashSet::new(),
         promoted_covers: HashMap::new(),
     };
     let mut matched_mods: Vec<(usize, usize)> = ranks
@@ -1564,6 +1609,266 @@ fn expand_rust_modules(
     expansion
 }
 
+/// Expands matched schema `[file]` wrappers (`.proto`, `.graphql`/`.gql`,
+/// `.prisma`, `.sql`) into their concrete schema definitions so tasks naming
+/// a schema file or IDL language lead with real schema symbols and walk
+/// cross-language callers instead of stopping at a bare `[file]` header.
+#[allow(clippy::too_many_arguments)]
+fn expand_schema_files(
+    workspace: &Workspace,
+    cache: &mut SourceCache,
+    index: &Index,
+    words: &BTreeSet<String>,
+    explicit_words: &HashSet<String>,
+    stems: &HashSet<String>,
+    names: &[DefMeta],
+    pure_name_scores: &HashMap<usize, usize>,
+    term_weights: &BTreeMap<String, usize>,
+    ranks: &mut HashMap<usize, usize>,
+    name_scores: &mut HashMap<usize, usize>,
+    text_covers: &mut HashMap<usize, usize>,
+    expansion: &mut ModuleExpansion,
+) {
+    let mut matched_files: Vec<(usize, usize)> = ranks
+        .iter()
+        .filter_map(|(&id, &score)| {
+            let def = &index.definitions[id];
+            (score > 0 && def.kind == "file" && is_schema_file(&def.location.file))
+                .then_some((id, score))
+        })
+        .collect();
+    matched_files.sort_by(|&(id_a, score_a), &(id_b, score_b)| {
+        score_b.cmp(&score_a).then_with(|| id_a.cmp(&id_b))
+    });
+
+    let mut folded = String::with_capacity(256);
+    for (file_id, file_score) in matched_files {
+        let file = index.definitions[file_id].location.file.as_str();
+        let members: Vec<usize> = index
+            .at(&Location {
+                file: file.to_owned(),
+                start: 0,
+                end: usize::MAX,
+            })
+            .into_iter()
+            .filter(|&id| id != file_id && index.definitions[id].kind != "file")
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+
+        let aliases = schema_language_aliases(file);
+        let lang_matched = aliases
+            .iter()
+            .any(|alias| words.contains(*alias) || stems.contains(*alias));
+        let (fname, fstem) = file_name_and_stem(file);
+        let exact_file_named = explicit_words
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(fname) || w.eq_ignore_ascii_case(fstem));
+        let explicit_schema_target = lang_matched || stems.contains("schema") || exact_file_named;
+
+        let mut file_stems: HashSet<String> = terms(file).into_iter().map(|t| stem(&t)).collect();
+        for alias in aliases {
+            file_stems.insert(stem(alias));
+        }
+        file_stems.insert("schema".to_owned());
+
+        let file_cover = names[file_id]
+            .parts
+            .iter()
+            .filter_map(|part| term_weights.get(part))
+            .chain(
+                aliases
+                    .iter()
+                    .filter(|alias| words.contains(**alias) || stems.contains(**alias))
+                    .filter_map(|alias| term_weights.get(&stem(alias))),
+            )
+            .copied()
+            .max()
+            .unwrap_or(0);
+
+        let other_needles: Vec<(Needle, usize)> = words
+            .iter()
+            .filter(|word| !file_stems.contains(&stem(word)))
+            .map(|word| {
+                let weight = term_weights.get(&stem(word)).copied().unwrap_or(32);
+                (
+                    Needle::new(word.clone(), true, explicit_words.contains(word)),
+                    weight,
+                )
+            })
+            .collect();
+        let has_other_terms = !other_needles.is_empty();
+
+        let mut body_scores: HashMap<usize, usize> = HashMap::new();
+        let mut body_rarest: HashMap<usize, usize> = HashMap::new();
+        if has_other_terms && let Some(cached) = cache.get_or_try_read(workspace, file) {
+            let mut line_hits: Vec<(usize, Vec<usize>)> = Vec::new();
+            for (i, line) in cached.text.lines().enumerate() {
+                fold_lowercase_into(line, &mut folded);
+                let mut matched = Vec::new();
+                for (idx, (needle, _)) in other_needles.iter().enumerate() {
+                    if needle.occurs(&folded, line) {
+                        matched.push(idx);
+                    }
+                }
+                if !matched.is_empty() {
+                    line_hits.push((i + 1, matched));
+                }
+            }
+            if !line_hits.is_empty() {
+                for &m in &members {
+                    let span = &index.definitions[m].location;
+                    let mut seen_needles: HashSet<usize> = HashSet::new();
+                    for (line_no, matched) in &line_hits {
+                        if *line_no >= span.start && *line_no <= span.end {
+                            seen_needles.extend(matched.iter().copied());
+                        }
+                    }
+                    if !seen_needles.is_empty() {
+                        let sum: usize = seen_needles.iter().map(|&idx| other_needles[idx].1).sum();
+                        let rarest = seen_needles
+                            .iter()
+                            .map(|&idx| other_needles[idx].1)
+                            .max()
+                            .unwrap_or(0);
+                        body_scores.insert(m, sum.min(TEXT_LIMIT));
+                        body_rarest.insert(m, rarest);
+                    }
+                }
+            }
+        }
+
+        struct SchemaMemberScore {
+            id: usize,
+            own_name: usize,
+            own_non_file_name: bool,
+            body: usize,
+            body_rarest: usize,
+            ext_usage: usize,
+            ext_total: usize,
+            kind_bonus: usize,
+            direct_signal: usize,
+            affinity: usize,
+        }
+
+        let mut scored: Vec<SchemaMemberScore> = Vec::with_capacity(members.len());
+        for &m in &members {
+            let def = &index.definitions[m];
+            let mut ext_cross = 0usize;
+            let mut ext_same = 0usize;
+            for edge in index.incoming(m) {
+                let Some(from) = edge.from else {
+                    continue;
+                };
+                let from_def = &index.definitions[from];
+                if from_def.location.file == file || is_support_definition(from_def) {
+                    continue;
+                }
+                if is_cross_language(index, file, &from_def.location.file) {
+                    ext_cross += 1;
+                } else {
+                    ext_same += 1;
+                }
+            }
+            let own_non_file_name =
+                names[m].is_code || names[m].parts.iter().any(|part| !file_stems.contains(part));
+            let own_name = pure_name_scores.get(&m).copied().unwrap_or(0);
+            let body = body_scores.get(&m).copied().unwrap_or(0);
+            let rarest = body_rarest.get(&m).copied().unwrap_or(0);
+            let kind_match = if stems.contains(&stem(&def.kind)) {
+                24
+            } else {
+                0
+            };
+            let kind_bonus = schema_kind_bonus(&def.kind) + kind_match;
+            let ext_total = ext_cross + ext_same;
+            let ext_usage = ext_cross.min(4) * 16 + ext_same.min(4) * 8;
+            let direct_signal = if own_non_file_name { own_name } else { 0 } + body + kind_match;
+            let affinity = direct_signal + ext_usage + kind_bonus;
+            scored.push(SchemaMemberScore {
+                id: m,
+                own_name,
+                own_non_file_name,
+                body,
+                body_rarest: rarest,
+                ext_usage,
+                ext_total,
+                kind_bonus,
+                direct_signal,
+                affinity,
+            });
+        }
+
+        scored.sort_by(|a, b| {
+            let def_a = &index.definitions[a.id];
+            let def_b = &index.definitions[b.id];
+            (
+                Reverse(has_other_terms && a.direct_signal > 0),
+                Reverse(a.affinity),
+                Reverse(a.ext_total),
+                def_a.location.start,
+                a.id,
+            )
+                .cmp(&(
+                    Reverse(has_other_terms && b.direct_signal > 0),
+                    Reverse(b.affinity),
+                    Reverse(b.ext_total),
+                    def_b.location.start,
+                    b.id,
+                ))
+        });
+
+        let any_direct = has_other_terms && scored.iter().any(|c| c.direct_signal > 0);
+        let mut promoted_count = 0usize;
+        for c in &scored {
+            let selected = if any_direct {
+                (promoted_count < 4 && c.direct_signal > 0) || c.own_non_file_name
+            } else {
+                promoted_count < 4
+            };
+            if !selected {
+                continue;
+            }
+            promoted_count += 1;
+            let promoted_score = if explicit_schema_target {
+                let file_base = file_score.min(140);
+                let member_signal = if any_direct {
+                    (c.body + c.kind_bonus + c.ext_usage / 2).min(96)
+                } else {
+                    (c.ext_usage + c.kind_bonus).min(80)
+                };
+                c.own_name + file_base + member_signal
+            } else {
+                c.own_name.max(file_score / 2)
+            };
+            let rank_entry = ranks.entry(c.id).or_default();
+            *rank_entry = (*rank_entry).max(promoted_score);
+            let name_entry = name_scores.entry(c.id).or_default();
+            *name_entry = (*name_entry).max(promoted_score);
+            if c.body_rarest > 0 {
+                let cov = text_covers.entry(c.id).or_default();
+                *cov = (*cov).max(c.body_rarest);
+            }
+            if explicit_schema_target {
+                expansion.promoted_schema_defs.insert(c.id);
+                if file_cover > 0 {
+                    let cov = expansion.promoted_covers.entry(c.id).or_default();
+                    *cov = (*cov).max(file_cover);
+                }
+            }
+        }
+
+        if promoted_count > 0 {
+            if explicit_schema_target {
+                expansion.module_files.insert(file.to_owned());
+            }
+            ranks.remove(&file_id);
+            name_scores.remove(&file_id);
+        }
+    }
+}
+
 /// Boosts production definitions that directly connect in the dependency graph
 /// to an expanded code module or to another matching symbol covering
 /// complementary task terms, so callers/callees in the real dependency cone
@@ -1595,22 +1900,33 @@ fn apply_cone_boost(
             continue;
         }
         let cand_parts = &names[cand_id].parts;
+        let cand_is_idl = is_idl_file(&index.definitions[cand_id].location.file);
+        let cone_edge = |edge: &Edge, other: usize| {
+            !edge.inferred
+                || matches!(edge.kind, Kind::Route | Kind::Data)
+                || cand_is_idl != is_idl_file(&index.definitions[other].location.file)
+        };
         let mut boost = 0usize;
         let adjacent = index
             .incoming(cand_id)
-            .filter_map(|edge| (!edge.inferred).then_some(edge.from.map(|from| (from, edge))))
-            .flatten()
+            .filter_map(|edge| {
+                edge.from
+                    .filter(|&from| cone_edge(edge, from))
+                    .map(|from| (from, edge))
+            })
             .chain(
                 index
                     .outgoing(cand_id)
-                    .filter(|edge| !edge.inferred)
+                    .filter(|edge| cone_edge(edge, edge.to))
                     .map(|edge| (edge.to, edge)),
             );
         for (other, edge) in adjacent {
             if other == cand_id {
                 continue;
             }
-            let strong_edge = is_call(edge.kind) || matches!(edge.kind, Kind::Route | Kind::Data);
+            let cross_idl = cand_is_idl != is_idl_file(&index.definitions[other].location.file);
+            let strong_edge =
+                is_call(edge.kind) || matches!(edge.kind, Kind::Route | Kind::Data) || cross_idl;
             for (mod_members, mod_stems) in &expansion.code_modules {
                 if !mod_members.contains(&cand_id)
                     && mod_members.contains(&other)
@@ -1620,14 +1936,17 @@ fn apply_cone_boost(
                     boost = boost.max(if strong_edge { 100 } else { 88 });
                 }
             }
+            let other_promoted = expansion.promoted_schema_defs.contains(&other);
             if !is_support(other)
                 && (names[other].is_code
                     || diagnosed.contains(&other)
+                    || other_promoted
                     || pure_name_scores.get(&other).copied().unwrap_or(0) > 0)
             {
                 let other_parts = &names[other].parts;
                 let other_has_new = names[other].is_code
                     || diagnosed.contains(&other)
+                    || other_promoted
                     || other_parts.iter().any(|part| !cand_parts.contains(part));
                 let cand_has_new = names[cand_id].is_code
                     || cand_parts.iter().any(|part| !other_parts.contains(part));
@@ -1751,7 +2070,33 @@ fn pack_report_with_cache(
                     .filter(|part| stems.contains(&stem(part)))
                     .count()
             });
-        let mut score = pure_name + file_hits * 3;
+        let schema_aliases = schema_language_aliases(&def.location.file);
+        let schema_lang_hit = !schema_aliases.is_empty()
+            && schema_aliases
+                .iter()
+                .any(|alias| words.contains(*alias) || stems.contains(*alias));
+        let schema_bonus = if schema_aliases.is_empty() {
+            0
+        } else if !container && pure_name > 0 {
+            let lang = if schema_lang_hit {
+                32
+            } else if stems.contains("schema") {
+                20
+            } else {
+                0
+            };
+            let kind = if stems.contains(&stem(&def.kind)) {
+                24
+            } else {
+                0
+            };
+            lang + kind
+        } else if def.kind == "file" && schema_lang_hit {
+            32
+        } else {
+            0
+        };
+        let mut score = pure_name + file_hits * 3 + schema_bonus;
         if score > 0 || (changes.contains(&def.location.file) && question.contains("chang")) {
             score += usize::from(changes.contains(&def.location.file)) * 4;
             ranks.insert(id, score);
@@ -1880,7 +2225,7 @@ fn pack_report_with_cache(
         found_run = true;
         break;
     }
-    let expansion = expand_rust_modules(
+    let mut expansion = expand_rust_modules(
         workspace,
         cache,
         index,
@@ -1895,6 +2240,21 @@ fn pack_report_with_cache(
         &mut ranks,
         &mut name_scores,
         &mut text_covers,
+    );
+    expand_schema_files(
+        workspace,
+        cache,
+        index,
+        &words,
+        &explicit_words,
+        &stems,
+        &names,
+        &pure_name_scores,
+        &term_weights,
+        &mut ranks,
+        &mut name_scores,
+        &mut text_covers,
+        &mut expansion,
     );
     apply_cone_boost(
         index,
@@ -3148,5 +3508,370 @@ mod tests {
                 "connected cone must outrank disconnected cursor_helper:\n{cone_pack}"
             );
         }
+    }
+
+    #[test]
+    fn pack_ranks_idl_and_sql_schemas_and_cross_language_cones_ahead_of_docs() {
+        let (_dir, workspace) = temp_workspace(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"idlpack\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub fn handle_create_order(req: CreateOrderRequest) -> u64 {\n",
+                    "    let _ = req;\n",
+                    "    1\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "proto/common.proto",
+                concat!(
+                    "syntax = \"proto3\";\n",
+                    "package shop.v1;\n\n",
+                    "message Money {\n",
+                    "  int64 units = 1;\n",
+                    "  string currency = 2;\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "proto/orders.proto",
+                concat!(
+                    "syntax = \"proto3\";\n",
+                    "package shop.v1;\n\n",
+                    "import \"common.proto\";\n\n",
+                    "message CreateOrderRequest {\n",
+                    "  string customer_id = 1;\n",
+                    "  Money total = 2;\n",
+                    "}\n\n",
+                    "message ProtoOrder {\n",
+                    "  string id = 1;\n",
+                    "  Money total = 2;\n",
+                    "}\n\n",
+                    "service OrderService {\n",
+                    "  rpc CreateOrder(CreateOrderRequest) returns (ProtoOrder);\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "proto/history.proto",
+                concat!(
+                    "syntax = \"proto3\";\n",
+                    "package shop.v1;\n\n",
+                    "message OrderHistoryEntry {\n",
+                    "  string event = 1;\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "schema/api.graphql",
+                concat!(
+                    "type GraphqlOrder {\n",
+                    "  id: ID!\n",
+                    "  totalCents: Int!\n",
+                    "}\n\n",
+                    "input CreateOrderInput {\n",
+                    "  totalCents: Int!\n",
+                    "}\n\n",
+                    "type Mutation {\n",
+                    "  createOrder(input: CreateOrderInput!): GraphqlOrder!\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "schema/queries.gql",
+                concat!(
+                    "type Query {\n",
+                    "  findOrder(id: ID!): GraphqlOrder\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "prisma/schema.prisma",
+                concat!(
+                    "datasource db {\n",
+                    "  provider = \"postgresql\"\n",
+                    "}\n\n",
+                    "model Order {\n",
+                    "  id Int @id\n",
+                    "  customerId Int\n",
+                    "  customer Customer @relation(fields: [customerId], references: [id])\n",
+                    "}\n\n",
+                    "model Customer {\n",
+                    "  id Int @id\n",
+                    "  name String\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "db/schema.sql",
+                concat!(
+                    "CREATE TABLE purchase_orders (\n",
+                    "  id INTEGER PRIMARY KEY,\n",
+                    "  total_cents INTEGER NOT NULL\n",
+                    ");\n",
+                ),
+            ),
+            (
+                "backend/orders.py",
+                concat!(
+                    "def list_purchase_orders():\n",
+                    "    return db.execute('SELECT id, total_cents FROM purchase_orders')\n",
+                ),
+            ),
+            (
+                "src/orders.ts",
+                concat!(
+                    "import type { Order } from '@prisma/client';\n\n",
+                    "export function updateOrderRecord(order: Order): number {\n",
+                    "  return order.id;\n",
+                    "}\n\n",
+                    "export function submitOrderMutation(client: MutationClient, input: CreateOrderInput) {\n",
+                    "  return client.createOrder(input);\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/unrelated.ts",
+                concat!(
+                    "export function updateModelStatus(status: string): string {\n",
+                    "  return status;\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "CHANGELOG.md",
+                concat!(
+                    "# Changelog\n\n",
+                    "- Added currency field to CreateOrderRequest proto, updated prisma Order model, and fixed GraphQL createOrder mutation.\n",
+                ),
+            ),
+            (
+                "README.md",
+                concat!(
+                    "# Shop Schemas\n\n",
+                    "Defines CreateOrderRequest proto, prisma Order model, and GraphQL createOrder mutation.\n",
+                ),
+            ),
+            (
+                "docs/schemas.md",
+                concat!(
+                    "# Schema Guide\n\n",
+                    "Add currency field to CreateOrderRequest proto.\n",
+                    "Update prisma Order model when fields change.\n",
+                    "Fix GraphQL createOrder mutation payloads.\n",
+                ),
+            ),
+        ]);
+        let index = Index::open(&workspace).unwrap();
+
+        // 1. Protobuf task: leads with CreateOrderRequest, walks imported Money & Rust caller, beats docs.
+        let proto_pack = pack_report(
+            &workspace,
+            &index,
+            "add currency field to CreateOrderRequest proto",
+            4096,
+            None,
+        )
+        .unwrap()
+        .0
+        .into_string();
+        assert!(
+            proto_pack.starts_with("proto/orders.proto::CreateOrderRequest [message]"),
+            "proto task must lead with CreateOrderRequest message:\n{proto_pack}"
+        );
+        assert!(
+            proto_pack.contains("proto/common.proto::Money [message]"),
+            "proto task must walk imported .proto Money message:\n{proto_pack}"
+        );
+        assert!(
+            proto_pack.contains("idlpack::handle_create_order [function]"),
+            "proto task must walk cross-language Rust caller:\n{proto_pack}"
+        );
+        assert!(
+            !proto_pack.contains("CHANGELOG.md") && !proto_pack.contains("README.md"),
+            "proto task must not surface narrative docs:\n{proto_pack}"
+        );
+        if let Some(doc_pos) = proto_pack.find("docs/schemas.md") {
+            let caller_pos = proto_pack.find("idlpack::handle_create_order").unwrap();
+            assert!(
+                caller_pos < doc_pos,
+                "cross-language code cone must precede Markdown docs:\n{proto_pack}"
+            );
+        }
+
+        // 2. Prisma task: leads with prisma/schema.prisma::Order, walks TS caller + Customer, beats docs & unrelated TS.
+        let prisma_pack = pack_report(&workspace, &index, "update prisma Order model", 4096, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            prisma_pack.starts_with("prisma/schema.prisma::Order [model]"),
+            "prisma task must lead with Order model:\n{prisma_pack}"
+        );
+        assert!(
+            prisma_pack.contains("src/orders.ts::updateOrderRecord [function]"),
+            "prisma task must surface connected TypeScript caller:\n{prisma_pack}"
+        );
+        assert!(
+            prisma_pack.contains("prisma/schema.prisma::Customer [model]"),
+            "prisma task must walk related Prisma Customer model:\n{prisma_pack}"
+        );
+        assert!(
+            !prisma_pack.contains("CHANGELOG.md") && !prisma_pack.contains("README.md"),
+            "prisma task must not surface narrative docs:\n{prisma_pack}"
+        );
+        if let Some(unrelated_pos) = prisma_pack.find("updateModelStatus") {
+            let caller_pos = prisma_pack.find("updateOrderRecord").unwrap();
+            assert!(
+                caller_pos < unrelated_pos,
+                "connected TS caller must outrank unrelated updateModelStatus:\n{prisma_pack}"
+            );
+        }
+
+        // 3. GraphQL task: leads with Mutation::createOrder, walks TS caller + input/output types, beats docs.
+        let gql_pack = pack_report(
+            &workspace,
+            &index,
+            "fix GraphQL createOrder mutation",
+            4096,
+            None,
+        )
+        .unwrap()
+        .0
+        .into_string();
+        assert!(
+            gql_pack.starts_with("schema/api.graphql::Mutation::createOrder [mutation]"),
+            "GraphQL task must lead with Mutation::createOrder:\n{gql_pack}"
+        );
+        assert!(
+            gql_pack.contains("src/orders.ts::submitOrderMutation [function]"),
+            "GraphQL task must walk cross-language TS mutation caller:\n{gql_pack}"
+        );
+        assert!(
+            gql_pack.contains("schema/api.graphql::CreateOrderInput [input]")
+                && gql_pack.contains("schema/api.graphql::GraphqlOrder [type]"),
+            "GraphQL task must walk schema input and return types:\n{gql_pack}"
+        );
+        assert!(
+            !gql_pack.contains("CHANGELOG.md") && !gql_pack.contains("README.md"),
+            "GraphQL task must not surface narrative docs:\n{gql_pack}"
+        );
+
+        // 4. File-backed schema query (`update prisma schema`) expands into concrete models
+        //    instead of stopping at a bare `[file]` header (`datasource db`).
+        let file_pack = pack_report(&workspace, &index, "update prisma schema", 4096, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            file_pack.starts_with("prisma/schema.prisma::Order [model]"),
+            "file-backed prisma schema query must expand to Order model:\n{file_pack}"
+        );
+        assert!(
+            !file_pack.contains("prisma/schema.prisma [file]"),
+            "expanded schema file wrapper must not waste a seed slot:\n{file_pack}"
+        );
+        assert!(
+            file_pack.contains("src/orders.ts::updateOrderRecord"),
+            "expanded schema model must still walk cross-language TS caller:\n{file_pack}"
+        );
+
+        let sql_pack = pack_report(
+            &workspace,
+            &index,
+            "add currency column to purchase_orders sql table",
+            4096,
+            None,
+        )
+        .unwrap()
+        .0
+        .into_string();
+        assert!(
+            sql_pack.starts_with("db/schema.sql::purchase_orders [table]"),
+            "SQL table task must lead with purchase_orders table:\n{sql_pack}"
+        );
+        assert!(
+            sql_pack.contains("backend/orders.py::list_purchase_orders [function]"),
+            "SQL table task must walk cross-language Python caller:\n{sql_pack}"
+        );
+        assert!(
+            !sql_pack.contains("CHANGELOG.md") && !sql_pack.contains("README.md"),
+            "SQL task must not surface narrative docs:\n{sql_pack}"
+        );
+
+        // 5. `.gql` extension matches `graphql` alias, and `history.proto` is never demoted as a doc.
+        let gql_ext_pack = pack_report(
+            &workspace,
+            &index,
+            "fix graphql findOrder query",
+            4096,
+            None,
+        )
+        .unwrap()
+        .0
+        .into_string();
+        assert!(
+            gql_ext_pack.starts_with("schema/queries.gql::Query::findOrder [query]"),
+            ".gql query must lead with Query::findOrder:\n{gql_ext_pack}"
+        );
+
+        assert!(!is_doc_file("proto/history.proto"));
+        assert!(!is_changelog_or_readme("proto/history.proto"));
+        let hist_pack = pack_report(
+            &workspace,
+            &index,
+            "inspect protobuf OrderHistoryEntry",
+            4096,
+            None,
+        )
+        .unwrap()
+        .0
+        .into_string();
+        assert!(
+            hist_pack.starts_with("proto/history.proto::OrderHistoryEntry [message]"),
+            "proto/history.proto must rank as first-class schema code:\n{hist_pack}"
+        );
+
+        // 6. Disambiguation: when same-named code symbols exist alongside IDL schemas,
+        //    schema language + kind terms decisively rank the schema symbol first.
+        let (_dir2, ws2) = temp_workspace(&[
+            (
+                "app/dto.ts",
+                concat!(
+                    "export interface Order {\n",
+                    "  id: number;\n",
+                    "}\n\n",
+                    "export function createOrder(total: number): Order {\n",
+                    "  return { id: total };\n",
+                    "}\n",
+                ),
+            ),
+            ("prisma/schema.prisma", "model Order {\n  id Int @id\n}\n"),
+            (
+                "schema/api.graphql",
+                "type Mutation {\n  createOrder(total: Int!): String!\n}\n",
+            ),
+        ]);
+        let idx2 = Index::open(&ws2).unwrap();
+        let disambig_prisma = pack_report(&ws2, &idx2, "update prisma Order model", 4096, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            disambig_prisma.starts_with("prisma/schema.prisma::Order [model]"),
+            "prisma Order model query must beat app/dto.ts::Order interface:\n{disambig_prisma}"
+        );
+        let disambig_gql = pack_report(&ws2, &idx2, "fix GraphQL createOrder mutation", 4096, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            disambig_gql.starts_with("schema/api.graphql::Mutation::createOrder [mutation]"),
+            "GraphQL createOrder mutation query must beat app/dto.ts::createOrder:\n{disambig_gql}"
+        );
     }
 }
