@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 
-use crate::index::{Definition, Edge, Index, Removed, is_call, nul_paths};
+use crate::index::{Definition, Edge, Index, Removed, RustModuleInfo, is_call, nul_paths};
 use justless_core::workspace::{Location, Workspace, display_path};
 use justless_state::capture;
 use justless_state::seen::{Memory, Symbol};
@@ -539,6 +539,16 @@ fn query_report_with_files(
 ) -> Result<(Report, BTreeSet<String>)> {
     let keep = |file: &str| exclude.keeps(file);
     let id = index.select_where(name, keep)?;
+    if let Some(module_info) = index.rust_module_info(id, keep) {
+        return Ok(query_module_report_with_files(
+            index,
+            id,
+            module_info,
+            view,
+            cap,
+            keep,
+        ));
+    }
     let mut report = Report::new(cap);
     let mut files = BTreeSet::new();
     files.insert(index.definitions[id].location.file.clone());
@@ -785,6 +795,599 @@ fn query_report_with_files(
         }
     }
     Ok((report, files))
+}
+
+fn is_test_module_member(def: &Definition, module_prefix: &str) -> bool {
+    if def.test {
+        return true;
+    }
+    let rel = def
+        .qualified
+        .strip_prefix(module_prefix)
+        .unwrap_or(&def.qualified);
+    rel == "tests"
+        || rel == "test"
+        || rel.starts_with("tests::")
+        || rel.starts_with("test::")
+        || rel.contains("::tests::")
+        || rel.contains("::test::")
+        || rel.ends_with("::tests")
+        || rel.ends_with("::test")
+}
+
+fn relationship_rank(rel: &str) -> u8 {
+    match rel {
+        "call" => 0,
+        "HTTP route" => 1,
+        "SQL relation" => 2,
+        "reference" => 3,
+        "import" => 4,
+        _ => 5,
+    }
+}
+
+fn module_kind_rank(kind: &str) -> u8 {
+    match kind {
+        "function" | "struct" | "enum" | "trait" | "trait alias" | "union" | "type" | "macro" => 0,
+        "module" => 1,
+        "method" | "constructor" => 2,
+        _ => 3,
+    }
+}
+
+fn format_module_targets(targets: &BTreeSet<String>) -> String {
+    if targets.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(" → ");
+    for (i, name) in targets.iter().take(3).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(name);
+    }
+    if targets.len() > 3 {
+        use std::fmt::Write as _;
+        let _ = write!(out, " (+{})", targets.len() - 3);
+    }
+    out
+}
+
+fn query_module_report_with_files(
+    index: &Index,
+    id: usize,
+    module_info: RustModuleInfo,
+    view: &str,
+    cap: usize,
+    keep: impl Fn(&str) -> bool,
+) -> (Report, BTreeSet<String>) {
+    let mut report = Report::new(cap);
+    let mut files = BTreeSet::new();
+    files.insert(index.definitions[id].location.file.clone());
+    files.insert(module_info.root_file.clone());
+
+    let header = describe(&index.definitions[id]);
+    let extra_files = module_info.files.len().saturating_sub(1);
+    let file_line = if extra_files == 0 {
+        format!("  file: {}", display_path(&module_info.root_file))
+    } else {
+        let noun = if extra_files == 1 {
+            "submodule file"
+        } else {
+            "submodule files"
+        };
+        format!(
+            "  file: {} (+{extra_files} {noun})",
+            display_path(&module_info.root_file)
+        )
+    };
+    if view == "definition" {
+        report.line(&header);
+        report.line(&file_line);
+        return (report, files);
+    }
+
+    let module_prefix = format!("{}::", index.definitions[id].qualified);
+    let mut module_ids: HashSet<usize> = module_info.members.iter().copied().collect();
+    module_ids.insert(id);
+
+    // Count external references per member so key public API symbols rank first.
+    let mut external_ref_counts: HashMap<usize, usize> = HashMap::new();
+    let mut direct_top_by_name: HashMap<&str, usize> = HashMap::new();
+    for &member_id in &module_info.members {
+        let def = &index.definitions[member_id];
+        if !is_test_module_member(def, &module_prefix)
+            && let Some(rel) = def.qualified.strip_prefix(&module_prefix)
+            && !rel.contains("::")
+        {
+            direct_top_by_name.entry(rel).or_insert(member_id);
+        }
+    }
+
+    type ModIncomingKey<'a> = (Option<usize>, &'static str, bool, &'a str);
+    type ModIncomingGroup<'a> = (
+        ModIncomingKey<'a>,
+        BTreeSet<(usize, usize)>,
+        BTreeSet<String>,
+    );
+    let mut all_incoming_targets = Vec::with_capacity(module_info.members.len() + 1);
+    all_incoming_targets.push(id);
+    all_incoming_targets.extend(module_info.members.iter().copied());
+
+    let incoming_groups: Option<Vec<ModIncomingGroup<'_>>> =
+        if matches!(view, "references" | "callers" | "all") {
+            let mut groups: Vec<ModIncomingGroup<'_>> = Vec::new();
+            let mut by_key: HashMap<ModIncomingKey<'_>, usize> = HashMap::new();
+            for &target_id in &all_incoming_targets {
+                for edge in index.incoming(target_id) {
+                    if !keep(&edge.location.file) {
+                        continue;
+                    }
+                    let external = match edge.from {
+                        Some(from) => !module_ids.contains(&from),
+                        None => !module_info.files.contains(&edge.location.file),
+                    };
+                    if !external {
+                        continue;
+                    }
+                    if target_id != id {
+                        *external_ref_counts.entry(target_id).or_default() += 1;
+                        if let Some(rel) = index.definitions[target_id]
+                            .qualified
+                            .strip_prefix(&module_prefix)
+                            && let Some((owner, _)) = rel.split_once("::")
+                            && let Some(&owner_id) = direct_top_by_name.get(owner)
+                            && index.definitions[owner_id].kind != "module"
+                        {
+                            *external_ref_counts.entry(owner_id).or_default() += 1;
+                        }
+                    }
+                    if view == "callers" && !is_call(edge.kind) {
+                        continue;
+                    }
+                    let key = (
+                        edge.from,
+                        relationship(edge.kind),
+                        edge.inferred,
+                        edge.location.file.as_str(),
+                    );
+                    let slot = *by_key.entry(key).or_insert_with(|| {
+                        let pos = groups.len();
+                        groups.push((key, BTreeSet::new(), BTreeSet::new()));
+                        pos
+                    });
+                    groups[slot]
+                        .1
+                        .insert((edge.location.start, edge.location.end));
+                    if target_id != id
+                        && let Some(rel) = index.definitions[target_id]
+                            .qualified
+                            .strip_prefix(&module_prefix)
+                    {
+                        groups[slot].2.insert(rel.to_owned());
+                    }
+                }
+            }
+            groups.sort_by(|a, b| {
+                let ((from_a, rel_a, inf_a, file_a), spans_a, _) = a;
+                let ((from_b, rel_b, inf_b, file_b), spans_b, _) = b;
+                let test_a = from_a.is_some_and(|owner| index.definitions[owner].test);
+                let test_b = from_b.is_some_and(|owner| index.definitions[owner].test);
+                let name_a = from_a
+                    .map(|owner| index.definitions[owner].qualified.as_str())
+                    .unwrap_or("");
+                let name_b = from_b
+                    .map(|owner| index.definitions[owner].qualified.as_str())
+                    .unwrap_or("");
+                let min_a = spans_a.iter().next().copied().unwrap_or((0, 0));
+                let min_b = spans_b.iter().next().copied().unwrap_or((0, 0));
+                (
+                    test_a,
+                    *inf_a,
+                    relationship_rank(rel_a),
+                    *file_a,
+                    min_a,
+                    name_a,
+                )
+                    .cmp(&(
+                        test_b,
+                        *inf_b,
+                        relationship_rank(rel_b),
+                        *file_b,
+                        min_b,
+                        name_b,
+                    ))
+            });
+            Some(groups)
+        } else {
+            None
+        };
+
+    // Defined/exported symbols summary (for `all` view).
+    let defined_symbols: Option<Vec<(usize, &str)>> = if view == "all" {
+        let multi_file = module_info.files.len() > 1;
+        let mut items: Vec<(usize, &str, usize)> = module_info
+            .members
+            .iter()
+            .copied()
+            .filter_map(|member_id| {
+                let def = &index.definitions[member_id];
+                if is_test_module_member(def, &module_prefix) {
+                    return None;
+                }
+                let rel = def.qualified.strip_prefix(&module_prefix)?;
+                let ext_refs = external_ref_counts.get(&member_id).copied().unwrap_or(0);
+                let is_direct = !rel.contains("::");
+                let owner_is_type = rel
+                    .split("::")
+                    .next()
+                    .and_then(|owner| direct_top_by_name.get(owner))
+                    .is_some_and(|&owner_id| index.definitions[owner_id].kind != "module");
+                let is_used_submod_item = multi_file
+                    && ext_refs > 0
+                    && rel.matches("::").count() == 1
+                    && def.kind != "module"
+                    && !owner_is_type;
+                (is_direct || is_used_submod_item).then_some((member_id, rel, ext_refs))
+            })
+            .collect();
+        items.sort_by(|&(id_a, _, ext_a), &(id_b, _, ext_b)| {
+            let def_a = &index.definitions[id_a];
+            let def_b = &index.definitions[id_b];
+            (
+                Reverse(ext_a > 0),
+                module_kind_rank(&def_a.kind),
+                Reverse(ext_a),
+                def_a.location.file.as_str(),
+                def_a.location.start,
+                id_a,
+            )
+                .cmp(&(
+                    Reverse(ext_b > 0),
+                    module_kind_rank(&def_b.kind),
+                    Reverse(ext_b),
+                    def_b.location.file.as_str(),
+                    def_b.location.start,
+                    id_b,
+                ))
+        });
+        Some(items.into_iter().map(|(mid, rel, _)| (mid, rel)).collect())
+    } else {
+        None
+    };
+
+    type OutgoingKey<'a> = (usize, &'static str, bool, &'a str);
+    let outgoing_groups = if matches!(view, "dependencies" | "all") {
+        let mut groups: Vec<(OutgoingKey<'_>, BTreeSet<(usize, usize)>)> = Vec::new();
+        let mut by_key: HashMap<OutgoingKey<'_>, usize> = HashMap::new();
+        for &member_id in &module_info.members {
+            if is_test_module_member(&index.definitions[member_id], &module_prefix) {
+                continue;
+            }
+            for edge in index.outgoing(member_id) {
+                if module_ids.contains(&edge.to)
+                    || !keep(&index.definitions[edge.to].location.file)
+                    || !keep(&edge.location.file)
+                {
+                    continue;
+                }
+                let key = (
+                    edge.to,
+                    relationship(edge.kind),
+                    edge.inferred,
+                    edge.location.file.as_str(),
+                );
+                let slot = *by_key.entry(key).or_insert_with(|| {
+                    let pos = groups.len();
+                    groups.push((key, BTreeSet::new()));
+                    pos
+                });
+                groups[slot]
+                    .1
+                    .insert((edge.location.start, edge.location.end));
+            }
+        }
+        groups.sort_by(|a, b| {
+            let ((to_a, rel_a, inf_a, file_a), spans_a) = a;
+            let ((to_b, rel_b, inf_b, file_b), spans_b) = b;
+            let min_a = spans_a.iter().next().copied().unwrap_or((0, 0));
+            let min_b = spans_b.iter().next().copied().unwrap_or((0, 0));
+            (
+                *inf_a,
+                relationship_rank(rel_a),
+                index.definitions[*to_a].qualified.as_str(),
+                *file_a,
+                min_a,
+            )
+                .cmp(&(
+                    *inf_b,
+                    relationship_rank(rel_b),
+                    index.definitions[*to_b].qualified.as_str(),
+                    *file_b,
+                    min_b,
+                ))
+        });
+        Some(groups)
+    } else {
+        None
+    };
+
+    // Related tests: `(test_id, Option<hops>, inferred)` where `None` is an
+    // in-module test and `Some(hops)` is an external test reaching the module.
+    let related_tests: Option<Vec<(usize, Option<usize>, bool)>> =
+        if matches!(view, "tests" | "all") {
+            let mut in_module: Vec<usize> = module_info
+                .members
+                .iter()
+                .copied()
+                .filter(|&member_id| index.definitions[member_id].test)
+                .collect();
+            in_module.sort_by(|&a, &b| {
+                let da = &index.definitions[a];
+                let db = &index.definitions[b];
+                (da.location.file.as_str(), da.location.start, a).cmp(&(
+                    db.location.file.as_str(),
+                    db.location.start,
+                    b,
+                ))
+            });
+            let in_module_set: HashSet<usize> = in_module.iter().copied().collect();
+            let mut seeds = Vec::with_capacity(module_info.members.len() + 1);
+            seeds.push(id);
+            for &member_id in &module_info.members {
+                if !is_test_module_member(&index.definitions[member_id], &module_prefix) {
+                    seeds.push(member_id);
+                }
+            }
+            let external =
+                index.related_tests_from_seeds_where(&seeds, &[], &in_module_set, 16, &keep);
+
+            let mut combined = Vec::with_capacity(in_module.len() + external.len());
+            if in_module.len() > 8 && !external.is_empty() {
+                for &tid in &in_module[..8] {
+                    combined.push((tid, None, false));
+                }
+                let ext_head = external.len().min(8);
+                for &(tid, hops, inferred) in &external[..ext_head] {
+                    combined.push((tid, Some(hops), inferred));
+                }
+                for &tid in &in_module[8..] {
+                    combined.push((tid, None, false));
+                }
+                for &(tid, hops, inferred) in &external[ext_head..] {
+                    combined.push((tid, Some(hops), inferred));
+                }
+            } else {
+                for &tid in &in_module {
+                    combined.push((tid, None, false));
+                }
+                for &(tid, hops, inferred) in &external {
+                    combined.push((tid, Some(hops), inferred));
+                }
+            }
+            Some(combined)
+        } else {
+            None
+        };
+
+    // Collect every rendered file path occurrence in the body sections for
+    // optional `  base: <prefix>` path hoisting.
+    let root_file = module_info.root_file.as_str();
+    let mut section_paths: Vec<&str> = Vec::new();
+    if let Some(items) = &defined_symbols {
+        for &(member_id, _) in items {
+            let file = index.definitions[member_id].location.file.as_str();
+            if file != root_file {
+                section_paths.push(file);
+            }
+        }
+    }
+    if let Some(groups) = &incoming_groups {
+        for &((_, _, _, file), _, _) in groups {
+            section_paths.push(file);
+        }
+    }
+    if let Some(groups) = &outgoing_groups {
+        for &((to, _, _, file), _) in groups {
+            section_paths.push(index.definitions[to].location.file.as_str());
+            if file != root_file {
+                section_paths.push(file);
+            }
+        }
+    }
+    if let Some(tests) = &related_tests {
+        for &(test_id, _, _) in tests {
+            section_paths.push(index.definitions[test_id].location.file.as_str());
+        }
+    }
+
+    let build_sections = |base: Option<&str>| -> Vec<QuerySection> {
+        let mut sections = Vec::with_capacity(4);
+        if let Some(items) = &defined_symbols {
+            let lines = items
+                .iter()
+                .map(|&(member_id, rel)| {
+                    let def = &index.definitions[member_id];
+                    let loc = if def.location.file == root_file {
+                        if def.location.start == def.location.end {
+                            format!(":{}", def.location.start)
+                        } else {
+                            format!(":{}-{}", def.location.start, def.location.end)
+                        }
+                    } else {
+                        format_location_with_base(&def.location, base)
+                    };
+                    format!("  defines {rel} [{}] at {loc}", def.kind)
+                })
+                .collect();
+            sections.push(QuerySection::new(lines, None, "definition", "definitions"));
+        }
+        if let Some(groups) = &incoming_groups {
+            let lines = groups
+                .iter()
+                .map(|((from, kind, inferred, file), spans, targets)| {
+                    let owner = from
+                        .map(|owner_id| index.definitions[owner_id].qualified.as_str())
+                        .unwrap_or("file scope");
+                    let confidence = if *inferred { "possible " } else { "" };
+                    let target_suffix = format_module_targets(targets);
+                    format!(
+                        "  {confidence}{kind} from {owner} at {}{target_suffix}",
+                        format_line_spans_with_base(file, spans, base),
+                    )
+                })
+                .collect();
+            let (singular, plural) = if view == "callers" {
+                ("caller", "callers")
+            } else {
+                ("reference", "references")
+            };
+            sections.push(QuerySection::new(
+                lines,
+                Some("  No matching references found."),
+                singular,
+                plural,
+            ));
+        }
+        if let Some(groups) = &outgoing_groups {
+            let lines = groups
+                .iter()
+                .map(|((to, kind, inferred, file), spans)| {
+                    let confidence = if *inferred { "possible " } else { "" };
+                    let origin = if *file == root_file {
+                        format_same_file_spans(spans)
+                    } else {
+                        format_line_spans_with_base(file, spans, base)
+                    };
+                    format!(
+                        "  {confidence}{kind} → {} (from {origin})",
+                        describe_with_base(&index.definitions[*to], base),
+                    )
+                })
+                .collect();
+            sections.push(QuerySection::new(lines, None, "dependency", "dependencies"));
+        }
+        if let Some(tests) = &related_tests {
+            let lines = tests
+                .iter()
+                .map(|&(test_id, hops, inferred)| match hops {
+                    None => format!(
+                        "  related test (in module): {}",
+                        describe_with_base(&index.definitions[test_id], base)
+                    ),
+                    Some(hops) => {
+                        let confidence = if inferred { "possible " } else { "" };
+                        format!(
+                            "  {confidence}related test ({hops} call hops): {}",
+                            describe_with_base(&index.definitions[test_id], base)
+                        )
+                    }
+                })
+                .collect();
+            sections.push(QuerySection::new(
+                lines,
+                Some("  No related tests found in indexed calls."),
+                "related test",
+                "related tests",
+            ));
+        }
+        sections
+    };
+
+    let mut base_line: Option<String> = None;
+    let mut sections = build_sections(None);
+    let header_bytes = header.len() + 1 + file_line.len() + 1;
+    let mut shown = fit_query_sections(header_bytes, &sections, cap);
+
+    if let Some(prefix) = hoistable_dir_prefix(&section_paths, "  base: ") {
+        let candidate_base = format!("  base: {prefix}");
+        let candidate_sections = build_sections(Some(&prefix));
+        let candidate_header_bytes = header_bytes + candidate_base.len() + 1;
+        let candidate_shown = fit_query_sections(candidate_header_bytes, &candidate_sections, cap);
+        let plain_total = total_query_bytes(header_bytes, &sections, &shown);
+        let hoisted_total = total_query_bytes(
+            candidate_header_bytes,
+            &candidate_sections,
+            &candidate_shown,
+        );
+        let plain_items: usize = shown.iter().sum();
+        let hoisted_items: usize = candidate_shown.iter().sum();
+        if hoisted_items > plain_items
+            || (hoisted_items == plain_items && hoisted_total < plain_total)
+        {
+            base_line = Some(candidate_base);
+            sections = candidate_sections;
+            shown = candidate_shown;
+        }
+    }
+
+    report.line(&header);
+    report.line(&file_line);
+    if let Some(line) = &base_line {
+        report.line(line);
+    }
+    let mut rendered_counts = Vec::with_capacity(sections.len());
+    for (section, &count) in sections.iter().zip(&shown) {
+        if report.clipped {
+            rendered_counts.push(0);
+            break;
+        }
+        if section.lines.is_empty() {
+            if let Some(empty) = section.empty {
+                report.line(empty);
+            }
+            rendered_counts.push(0);
+            continue;
+        }
+        let mut emitted = 0usize;
+        for line in &section.lines[..count] {
+            report.line(line);
+            emitted += 1;
+            if report.clipped {
+                break;
+            }
+        }
+        rendered_counts.push(emitted);
+        if !report.clipped
+            && let Some(note) = section.clip_note(count)
+        {
+            report.line(note);
+        }
+    }
+
+    let mut sec_idx = 0usize;
+    if let Some(items) = &defined_symbols {
+        let emitted = rendered_counts.get(sec_idx).copied().unwrap_or(0);
+        for &(member_id, _) in &items[..emitted] {
+            files.insert(index.definitions[member_id].location.file.clone());
+        }
+        sec_idx += 1;
+    }
+    if let Some(groups) = &incoming_groups {
+        let emitted = rendered_counts.get(sec_idx).copied().unwrap_or(0);
+        for &((from, _, _, file), _, _) in &groups[..emitted] {
+            files.insert(file.to_owned());
+            if let Some(owner_id) = from {
+                files.insert(index.definitions[owner_id].location.file.clone());
+            }
+        }
+        sec_idx += 1;
+    }
+    if let Some(groups) = &outgoing_groups {
+        let emitted = rendered_counts.get(sec_idx).copied().unwrap_or(0);
+        for &((to, _, _, file), _) in &groups[..emitted] {
+            files.insert(index.definitions[to].location.file.clone());
+            files.insert(file.to_owned());
+        }
+        sec_idx += 1;
+    }
+    if let Some(tests) = &related_tests {
+        let emitted = rendered_counts.get(sec_idx).copied().unwrap_or(0);
+        for &(test_id, _, _) in &tests[..emitted] {
+            files.insert(index.definitions[test_id].location.file.clone());
+        }
+    }
+    (report, files)
 }
 
 pub fn relationship(kind: Kind) -> &'static str {
@@ -3914,5 +4517,214 @@ mod tests {
             !workspace.state.exists(),
             "query, path, and pack must stay silent and not create .justless/ when absent"
         );
+    }
+
+    #[test]
+    fn query_struct_and_deep_helper_surface_related_tests() {
+        let manifest = "[package]\nname = \"reachdemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let mut src = String::from(concat!(
+            "pub struct StickyBox { pub limit: usize }\n",
+            "impl StickyBox {\n",
+            "    pub fn new(limit: usize) -> Self { Self { limit } }\n",
+            "    pub fn commit(&mut self, n: usize) -> usize { self.limit + n }\n",
+            "}\n",
+            "pub fn compact_with(b: &mut StickyBox) -> usize { b.commit(1) }\n",
+            "pub fn leaf_helper(x: u32) -> u32 { x + 1 }\n",
+        ));
+        for i in 1..=9 {
+            let prev = if i == 1 {
+                "leaf_helper".to_owned()
+            } else {
+                format!("layer_{}", i - 1)
+            };
+            src.push_str(&format!(
+                "pub fn layer_{i}(x: u32) -> u32 {{ {prev}(x) }}\n"
+            ));
+        }
+        src.push_str(concat!(
+            "#[cfg(test)]\nmod tests {\n",
+            "    use super::*;\n",
+            "    #[test]\n    fn direct_box_ref() { let _b = StickyBox { limit: 1 }; }\n",
+            "    #[test]\n    fn commits_box() { let mut b = StickyBox::new(2); assert_eq!(b.commit(3), 5); }\n",
+            "    #[test]\n    fn indirect_box() { let mut b = StickyBox::new(2); assert_eq!(compact_with(&mut b), 3); }\n",
+            "    #[test]\n    fn tests_deep_chain() { assert_eq!(layer_9(1), 2); }\n",
+            "}\n",
+        ));
+        let (_dir, workspace) = temp_workspace(&[("Cargo.toml", manifest), ("src/lib.rs", &src)]);
+        let index = Index::open(&workspace).unwrap();
+
+        let struct_out = query_report(&index, "StickyBox", "all", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            !struct_out.contains("No related tests found"),
+            "{struct_out}"
+        );
+        assert!(
+            struct_out.contains("related test (1 call hops): reachdemo::tests::direct_box_ref"),
+            "{struct_out}"
+        );
+        assert!(
+            struct_out.contains("related test (1 call hops): reachdemo::tests::commits_box"),
+            "{struct_out}"
+        );
+        assert!(
+            struct_out.contains("related test (1 call hops): reachdemo::tests::indirect_box")
+                || struct_out
+                    .contains("related test (2 call hops): reachdemo::tests::indirect_box"),
+            "{struct_out}"
+        );
+
+        let deep_out = query_report(&index, "leaf_helper", "tests", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            deep_out.contains("related test (10 call hops): reachdemo::tests::tests_deep_chain"),
+            "{deep_out}"
+        );
+    }
+
+    #[test]
+    fn query_rust_module_surfaces_backing_file_defines_callers_deps_tests_and_respects_budget_and_exclude()
+     {
+        let manifest = "[package]\nname = \"moddemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = concat!(
+            "pub mod core_util;\n",
+            "pub mod gate;\n",
+            "pub mod callers;\n",
+            "pub mod multi;\n",
+            "pub mod inline_helpers {\n",
+            "    pub fn noop() -> u32 { 1 }\n",
+            "}\n",
+        );
+        let core_util = "pub fn normalize_key(v: u32) -> u32 { v * 2 }\n";
+        let gate = concat!(
+            "use crate::core_util::normalize_key;\n\n",
+            "pub enum Verdict { Allow, Deny }\n\n",
+            "pub fn check(v: u32) -> Verdict {\n",
+            "    if normalize_key(v) > 0 { Verdict::Allow } else { Verdict::Deny }\n",
+            "}\n\n",
+            "#[cfg(test)]\nmod tests {\n",
+            "    use super::*;\n",
+            "    #[test]\n    fn gate_unit_test() { let _ = check(1); }\n",
+            "}\n",
+        );
+        let callers = concat!(
+            "use crate::gate::{self, Verdict};\n\n",
+            "pub fn run_gate(v: u32) -> bool {\n",
+            "    matches!(gate::check(v), Verdict::Allow)\n",
+            "}\n\n",
+            "#[cfg(test)]\nmod tests {\n",
+            "    #[test]\n    fn external_gate_test() { assert!(super::run_gate(2)); }\n",
+            "}\n",
+        );
+        let multi_mod = "pub mod sub;\npub fn entry() -> u32 { sub::leaf() }\n";
+        let multi_sub = "pub fn leaf() -> u32 { 7 }\n";
+
+        let (_dir, workspace) = temp_workspace(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", lib),
+            ("src/core_util.rs", core_util),
+            ("src/gate.rs", gate),
+            ("src/callers.rs", callers),
+            ("src/multi/mod.rs", multi_mod),
+            ("src/multi/sub.rs", multi_sub),
+        ]);
+        let index = Index::open(&workspace).unwrap();
+
+        // Full `all` view surfaces backing file, defined API, external callers,
+        // external dependencies, in-module tests, and external tests.
+        let full = query_report(&index, "gate", "all", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            full.starts_with("moddemo::gate [module] at src/lib.rs:2\n  file: src/gate.rs\n"),
+            "{full}"
+        );
+        assert!(
+            full.contains("  defines check [function] at :5-7"),
+            "{full}"
+        );
+        assert!(full.contains("  defines Verdict [enum] at :3"), "{full}");
+        assert!(
+            full.contains("call from moddemo::callers::run_gate at src/callers.rs:4 → check"),
+            "{full}"
+        );
+        assert!(
+            full.contains("call → moddemo::core_util::normalize_key [function] at src/core_util.rs:1 (from :6)"),
+            "{full}"
+        );
+        assert!(
+            full.contains("related test (in module): moddemo::gate::tests::gate_unit_test"),
+            "{full}"
+        );
+        assert!(
+            full.contains(
+                "related test (2 call hops): moddemo::callers::tests::external_gate_test"
+            ),
+            "{full}"
+        );
+
+        // `--view definition` shows header + backing file only.
+        let def_only = query_report(&index, "gate", "definition", 8000)
+            .unwrap()
+            .into_string();
+        assert_eq!(
+            def_only,
+            "moddemo::gate [module] at src/lib.rs:2\n  file: src/gate.rs\n"
+        );
+
+        // `--view callers` keeps only external call edges.
+        let callers_only = query_report(&index, "gate", "callers", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            callers_only.contains("call from moddemo::callers::run_gate"),
+            "{callers_only}"
+        );
+        assert!(!callers_only.contains("  defines "), "{callers_only}");
+        assert!(!callers_only.contains("related test"), "{callers_only}");
+
+        // `--view tests` includes both in-module and external tests.
+        let tests_only = query_report(&index, "gate", "tests", 8000)
+            .unwrap()
+            .into_string();
+        assert!(tests_only.contains("gate_unit_test"), "{tests_only}");
+        assert!(tests_only.contains("external_gate_test"), "{tests_only}");
+
+        // `--exclude` drops callers and external tests from excluded files.
+        let exclude = Exclude::new(&workspace.root, &["src/callers.rs"]).unwrap();
+        let (excluded_report, _) =
+            query_report_with_files(&index, "gate", "all", 8000, &exclude).unwrap();
+        let excluded_out = excluded_report.into_string();
+        assert!(excluded_out.contains("gate_unit_test"), "{excluded_out}");
+        assert!(!excluded_out.contains("callers"), "{excluded_out}");
+        assert!(
+            !excluded_out.contains("external_gate_test"),
+            "{excluded_out}"
+        );
+
+        // Tight budget stays within cap cleanly.
+        let tight = query_report(&index, "gate", "all", 350)
+            .unwrap()
+            .into_string();
+        assert!(tight.len() <= 350, "len={} > 350\n{tight}", tight.len());
+        assert!(tight.contains("  file: src/gate.rs\n"), "{tight}");
+
+        // Multi-file directory module notes its submodule file count.
+        let multi = query_report(&index, "multi", "definition", 8000)
+            .unwrap()
+            .into_string();
+        assert_eq!(
+            multi,
+            "moddemo::multi [module] at src/lib.rs:4\n  file: src/multi/mod.rs (+1 submodule file)\n"
+        );
+
+        // Inline `mod inline_helpers { ... }` keeps normal non-file-backed behavior.
+        let inline = query_report(&index, "inline_helpers", "all", 8000)
+            .unwrap()
+            .into_string();
+        assert!(!inline.contains("  file: "), "{inline}");
+        assert!(inline.contains("No matching references found."), "{inline}");
     }
 }

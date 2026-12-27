@@ -2032,28 +2032,342 @@ impl Index {
         limit: usize,
         keep: impl Fn(&str) -> bool,
     ) -> Vec<(usize, usize, bool)> {
-        let mut queue = VecDeque::from([(id, 0, false)]);
-        let mut seen = BTreeSet::from([id]);
-        let mut tests = Vec::new();
-        while let Some((id, hops, inferred)) = queue.pop_front()
-            && tests.len() < limit
-        {
-            if hops > 0 && self.definitions[id].test {
-                tests.push((id, hops, inferred));
+        if limit == 0 || id >= self.definitions.len() {
+            return Vec::new();
+        }
+        if let Some(module) = self.rust_module_info(id, &keep) {
+            let mut seeds = Vec::with_capacity(module.members.len() + 1);
+            let mut direct_tests = Vec::new();
+            seeds.push(id);
+            for member in module.members {
+                if self.definitions[member].test {
+                    direct_tests.push(member);
+                } else {
+                    seeds.push(member);
+                }
             }
-            if hops < 8 {
-                for edge in self.incoming(id).filter(|edge| is_call(edge.kind)) {
-                    if let Some(from) = edge.from
-                        && keep(&self.definitions[from].location.file)
-                        && seen.insert(from)
-                    {
-                        queue.push_back((from, hops + 1, inferred || edge.inferred));
+            return self.related_tests_from_seeds_where(
+                &seeds,
+                &direct_tests,
+                &HashSet::new(),
+                limit,
+                keep,
+            );
+        }
+        self.related_tests_from_seeds_where(&[id], &[], &HashSet::new(), limit, keep)
+    }
+
+    /// Resolves a file-backed Rust `mod foo;` declaration to its primary
+    /// backing file, all indexed submodule files, and all member definitions
+    /// accepted by `keep`. Inline `mod foo { ... }` blocks and non-Rust
+    /// modules return `None`.
+    pub(crate) fn rust_module_info(
+        &self,
+        id: usize,
+        keep: impl Fn(&str) -> bool,
+    ) -> Option<RustModuleInfo> {
+        let def = self.definitions.get(id)?;
+        if def.kind != "module" || !is_rust(&def.location.file) {
+            return None;
+        }
+        let decl_file = def.location.file.as_str();
+        let prefix = format!("{}::", def.qualified);
+
+        // Inline `mod foo { ... }` blocks define their members in the same
+        // file inside the module's span; keep their normal query behavior.
+        if let Some(same_file_defs) = self.by_file.get(decl_file)
+            && same_file_defs.iter().copied().any(|other_id| {
+                if other_id == id {
+                    return false;
+                }
+                let other = &self.definitions[other_id];
+                other.location.start >= def.location.start
+                    && other.location.end <= def.location.end
+                    && other.qualified.starts_with(&prefix)
+            })
+        {
+            return None;
+        }
+
+        let mod_name = def.qualified.rsplit("::").next()?;
+        let decl_path = Path::new(decl_file);
+        let decl_dir = decl_path.parent().unwrap_or(Path::new(""));
+        let decl_name = decl_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let decl_stem = decl_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+
+        let mut members = Vec::new();
+        let mut files = BTreeSet::new();
+        for (cand_id, cand) in self.definitions.iter().enumerate() {
+            if cand_id == id || cand.location.file == decl_file {
+                continue;
+            }
+            if cand.qualified.starts_with(&prefix) && keep(&cand.location.file) {
+                members.push(cand_id);
+                files.insert(cand.location.file.clone());
+            }
+        }
+
+        let is_root_like = matches!(decl_name, "lib.rs" | "main.rs" | "mod.rs");
+        let primary_candidates = if is_root_like {
+            vec![
+                decl_dir.join(format!("{mod_name}.rs")),
+                decl_dir.join(mod_name).join("mod.rs"),
+            ]
+        } else {
+            vec![
+                decl_dir.join(decl_stem).join(format!("{mod_name}.rs")),
+                decl_dir.join(decl_stem).join(mod_name).join("mod.rs"),
+            ]
+        };
+        let fallback_candidates = if is_root_like {
+            Vec::new()
+        } else {
+            vec![
+                decl_dir.join(format!("{mod_name}.rs")),
+                decl_dir.join(mod_name).join("mod.rs"),
+            ]
+        };
+
+        let mut root_file = primary_candidates
+            .iter()
+            .filter_map(|path| normalize(path))
+            .find(|cand| {
+                cand != decl_file
+                    && self.files.contains_key(cand)
+                    && keep(cand)
+                    && (files.contains(cand) || self.by_file.get(cand).is_none_or(Vec::is_empty))
+            });
+        if root_file.is_none() {
+            root_file = fallback_candidates
+                .iter()
+                .filter_map(|path| normalize(path))
+                .find(|cand| cand != decl_file && files.contains(cand));
+        }
+        if root_file.is_none() && !files.is_empty() {
+            // `#[path = "..."] mod foo;` or non-standard layout already
+            // resolved by `source_units`: prefer a file with direct members.
+            let mut direct_files = BTreeSet::new();
+            for &member_id in &members {
+                let member = &self.definitions[member_id];
+                if member
+                    .qualified
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| !rest.contains("::"))
+                {
+                    direct_files.insert(member.location.file.as_str());
+                }
+            }
+            root_file = direct_files
+                .iter()
+                .copied()
+                .min_by_key(|file| (file.matches('/').count(), file.len(), *file))
+                .or_else(|| {
+                    files
+                        .iter()
+                        .map(String::as_str)
+                        .min_by_key(|file| (file.matches('/').count(), file.len(), *file))
+                })
+                .map(str::to_owned);
+        }
+
+        let root_file = root_file?;
+        files.insert(root_file.clone());
+        Some(RustModuleInfo {
+            root_file,
+            files,
+            members,
+        })
+    }
+
+    /// Direct members scoped under `type_id` in the same file (e.g. inherent
+    /// methods `StickyCache::commit`, trait methods `Describe::describe`, or
+    /// class constructors/methods `OrderService::create`).
+    fn owned_type_members(&self, type_id: usize) -> Vec<usize> {
+        let def = &self.definitions[type_id];
+        let prefix = format!("{}::", def.qualified);
+        let Some(file_defs) = self.by_file.get(&def.location.file) else {
+            return Vec::new();
+        };
+        file_defs
+            .iter()
+            .copied()
+            .filter(|&member_id| {
+                member_id != type_id
+                    && self.definitions[member_id]
+                        .qualified
+                        .strip_prefix(&prefix)
+                        .is_some_and(|rest| !rest.contains("::"))
+            })
+            .collect()
+    }
+
+    /// Bounded shortest-hop reverse-caller search from `seeds`, returning up
+    /// to `limit` `(test_id, hops, inferred)` tuples ordered deterministically
+    /// by shortest hop count, then certain links before inferred links, then
+    /// definition order.
+    ///
+    /// Type-like seeds (`struct`, `enum`, `trait`, `class`, `interface`,
+    /// `type`, etc.) also expand direct `Kind::Reference` edges from tests and
+    /// callables at hop 0 and seed their owned callable methods at hop 0.
+    pub(crate) fn related_tests_from_seeds_where(
+        &self,
+        seeds: &[usize],
+        direct_tests: &[usize],
+        skip_tests: &HashSet<usize>,
+        limit: usize,
+        keep: impl Fn(&str) -> bool,
+    ) -> Vec<(usize, usize, bool)> {
+        if limit == 0 || (seeds.is_empty() && direct_tests.is_empty()) {
+            return Vec::new();
+        }
+        // Priority queue ordered by `(hops, inferred, !is_test, node_id)`:
+        // - Shortest hop count always wins.
+        // - At equal hops, certain (`false`) beats inferred (`true`), so an
+        //   earlier inferred edge never shadows a certain path of equal length.
+        // - At equal `(hops, inferred)`, test definitions pop before non-test
+        //   callers so direct tests are never starved by mega-hub fan-in.
+        // - Tie-breaking by `node_id` keeps results strictly deterministic.
+        let mut best = HashMap::<usize, (usize, bool)>::new();
+        let mut heap = BinaryHeap::<Reverse<(usize, bool, bool, usize)>>::new();
+        let mut type_seeds = HashSet::<usize>::new();
+
+        let push = |best: &mut HashMap<usize, (usize, bool)>,
+                    heap: &mut BinaryHeap<Reverse<(usize, bool, bool, usize)>>,
+                    node: usize,
+                    hops: usize,
+                    inferred: bool| {
+            let cost = (hops, inferred);
+            if best.get(&node).is_some_and(|&prev| prev <= cost) {
+                return;
+            }
+            best.insert(node, cost);
+            let not_test = !self.definitions[node].test;
+            heap.push(Reverse((hops, inferred, not_test, node)));
+        };
+
+        for &test_id in direct_tests {
+            if test_id < self.definitions.len() && keep(&self.definitions[test_id].location.file) {
+                push(&mut best, &mut heap, test_id, 1, false);
+            }
+        }
+        for &seed in seeds {
+            if seed >= self.definitions.len() {
+                continue;
+            }
+            push(&mut best, &mut heap, seed, 0, false);
+            if is_type_like(&self.definitions[seed].kind) {
+                type_seeds.insert(seed);
+                for member in self.owned_type_members(seed) {
+                    let def = &self.definitions[member];
+                    if !keep(&def.location.file) {
+                        continue;
+                    }
+                    if def.test {
+                        push(&mut best, &mut heap, member, 1, false);
+                    } else if is_callable_kind(&def.kind) {
+                        push(&mut best, &mut heap, member, 0, false);
                     }
                 }
             }
         }
+
+        let mut tests = Vec::new();
+        let mut expanded = 0usize;
+        while let Some(Reverse((hops, inferred, _, node))) = heap.pop() {
+            if best.get(&node).is_some_and(|&cost| cost < (hops, inferred)) {
+                continue;
+            }
+            if hops > 0 && self.definitions[node].test && !skip_tests.contains(&node) {
+                tests.push((node, hops, inferred));
+                if tests.len() >= limit {
+                    break;
+                }
+            }
+            if hops >= MAX_RELATED_TEST_HOPS || expanded >= MAX_RELATED_TEST_VISITED {
+                continue;
+            }
+            expanded += 1;
+            let allow_type_ref = hops == 0 && type_seeds.contains(&node);
+            for edge in self.incoming(node) {
+                let edge_ok = if is_call(edge.kind) {
+                    true
+                } else {
+                    allow_type_ref && edge.kind == Kind::Reference
+                };
+                if !edge_ok {
+                    continue;
+                }
+                let Some(from) = edge.from else {
+                    continue;
+                };
+                let from_def = &self.definitions[from];
+                if !keep(&from_def.location.file) {
+                    continue;
+                }
+                if allow_type_ref
+                    && !is_call(edge.kind)
+                    && !from_def.test
+                    && !is_callable_kind(&from_def.kind)
+                {
+                    continue;
+                }
+                push(
+                    &mut best,
+                    &mut heap,
+                    from,
+                    hops + 1,
+                    inferred || edge.inferred,
+                );
+            }
+        }
         tests
     }
+}
+
+/// Resolved backing files and member definitions for a file-backed Rust
+/// `mod foo;` declaration.
+pub(crate) struct RustModuleInfo {
+    pub(crate) root_file: String,
+    pub(crate) files: BTreeSet<String>,
+    pub(crate) members: Vec<usize>,
+}
+
+/// Maximum reverse-call hops followed when searching for related tests.
+const MAX_RELATED_TEST_HOPS: usize = 16;
+
+/// Maximum graph nodes expanded during a single related-test search so
+/// mega-hubs stay bounded and fast even at deeper hop limits.
+const MAX_RELATED_TEST_VISITED: usize = 4_096;
+
+/// Whether a definition kind represents a type or trait whose tests may
+/// reference it directly or call its owned methods/constructors.
+fn is_type_like(kind: &str) -> bool {
+    matches!(
+        kind,
+        "struct"
+            | "enum"
+            | "union"
+            | "trait"
+            | "trait alias"
+            | "type"
+            | "associated type"
+            | "class"
+            | "interface"
+            | "record"
+            | "protocol"
+            | "actor"
+            | "object"
+            | "mixin"
+    )
+}
+
+/// Whether a definition kind represents a callable symbol that reverse-call
+/// test reachability can traverse through.
+fn is_callable_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function" | "method" | "constructor" | "macro" | "procedure"
+    )
 }
 
 pub fn is_call(kind: Kind) -> bool {
@@ -9162,5 +9476,399 @@ mod polyglot_graph_and_routes_tests {
             err.to_string().contains("invalid rust route handler"),
             "unexpected error: {err:#}"
         );
+    }
+}
+
+#[cfg(test)]
+mod related_tests_and_module_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn make_workspace(files: &[(&str, &str)]) -> (TempDir, Workspace) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (rel, body) in files {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, body).unwrap();
+        }
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        (dir, ws)
+    }
+
+    #[test]
+    fn type_and_trait_related_tests_surface_direct_refs_owned_methods_and_callers() {
+        let manifest = "[package]\nname = \"typedemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = concat!(
+            "pub mod extra;\n\n",
+            "pub struct Cache {\n    pub cap: usize,\n}\n\n",
+            "impl Cache {\n",
+            "    pub fn new(cap: usize) -> Self { Self { cap } }\n",
+            "    pub fn put(&mut self, v: usize) -> usize { self.cap + v }\n",
+            "    pub fn get(&self) -> usize { self.cap }\n",
+            "}\n\n",
+            "pub struct Holder {\n    pub inner: Cache,\n}\n\n",
+            "pub fn run_pipeline(c: &Cache) -> usize { c.get() }\n\n",
+            "pub enum Mode { Fast, Safe }\n",
+            "pub fn mode_code(m: Mode) -> u8 {\n",
+            "    match m { Mode::Fast => 1, Mode::Safe => 2 }\n",
+            "}\n\n",
+            "pub trait Formatter {\n",
+            "    fn format(&self) -> usize;\n",
+            "}\n",
+            "pub fn render<F: Formatter>(f: &F) -> usize { f.format() }\n\n",
+            "pub type TokenId = u64;\n",
+            "pub fn verify_token(id: TokenId) -> bool { id > 0 }\n\n",
+            "#[cfg(test)]\nmod tests {\n",
+            "    use super::*;\n",
+            "    struct Dummy;\n",
+            "    impl Formatter for Dummy { fn format(&self) -> usize { 1 } }\n",
+            "    #[test]\n    fn direct_cache_ref() { let _c = Cache { cap: 1 }; }\n",
+            "    #[test]\n    fn calls_cache_put() { let mut c = Cache::new(2); assert_eq!(c.put(3), 5); }\n",
+            "    #[test]\n    fn calls_pipeline() { let c = Cache::new(4); assert_eq!(run_pipeline(&c), 4); }\n",
+            "    #[test]\n    fn checks_mode() { assert_eq!(mode_code(Mode::Fast), 1); }\n",
+            "    #[test]\n    fn checks_mode_indirect() { assert_eq!(extra::indirect_mode(), 2); }\n",
+            "    #[test]\n    fn checks_trait() { assert_eq!(render(&Dummy), 1); }\n",
+            "    #[test]\n    fn checks_alias() { assert!(verify_token(9)); }\n",
+            "}\n",
+        );
+        let extra = concat!(
+            "use crate::{Cache, Mode, mode_code};\n",
+            "pub fn indirect_mode() -> u8 { mode_code(Mode::Safe) }\n",
+            "pub fn excluded_bridge(c: &Cache) -> usize { c.get() }\n",
+            "#[test]\nfn excluded_test() { let c = Cache::new(1); assert_eq!(excluded_bridge(&c), 1); }\n",
+        );
+        let ts = concat!(
+            "export interface PricingRule { rate: number; }\n",
+            "export class OrderService {\n",
+            "  create(n: number): number { return n + 1; }\n",
+            "}\n",
+            "export function applyRule(r: PricingRule): number { return r.rate; }\n",
+        );
+        let ts_test = concat!(
+            "import { OrderService, applyRule } from './orders';\n",
+            "test('order service create', () => {\n",
+            "  const svc = new OrderService();\n",
+            "  svc.create(1);\n",
+            "});\n",
+            "test('pricing rule helper', () => {\n",
+            "  applyRule({ rate: 2 });\n",
+            "});\n",
+        );
+
+        let (_dir, ws) = make_workspace(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", lib),
+            ("src/extra.rs", extra),
+            ("web/orders.ts", ts),
+            ("web/orders.test.ts", ts_test),
+        ]);
+        let index = Index::open(&ws).unwrap();
+
+        let test_names = |sym: &str, keep: &dyn Fn(&str) -> bool| -> BTreeMap<String, usize> {
+            let id = index.select(sym).unwrap();
+            index
+                .related_tests_where(id, 32, keep)
+                .into_iter()
+                .map(|(tid, hops, _)| (index.definitions[tid].qualified.clone(), hops))
+                .collect()
+        };
+
+        // Struct: direct ref + direct owned-method calls at hop 1, pipeline/extra callers too.
+        let cache_tests = test_names("Cache", &|_| true);
+        assert_eq!(
+            cache_tests.get("typedemo::tests::direct_cache_ref"),
+            Some(&1),
+            "{cache_tests:?}"
+        );
+        assert_eq!(
+            cache_tests.get("typedemo::tests::calls_cache_put"),
+            Some(&1),
+            "{cache_tests:?}"
+        );
+        assert_eq!(
+            cache_tests.get("typedemo::tests::calls_pipeline"),
+            Some(&1),
+            "{cache_tests:?}"
+        );
+        assert_eq!(
+            cache_tests.get("typedemo::extra::excluded_test"),
+            Some(&1),
+            "{cache_tests:?}"
+        );
+
+        // `--exclude` filter prevents reaching tests in excluded files.
+        let filtered_cache_tests = test_names("Cache", &|f| f != "src/extra.rs");
+        assert!(!filtered_cache_tests.contains_key("typedemo::extra::excluded_test"));
+        assert!(filtered_cache_tests.contains_key("typedemo::tests::direct_cache_ref"));
+
+        // Enum without methods: direct test ref at hop 1, indirect function caller at hop 2.
+        let mode_tests = test_names("Mode", &|_| true);
+        assert_eq!(
+            mode_tests.get("typedemo::tests::checks_mode"),
+            Some(&1),
+            "{mode_tests:?}"
+        );
+        assert_eq!(
+            mode_tests.get("typedemo::tests::checks_mode_indirect"),
+            Some(&2),
+            "{mode_tests:?}"
+        );
+
+        // Trait: bound function `render<F: Formatter>` links `checks_trait` at hop 2.
+        let trait_tests = test_names("Formatter", &|_| true);
+        assert_eq!(
+            trait_tests.get("typedemo::tests::checks_trait"),
+            Some(&2),
+            "{trait_tests:?}"
+        );
+
+        // Type alias: function using `TokenId` links `checks_alias` at hop 2.
+        let alias_tests = test_names("TokenId", &|_| true);
+        assert_eq!(
+            alias_tests.get("typedemo::tests::checks_alias"),
+            Some(&2),
+            "{alias_tests:?}"
+        );
+
+        // TypeScript class & interface reach JS/TS test blocks.
+        let ts_class_tests = test_names("OrderService", &|_| true);
+        assert!(
+            ts_class_tests
+                .keys()
+                .any(|k| k.contains("order service create")),
+            "{ts_class_tests:?}"
+        );
+        let ts_iface_tests = test_names("PricingRule", &|_| true);
+        assert!(
+            ts_iface_tests
+                .keys()
+                .any(|k| k.contains("pricing rule helper")),
+            "{ts_iface_tests:?}"
+        );
+    }
+
+    #[test]
+    fn deep_helper_chain_reaches_tests_beyond_8_hops_up_to_limit_and_prefers_shortest() {
+        let manifest = "[package]\nname = \"deepdemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let mut src = String::from("pub fn leaf(x: u32) -> u32 { x + 1 }\n");
+        for i in 1..=16 {
+            let prev = if i == 1 {
+                "leaf".to_owned()
+            } else {
+                format!("step_{}", i - 1)
+            };
+            src.push_str(&format!("pub fn step_{i}(x: u32) -> u32 {{ {prev}(x) }}\n"));
+        }
+        src.push_str(concat!(
+            "#[cfg(test)]\nmod tests {\n",
+            "    use super::*;\n",
+            "    #[test]\n    fn reaches_at_10_hops() { assert_eq!(step_9(1), 2); }\n",
+            "    #[test]\n    fn reaches_at_16_hops() { assert_eq!(step_15(1), 2); }\n",
+            "    #[test]\n    fn unreachable_at_17_hops() { assert_eq!(step_16(1), 2); }\n",
+            "    #[test]\n    fn dual_path_shortest_wins() { assert_eq!(step_1(1) + step_9(1), 4); }\n",
+            "}\n",
+        ));
+
+        let (_dir, ws) = make_workspace(&[("Cargo.toml", manifest), ("src/lib.rs", &src)]);
+        let index = Index::open(&ws).unwrap();
+        let leaf_id = index.select("leaf").unwrap();
+        let results = index.related_tests(leaf_id, 16);
+
+        let by_name: BTreeMap<&str, usize> = results
+            .iter()
+            .map(|&(tid, hops, _)| (index.definitions[tid].qualified.as_str(), hops))
+            .collect();
+
+        // Shortest path wins on dual-path test (2 hops, not 10).
+        assert_eq!(
+            by_name.get("deepdemo::tests::dual_path_shortest_wins"),
+            Some(&2),
+            "{by_name:?}"
+        );
+        // 10-hop and 16-hop tests are discovered cleanly beyond the old 8-hop ceiling.
+        assert_eq!(
+            by_name.get("deepdemo::tests::reaches_at_10_hops"),
+            Some(&10),
+            "{by_name:?}"
+        );
+        assert_eq!(
+            by_name.get("deepdemo::tests::reaches_at_16_hops"),
+            Some(&16),
+            "{by_name:?}"
+        );
+        // 17-hop test is bounded out at MAX_RELATED_TEST_HOPS (16).
+        assert!(
+            !by_name.contains_key("deepdemo::tests::unreachable_at_17_hops"),
+            "{by_name:?}"
+        );
+        // Results are ordered non-decreasing by hop count.
+        let hops_seq: Vec<usize> = results.iter().map(|&(_, hops, _)| hops).collect();
+        assert_eq!(hops_seq, vec![2, 10, 16]);
+    }
+
+    #[test]
+    fn related_tests_prefers_certain_over_inferred_and_caps_mega_hub_without_starving_tests() {
+        // Synthetic graph:
+        // - `0`: HubType [struct]
+        // - `1..=5000`: non-test functions referencing `0`
+        // - `5001`: direct test referencing `0` (inferred = true first, then inferred = false)
+        // - `5002`: direct test referencing `0` (certain)
+        let mut definitions = Vec::with_capacity(5_003);
+        definitions.push(Definition {
+            qualified: "hub::HubType".into(),
+            kind: "struct".into(),
+            location: Location {
+                file: "src/lib.rs".into(),
+                start: 1,
+                end: 3,
+            },
+            declaration: 1,
+            test: false,
+        });
+        for i in 1..=5_000usize {
+            definitions.push(Definition {
+                qualified: format!("hub::caller_{i:04}"),
+                kind: "function".into(),
+                location: Location {
+                    file: "src/lib.rs".into(),
+                    start: i + 10,
+                    end: i + 10,
+                },
+                declaration: i + 10,
+                test: false,
+            });
+        }
+        for (offset, name) in [(5_001usize, "test_diamond"), (5_002, "test_direct")] {
+            definitions.push(Definition {
+                qualified: format!("hub::tests::{name}"),
+                kind: "function".into(),
+                location: Location {
+                    file: "src/lib.rs".into(),
+                    start: offset + 10,
+                    end: offset + 10,
+                },
+                declaration: offset + 10,
+                test: true,
+            });
+        }
+        let mut edges = Vec::with_capacity(5_003);
+        let mut incoming = vec![Vec::new(); definitions.len()];
+        let mut outgoing = vec![Vec::new(); definitions.len()];
+        let mut add_edge = |from: usize, to: usize, kind: Kind, inferred: bool| {
+            let eid = edges.len();
+            edges.push(Edge {
+                from: Some(from),
+                to,
+                kind,
+                location: Location {
+                    file: "src/lib.rs".into(),
+                    start: 1,
+                    end: 1,
+                },
+                inferred,
+            });
+            incoming[to].push(eid);
+            outgoing[from].push(eid);
+        };
+        for i in 1..=5_000usize {
+            add_edge(i, 0, Kind::Reference, false);
+        }
+        // Inferred edge appears BEFORE certain edge for test 5001; certain must win.
+        add_edge(5_001, 0, Kind::Reference, true);
+        add_edge(5_001, 0, Kind::Reference, false);
+        add_edge(5_002, 0, Kind::Reference, false);
+
+        let index = Index {
+            definitions,
+            edges,
+            errors: BTreeMap::new(),
+            refresh: Refresh::default(),
+            files: BTreeMap::from([("src/lib.rs".into(), "d".into())]),
+            fingerprints: BTreeMap::new(),
+            justless: "justless".into(),
+            by_file: BTreeMap::from([("src/lib.rs".into(), (0..5_003).collect())]),
+            by_name: BTreeMap::new(),
+            incoming,
+            outgoing,
+            source: None,
+        };
+
+        let found = index.related_tests(0, 16);
+        assert_eq!(found, vec![(5_001, 1, false), (5_002, 1, false)]);
+    }
+
+    #[test]
+    fn rust_module_info_resolves_file_dir_path_and_skips_inline_and_non_rust() {
+        let manifest = "[package]\nname = \"modinfo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = concat!(
+            "pub mod alpha;\n",
+            "pub mod nested;\n",
+            "#[path = \"alt/custom.rs\"]\n",
+            "pub mod custom;\n",
+            "pub mod inline_block {\n    pub fn inside() -> u32 { 1 }\n}\n",
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn lib_test() { assert_eq!(super::alpha::work(), 1); }\n}\n",
+        );
+        let alpha = concat!(
+            "pub fn work() -> u32 { 1 }\n",
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn alpha_unit() { assert_eq!(super::work(), 1); }\n}\n",
+        );
+        let nested_mod = "pub mod child;\npub fn top() -> u32 { child::leaf() }\n";
+        let nested_child = "pub fn leaf() -> u32 { 2 }\n";
+        let custom = "pub fn special() -> u32 { 3 }\n";
+        let ruby = "module Billing\n  def self.run; 1; end\nend\n";
+
+        let (_dir, ws) = make_workspace(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", lib),
+            ("src/alpha.rs", alpha),
+            ("src/nested/mod.rs", nested_mod),
+            ("src/nested/child.rs", nested_child),
+            ("src/alt/custom.rs", custom),
+            ("billing.rb", ruby),
+        ]);
+        let index = Index::open(&ws).unwrap();
+
+        let alpha_id = index.select("modinfo::alpha").unwrap();
+        let alpha_info = index.rust_module_info(alpha_id, |_| true).unwrap();
+        assert_eq!(alpha_info.root_file, "src/alpha.rs");
+        assert_eq!(alpha_info.files, BTreeSet::from(["src/alpha.rs".into()]));
+
+        // `Index::related_tests` on a file-backed Rust module finds both in-module and external tests.
+        let alpha_tests: BTreeSet<String> = index
+            .related_tests(alpha_id, 16)
+            .into_iter()
+            .map(|(tid, _, _)| index.definitions[tid].qualified.clone())
+            .collect();
+        assert!(
+            alpha_tests.contains("modinfo::alpha::tests::alpha_unit"),
+            "{alpha_tests:?}"
+        );
+        assert!(
+            alpha_tests.contains("modinfo::tests::lib_test"),
+            "{alpha_tests:?}"
+        );
+
+        let nested_id = index.select("modinfo::nested").unwrap();
+        let nested_info = index.rust_module_info(nested_id, |_| true).unwrap();
+        assert_eq!(nested_info.root_file, "src/nested/mod.rs");
+        assert_eq!(
+            nested_info.files,
+            BTreeSet::from(["src/nested/mod.rs".into(), "src/nested/child.rs".into()])
+        );
+
+        let custom_id = index.select("modinfo::custom").unwrap();
+        let custom_info = index.rust_module_info(custom_id, |_| true).unwrap();
+        assert_eq!(custom_info.root_file, "src/alt/custom.rs");
+
+        // Inline Rust modules and non-Rust modules return `None`.
+        let inline_id = index.select("modinfo::inline_block").unwrap();
+        assert!(index.rust_module_info(inline_id, |_| true).is_none());
+        let lib_tests_id = index.select("modinfo::tests").unwrap();
+        assert!(index.rust_module_info(lib_tests_id, |_| true).is_none());
+        let ruby_id = index.select("Billing").unwrap();
+        assert!(index.rust_module_info(ruby_id, |_| true).is_none());
     }
 }
