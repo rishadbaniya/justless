@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::rc::Rc;
 
 use anyhow::Result;
@@ -18,7 +18,7 @@ use crate::runners::{
     is_dot_test_or_spec_file, is_node_test_file, nested_test_holders, polyglot_collects,
     test_classes, under,
 };
-use justless_core::workspace::Workspace;
+use justless_core::workspace::{Location, Workspace};
 use justless_graph::context::{Change, Since, changes, relationship};
 use justless_graph::impact::{
     DartGraph, Dependent, Family, JsGraph, ModuleReach, RubyGraph, TypeGraph, Walk,
@@ -302,6 +302,14 @@ impl Hit {
     }
 }
 
+/// Per-member reachability check required before a Rust `module` seed can vouch
+/// for a subset without falling back.
+struct ModuleMemberCheck {
+    id: usize,
+    tests: BTreeMap<usize, bool>,
+    files: BTreeMap<String, bool>,
+}
+
 struct Seed {
     /// The changed or otherwise affected definition.
     id: usize,
@@ -323,6 +331,16 @@ struct Seed {
     unused: bool,
     /// Whether the seed itself is a code change the per-symbol rules apply to.
     rules: bool,
+    /// True when this seed is a `#[cfg(test)]` Rust module containing at least
+    /// one `#[test]` definition (inline or file-backed).
+    cfg_test_container: bool,
+    /// Member-level reachability checks required before a Rust `module` seed
+    /// can vouch for a subset (non-seeded production members of a file-backed
+    /// `mod foo;`, or externally referenced helpers in a `#[cfg(test)]` module).
+    module_checks: Vec<ModuleMemberCheck>,
+    /// Module-level conservative fallback reason (e.g. modified `#[path = ...]`
+    /// or external `pub use` re-exports on a modified file-backed `mod foo;`).
+    module_fallback: Option<Reason>,
 }
 
 impl Seed {
@@ -338,6 +356,9 @@ impl Seed {
             new: false,
             unused: false,
             rules: true,
+            cfg_test_container: false,
+            module_checks: Vec::new(),
+            module_fallback: None,
         }
     }
 }
@@ -475,10 +496,7 @@ impl<'a> Texts<'a> {
         self.docs[file].clone()
     }
 
-    /// Line `line` of `file`, as `str::lines` numbers it. Where each line
-    /// starts is found once per file, since the name nets ask for thousands.
-    fn line(&mut self, file: &str, line: usize) -> Option<&str> {
-        let at = line.checked_sub(1)?;
+    fn ensure_starts(&mut self, file: &str) {
         if !self.starts.contains_key(file) {
             let starts = self.get(file).map(|text| {
                 std::iter::once(0)
@@ -491,6 +509,13 @@ impl<'a> Texts<'a> {
             });
             self.starts.insert(file.to_owned(), starts);
         }
+    }
+
+    /// Line `line` of `file`, as `str::lines` numbers it. Where each line
+    /// starts is found once per file, since the name nets ask for thousands.
+    fn line(&mut self, file: &str, line: usize) -> Option<&str> {
+        let at = line.checked_sub(1)?;
+        self.ensure_starts(file);
         let start = *self.starts[file].as_ref()?.get(at)?;
         let text = self.cache[file].as_deref()?;
         let rest = &text[start..];
@@ -500,6 +525,21 @@ impl<'a> Texts<'a> {
             line = line.strip_suffix('\r').unwrap_or(line);
         }
         Some(line)
+    }
+
+    /// Byte slice covering 1-based lines `start..=end` of `file`.
+    fn line_range(&mut self, file: &str, start: usize, end: usize) -> Option<&str> {
+        let first = start.checked_sub(1)?;
+        let last = end.checked_sub(1)?;
+        if first > last {
+            return None;
+        }
+        self.ensure_starts(file);
+        let starts = self.starts[file].as_ref()?;
+        let text = self.cache[file].as_deref()?;
+        let byte_start = *starts.get(first)?;
+        let byte_end = starts.get(last + 1).copied().unwrap_or(text.len());
+        text.get(byte_start..byte_end)
     }
 
     fn get(&mut self, file: &str) -> Option<&str> {
@@ -2121,196 +2161,79 @@ fn analyze(
     }
 
     // Reach from each seed on its own, so every changed symbol is accounted for.
+    // Pass 1 walks non-(Rust module) seeds so Pass 2 can reuse their computed
+    // reachability when expanding `#[cfg(test)]` and file-backed Rust modules.
     let mut name_cache = BTreeMap::<String, Option<Vec<(String, usize)>>>::new();
+    let mut committed = BTreeMap::<String, Option<String>>::new();
+    let mut rust_mod_positions = Vec::new();
     for position in 0..analysis.seeds.len() {
         let id = analysis.seeds[position].id;
-        let mut seed = Seed::new(id, String::new());
-        if definitions[id].test {
-            seed.tests.insert(
-                id,
-                Hit {
-                    hops: 0,
-                    possible: false,
-                    why: "changed test".into(),
-                },
-            );
+        if is_rust_module(&definitions[id]) {
+            rust_mod_positions.push(position);
+            continue;
         }
-        // A Vue, Svelte or Astro component is imported whole, so a change to a
-        // function in its script reaches whatever imports the component too,
-        // and so does a change that a function in a component depends on.
-        let mut starts = vec![id];
-        starts.extend(component(index, &definitions[id].location.file).filter(|&file| file != id));
-        let mut started_nodes: HashSet<usize> = starts.iter().copied().collect();
-        let reached = walk(index, &starts, DEPTH);
-        if walk_capped(&reached) {
-            seed.capped = Some(name(&definitions[id]).to_owned());
-        }
-        collect(index, &reached, &BTreeMap::new(), false, &mut seed);
-        let mut inside = components_reached(index, &reached);
-        for _ in 0..8 {
-            inside.retain(|node, _| !started_nodes.contains(node));
-            if inside.is_empty() {
-                break;
-            }
-            started_nodes.extend(inside.keys().copied());
-            let mut next = BTreeMap::new();
-            for possible in [false, true] {
-                let notes: BTreeMap<usize, String> = inside
-                    .iter()
-                    .filter(|(_, (inferred, _))| *inferred == possible)
-                    .map(|(&node, (_, note))| (node, note.clone()))
-                    .collect();
-                if notes.is_empty() {
-                    continue;
-                }
-                let from: Vec<usize> = notes.keys().copied().collect();
-                let reached = walk(index, &from, DEPTH);
-                if walk_capped(&reached) {
-                    seed.capped = Some(name(&definitions[from[0]]).to_owned());
-                }
-                collect(index, &reached, &notes, possible, &mut seed);
-                for (node, (inferred, note)) in components_reached(index, &reached) {
-                    next.entry(node).or_insert((inferred || possible, note));
-                }
-            }
-            inside = next;
-        }
-        inside.retain(|node, _| !started_nodes.contains(node));
-        if !inside.is_empty() {
-            seed.capped = Some(name(&definitions[id]).to_owned());
-        }
-        // Walks that start past the symbol: the types of trait methods called
-        // implicitly, and code that names the symbol where the index has no link.
-        let mut further = BTreeMap::<usize, String>::new();
-        if let Some(type_id) = implicit_type(index, id, false) {
-            further.insert(type_id, implicitly(definitions, id, type_id));
-        }
-        // The name net: tests whose body names the symbol, such as inside a
-        // macro the index does not expand, and other code that does the same.
-        let definition = &definitions[id];
-        let word = short(definition);
-        let family = language_family(index, &definition.location.file);
-        if word.len() >= 3
-            && !UBIQUITOUS.contains(&word)
-            && !definition.test
-            && !matches!(definition.kind.as_str(), "file" | "module")
-        {
-            let lines = name_cache
-                .entry(word.to_owned())
-                .or_insert_with(|| find(index, &mut texts, word, true))
-                .clone();
-            match lines {
-                Some(lines) => {
-                    for (path, line) in lines {
-                        // Documentation examples that name the symbol, wherever they sit.
-                        if family == Some("Rust")
-                            && doc_example(
-                                index,
-                                &mut texts,
-                                &doc_includes,
-                                &path,
-                                line,
-                                true,
-                                run_ignored,
-                                &format!("its example names {word} at {path}:{line}"),
-                                &mut analysis.docs,
-                            )
-                        {
-                            continue;
-                        }
-                        // Names only count within one language.
-                        if language_family(index, &path) != family {
-                            continue;
-                        }
-                        if let Some(test) = enclosing_test(index, &path, line)
-                            && test != id
-                        {
-                            seed.tests.entry(test).or_insert(Hit {
-                                hops: 1,
-                                possible: true,
-                                why: format!("names {word} at {path}:{line}"),
-                            });
-                            continue;
-                        }
-                        let around = enclosing(index, &path, line);
-                        let scope = around.is_none_or(|enclosing| {
-                            matches!(definitions[enclosing].kind.as_str(), "file" | "module")
-                        });
-                        if family == Some("JavaScript") && is_any_test_file(&path) && scope {
-                            // JavaScript tests are calls, not definitions: the file is the unit.
-                            seed.files.entry(path.clone()).or_insert(Hit {
-                                hops: 1,
-                                possible: true,
-                                why: format!("names {word} at {path}:{line}"),
-                            });
-                        } else if let Some(user) = around
-                            && !scope
-                            && user != id
-                            && !definitions[user].test
-                            && definitions[user].kind != "import"
-                            && !seed.dependents.contains_key(&user)
-                            && texts.line(&path, line).is_some_and(|text| {
-                                !comment_only(text)
-                                    && (family == Some("Ruby")
-                                        || used_as(text, word, &definition.kind))
-                            })
-                        {
-                            // Code that uses the symbol without an indexed link,
-                            // such as inside `write!`: a possible dependent.
-                            seed.dependents.insert(user, 1);
-                            further
-                                .entry(user)
-                                .or_insert_with(|| format!("names {word} at {path}:{line}"));
-                        }
-                    }
-                }
-                None => seed.capped = Some(word.to_owned()),
-            }
-        }
-        // A trait method reached on the way, such as `fmt` calling the change, is
-        // traced through its type too, since its callers are implicit.
-        for &dependent in seed.dependents.keys() {
-            if let Some(type_id) = implicit_type(index, dependent, true) {
-                further
-                    .entry(type_id)
-                    .or_insert_with(|| implicitly(definitions, dependent, type_id));
-            }
-        }
-        let mut started = started_nodes;
-        for _ in 0..8 {
-            further.retain(|start, _| started.insert(*start));
-            if further.is_empty() {
-                break;
-            }
-            let starts: Vec<usize> = further.keys().copied().collect();
-            let reached = walk(index, &starts, DEPTH);
-            if walk_capped(&reached) {
-                seed.capped = Some(name(&definitions[starts[0]]).to_owned());
-            }
-            let known: HashSet<usize> = seed.dependents.keys().copied().collect();
-            collect(index, &reached, &further, true, &mut seed);
-            further.clear();
-            for &dependent in seed.dependents.keys() {
-                if !known.contains(&dependent)
-                    && let Some(type_id) = implicit_type(index, dependent, true)
-                    && !started.contains(&type_id)
-                {
-                    further
-                        .entry(type_id)
-                        .or_insert_with(|| implicitly(definitions, dependent, type_id));
-                }
-            }
-        }
-        further.retain(|start, _| !started.contains(start));
-        if !further.is_empty() {
-            seed.capped = Some(word.to_owned());
-        }
+        let seed = walk_seed(
+            index,
+            &mut texts,
+            &doc_includes,
+            &mut name_cache,
+            &mut analysis.docs,
+            run_ignored,
+            id,
+            true,
+        );
         let target = &mut analysis.seeds[position];
         target.tests = seed.tests;
         target.files = seed.files;
         target.dependents = seed.dependents;
         target.exact_dependents = seed.exact_dependents;
         target.capped = seed.capped;
+    }
+
+    if !rust_mod_positions.is_empty() {
+        let mut rust_mods = RustModuleIndex::build(index);
+        let mut mod_updates = Vec::with_capacity(rust_mod_positions.len());
+        for position in rust_mod_positions {
+            let id = analysis.seeds[position].id;
+            let mut seed = walk_seed(
+                index,
+                &mut texts,
+                &doc_includes,
+                &mut name_cache,
+                &mut analysis.docs,
+                run_ignored,
+                id,
+                true,
+            );
+            expand_rust_module_seed(
+                workspace,
+                index,
+                &mut texts,
+                &doc_includes,
+                &mut name_cache,
+                &mut committed,
+                &mut analysis.docs,
+                run_ignored,
+                rev,
+                &analysis.seeds,
+                &analysis.seed_ids,
+                &mut rust_mods,
+                id,
+                &mut seed,
+            );
+            mod_updates.push((position, seed));
+        }
+        for (position, seed) in mod_updates {
+            let target = &mut analysis.seeds[position];
+            target.tests = seed.tests;
+            target.files = seed.files;
+            target.dependents = seed.dependents;
+            target.exact_dependents = seed.exact_dependents;
+            target.capped = seed.capped;
+            target.cfg_test_container = seed.cfg_test_container;
+            target.module_checks = seed.module_checks;
+            target.module_fallback = seed.module_fallback;
+        }
     }
 
     let changed_matching = |files: &[(String, String)], pred: fn(&str) -> bool| -> Vec<String> {
@@ -2522,7 +2445,6 @@ fn analyze(
     }
 
     // A seed that did not exist at the base and nothing reaches cannot change a test.
-    let mut committed = BTreeMap::<String, Option<String>>::new();
     for seed in &mut analysis.seeds {
         let definition = &definitions[seed.id];
         if matches!(definition.kind.as_str(), "file" | "module") {
@@ -2572,6 +2494,1605 @@ fn git_text_raw(workspace: &Workspace, args: &[&str]) -> Option<String> {
         return None;
     }
     String::from_utf8(output.stdout).ok()
+}
+
+fn is_rust_module(def: &Definition) -> bool {
+    def.kind == "module" && def.location.file.ends_with(".rs")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_seed(
+    index: &Index,
+    texts: &mut Texts,
+    doc_includes: &DocIncludes,
+    name_cache: &mut BTreeMap<String, Option<Vec<(String, usize)>>>,
+    docs: &mut DocHits,
+    run_ignored: bool,
+    id: usize,
+    use_name_net: bool,
+) -> Seed {
+    let definitions = &index.definitions;
+    let mut seed = Seed::new(id, String::new());
+    if definitions[id].test {
+        seed.tests.insert(
+            id,
+            Hit {
+                hops: 0,
+                possible: false,
+                why: "changed test".into(),
+            },
+        );
+    }
+    // A Vue, Svelte or Astro component is imported whole, so a change to a
+    // function in its script reaches whatever imports the component too,
+    // and so does a change that a function in a component depends on.
+    let mut starts = vec![id];
+    starts.extend(component(index, &definitions[id].location.file).filter(|&file| file != id));
+    let mut started_nodes: HashSet<usize> = starts.iter().copied().collect();
+    let reached = walk(index, &starts, DEPTH);
+    if walk_capped(&reached) {
+        seed.capped = Some(name(&definitions[id]).to_owned());
+    }
+    collect(index, &reached, &BTreeMap::new(), false, &mut seed);
+    let mut inside = components_reached(index, &reached);
+    for _ in 0..8 {
+        inside.retain(|node, _| !started_nodes.contains(node));
+        if inside.is_empty() {
+            break;
+        }
+        started_nodes.extend(inside.keys().copied());
+        let mut next = BTreeMap::new();
+        for possible in [false, true] {
+            let notes: BTreeMap<usize, String> = inside
+                .iter()
+                .filter(|(_, (inferred, _))| *inferred == possible)
+                .map(|(&node, (_, note))| (node, note.clone()))
+                .collect();
+            if notes.is_empty() {
+                continue;
+            }
+            let from: Vec<usize> = notes.keys().copied().collect();
+            let reached = walk(index, &from, DEPTH);
+            if walk_capped(&reached) {
+                seed.capped = Some(name(&definitions[from[0]]).to_owned());
+            }
+            collect(index, &reached, &notes, possible, &mut seed);
+            for (node, (inferred, note)) in components_reached(index, &reached) {
+                next.entry(node).or_insert((inferred || possible, note));
+            }
+        }
+        inside = next;
+    }
+    inside.retain(|node, _| !started_nodes.contains(node));
+    if !inside.is_empty() {
+        seed.capped = Some(name(&definitions[id]).to_owned());
+    }
+    // Walks that start past the symbol: the types of trait methods called
+    // implicitly, and code that names the symbol where the index has no link.
+    let mut further = BTreeMap::<usize, String>::new();
+    if let Some(type_id) = implicit_type(index, id, false) {
+        further.insert(type_id, implicitly(definitions, id, type_id));
+    }
+    // The name net: tests whose body names the symbol, such as inside a
+    // macro the index does not expand, and other code that does the same.
+    let definition = &definitions[id];
+    let word = short(definition);
+    let family = language_family(index, &definition.location.file);
+    if use_name_net
+        && word.len() >= 3
+        && !UBIQUITOUS.contains(&word)
+        && !definition.test
+        && !matches!(definition.kind.as_str(), "file" | "module")
+    {
+        let lines = name_cache
+            .entry(word.to_owned())
+            .or_insert_with(|| find(index, texts, word, true))
+            .clone();
+        match lines {
+            Some(lines) => {
+                for (path, line) in lines {
+                    // Documentation examples that name the symbol, wherever they sit.
+                    if family == Some("Rust")
+                        && doc_example(
+                            index,
+                            texts,
+                            doc_includes,
+                            &path,
+                            line,
+                            true,
+                            run_ignored,
+                            &format!("its example names {word} at {path}:{line}"),
+                            docs,
+                        )
+                    {
+                        continue;
+                    }
+                    // Names only count within one language.
+                    if language_family(index, &path) != family {
+                        continue;
+                    }
+                    if let Some(test) = enclosing_test(index, &path, line)
+                        && test != id
+                    {
+                        seed.tests.entry(test).or_insert(Hit {
+                            hops: 1,
+                            possible: true,
+                            why: format!("names {word} at {path}:{line}"),
+                        });
+                        continue;
+                    }
+                    let around = enclosing(index, &path, line);
+                    let scope = around.is_none_or(|enclosing| {
+                        matches!(definitions[enclosing].kind.as_str(), "file" | "module")
+                    });
+                    if family == Some("JavaScript") && is_any_test_file(&path) && scope {
+                        // JavaScript tests are calls, not definitions: the file is the unit.
+                        seed.files.entry(path.clone()).or_insert(Hit {
+                            hops: 1,
+                            possible: true,
+                            why: format!("names {word} at {path}:{line}"),
+                        });
+                    } else if let Some(user) = around
+                        && !scope
+                        && user != id
+                        && !definitions[user].test
+                        && definitions[user].kind != "import"
+                        && !seed.dependents.contains_key(&user)
+                        && texts.line(&path, line).is_some_and(|text| {
+                            !comment_only(text)
+                                && (family == Some("Ruby") || used_as(text, word, &definition.kind))
+                        })
+                    {
+                        // Code that uses the symbol without an indexed link,
+                        // such as inside `write!`: a possible dependent.
+                        seed.dependents.insert(user, 1);
+                        further
+                            .entry(user)
+                            .or_insert_with(|| format!("names {word} at {path}:{line}"));
+                    }
+                }
+            }
+            None => seed.capped = Some(word.to_owned()),
+        }
+    }
+    // A trait method reached on the way, such as `fmt` calling the change, is
+    // traced through its type too, since its callers are implicit.
+    for &dependent in seed.dependents.keys() {
+        if let Some(type_id) = implicit_type(index, dependent, true) {
+            further
+                .entry(type_id)
+                .or_insert_with(|| implicitly(definitions, dependent, type_id));
+        }
+    }
+    let mut started = started_nodes;
+    for _ in 0..8 {
+        further.retain(|start, _| started.insert(*start));
+        if further.is_empty() {
+            break;
+        }
+        let starts: Vec<usize> = further.keys().copied().collect();
+        let reached = walk(index, &starts, DEPTH);
+        if walk_capped(&reached) {
+            seed.capped = Some(name(&definitions[starts[0]]).to_owned());
+        }
+        let known: HashSet<usize> = seed.dependents.keys().copied().collect();
+        collect(index, &reached, &further, true, &mut seed);
+        further.clear();
+        for &dependent in seed.dependents.keys() {
+            if !known.contains(&dependent)
+                && let Some(type_id) = implicit_type(index, dependent, true)
+                && !started.contains(&type_id)
+            {
+                further
+                    .entry(type_id)
+                    .or_insert_with(|| implicitly(definitions, dependent, type_id));
+            }
+        }
+    }
+    further.retain(|start, _| !started.contains(start));
+    if !further.is_empty() {
+        seed.capped = Some(word.to_owned());
+    }
+    seed
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RustModuleForm {
+    Inline,
+    External,
+}
+
+#[derive(Clone, Debug)]
+struct RustModuleHeader {
+    form: RustModuleForm,
+    cfg_test: bool,
+    path_attr: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct RustModuleInfo {
+    files: BTreeSet<String>,
+    members: Vec<usize>,
+}
+
+struct RustLexer<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+}
+
+impl<'a> RustLexer<'a> {
+    fn new(src: &'a str, start_line: usize) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            line: start_line,
+        }
+    }
+
+    fn advance_char(&mut self) {
+        if let Some(ch) = self.src[self.pos..].chars().next() {
+            if ch == '\n' {
+                self.line += 1;
+            }
+            self.pos += ch.len_utf8();
+        }
+    }
+
+    fn skip_trivia(&mut self) {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_whitespace() {
+                if b == b'\n' {
+                    self.line += 1;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if b == b'/' && self.bytes.get(self.pos + 1) == Some(&b'/') {
+                self.pos += 2;
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            if b == b'/' && self.bytes.get(self.pos + 1) == Some(&b'*') {
+                self.pos += 2;
+                let mut depth = 1usize;
+                while self.pos < self.bytes.len() && depth > 0 {
+                    if self.bytes.get(self.pos..self.pos + 2) == Some(b"/*") {
+                        depth += 1;
+                        self.pos += 2;
+                    } else if self.bytes.get(self.pos..self.pos + 2) == Some(b"*/") {
+                        depth -= 1;
+                        self.pos += 2;
+                    } else {
+                        if self.bytes[self.pos] == b'\n' {
+                            self.line += 1;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                continue;
+            }
+            if b >= 0x80
+                && let Some(ch) = self.src[self.pos..].chars().next()
+                && ch.is_whitespace()
+            {
+                self.pos += ch.len_utf8();
+                continue;
+            }
+            break;
+        }
+    }
+
+    /// Consumes a Rust string, raw string, byte/C string, or character/byte
+    /// literal starting at `self.pos`. Leaves lifetimes like `'a` untouched.
+    fn skip_string_or_char(&mut self) -> bool {
+        if self.skip_raw_string().is_some() || self.skip_quoted_string().is_some() {
+            return true;
+        }
+        let quote_at = match self.bytes.get(self.pos) {
+            Some(b'\'') => self.pos,
+            Some(b'b') if self.bytes.get(self.pos + 1) == Some(&b'\'') => self.pos + 1,
+            _ => return false,
+        };
+        let after = quote_at + 1;
+        if after >= self.bytes.len() {
+            return false;
+        }
+        if self.bytes[after] == b'\\' {
+            let mut i = after + 1;
+            if i < self.bytes.len() {
+                i += 1;
+            }
+            let limit = (after + 14).min(self.bytes.len());
+            while i < limit && self.bytes[i] != b'\n' {
+                if self.bytes[i] == b'\'' {
+                    self.pos = i + 1;
+                    return true;
+                }
+                i += 1;
+            }
+            return false;
+        }
+        if let Some(ch) = self.src[after..].chars().next()
+            && ch != '\n'
+            && ch != '\''
+            && self.bytes.get(after + ch.len_utf8()) == Some(&b'\'')
+        {
+            self.pos = after + ch.len_utf8() + 1;
+            return true;
+        }
+        false
+    }
+
+    fn skip_raw_string(&mut self) -> Option<&'a str> {
+        let prefix_len = match self.bytes.get(self.pos) {
+            Some(b'r') => 1,
+            Some(b'b' | b'c') if self.bytes.get(self.pos + 1) == Some(&b'r') => 2,
+            _ => return None,
+        };
+        let mut i = self.pos + prefix_len;
+        let mut hashes = 0usize;
+        while i < self.bytes.len() && self.bytes[i] == b'#' {
+            hashes += 1;
+            i += 1;
+        }
+        if self.bytes.get(i) != Some(&b'"') {
+            return None;
+        }
+        let content_start = i + 1;
+        self.pos = content_start;
+        while self.pos < self.bytes.len() {
+            if self.bytes[self.pos] == b'"' {
+                let mut h = 0usize;
+                while h < hashes && self.bytes.get(self.pos + 1 + h) == Some(&b'#') {
+                    h += 1;
+                }
+                if h == hashes {
+                    let content_end = self.pos;
+                    self.pos += 1 + hashes;
+                    return Some(&self.src[content_start..content_end]);
+                }
+            }
+            if self.bytes[self.pos] == b'\n' {
+                self.line += 1;
+            }
+            self.pos += 1;
+        }
+        Some(&self.src[content_start..])
+    }
+
+    fn skip_quoted_string(&mut self) -> Option<&'a str> {
+        let quote_at = match self.bytes.get(self.pos) {
+            Some(b'"') => self.pos,
+            Some(b'b' | b'c') if self.bytes.get(self.pos + 1) == Some(&b'"') => self.pos + 1,
+            _ => return None,
+        };
+        let content_start = quote_at + 1;
+        self.pos = content_start;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'\\' => {
+                    self.pos += 1;
+                    if self.pos < self.bytes.len() {
+                        if self.bytes[self.pos] == b'\n' {
+                            self.line += 1;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                b'"' => {
+                    let content_end = self.pos;
+                    self.pos += 1;
+                    return Some(&self.src[content_start..content_end]);
+                }
+                b'\n' => {
+                    self.line += 1;
+                    self.pos += 1;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        Some(&self.src[content_start..])
+    }
+
+    fn consume_balanced(&mut self, open: u8, close: u8) -> Option<&'a str> {
+        if self.bytes.get(self.pos) != Some(&open) {
+            return None;
+        }
+        self.pos += 1;
+        let inner_start = self.pos;
+        let mut depth = 1usize;
+        while self.pos < self.bytes.len() && depth > 0 {
+            self.skip_trivia();
+            if self.pos >= self.bytes.len() {
+                return None;
+            }
+            if self.skip_string_or_char() {
+                continue;
+            }
+            let b = self.bytes[self.pos];
+            if b == open {
+                depth += 1;
+                self.pos += 1;
+            } else if b == close {
+                depth -= 1;
+                if depth == 0 {
+                    let inner_end = self.pos;
+                    self.pos += 1;
+                    return Some(&self.src[inner_start..inner_end]);
+                }
+                self.pos += 1;
+            } else {
+                self.advance_char();
+            }
+        }
+        None
+    }
+
+    fn read_ident(&mut self) -> Option<(&'a str, usize)> {
+        let start_line = self.line;
+        let mut start = self.pos;
+        if self.bytes.get(start..start + 2) == Some(b"r#")
+            && self.src[start + 2..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_')
+        {
+            start += 2;
+        }
+        let first = self.src[start..].chars().next()?;
+        if !(first.is_alphabetic() || first == '_') {
+            return None;
+        }
+        let mut end = start + first.len_utf8();
+        while let Some(ch) = self.src[end..].chars().next() {
+            if is_ident(ch) {
+                end += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.pos = end;
+        Some((&self.src[start..end], start_line))
+    }
+}
+
+/// Strips `//` and nested `/* ... */` comments outside strings/chars.
+fn strip_rust_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut lexer = RustLexer::new(src, 1);
+    while lexer.pos < lexer.bytes.len() {
+        let before = lexer.pos;
+        if lexer.bytes.get(lexer.pos..lexer.pos + 2) == Some(b"//")
+            || lexer.bytes.get(lexer.pos..lexer.pos + 2) == Some(b"/*")
+        {
+            lexer.skip_trivia();
+            out.push(' ');
+            continue;
+        }
+        if lexer.skip_string_or_char() {
+            out.push_str(&src[before..lexer.pos]);
+            continue;
+        }
+        lexer.advance_char();
+        out.push_str(&src[before..lexer.pos]);
+    }
+    out
+}
+
+/// Returns the inner slice when `s` is a single balanced `(...)` group spanning
+/// the whole string.
+fn unwrap_balanced_parens(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    if !trimmed.starts_with('(') {
+        return None;
+    }
+    let mut lexer = RustLexer::new(trimmed, 1);
+    let inner = lexer.consume_balanced(b'(', b')')?;
+    lexer.skip_trivia();
+    (lexer.pos == lexer.bytes.len()).then_some(inner)
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut lexer = RustLexer::new(s, 1);
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    while lexer.pos < lexer.bytes.len() {
+        if lexer.skip_string_or_char() {
+            continue;
+        }
+        match lexer.bytes[lexer.pos] {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                lexer.pos += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                lexer.pos += 1;
+            }
+            b',' if depth == 0 => {
+                let piece = s[start..lexer.pos].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                lexer.pos += 1;
+                start = lexer.pos;
+            }
+            _ => lexer.advance_char(),
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Whether a `cfg(...)` predicate strictly implies `cfg(test)`: `test`,
+/// `all(..., test, ...)`, or `any(p1, p2, ...)` where every branch implies
+/// `cfg(test)`. Rejects `not(test)` and mixed `any(test, feature = "...")`.
+fn is_cfg_test_predicate(pred: &str) -> bool {
+    let s = pred.trim();
+    if s == "test" {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix("all")
+        && let Some(inner) = unwrap_balanced_parens(rest)
+    {
+        let args = split_top_level_commas(inner);
+        return !args.is_empty() && args.iter().any(|arg| is_cfg_test_predicate(arg));
+    }
+    if let Some(rest) = s.strip_prefix("any")
+        && let Some(inner) = unwrap_balanced_parens(rest)
+    {
+        let args = split_top_level_commas(inner);
+        return !args.is_empty() && args.iter().all(|arg| is_cfg_test_predicate(arg));
+    }
+    false
+}
+
+/// Whether the inner text of an outer `#[...]` attribute is a strict
+/// `#[cfg(test)]` (or `#[cfg(all(test, ...))]`) gate.
+fn is_cfg_test_attr(attr: &str) -> bool {
+    let cleaned = strip_rust_comments(attr);
+    let mut s = cleaned.trim();
+    if let Some(rest) = s.strip_prefix("::") {
+        s = rest.trim_start();
+    }
+    for prefix in ["core", "std"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix("::") {
+                s = rest.trim_start();
+                break;
+            }
+        }
+    }
+    let Some(rest) = s.strip_prefix("cfg") else {
+        return false;
+    };
+    let Some(inner) = unwrap_balanced_parens(rest) else {
+        return false;
+    };
+    is_cfg_test_predicate(inner)
+}
+
+/// Extracts the string value of a `#[path = "..."]` attribute's inner text.
+fn extract_path_attr(attr: &str) -> Option<String> {
+    let mut lexer = RustLexer::new(attr, 1);
+    lexer.skip_trivia();
+    let (ident, _) = lexer.read_ident()?;
+    if ident != "path" {
+        return None;
+    }
+    lexer.skip_trivia();
+    if lexer.bytes.get(lexer.pos) != Some(&b'=') {
+        return None;
+    }
+    lexer.pos += 1;
+    lexer.skip_trivia();
+    let value = if let Some(raw) = lexer.skip_raw_string() {
+        raw.to_owned()
+    } else if let Some(quoted) = lexer.skip_quoted_string() {
+        let mut out = String::with_capacity(quoted.len());
+        let mut chars = quoted.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\'
+                && let Some(escaped) = chars.next()
+            {
+                match escaped {
+                    '\\' | '"' | '\'' => out.push(escaped),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        return None;
+    };
+    lexer.skip_trivia();
+    (lexer.pos == lexer.bytes.len()).then_some(value)
+}
+
+/// Inspects a Rust `module` definition's source text to classify inline
+/// (`mod foo { ... }`) vs file-backed (`mod foo;`), detect strict
+/// `#[cfg(test)]` attributes, and read any `#[path = "..."]` override.
+fn rust_module_header(texts: &mut Texts, def: &Definition) -> Option<RustModuleHeader> {
+    if !is_rust_module(def) {
+        return None;
+    }
+    let slice = texts.line_range(&def.location.file, def.location.start, def.location.end)?;
+    let target_name = short(def);
+    let mut lexer = RustLexer::new(slice, def.location.start);
+    let mut attrs = Vec::<&str>::new();
+    while lexer.pos < lexer.bytes.len() {
+        lexer.skip_trivia();
+        if lexer.pos >= lexer.bytes.len() {
+            break;
+        }
+        if lexer.skip_string_or_char() {
+            continue;
+        }
+        match lexer.bytes[lexer.pos] {
+            b'#' => {
+                lexer.pos += 1;
+                lexer.skip_trivia();
+                if lexer.bytes.get(lexer.pos) == Some(&b'!') {
+                    lexer.pos += 1;
+                    lexer.skip_trivia();
+                    let _ = lexer.consume_balanced(b'[', b']');
+                } else if let Some(inner) = lexer.consume_balanced(b'[', b']') {
+                    attrs.push(inner);
+                }
+            }
+            b';' | b'{' | b'}' => {
+                attrs.clear();
+                lexer.pos += 1;
+            }
+            b'(' => {
+                let _ = lexer.consume_balanced(b'(', b')');
+            }
+            b'[' => {
+                let _ = lexer.consume_balanced(b'[', b']');
+            }
+            _ => {
+                if let Some((ident, _)) = lexer.read_ident() {
+                    if ident == "mod" {
+                        lexer.skip_trivia();
+                        if let Some((mod_ident, mod_line)) = lexer.read_ident()
+                            && mod_ident == target_name
+                            && mod_line == def.declaration
+                        {
+                            lexer.skip_trivia();
+                            let form = match lexer.bytes.get(lexer.pos) {
+                                Some(b'{') => RustModuleForm::Inline,
+                                Some(b';') => RustModuleForm::External,
+                                _ => return None,
+                            };
+                            let cfg_test = attrs.iter().any(|attr| is_cfg_test_attr(attr));
+                            let path_attr =
+                                attrs.iter().rev().find_map(|attr| extract_path_attr(attr));
+                            return Some(RustModuleHeader {
+                                form,
+                                cfg_test,
+                                path_attr,
+                            });
+                        }
+                    }
+                } else {
+                    lexer.advance_char();
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether a Rust definition carries a `pub` visibility modifier.
+fn is_pub_rust_item(texts: &mut Texts, def: &Definition) -> bool {
+    if !def.location.file.ends_with(".rs") {
+        return false;
+    }
+    let Some(slice) = texts.line_range(&def.location.file, def.location.start, def.declaration)
+    else {
+        return false;
+    };
+    let mut lexer = RustLexer::new(slice, def.location.start);
+    let mut seen_pub = false;
+    while lexer.pos < lexer.bytes.len() {
+        lexer.skip_trivia();
+        if lexer.pos >= lexer.bytes.len() {
+            break;
+        }
+        if lexer.skip_string_or_char() {
+            continue;
+        }
+        match lexer.bytes[lexer.pos] {
+            b'#' => {
+                lexer.pos += 1;
+                lexer.skip_trivia();
+                if lexer.bytes.get(lexer.pos) == Some(&b'!') {
+                    lexer.pos += 1;
+                    lexer.skip_trivia();
+                }
+                let _ = lexer.consume_balanced(b'[', b']');
+            }
+            b';' | b'{' | b'}' => {
+                seen_pub = false;
+                lexer.pos += 1;
+            }
+            b'(' => {
+                let _ = lexer.consume_balanced(b'(', b')');
+            }
+            b'[' => {
+                let _ = lexer.consume_balanced(b'[', b']');
+            }
+            _ => {
+                if let Some((ident, ident_line)) = lexer.read_ident() {
+                    if ident == "pub" {
+                        seen_pub = true;
+                    } else if ident_line == def.declaration && ident == short(def) {
+                        return seen_pub;
+                    }
+                } else {
+                    lexer.advance_char();
+                }
+            }
+        }
+    }
+    seen_pub
+}
+
+/// Finds all file-backed `mod <mod_name>;` declarations in `text` and returns
+/// each declaration's optional `#[path = "..."]` value.
+fn find_external_rust_mod_paths(text: &str, mod_name: &str) -> Vec<Option<String>> {
+    let mut found = Vec::new();
+    let mut lexer = RustLexer::new(text, 1);
+    let mut attrs = Vec::<&str>::new();
+    while lexer.pos < lexer.bytes.len() {
+        lexer.skip_trivia();
+        if lexer.pos >= lexer.bytes.len() {
+            break;
+        }
+        if lexer.skip_string_or_char() {
+            continue;
+        }
+        match lexer.bytes[lexer.pos] {
+            b'#' => {
+                lexer.pos += 1;
+                lexer.skip_trivia();
+                if lexer.bytes.get(lexer.pos) == Some(&b'!') {
+                    lexer.pos += 1;
+                    lexer.skip_trivia();
+                    let _ = lexer.consume_balanced(b'[', b']');
+                } else if let Some(inner) = lexer.consume_balanced(b'[', b']') {
+                    attrs.push(inner);
+                }
+            }
+            b';' | b'{' | b'}' => {
+                attrs.clear();
+                lexer.pos += 1;
+            }
+            b'(' => {
+                let _ = lexer.consume_balanced(b'(', b')');
+            }
+            b'[' => {
+                let _ = lexer.consume_balanced(b'[', b']');
+            }
+            _ => {
+                if let Some((ident, _)) = lexer.read_ident() {
+                    if ident == "mod" {
+                        lexer.skip_trivia();
+                        if let Some((name_ident, _)) = lexer.read_ident()
+                            && name_ident == mod_name
+                        {
+                            lexer.skip_trivia();
+                            if lexer.bytes.get(lexer.pos) == Some(&b';') {
+                                let path_attr =
+                                    attrs.iter().rev().find_map(|attr| extract_path_attr(attr));
+                                found.push(path_attr);
+                                attrs.clear();
+                                lexer.pos += 1;
+                            }
+                        }
+                    }
+                } else {
+                    lexer.advance_char();
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Detects `pub use` (or `pub extern crate`) statements outside `#[cfg(test)]`
+/// blocks in `files` that re-export items from outside the module itself.
+fn find_external_pub_use(
+    texts: &mut Texts,
+    files: &BTreeSet<String>,
+    internal_submods: &HashSet<&str>,
+) -> Option<String> {
+    for file in files {
+        let Some(text) = texts.get(file).map(str::to_owned) else {
+            continue;
+        };
+        let mut lexer = RustLexer::new(&text, 1);
+        let mut attrs = Vec::<&str>::new();
+        let mut cfg_test_stack = Vec::<bool>::new();
+        while lexer.pos < lexer.bytes.len() {
+            lexer.skip_trivia();
+            if lexer.pos >= lexer.bytes.len() {
+                break;
+            }
+            if lexer.skip_string_or_char() {
+                continue;
+            }
+            let in_cfg_test = cfg_test_stack.last().copied().unwrap_or(false);
+            match lexer.bytes[lexer.pos] {
+                b'#' => {
+                    lexer.pos += 1;
+                    lexer.skip_trivia();
+                    if lexer.bytes.get(lexer.pos) == Some(&b'!') {
+                        lexer.pos += 1;
+                        lexer.skip_trivia();
+                        let _ = lexer.consume_balanced(b'[', b']');
+                    } else if let Some(inner) = lexer.consume_balanced(b'[', b']') {
+                        attrs.push(inner);
+                    }
+                }
+                b'{' => {
+                    let block_cfg_test =
+                        in_cfg_test || attrs.iter().any(|attr| is_cfg_test_attr(attr));
+                    cfg_test_stack.push(block_cfg_test);
+                    attrs.clear();
+                    lexer.pos += 1;
+                }
+                b'}' => {
+                    cfg_test_stack.pop();
+                    attrs.clear();
+                    lexer.pos += 1;
+                }
+                b';' => {
+                    attrs.clear();
+                    lexer.pos += 1;
+                }
+                b'(' => {
+                    let _ = lexer.consume_balanced(b'(', b')');
+                }
+                b'[' => {
+                    let _ = lexer.consume_balanced(b'[', b']');
+                }
+                _ => {
+                    if let Some((ident, _)) = lexer.read_ident() {
+                        if ident == "pub"
+                            && !in_cfg_test
+                            && !attrs.iter().any(|attr| is_cfg_test_attr(attr))
+                        {
+                            lexer.skip_trivia();
+                            if lexer.bytes.get(lexer.pos) == Some(&b'(') {
+                                let _ = lexer.consume_balanced(b'(', b')');
+                                lexer.skip_trivia();
+                            }
+                            if let Some((kw, _)) = lexer.read_ident() {
+                                if kw == "extern" {
+                                    lexer.skip_trivia();
+                                    if lexer.read_ident().is_some_and(|(w, _)| w == "crate") {
+                                        return Some(file.clone());
+                                    }
+                                } else if kw == "use" {
+                                    lexer.skip_trivia();
+                                    if matches!(lexer.bytes.get(lexer.pos), Some(b':' | b'{')) {
+                                        return Some(file.clone());
+                                    }
+                                    let Some((first, _)) = lexer.read_ident() else {
+                                        return Some(file.clone());
+                                    };
+                                    if first != "self" && !internal_submods.contains(first) {
+                                        return Some(file.clone());
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        lexer.advance_char();
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_rel_path(path: &Path) -> Option<String> {
+    let mut parts = Vec::<String>::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?.to_owned()),
+            Component::CurDir => {}
+            Component::ParentDir if parts.pop().is_some() => {}
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+struct RustModuleIndex {
+    by_qualified: HashMap<String, Vec<usize>>,
+    headers: HashMap<usize, Option<RustModuleHeader>>,
+}
+
+impl RustModuleIndex {
+    fn build(index: &Index) -> Self {
+        let mut by_qualified = HashMap::<String, Vec<usize>>::new();
+        for (id, def) in index.definitions.iter().enumerate() {
+            if is_rust_module(def) {
+                by_qualified
+                    .entry(def.qualified.clone())
+                    .or_default()
+                    .push(id);
+            }
+        }
+        Self {
+            by_qualified,
+            headers: HashMap::new(),
+        }
+    }
+
+    fn header(
+        &mut self,
+        index: &Index,
+        texts: &mut Texts,
+        mod_id: usize,
+    ) -> Option<RustModuleHeader> {
+        if let Some(cached) = self.headers.get(&mod_id) {
+            return cached.clone();
+        }
+        let parsed = rust_module_header(texts, &index.definitions[mod_id]);
+        self.headers.insert(mod_id, parsed.clone());
+        parsed
+    }
+
+    /// Whether `def_id` is a `#[cfg(test)]` Rust module or is nested inside one
+    /// (inline or file-backed).
+    fn is_under_cfg_test(&mut self, index: &Index, texts: &mut Texts, def_id: usize) -> bool {
+        let def = &index.definitions[def_id];
+        if !def.location.file.ends_with(".rs") {
+            return false;
+        }
+        if is_rust_module(def)
+            && self
+                .header(index, texts, def_id)
+                .is_some_and(|hdr| hdr.cfg_test)
+        {
+            return true;
+        }
+        let mut cur = def.qualified.as_str();
+        while let Some((prefix, _)) = cur.rsplit_once("::") {
+            cur = prefix;
+            let Some(candidates) = self.by_qualified.get(prefix).cloned() else {
+                continue;
+            };
+            let mut external_found = false;
+            let mut all_external_cfg_test = true;
+            for anc_id in candidates {
+                if anc_id == def_id {
+                    continue;
+                }
+                let anc = &index.definitions[anc_id];
+                if anc.location.file == def.location.file {
+                    if anc.location.start <= def.location.start
+                        && def.location.end <= anc.location.end
+                        && self
+                            .header(index, texts, anc_id)
+                            .is_some_and(|hdr| hdr.form == RustModuleForm::Inline && hdr.cfg_test)
+                    {
+                        return true;
+                    }
+                } else if let Some(hdr) = self.header(index, texts, anc_id)
+                    && hdr.form == RustModuleForm::External
+                {
+                    external_found = true;
+                    all_external_cfg_test &= hdr.cfg_test;
+                }
+            }
+            if external_found && all_external_cfg_test {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolves a file-backed Rust `mod foo;` declaration to its backing files
+    /// and member definitions (matching `Index::rust_module_info`). Fails closed
+    /// (`None`) if any backing file has a parse error or is unindexed.
+    fn external_info(
+        &mut self,
+        index: &Index,
+        texts: &mut Texts,
+        mod_id: usize,
+    ) -> Option<RustModuleInfo> {
+        let def = index.definitions.get(mod_id)?;
+        if !is_rust_module(def) {
+            return None;
+        }
+        let hdr = self.header(index, texts, mod_id)?;
+        if hdr.form != RustModuleForm::External {
+            return None;
+        }
+        let decl_file = def.location.file.as_str();
+        let prefix = format!("{}::", def.qualified);
+
+        // Sanity guard: inline modules define members inside their own span.
+        let same_file_in_span = index.at(&Location {
+            file: decl_file.to_owned(),
+            start: def.location.start,
+            end: def.location.end,
+        });
+        if same_file_in_span.into_iter().any(|other_id| {
+            if other_id == mod_id {
+                return false;
+            }
+            let other = &index.definitions[other_id];
+            other.location.start >= def.location.start
+                && other.location.end <= def.location.end
+                && other.qualified.starts_with(&prefix)
+        }) {
+            return None;
+        }
+
+        let mod_name = def.qualified.rsplit("::").next()?;
+        let decl_path = Path::new(decl_file);
+        let decl_dir = decl_path.parent().unwrap_or(Path::new(""));
+        let decl_name = decl_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let decl_stem = decl_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+
+        let mut members = Vec::new();
+        let mut files = BTreeSet::new();
+        for (cand_id, cand) in index.definitions.iter().enumerate() {
+            if cand_id == mod_id || cand.location.file == decl_file {
+                continue;
+            }
+            if cand.qualified.starts_with(&prefix) {
+                members.push(cand_id);
+                files.insert(cand.location.file.clone());
+            }
+        }
+
+        let is_root_like = matches!(decl_name, "lib.rs" | "main.rs" | "mod.rs");
+        let primary_candidates = if is_root_like {
+            vec![
+                decl_dir.join(format!("{mod_name}.rs")),
+                decl_dir.join(mod_name).join("mod.rs"),
+            ]
+        } else {
+            vec![
+                decl_dir.join(decl_stem).join(format!("{mod_name}.rs")),
+                decl_dir.join(decl_stem).join(mod_name).join("mod.rs"),
+            ]
+        };
+        let fallback_candidates = if is_root_like {
+            Vec::new()
+        } else {
+            vec![
+                decl_dir.join(format!("{mod_name}.rs")),
+                decl_dir.join(mod_name).join("mod.rs"),
+            ]
+        };
+
+        let mut root_file = primary_candidates
+            .iter()
+            .filter_map(|path| normalize_rel_path(path))
+            .find(|cand| {
+                cand != decl_file
+                    && index.files.contains_key(cand)
+                    && (files.contains(cand)
+                        || index
+                            .at(&Location {
+                                file: cand.clone(),
+                                start: 1,
+                                end: usize::MAX,
+                            })
+                            .is_empty())
+            });
+        if root_file.is_none() {
+            root_file = fallback_candidates
+                .iter()
+                .filter_map(|path| normalize_rel_path(path))
+                .find(|cand| cand != decl_file && files.contains(cand));
+        }
+        if root_file.is_none() && !files.is_empty() {
+            let mut direct_files = BTreeSet::new();
+            for &member_id in &members {
+                let member = &index.definitions[member_id];
+                if member
+                    .qualified
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| !rest.contains("::"))
+                {
+                    direct_files.insert(member.location.file.as_str());
+                }
+            }
+            root_file = direct_files
+                .iter()
+                .copied()
+                .min_by_key(|file| (file.matches('/').count(), file.len(), *file))
+                .or_else(|| {
+                    files
+                        .iter()
+                        .map(String::as_str)
+                        .min_by_key(|file| (file.matches('/').count(), file.len(), *file))
+                })
+                .map(str::to_owned);
+        }
+
+        let root_file = root_file?;
+        files.insert(root_file);
+        if files
+            .iter()
+            .any(|file| !index.files.contains_key(file) || index.errors.contains_key(file))
+        {
+            return None;
+        }
+        Some(RustModuleInfo { files, members })
+    }
+
+    /// Collects all definitions inside an inline Rust `mod foo { ... }` block,
+    /// including members of any nested file-backed submodules. Fails closed
+    /// (`None`) if a nested file-backed submodule cannot be resolved cleanly.
+    fn inline_info(
+        &mut self,
+        index: &Index,
+        texts: &mut Texts,
+        mod_id: usize,
+    ) -> Option<RustModuleInfo> {
+        let def = index.definitions.get(mod_id)?;
+        let hdr = self.header(index, texts, mod_id)?;
+        if hdr.form != RustModuleForm::Inline {
+            return None;
+        }
+        let decl_file = def.location.file.as_str();
+        let prefix = format!("{}::", def.qualified);
+        let mut files = BTreeSet::from([decl_file.to_owned()]);
+        let mut members_set = BTreeSet::new();
+        let mut external_children = Vec::new();
+        for other_id in index.at(&Location {
+            file: decl_file.to_owned(),
+            start: def.location.start,
+            end: def.location.end,
+        }) {
+            if other_id == mod_id {
+                continue;
+            }
+            let other = &index.definitions[other_id];
+            if other.location.start >= def.location.start
+                && other.location.end <= def.location.end
+                && other.qualified.starts_with(&prefix)
+            {
+                members_set.insert(other_id);
+                if is_rust_module(other)
+                    && self
+                        .header(index, texts, other_id)
+                        .is_some_and(|h| h.form == RustModuleForm::External)
+                {
+                    external_children.push(other_id);
+                }
+            }
+        }
+        for child_id in external_children {
+            let child_info = self.external_info(index, texts, child_id)?;
+            files.extend(child_info.files);
+            members_set.extend(child_info.members);
+        }
+        Some(RustModuleInfo {
+            files,
+            members: members_set.into_iter().collect(),
+        })
+    }
+}
+
+fn merge_seed_reach(into: &mut Seed, from: &Seed) {
+    for (&tid, hit) in &from.tests {
+        insert_better_hit(
+            &mut into.tests,
+            tid,
+            Hit {
+                hops: hit.hops,
+                possible: hit.possible,
+                why: hit.why.clone(),
+            },
+        );
+    }
+    for (file, hit) in &from.files {
+        insert_better_hit(
+            &mut into.files,
+            file.clone(),
+            Hit {
+                hops: hit.hops,
+                possible: hit.possible,
+                why: hit.why.clone(),
+            },
+        );
+    }
+    for (&dep, &dist) in &from.dependents {
+        let entry = into.dependents.entry(dep).or_insert(dist);
+        *entry = (*entry).min(dist);
+    }
+    into.exact_dependents
+        .extend(from.exact_dependents.iter().copied());
+    if into.capped.is_none() && from.capped.is_some() {
+        into.capped = from.capped.clone();
+    }
+}
+
+/// Checks whether a non-test helper inside a `#[cfg(test)]` module is used
+/// outside the module; if so, requires external reaching tests unless the
+/// helper is already its own `rules == true` seed.
+fn check_cfg_test_helper(
+    member_id: usize,
+    member_seed: &Seed,
+    member_set: &HashSet<usize>,
+    module_files: &BTreeSet<String>,
+    own_rules_seed: bool,
+    seed: &mut Seed,
+) {
+    merge_seed_reach(seed, member_seed);
+    if own_rules_seed {
+        return;
+    }
+    let has_external_dep = member_seed
+        .dependents
+        .keys()
+        .any(|dep| !member_set.contains(dep))
+        || member_seed
+            .tests
+            .keys()
+            .any(|tid| !member_set.contains(tid))
+        || member_seed
+            .files
+            .keys()
+            .any(|file| !module_files.contains(file));
+    if !has_external_dep {
+        return;
+    }
+    let ext_tests: BTreeMap<usize, bool> = member_seed
+        .tests
+        .iter()
+        .filter(|(tid, _)| !member_set.contains(tid))
+        .map(|(&tid, hit)| (tid, hit.possible))
+        .collect();
+    let ext_files: BTreeMap<String, bool> = member_seed
+        .files
+        .iter()
+        .filter(|(file, _)| !module_files.contains(*file))
+        .map(|(file, hit)| (file.clone(), hit.possible))
+        .collect();
+    seed.module_checks.push(ModuleMemberCheck {
+        id: member_id,
+        tests: ext_tests,
+        files: ext_files,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_rust_module_seed(
+    workspace: &Workspace,
+    index: &Index,
+    texts: &mut Texts,
+    doc_includes: &DocIncludes,
+    name_cache: &mut BTreeMap<String, Option<Vec<(String, usize)>>>,
+    committed: &mut BTreeMap<String, Option<String>>,
+    docs: &mut DocHits,
+    run_ignored: bool,
+    rev: &str,
+    seeds: &[Seed],
+    seed_ids: &HashMap<usize, usize>,
+    rust_mods: &mut RustModuleIndex,
+    id: usize,
+    seed: &mut Seed,
+) {
+    let definitions = &index.definitions;
+    let def = &definitions[id];
+    let Some(hdr) = rust_mods.header(index, texts, id) else {
+        return;
+    };
+    let is_cfg_test = rust_mods.is_under_cfg_test(index, texts, id);
+
+    // 1. Strictly `#[cfg(test)]` Rust module (inline or file-backed).
+    if is_cfg_test {
+        let info = match hdr.form {
+            RustModuleForm::Inline => rust_mods.inline_info(index, texts, id),
+            RustModuleForm::External => rust_mods.external_info(index, texts, id),
+        };
+        let Some(info) = info else {
+            return;
+        };
+        let mut test_members = Vec::new();
+        let mut non_test_members = Vec::new();
+        for &m in &info.members {
+            if definitions[m].test {
+                test_members.push(m);
+            } else if definitions[m].kind != "module" {
+                non_test_members.push(m);
+            }
+        }
+        // A `#[cfg(test)]` module with zero `#[test]` functions (e.g. a shared
+        // test-helper module) stays conservative: it must reach real tests or
+        // fall back.
+        if test_members.is_empty() {
+            return;
+        }
+        if hdr.form == RustModuleForm::External {
+            let decl_file = &def.location.file;
+            let before = committed
+                .entry(decl_file.clone())
+                .or_insert_with(|| {
+                    git_text_raw(workspace, &["show", &format!("{rev}:./{decl_file}")])
+                })
+                .as_deref();
+            if let Some(before_text) = before {
+                let base_paths = find_external_rust_mod_paths(before_text, short(def));
+                if !base_paths.is_empty() && !base_paths.contains(&hdr.path_attr) {
+                    seed.module_fallback = Some(Reason::new(
+                        "module-path",
+                        format!(
+                            "{} ({}) changed #[path]; previous backing module cannot be traced",
+                            name(def),
+                            def.location
+                        ),
+                    ));
+                }
+            }
+        }
+        seed.cfg_test_container = true;
+        let mod_name = name(def).to_owned();
+        for &t in &test_members {
+            insert_better_hit(
+                &mut seed.tests,
+                t,
+                Hit {
+                    hops: 1,
+                    possible: false,
+                    why: format!("test inside changed module {mod_name}"),
+                },
+            );
+        }
+        let mut member_set: HashSet<usize> = info.members.iter().copied().collect();
+        member_set.insert(id);
+        for &m in &non_test_members {
+            if let Some(&pos) = seed_ids.get(&m) {
+                check_cfg_test_helper(
+                    m,
+                    &seeds[pos],
+                    &member_set,
+                    &info.files,
+                    seeds[pos].rules,
+                    seed,
+                );
+            } else {
+                let is_pub = is_pub_rust_item(texts, &definitions[m]);
+                let member_seed = walk_seed(
+                    index,
+                    texts,
+                    doc_includes,
+                    name_cache,
+                    docs,
+                    run_ignored,
+                    m,
+                    is_pub,
+                );
+                check_cfg_test_helper(m, &member_seed, &member_set, &info.files, false, seed);
+            }
+        }
+        return;
+    }
+
+    // 2. Non-`#[cfg(test)]` file-backed Rust `mod foo;` declaration.
+    if hdr.form != RustModuleForm::External {
+        return;
+    }
+    let Some(info) = rust_mods.external_info(index, texts, id) else {
+        return;
+    };
+    if info.members.is_empty() {
+        return;
+    }
+
+    let decl_file = &def.location.file;
+    let before_paths = committed
+        .entry(decl_file.clone())
+        .or_insert_with(|| git_text_raw(workspace, &["show", &format!("{rev}:./{decl_file}")]))
+        .as_deref()
+        .map(|text| find_external_rust_mod_paths(text, short(def)))
+        .unwrap_or_default();
+    if !before_paths.is_empty() {
+        if !before_paths.contains(&hdr.path_attr) {
+            seed.module_fallback = Some(Reason::new(
+                "module-path",
+                format!(
+                    "{} ({}) changed #[path]; previous backing module cannot be traced",
+                    name(def),
+                    def.location
+                ),
+            ));
+        } else {
+            let internal_submods: HashSet<&str> = info
+                .members
+                .iter()
+                .filter(|&&m| definitions[m].kind == "module")
+                .map(|&m| short(&definitions[m]))
+                .collect();
+            if let Some(reexport_file) =
+                find_external_pub_use(texts, &info.files, &internal_submods)
+            {
+                seed.module_fallback = Some(Reason::new(
+                    "reexport",
+                    format!(
+                        "{} ({}) re-exports external items via pub use in {reexport_file}",
+                        name(def),
+                        def.location
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut in_module_tests = Vec::new();
+    let mut prod_members = Vec::new();
+    let mut test_only_members = Vec::new();
+    for &m in &info.members {
+        if definitions[m].test {
+            in_module_tests.push(m);
+        } else if definitions[m].kind == "module" {
+            continue;
+        } else if rust_mods.is_under_cfg_test(index, texts, m) {
+            test_only_members.push(m);
+        } else {
+            prod_members.push(m);
+        }
+    }
+    let mod_name = name(def).to_owned();
+    for &t in &in_module_tests {
+        insert_better_hit(
+            &mut seed.tests,
+            t,
+            Hit {
+                hops: 1,
+                possible: false,
+                why: format!("test inside module {mod_name}"),
+            },
+        );
+    }
+
+    let prod_set: HashSet<usize> = prod_members.iter().copied().collect();
+    let mut prod_reach = HashMap::<usize, (BTreeMap<usize, bool>, BTreeMap<String, bool>)>::new();
+    for &m in &prod_members {
+        let dist = seed.dependents.entry(m).or_insert(1);
+        *dist = (*dist).min(1);
+        seed.exact_dependents.insert(m);
+        let record = |ms: &Seed| {
+            (
+                ms.tests
+                    .iter()
+                    .map(|(&tid, hit)| (tid, hit.possible))
+                    .collect::<BTreeMap<usize, bool>>(),
+                ms.files
+                    .iter()
+                    .map(|(f, hit)| (f.clone(), hit.possible))
+                    .collect::<BTreeMap<String, bool>>(),
+            )
+        };
+        if let Some(&pos) = seed_ids.get(&m) {
+            merge_seed_reach(seed, &seeds[pos]);
+            prod_reach.insert(m, record(&seeds[pos]));
+        } else {
+            let member_seed = walk_seed(
+                index,
+                texts,
+                doc_includes,
+                name_cache,
+                docs,
+                run_ignored,
+                m,
+                true,
+            );
+            merge_seed_reach(seed, &member_seed);
+            prod_reach.insert(m, record(&member_seed));
+        }
+    }
+
+    // Type definitions (`struct`, `enum`, `trait`, `union`) are also exercised
+    // by tests reaching their owned methods/associated items in the same module.
+    let type_members: Vec<(usize, String)> = prod_members
+        .iter()
+        .copied()
+        .filter(|&m| {
+            matches!(
+                definitions[m].kind.as_str(),
+                "struct" | "enum" | "trait" | "union"
+            )
+        })
+        .map(|m| (m, format!("{}::", definitions[m].qualified)))
+        .collect();
+    for (type_id, type_prefix) in type_members {
+        let mut extra_tests = Vec::new();
+        let mut extra_files = Vec::new();
+        for &child in &prod_members {
+            if child != type_id
+                && definitions[child].qualified.starts_with(&type_prefix)
+                && let Some((ctests, cfiles)) = prod_reach.get(&child)
+            {
+                extra_tests.extend(ctests.iter().map(|(&tid, &p)| (tid, p)));
+                extra_files.extend(cfiles.iter().map(|(f, &p)| (f.clone(), p)));
+            }
+        }
+        if let Some((ttests, tfiles)) = prod_reach.get_mut(&type_id) {
+            for (tid, possible) in extra_tests {
+                let entry = ttests.entry(tid).or_insert(possible);
+                *entry &= possible;
+            }
+            for (file, possible) in extra_files {
+                let entry = tfiles.entry(file).or_insert(possible);
+                *entry &= possible;
+            }
+        }
+    }
+
+    for &m in &prod_members {
+        let own_rules_seed = seed_ids.get(&m).is_some_and(|&pos| seeds[pos].rules);
+        let covered_by_type =
+            implicit_type(index, m, false).is_some_and(|ty| prod_set.contains(&ty));
+        if own_rules_seed || covered_by_type {
+            continue;
+        }
+        let (tests, files) = prod_reach.remove(&m).unwrap_or_default();
+        seed.module_checks.push(ModuleMemberCheck {
+            id: m,
+            tests,
+            files,
+        });
+    }
+
+    let mut member_set: HashSet<usize> = info.members.iter().copied().collect();
+    member_set.insert(id);
+    for &m in &test_only_members {
+        if let Some(&pos) = seed_ids.get(&m) {
+            check_cfg_test_helper(
+                m,
+                &seeds[pos],
+                &member_set,
+                &info.files,
+                seeds[pos].rules,
+                seed,
+            );
+        } else {
+            let is_pub = is_pub_rust_item(texts, &definitions[m]);
+            let member_seed = walk_seed(
+                index,
+                texts,
+                doc_includes,
+                name_cache,
+                docs,
+                run_ignored,
+                m,
+                is_pub,
+            );
+            check_cfg_test_helper(m, &member_seed, &member_set, &info.files, false, seed);
+        }
+    }
 }
 
 /// `macro_rules!` items in a Rust file, as (name, first line, last line).
@@ -3293,6 +4814,53 @@ fn plan_runner(
             ));
             continue;
         }
+        if let Some(reason) = &seed.module_fallback {
+            reasons.push(reason.clone());
+            continue;
+        }
+        let mut member_failed = false;
+        for check in &seed.module_checks {
+            let member = &definitions[check.id];
+            if let Some(cargo) = &runner.cargo
+                && let Some((_, target)) = target_of(cargo, member)
+                && ((target.kind == "bin" && covered_bins.contains(&target.name))
+                    || target.kind == "example"
+                    || (target.kind == "bench" && !target.test))
+            {
+                continue;
+            }
+            let has_certain = check
+                .tests
+                .iter()
+                .any(|(&tid, &possible)| !possible && kept(tid))
+                || check
+                    .files
+                    .iter()
+                    .any(|(file, &possible)| !possible && runnable(file));
+            if has_certain {
+                continue;
+            }
+            let has_any = check.tests.keys().any(|&tid| kept(tid))
+                || check.files.keys().any(|file| runnable(file));
+            let member_label = format!("{} ({})", name(member), member.location);
+            if has_any {
+                reasons.push(Reason::new(
+                    "inferred-only",
+                    format!(
+                        "{member_label} reaches tests only through inferred links or name matches"
+                    ),
+                ));
+            } else {
+                reasons.push(Reason::new(
+                    "no-tests",
+                    format!("no test reaches {member_label} through indexed links"),
+                ));
+            }
+            member_failed = true;
+        }
+        if member_failed {
+            continue;
+        }
         let label = format!("{} ({})", name(definition), definition.location);
         if tests.iter().any(|hit| !hit.possible) {
             continue;
@@ -3898,15 +5466,16 @@ fn cargo_plan(
         if !affects(runner, &definition.location.file) {
             continue;
         }
+        let touches_prod = !definition.test && !seed.cfg_test_container;
         if let Some((package, target)) = target_of(cargo, definition) {
-            mark_target(package, target, !definition.test, true);
+            mark_target(package, target, touches_prod, true);
         }
         for (&dependent, &distance) in &seed.dependents {
             let dependent = &definitions[dependent];
             if affects(runner, &dependent.location.file)
                 && let Some((package, target)) = target_of(cargo, dependent)
             {
-                mark_target(package, target, true, distance == 1);
+                mark_target(package, target, touches_prod, distance == 1);
             }
         }
     }
@@ -4230,8 +5799,10 @@ fn cargo_plan(
     };
     let mut reached_ids: BTreeSet<usize> = BTreeSet::new();
     for seed in &analysis.seeds {
-        reached_ids.insert(seed.id);
-        reached_ids.extend(seed.dependents.keys().copied());
+        if !seed.cfg_test_container {
+            reached_ids.insert(seed.id);
+            reached_ids.extend(seed.dependents.keys().copied());
+        }
     }
     for id in reached_ids {
         let definition = &definitions[id];
@@ -6640,7 +8211,6 @@ pub fn runner_dir(workspace: &Workspace, relative: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use justless_core::workspace::Location;
 
     #[test]
     fn cargo_argv_keeps_user_test_arguments_after_its_own_flags() {
@@ -8884,6 +10454,589 @@ mod tests {
             !step_lines(&cyclic.runners[0])[0].contains("tests/test_alias.py"),
             "{:?}",
             step_lines(&cyclic.runners[0])
+        );
+    }
+
+    #[test]
+    fn rust_cfg_test_attribute_and_header_parsing_handles_tricky_syntax() {
+        for attr in [
+            "cfg(test)",
+            "cfg(all(test, unix))",
+            "cfg(all(unix, all(test, not(miri))))",
+            "cfg(any(all(test, unix), all(test, windows)))",
+            "core::cfg(test)",
+            "::std::cfg(all(test, feature = \"extra\"))",
+            "cfg(/* unit */ test)",
+            "cfg(all(test,))",
+        ] {
+            assert!(is_cfg_test_attr(attr), "expected cfg(test): {attr}");
+        }
+        for attr in [
+            "cfg(not(test))",
+            "cfg(all(unix, not(test)))",
+            "cfg(any(test, feature = \"bench\"))",
+            "cfg(any())",
+            "cfg(all())",
+            "cfg_attr(test, allow(dead_code))",
+            "cfg(feature = \"test\")",
+            "cfg(test_mode)",
+            "cfg(test) extra",
+            "cfg(test, unix)",
+        ] {
+            assert!(!is_cfg_test_attr(attr), "must NOT be cfg(test): {attr}");
+        }
+
+        assert_eq!(
+            extract_path_attr("path = \"alt/custom.rs\"").as_deref(),
+            Some("alt/custom.rs")
+        );
+        assert_eq!(
+            extract_path_attr("path = r#\"alt/custom.rs\"#").as_deref(),
+            Some("alt/custom.rs")
+        );
+        assert_eq!(extract_path_attr("cfg(test)"), None);
+
+        let paths = find_external_rust_mod_paths(
+            concat!(
+                "// mod foo;\n",
+                "const S: &str = \"mod foo;\";\n",
+                "#[cfg(test)] fn f() {} #[path = \"alt/a.rs\"] pub mod foo;\n",
+                "mod foo { pub fn inline() {} }\n",
+                "pub mod bar;\n",
+            ),
+            "foo",
+        );
+        assert_eq!(paths, vec![Some("alt/a.rs".to_owned())]);
+    }
+
+    #[test]
+    fn rust_cfg_test_module_containers_select_their_tests_and_keep_helper_only_modules_conservative()
+     {
+        let (_dir, root, workspace) = canonical_git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub mod alpha;\n",
+                    "pub mod other;\n",
+                    "#[cfg(test)]\n",
+                    "mod ext_unit_tests;\n",
+                ),
+            ),
+            (
+                "src/alpha.rs",
+                concat!(
+                    "pub fn calc(x: u32) -> u32 { x + 1 }\n",
+                    "\n",
+                    "#[cfg(test)]\n",
+                    "mod test_helpers {\n",
+                    "    use super::*;\n",
+                    "    pub(crate) fn fixture() -> u32 { calc(1) }\n",
+                    "}\n",
+                    "\n",
+                    "#[cfg(test)]\n",
+                    "pub(crate) mod shared_tests {\n",
+                    "    use super::*;\n",
+                    "    pub(crate) fn make_val() -> u32 { calc(6) }\n",
+                    "    #[test]\n",
+                    "    fn local_shared() { assert_eq!(make_val(), 7); }\n",
+                    "}\n",
+                    "\n",
+                    "#[cfg(test)]\n",
+                    "pub(crate) mod leaky_tests {\n",
+                    "    use super::*;\n",
+                    "    pub(crate) fn leaky_val() -> u32 { calc(2) }\n",
+                    "    #[test]\n",
+                    "    fn local_leaky() { assert_eq!(leaky_val(), 3); }\n",
+                    "}\n",
+                    "\n",
+                    "#[cfg(any(test, feature = \"extra\"))]\n",
+                    "mod mixed_cfg {\n",
+                    "    use super::*;\n",
+                    "    #[test]\n",
+                    "    fn mixed_t() { assert_eq!(calc(0), 1); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/other.rs",
+                concat!(
+                    "#[cfg(test)]\n",
+                    "fn orphan_leaky_caller() -> u32 { crate::alpha::leaky_tests::leaky_val() }\n",
+                    "\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test] fn uses_shared() { assert_eq!(crate::alpha::shared_tests::make_val(), 7); }\n",
+                    "    #[test] fn pad_1() { assert_eq!(1, 1); }\n",
+                    "    #[test] fn pad_2() { assert_eq!(2, 2); }\n",
+                    "    #[test] fn pad_3() { assert_eq!(3, 3); }\n",
+                    "    #[test] fn pad_4() { assert_eq!(4, 4); }\n",
+                    "    #[test] fn pad_5() { assert_eq!(5, 5); }\n",
+                    "    #[test] fn pad_6() { assert_eq!(6, 6); }\n",
+                    "    #[test] fn pad_7() { assert_eq!(7, 7); }\n",
+                    "    #[test] fn pad_8() { assert_eq!(8, 8); }\n",
+                    "    #[test] fn pad_9() { assert_eq!(9, 9); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/ext_unit_tests.rs",
+                concat!(
+                    "#[test]\n",
+                    "fn ext_file_test() { assert_eq!(crate::alpha::calc(4), 5); }\n",
+                ),
+            ),
+        ]);
+
+        let alpha = root.join("src/alpha.rs");
+        let orig_alpha = fs::read_to_string(&alpha).unwrap();
+
+        // 1. Adding a new `#[cfg(test)] mod tests { ... }` block with tests selects its
+        //    tests as a subset with NO false `no-tests` fallback.
+        let with_tests = format!(
+            "{orig_alpha}\n#[cfg(test)]\nmod tests {{\n    use super::*;\n    #[test]\n    fn added_one() {{ assert_eq!(calc(1), 2); }}\n    #[test]\n    fn added_two() {{ assert_eq!(calc(2), 3); }}\n}}\n"
+        );
+        fs::write(&alpha, &with_tests).unwrap();
+        let added = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &added.runners[0];
+        assert_eq!(r.mode, Mode::Subset, "{:?}", reason_lines(r));
+        assert!(
+            r.steps[0].names.get("demo").is_some_and(|names| {
+                names.contains(&"alpha::tests::added_one".to_owned())
+                    && names.contains(&"alpha::tests::added_two".to_owned())
+                    && names.len() == 2
+            }),
+            "{:?}",
+            r.steps[0].names
+        );
+
+        // Commit `mod tests` so we can test module-scope vs single-test edits cleanly.
+        commit_all(&root, "add alpha::tests");
+
+        // 2. Editing module-scope `use` inside `#[cfg(test)] mod tests { ... }` selects
+        //    EVERY test inside `mod tests` without falling back.
+        fs::write(
+            &alpha,
+            with_tests.replacen(
+                "mod tests {\n    use super::*;",
+                "mod tests {\n    use super::calc;",
+                1,
+            ),
+        )
+        .unwrap();
+        let mod_edit = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &mod_edit.runners[0];
+        assert_eq!(r.mode, Mode::Subset, "{:?}", reason_lines(r));
+        assert!(
+            r.steps[0].names.get("demo").is_some_and(|names| {
+                names.contains(&"alpha::tests::added_one".to_owned())
+                    && names.contains(&"alpha::tests::added_two".to_owned())
+                    && names.len() == 2
+            }),
+            "{:?}",
+            r.steps[0].names
+        );
+
+        // 3. Editing ONLY a single `#[test] fn added_one()` inside `mod tests` selects
+        //    ONLY `added_one` (does NOT widen to all tests in `mod tests`).
+        fs::write(
+            &alpha,
+            with_tests.replacen("calc(1), 2", "calc(1), 1 + 1", 1),
+        )
+        .unwrap();
+        let single = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &single.runners[0];
+        assert_eq!(r.mode, Mode::Subset, "{:?}", reason_lines(r));
+        assert_eq!(
+            r.steps[0].names.get("demo").map(Vec::as_slice),
+            Some(&["alpha::tests::added_one".to_owned()][..])
+        );
+
+        // 4. Editing a `#[cfg(test)] mod test_helpers { ... }` block with ZERO `#[test]`
+        //    functions stays conservative and falls back to the full suite.
+        fs::write(
+            &alpha,
+            with_tests.replacen(
+                "mod test_helpers {\n    use super::*;",
+                "mod test_helpers {\n    use super::calc;",
+                1,
+            ),
+        )
+        .unwrap();
+        let helper_only = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &helper_only.runners[0];
+        assert_eq!(r.mode, Mode::Full, "{:?}", step_lines(r));
+        assert!(
+            r.reasons
+                .iter()
+                .any(|reason| reason.code == "no-tests" && reason.message.contains("test_helpers")),
+            "{:?}",
+            reason_lines(r)
+        );
+
+        // 5. Editing module-scope `use` inside `#[cfg(test)] pub(crate) mod shared_tests`
+        //    runs BOTH its own test AND external tests calling its `pub(crate)` helper.
+        fs::write(
+            &alpha,
+            with_tests.replacen(
+                "pub(crate) mod shared_tests {\n    use super::*;",
+                "pub(crate) mod shared_tests {\n    use super::calc;",
+                1,
+            ),
+        )
+        .unwrap();
+        let shared = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &shared.runners[0];
+        assert_eq!(r.mode, Mode::Subset, "{:?}", reason_lines(r));
+        assert!(
+            r.steps[0].names.get("demo").is_some_and(|names| {
+                names.contains(&"alpha::shared_tests::local_shared".to_owned())
+                    && names.contains(&"other::tests::uses_shared".to_owned())
+            }),
+            "{:?}",
+            r.steps[0].names
+        );
+
+        // 6. External untested caller of a helper inside `#[cfg(test)] mod leaky_tests`
+        //    still falls back conservatively (in-module test must not hide it).
+        fs::write(
+            &alpha,
+            with_tests.replacen(
+                "pub(crate) mod leaky_tests {\n    use super::*;",
+                "pub(crate) mod leaky_tests {\n    use super::calc;",
+                1,
+            ),
+        )
+        .unwrap();
+        let leaky = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &leaky.runners[0];
+        assert_eq!(r.mode, Mode::Full, "{:?}", step_lines(r));
+        assert!(
+            r.reasons
+                .iter()
+                .any(|reason| reason.code == "no-tests" && reason.message.contains("leaky_val")),
+            "{:?}",
+            reason_lines(r)
+        );
+
+        // 7. Non-strict `#[cfg(any(test, feature = "extra"))]` is NOT treated as a
+        //    test-only container and stays conservative.
+        fs::write(
+            &alpha,
+            with_tests.replacen(
+                "mod mixed_cfg {\n    use super::*;",
+                "mod mixed_cfg {\n    use super::calc;",
+                1,
+            ),
+        )
+        .unwrap();
+        let mixed_cfg = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &mixed_cfg.runners[0];
+        assert_eq!(r.mode, Mode::Full, "{:?}", step_lines(r));
+        assert!(
+            r.reasons
+                .iter()
+                .any(|reason| reason.code == "no-tests" && reason.message.contains("mixed_cfg")),
+            "{:?}",
+            reason_lines(r)
+        );
+        fs::write(&alpha, &with_tests).unwrap();
+
+        // 8. Editing a file-backed `#[cfg(test)] mod ext_unit_tests;` selects the tests
+        //    inside `src/ext_unit_tests.rs` as a subset.
+        let lib = root.join("src/lib.rs");
+        let orig_lib = fs::read_to_string(&lib).unwrap();
+        fs::write(
+            &lib,
+            orig_lib.replace(
+                "#[cfg(test)]\nmod ext_unit_tests;",
+                "#[cfg(all(test, not(miri)))]\nmod ext_unit_tests;",
+            ),
+        )
+        .unwrap();
+        let ext_mod = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &ext_mod.runners[0];
+        assert_eq!(r.mode, Mode::Subset, "{:?}", reason_lines(r));
+        assert_eq!(
+            r.steps[0].names.get("demo").map(Vec::as_slice),
+            Some(&["ext_unit_tests::ext_file_test".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn rust_file_backed_mod_declarations_select_backing_tests_and_preserve_conservative_fallbacks()
+    {
+        let (_dir, root, workspace) = canonical_git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub mod other;\n",
+                    "pub mod nested;\n",
+                    "pub mod mixed;\n",
+                    "pub mod reexporter;\n",
+                    "#[path = \"alt/v1.rs\"]\n",
+                    "pub mod custom;\n",
+                ),
+            ),
+            (
+                "src/other.rs",
+                concat!(
+                    "pub fn helper() -> u32 { 9 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test] fn helper_ok() { assert_eq!(super::helper(), 9); }\n",
+                    "    #[test] fn pad_1() { assert_eq!(1, 1); }\n",
+                    "    #[test] fn pad_2() { assert_eq!(2, 2); }\n",
+                    "    #[test] fn pad_3() { assert_eq!(3, 3); }\n",
+                    "    #[test] fn pad_4() { assert_eq!(4, 4); }\n",
+                    "    #[test] fn pad_5() { assert_eq!(5, 5); }\n",
+                    "    #[test] fn pad_6() { assert_eq!(6, 6); }\n",
+                    "    #[test] fn pad_7() { assert_eq!(7, 7); }\n",
+                    "    #[test] fn pad_8() { assert_eq!(8, 8); }\n",
+                    "    #[test] fn pad_9() { assert_eq!(9, 9); }\n",
+                    "    #[test] fn pad_10() { assert_eq!(10, 10); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/nested/mod.rs",
+                concat!(
+                    "pub mod child;\n",
+                    "pub fn top() -> u32 { child::leaf() + 1 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test] fn top_ok() { assert_eq!(super::top(), 3); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/nested/child.rs",
+                concat!(
+                    "pub fn leaf() -> u32 { 2 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test] fn leaf_ok() { assert_eq!(super::leaf(), 2); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/mixed.rs",
+                concat!(
+                    "pub fn tested() -> u32 { 1 }\n",
+                    "pub fn untested() -> u32 { 2 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test] fn tested_ok() { assert_eq!(super::tested(), 1); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/reexporter.rs",
+                concat!(
+                    "pub use crate::other::helper;\n",
+                    "pub fn own() -> u32 { 1 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test] fn own_ok() { assert_eq!(super::own(), 1); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/alt/v1.rs",
+                concat!(
+                    "pub fn ver() -> u32 { 1 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test] fn v1_ok() { assert_eq!(super::ver(), 1); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/alt/v2.rs",
+                concat!(
+                    "pub fn ver() -> u32 { 2 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test] fn v2_ok() { assert_eq!(super::ver(), 2); }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        let lib = root.join("src/lib.rs");
+        let orig_lib = fs::read_to_string(&lib).unwrap();
+
+        // 1. Adding a new file-backed `pub mod foo;` backed by a tested `src/foo.rs`
+        //    selects `foo`'s tests as a subset (no false `no-tests` for `foo` or `foo::tests`).
+        fs::write(
+            root.join("src/foo.rs"),
+            concat!(
+                "pub fn compute(x: u32) -> u32 { x + 1 }\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    #[test] fn checks_compute() { assert_eq!(super::compute(2), 3); }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let lib_with_foo = format!("{orig_lib}pub mod foo;\n");
+        fs::write(&lib, &lib_with_foo).unwrap();
+        let added_foo = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &added_foo.runners[0];
+        assert_eq!(r.mode, Mode::Subset, "{:?}", reason_lines(r));
+        assert_eq!(
+            r.steps[0].names.get("demo").map(Vec::as_slice),
+            Some(&["foo::tests::checks_compute".to_owned()][..])
+        );
+
+        // 2. Commit `foo.rs` + an integration test calling `demo::foo::compute`, then
+        //    edit ONLY `pub mod foo;` in `src/lib.rs`: must select BOTH unit & integration tests.
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/ext.rs"),
+            "#[test]\nfn checks_foo_ext() { assert_eq!(demo::foo::compute(5), 6); }\n",
+        )
+        .unwrap();
+        commit_all(&root, "add foo and integration test");
+
+        fs::write(
+            &lib,
+            lib_with_foo.replace("pub mod foo;", "#[allow(dead_code)]\npub mod foo;"),
+        )
+        .unwrap();
+        let edited_foo = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &edited_foo.runners[0];
+        assert_eq!(r.mode, Mode::Subset, "{:?}", reason_lines(r));
+        assert_eq!(
+            r.steps[0].names.get("demo").map(Vec::as_slice),
+            Some(&["foo::tests::checks_compute".to_owned()][..])
+        );
+        assert_eq!(
+            r.steps[0].names.get("ext").map(Vec::as_slice),
+            Some(&["checks_foo_ext".to_owned()][..])
+        );
+
+        // 3. Editing a directory module `pub mod nested;` selects tests across both
+        //    `src/nested/mod.rs` and `src/nested/child.rs`.
+        fs::write(
+            &lib,
+            lib_with_foo.replace("pub mod nested;", "#[allow(dead_code)]\npub mod nested;"),
+        )
+        .unwrap();
+        let edited_nested = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &edited_nested.runners[0];
+        assert_eq!(r.mode, Mode::Subset, "{:?}", reason_lines(r));
+        assert!(
+            r.steps[0].names.get("demo").is_some_and(|names| {
+                names.contains(&"nested::tests::top_ok".to_owned())
+                    && names.contains(&"nested::child::tests::leaf_ok".to_owned())
+            }),
+            "{:?}",
+            r.steps[0].names
+        );
+
+        // 4. Adding a new file-backed `pub mod untested;` backed by an UNTESTED
+        //    `src/untested.rs` falls back conservatively with `no-tests`.
+        fs::write(
+            root.join("src/untested.rs"),
+            "pub fn orphan() -> u32 { 42 }\n",
+        )
+        .unwrap();
+        let lib_with_untested = format!("{lib_with_foo}pub mod untested;\n");
+        fs::write(&lib, &lib_with_untested).unwrap();
+        let added_untested = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &added_untested.runners[0];
+        assert_eq!(r.mode, Mode::Full, "{:?}", step_lines(r));
+        assert!(
+            r.reasons
+                .iter()
+                .any(|reason| reason.code == "no-tests" && reason.message.contains("untested")),
+            "{:?}",
+            reason_lines(r)
+        );
+
+        // 5. Editing an EXISTING `pub mod untested;` backed by an UNTESTED
+        //    `src/untested.rs` falls back conservatively with `no-tests`.
+        commit_all(&root, "add untested module");
+        fs::write(
+            &lib,
+            lib_with_untested.replace(
+                "pub mod untested;",
+                "#[allow(dead_code)]\npub mod untested;",
+            ),
+        )
+        .unwrap();
+        let edited_untested = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &edited_untested.runners[0];
+        assert_eq!(r.mode, Mode::Full, "{:?}", step_lines(r));
+        assert!(
+            r.reasons
+                .iter()
+                .any(|reason| reason.code == "no-tests" && reason.message.contains("untested")),
+            "{:?}",
+            reason_lines(r)
+        );
+
+        // 6. Editing an EXISTING `pub mod mixed;` whose backing file has BOTH tested
+        //    and untested items still falls back conservatively on `mixed::untested`.
+        fs::write(
+            &lib,
+            lib_with_untested.replace("pub mod mixed;", "mod mixed;"),
+        )
+        .unwrap();
+        let edited_mixed = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &edited_mixed.runners[0];
+        assert_eq!(r.mode, Mode::Full, "{:?}", step_lines(r));
+        assert!(
+            r.reasons
+                .iter()
+                .any(|reason| reason.code == "no-tests"
+                    && reason.message.contains("mixed::untested")),
+            "{:?}",
+            reason_lines(r)
+        );
+
+        // 7. Editing an EXISTING `pub mod reexporter;` whose backing file re-exports
+        //    external items via `pub use` falls back conservatively (`reexport`).
+        fs::write(
+            &lib,
+            lib_with_untested.replace("pub mod reexporter;", "mod reexporter;"),
+        )
+        .unwrap();
+        let edited_reexport = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &edited_reexport.runners[0];
+        assert_eq!(r.mode, Mode::Full, "{:?}", step_lines(r));
+        assert!(
+            r.reasons
+                .iter()
+                .any(|reason| reason.code == "reexport" && reason.message.contains("reexporter")),
+            "{:?}",
+            reason_lines(r)
+        );
+
+        // 8. Changing `#[path = "..."]` on an existing `pub mod custom;` falls back
+        //    conservatively (`module-path`) because the old backing module cannot be traced.
+        fs::write(
+            &lib,
+            lib_with_untested.replace("#[path = \"alt/v1.rs\"]", "#[path = \"alt/v2.rs\"]"),
+        )
+        .unwrap();
+        let edited_path = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &edited_path.runners[0];
+        assert_eq!(r.mode, Mode::Full, "{:?}", step_lines(r));
+        assert!(
+            r.reasons
+                .iter()
+                .any(|reason| reason.code == "module-path" && reason.message.contains("custom")),
+            "{:?}",
+            reason_lines(r)
         );
     }
 }
