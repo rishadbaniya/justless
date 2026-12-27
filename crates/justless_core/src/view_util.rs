@@ -9,17 +9,20 @@ use regex::Regex;
 use crate::text::Stream;
 pub use crate::text::short_slice;
 
-/// Strip ANSI CSI and OSC escape sequences (including truncated trailing CSI/OSC
-/// sequences at EOL or before `\r`/`\n` so clipped lines never drop parsed nodes
-/// or corrupt appended `[stream:A-B]` tags), with a SIMD `str::contains('\x1b')`
-/// fast path returning `Cow::Borrowed` when no escape byte is present.
+/// Strip ANSI CSI, OSC (including OSC 8 hyperlinks with BEL, 7-bit ST, or
+/// 8-bit UTF-8 ST U+009C), and VT100 charset designation sequences (such as
+/// `tput sgr0`'s `\x1b(B`), including truncated trailing CSI/OSC sequences at
+/// EOL or before `\r`/`\n`/`\x1b` so clipped lines never drop parsed nodes or
+/// corrupt appended `[stream:A-B]` tags. Uses a SIMD `str::contains('\x1b')`
+/// fast path returning `Cow::Borrowed` with zero allocation when nothing is
+/// stripped.
 #[inline]
 pub fn strip_ansi_cow(text: &str) -> Cow<'_, str> {
     if !text.contains('\x1b') {
         return Cow::Borrowed(text);
     }
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::new();
     let mut keep = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -34,12 +37,18 @@ pub fn strip_ansi_cow(text: &str) -> Cow<'_, str> {
                         j += 1;
                     }
                     if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                        if out.capacity() == 0 {
+                            out.reserve(text.len());
+                        }
                         out.push_str(&text[keep..i]);
                         i = j + 1;
                         keep = i;
                         continue;
                     }
-                    if j == bytes.len() || matches!(bytes[j], b'\r' | b'\n') {
+                    if j == bytes.len() || matches!(bytes[j], b'\r' | b'\n' | b'\x1b') {
+                        if out.capacity() == 0 {
+                            out.reserve(text.len());
+                        }
                         out.push_str(&text[keep..i]);
                         i = j;
                         keep = i;
@@ -57,13 +66,33 @@ pub fn strip_ansi_cow(text: &str) -> Cow<'_, str> {
                             j += 2;
                             break;
                         }
+                        // 8-bit ST (U+009C = 0xC2 0x9C in UTF-8).
+                        if bytes[j] == 0xc2 && bytes.get(j + 1) == Some(&0x9c) {
+                            j += 2;
+                            break;
+                        }
                         if matches!(bytes[j], b'\r' | b'\n') {
                             break;
                         }
                         j += 1;
                     }
+                    if out.capacity() == 0 {
+                        out.reserve(text.len());
+                    }
                     out.push_str(&text[keep..i]);
                     i = j;
+                    keep = i;
+                    continue;
+                }
+                // VT100 G0-G3 character set designation (e.g. `tput sgr0` -> `\x1b(B\x1b[m`).
+                Some(&(b'(' | b')' | b'*' | b'+'))
+                    if bytes.get(i + 2).is_some_and(|b| (0x20..=0x7e).contains(b)) =>
+                {
+                    if out.capacity() == 0 {
+                        out.reserve(text.len());
+                    }
+                    out.push_str(&text[keep..i]);
+                    i += 3;
                     keep = i;
                     continue;
                 }
@@ -1047,6 +1076,44 @@ mod tests {
             strip_ansi_cow("a\x1b[31\nb\x1b]8;;https://ex\x07ok\x1b]8;;"),
             "a\nbok"
         );
+    }
+
+    #[test]
+    fn strip_ansi_cow_handles_osc8_hyperlinks_sgr_charset_and_utf8_boundaries() {
+        // OSC 8 hyperlinks terminated by BEL, 7-bit ST (`\x1b\\`), and 8-bit ST (`\u{009c}`),
+        // with multibyte UTF-8 URLs, parameters, and link text.
+        assert_eq!(
+            strip_ansi_cow("\x1b]8;id=42;https://example.com/日本語\x1b\\リンク🚀\x1b]8;;\x1b\\"),
+            "リンク🚀"
+        );
+        assert_eq!(
+            strip_ansi_cow("see \x1b]8;;file:///tmp/café.rs\x07café.rs\x1b]8;;\x07!"),
+            "see café.rs!"
+        );
+        assert_eq!(
+            strip_ansi_cow("\x1b]8;;https://ex.io/é\u{009c}go\x1b]8;;\u{009c} end"),
+            "go end"
+        );
+
+        // 24-bit truecolor SGR, `tput sgr0` (`\x1b(B\x1b[m`), and truncated CSI before next ESC.
+        assert_eq!(
+            strip_ansi_cow("\x1b[38;2;255;128;0m🔥\x1b(B\x1b[m мир"),
+            "🔥 мир"
+        );
+        assert_eq!(strip_ansi_cow("pre\x1b[31\x1b[0mpost"), "prepost");
+
+        // Multibyte UTF-8 immediately after malformed/incomplete escapes never panics on char boundaries.
+        let lone_esc = "α\x1bβ";
+        let kept = strip_ansi_cow(lone_esc);
+        assert!(matches!(kept, Cow::Borrowed(_)));
+        assert_eq!(kept, lone_esc);
+        assert_eq!(strip_ansi_cow("日本語\x1b[31"), "日本語");
+        assert_eq!(
+            strip_ansi_cow("日本語\x1b]8;;https://ex\r\n次"),
+            "日本語\r\n次"
+        );
+        // Sequence starting at byte 0 with only escapes returns empty owned string.
+        assert_eq!(strip_ansi_cow("\x1b[31m\x1b[0m"), "");
     }
 
     #[test]

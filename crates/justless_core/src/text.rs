@@ -162,9 +162,9 @@ impl Shebang {
     }
 }
 
-/// Whether a path names a file that commonly holds credentials (`.env`, `.env.*`, `*.env`,
-/// private keys, `.npmrc`, `.git-credentials`), or anything under `.ssh/`,
-/// `.gnupg/`, `.aws/`, `.docker/`, `.kube/` or `.git/`.
+/// Whether a path names a file that commonly holds credentials (`.env`, `.env.*`,
+/// `.env-*`, `.env_*`, `*.env`, private keys, `.npmrc`, `.netrc`, `.git-credentials`),
+/// or `.ssh/`, `.gnupg/`, `.aws/`, `.docker/`, `.kube/` or `.git/` (or anything under them).
 pub fn secret_path(path: &Path) -> bool {
     const FOLDERS: [&str; 6] = [".ssh", ".gnupg", ".aws", ".docker", ".kube", ".git"];
     const NAMES: [&str; 14] = [
@@ -190,15 +190,22 @@ pub fn secret_path(path: &Path) -> bool {
             Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
             _ => None,
         })
+        // Also split Windows-style backslashes when inspecting cross-platform paths on Unix.
+        .flat_map(|part| {
+            part.split('\\')
+                .filter(|seg| !seg.is_empty() && *seg != ".")
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
         .collect();
-    let Some((name, folders)) = parts.split_last() else {
+    let Some(name) = parts.last() else {
         return false;
     };
-    folders
-        .iter()
-        .any(|folder| FOLDERS.contains(&folder.as_str()))
+    parts.iter().any(|part| FOLDERS.contains(&part.as_str()))
         || name == ".env"
         || name.starts_with(".env.")
+        || name.starts_with(".env-")
+        || name.starts_with(".env_")
         || (name.len() > ".env".len() && name.ends_with(".env"))
         || NAMES.contains(&name.as_str())
         || name
@@ -318,6 +325,29 @@ pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
     let mut text = String::new();
     open_regular_nofollow(path)?.read_to_string(&mut text)?;
     Ok(text)
+}
+
+/// Read a regular file of at most `cap` bytes without following a final symlink
+/// or blocking on a named pipe.
+pub fn read_regular_capped_nofollow(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    let too_large = || io::Error::new(ErrorKind::InvalidData, OverCap(cap));
+    let file = open_regular_nofollow(path)?;
+    if file.metadata()?.len() > cap {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// Read a regular UTF-8 text file of at most `cap` bytes without following a
+/// final symlink or blocking on a named pipe.
+pub fn read_regular_text_capped_nofollow(path: &Path, cap: u64) -> io::Result<String> {
+    String::from_utf8(read_regular_capped_nofollow(path, cap)?)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
 }
 
 /// Open an existing regular file for writing without following a final symlink
@@ -509,13 +539,97 @@ mod tests {
             ".env",
             ".env.local",
             ".env.example",
+            ".env-prod",
+            ".env_staging",
+            ".envrc",
             "app.env",
             "config/prod.env",
+            "CERT.PEM",
+            "tls/server.key",
+            "certs/client.p12",
+            "certs/bundle.pfx",
+            "store/trust.jks",
+            "app.keystore",
+            "putty.ppk",
+            "/home/alice/.kube/config",
+            "/home/alice/.aws/credentials",
+            ".kube",
+            ".aws",
+            ".ssh",
+            "/home/alice/.ssh/id_rsa",
+            "/home/alice/.ssh/id_ed25519",
+            "keys/id_rsa",
+            "keys/id_ed25519",
+            "keys/ID_ED25519_SK",
+            ".netrc",
+            "_netrc",
+            "/home/alice/.npmrc",
+            ".pypirc",
+            ".pgpass",
+            ".htpasswd",
+            ".git-credentials",
+            ".docker/config.json",
+            ".gnupg/secring.gpg",
+            ".git/config",
+            r"C:\Users\alice\.aws\credentials",
+            r"C:\Users\alice\.kube\config",
+            r"secrets\.env.local",
         ] {
             assert!(secret_path(Path::new(name)), "{name}");
         }
-        for name in ["env.rs", "src/environment.ts", "venv/lib.py", "env"] {
+        for name in [
+            "env.rs",
+            "src/environment.ts",
+            "venv/lib.py",
+            "env",
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+            ".dockerignore",
+            "Dockerfile",
+            "src/main.rs",
+            "key.rs",
+            "id_rsa.pub",
+            "id_ed25519.pub",
+            "kube.rs",
+            "aws_client.py",
+            "",
+        ] {
             assert!(!secret_path(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn capped_nofollow_reads_enforce_size_utf8_and_symlink_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.txt");
+        fs::write(&file, b"0123456789").unwrap();
+        assert_eq!(
+            read_regular_capped_nofollow(&file, 10).unwrap(),
+            b"0123456789"
+        );
+        assert_eq!(
+            read_regular_text_capped_nofollow(&file, 10).unwrap(),
+            "0123456789"
+        );
+        let over = read_regular_capped_nofollow(&file, 9).unwrap_err();
+        assert_eq!(over.kind(), ErrorKind::InvalidData);
+        assert!(is_over_cap(&over));
+
+        let bad_utf8 = dir.path().join("bad.bin");
+        fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
+        let err = read_regular_text_capped_nofollow(&bad_utf8, 10).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(!is_over_cap(&err));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            let err = read_regular_capped_nofollow(&link, 100).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let err = read_regular_text_capped_nofollow(&link, 100).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
         }
     }
 }

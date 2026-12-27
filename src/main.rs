@@ -40,7 +40,10 @@ fn seen_fresh() -> Arg<'static> {
 }
 
 fn id() -> Arg<'static> {
-    Arg::new("run-id").required(true).value_name("RUN_ID")
+    Arg::new("run-id")
+        .required(true)
+        .value_name("RUN_ID")
+        .help("Captured run ID (e.g. run-Ab12)")
 }
 
 fn streams() -> Arg<'static> {
@@ -49,6 +52,7 @@ fn streams() -> Arg<'static> {
         .takes_value(true)
         .possible_values(["both", "stdout", "stderr"])
         .default_value("both")
+        .help("Output stream to inspect")
 }
 
 /// `--version` adds the Git revision of the build on a second line, which
@@ -157,7 +161,12 @@ fn cli() -> Command<'static> {
             Command::new("search")
                 .about("Search a captured run")
                 .arg(id())
-                .arg(Arg::new("text").required(true).value_name("TEXT"))
+                .arg(
+                    Arg::new("text")
+                        .required(true)
+                        .value_name("TEXT")
+                        .help("Text to search for in archived output"),
+                )
                 .arg(streams())
                 .arg(number("limit", "20", "Maximum matching lines"))
                 .arg(redact::unredacted()),
@@ -165,7 +174,12 @@ fn cli() -> Command<'static> {
         .subcommand(
             Command::new("pack")
                 .about("Gather source, relationships and run evidence for a task")
-                .arg(Arg::new("task").required(true))
+                .arg(
+                    Arg::new("task")
+                        .required(true)
+                        .value_name("TASK")
+                        .help("Task description or question to gather context for"),
+                )
                 .arg(seen_session())
                 .arg(seen_fresh())
                 .arg(budget()),
@@ -173,8 +187,16 @@ fn cli() -> Command<'static> {
         .subcommand(
             Command::new("history")
                 .about("List captured runs or search all their logs")
-                .arg(Arg::new("text"))
-                .arg(Arg::new("oldest").long("oldest"))
+                .arg(
+                    Arg::new("text")
+                        .value_name("TEXT")
+                        .help("Optional text to search across all archived run logs"),
+                )
+                .arg(
+                    Arg::new("oldest")
+                        .long("oldest")
+                        .help("List oldest runs or matching lines first"),
+                )
                 .arg(number("limit", "12", "Maximum runs or matching lines"))
                 .arg(budget()),
         )
@@ -208,7 +230,7 @@ fn cli() -> Command<'static> {
         )
         .subcommand(
             Command::new("discover")
-                .about("Find shell commands agents ran here without Justless, from Claude Code, Codex and Antigravity CLI transcripts")
+                .about("Find shell commands agents ran here without Justless, from local agent session transcripts (Claude Code, Codex, Antigravity CLI, Gemini CLI, OpenCode, Cursor, Cline, Roo Code)")
                 .arg(number("days", "30", "Days of transcripts to scan"))
                 .arg(Arg::new("json").long("json").help("Print a JSON report"))
                 .arg(
@@ -233,7 +255,12 @@ fn cli() -> Command<'static> {
         .subcommand(
             Command::new("query")
                 .about("Find a symbol, its references, callers, or tests")
-                .arg(Arg::new("symbol").required(true))
+                .arg(
+                    Arg::new("symbol")
+                        .required(true)
+                        .value_name("SYMBOL")
+                        .help("Symbol name to inspect"),
+                )
                 .arg(
                     Arg::new("view")
                         .long("view")
@@ -246,7 +273,8 @@ fn cli() -> Command<'static> {
                             "tests",
                             "dependencies",
                             "all",
-                        ]),
+                        ])
+                        .help("Relationship view to display"),
                 )
                 .arg(
                     Arg::new("exclude")
@@ -266,8 +294,18 @@ fn cli() -> Command<'static> {
         .subcommand(
             Command::new("path")
                 .about("Trace a path between indexed symbols")
-                .arg(Arg::new("from").required(true).value_name("FROM"))
-                .arg(Arg::new("to").required(true).value_name("TO"))
+                .arg(
+                    Arg::new("from")
+                        .required(true)
+                        .value_name("FROM")
+                        .help("Starting symbol name"),
+                )
+                .arg(
+                    Arg::new("to")
+                        .required(true)
+                        .value_name("TO")
+                        .help("Target symbol name"),
+                )
                 .arg(budget()),
         )
         .subcommand(
@@ -277,7 +315,8 @@ fn cli() -> Command<'static> {
                     Arg::new("run")
                         .long("run")
                         .value_name("RUN_ID")
-                        .conflicts_with_all(&["changes", "staged", "base", "at", "symbol"]),
+                        .conflicts_with_all(&["changes", "staged", "base", "at", "symbol"])
+                        .help("Connect a captured run's diagnostics to source"),
                 )
                 .arg(
                     Arg::new("changes")
@@ -302,13 +341,15 @@ fn cli() -> Command<'static> {
                     Arg::new("at")
                         .long("at")
                         .value_name("PATH:LINE[-LINE]")
-                        .conflicts_with_all(&["run", "changes", "staged", "base", "symbol"]),
+                        .conflicts_with_all(&["run", "changes", "staged", "base", "symbol"])
+                        .help("Inspect the enclosing symbol and links around PATH:LINE[-LINE]"),
                 )
                 .arg(
                     Arg::new("symbol")
                         .long("symbol")
                         .value_name("SYMBOL")
-                        .conflicts_with_all(&["run", "changes", "staged", "base", "at"]),
+                        .conflicts_with_all(&["run", "changes", "staged", "base", "at"])
+                        .help("Inspect a named symbol and its source"),
                 )
                 .group(
                     ArgGroup::new("input")
@@ -323,7 +364,12 @@ fn cli() -> Command<'static> {
         .subcommand(
             Command::new("code")
                 .about("Print an exact workspace source range")
-                .arg(Arg::new("file").required(true).value_name("FILE"))
+                .arg(
+                    Arg::new("file")
+                        .required(true)
+                        .value_name("FILE")
+                        .help("Workspace-relative source file path"),
+                )
                 .arg(number("from", "1", "First source line, inclusive"))
                 .arg(
                     Arg::new("to")
@@ -556,6 +602,22 @@ fn affected_command() -> Command<'static> {
         )
 }
 
+fn strip_root_equals(arg: &OsString) -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        arg.as_bytes()
+            .strip_prefix(b"--root=")
+            .map(|rest| OsString::from_vec(rest.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_str()
+            .and_then(|text| text.strip_prefix("--root="))
+            .map(OsString::from)
+    }
+}
+
 /// The `--root` values given before the subcommand. Clap copies a global
 /// argument given after the subcommand over the one given before it, so
 /// `justless --root A query X --root B` would otherwise run in B without a word.
@@ -570,8 +632,8 @@ fn leading_roots(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                 Some(value) => roots.push(value),
                 None => break,
             }
-        } else if let Some(value) = arg.to_str().and_then(|text| text.strip_prefix("--root=")) {
-            roots.push(OsString::from(value));
+        } else if let Some(value) = strip_root_equals(&arg) {
+            roots.push(value);
         } else {
             break;
         }
@@ -581,8 +643,7 @@ fn leading_roots(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
 
 /// `--root` may be repeated when every copy names the same directory, as when an
 /// agent adds one to a printed command that already carries it.
-fn check_root(matches: &ArgMatches) -> Result<()> {
-    let leading = leading_roots(std::env::args_os());
+fn check_root_from(leading: &[OsString], matches: &ArgMatches) -> Result<()> {
     let mut roots = leading.iter().map(Path::new).chain(
         matches
             .values_of_os("root")
@@ -606,6 +667,10 @@ fn check_root(matches: &ArgMatches) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn check_root(matches: &ArgMatches) -> Result<()> {
+    check_root_from(&leading_roots(std::env::args_os()), matches)
 }
 
 fn dispatch(matches: &ArgMatches) -> Result<i32> {
@@ -1326,14 +1391,19 @@ fn main() -> ExitCode {
     }
 }
 
+fn is_broken_pipe(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == ErrorKind::BrokenPipe)
+    })
+}
+
 fn run() -> ExitCode {
     match dispatch(&cli().get_matches()) {
         Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(1)),
         Err(error) => {
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == ErrorKind::BrokenPipe)
-            {
+            if is_broken_pipe(&error) {
                 return ExitCode::SUCCESS;
             }
             eprintln!("justless: {error:#}");
@@ -1552,5 +1622,84 @@ mod tests {
                 .try_get_matches_from(&full)
                 .unwrap_or_else(|e| panic!("{tool} {full:?} failed clap parse: {e}"));
         }
+    }
+
+    #[test]
+    fn cli_definition_passes_debug_assert_and_every_public_subcommand_has_about() {
+        let cmd = cli();
+        cmd.clone().debug_assert();
+        for sub in cmd.get_subcommands() {
+            if sub.is_hide_set() {
+                continue;
+            }
+            let about = sub.get_about().unwrap_or("");
+            assert!(
+                !about.trim().is_empty(),
+                "public subcommand `{}` must have a non-empty --help description",
+                sub.get_name()
+            );
+        }
+    }
+
+    #[test]
+    fn leading_roots_and_check_root_handle_repeated_aliased_and_conflicting_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = dir.path().join("a");
+        let root_b = dir.path().join("b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let a_str = root_a.to_str().unwrap();
+        let b_str = root_b.to_str().unwrap();
+
+        // Leading roots stop at the subcommand, never inspecting child command args.
+        let lead = leading_roots([
+            OsString::from("justless"),
+            OsString::from("--root"),
+            OsString::from(a_str),
+            OsString::from(format!("--root={a_str}")),
+            OsString::from("run"),
+            OsString::from("--"),
+            OsString::from("echo"),
+            OsString::from("--root"),
+            OsString::from(b_str),
+        ]);
+        assert_eq!(lead, [OsString::from(a_str), OsString::from(a_str)]);
+
+        // Same directory via `.` alias passes `check_root_from`.
+        let alias_a = format!("{a_str}/.");
+        let matches = cli()
+            .try_get_matches_from(["justless", "--root", a_str, "index", "--root", &alias_a])
+            .unwrap();
+        check_root_from(&[OsString::from(a_str)], &matches).unwrap();
+
+        // Two distinct directories before and after subcommand fail cleanly.
+        let conflict = cli()
+            .try_get_matches_from(["justless", "--root", a_str, "index", "--root", b_str])
+            .unwrap();
+        let err = check_root_from(&[OsString::from(a_str)], &conflict).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--root names two different directories"),
+            "{err:#}"
+        );
+
+        // Non-UTF8 `--root=<bytes>` parses cleanly on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = OsString::from_vec(b"--root=/tmp/\xffdir".to_vec());
+            let parsed = leading_roots([OsString::from("justless"), raw, OsString::from("index")]);
+            assert_eq!(parsed, [OsString::from_vec(b"/tmp/\xffdir".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn broken_pipe_detection_matches_direct_and_wrapped_errors() {
+        let direct = anyhow::Error::new(std::io::Error::new(ErrorKind::BrokenPipe, "pipe closed"));
+        assert!(is_broken_pipe(&direct));
+        let wrapped = direct.context("write stdout");
+        assert!(is_broken_pipe(&wrapped));
+        let other = anyhow::Error::new(std::io::Error::new(ErrorKind::PermissionDenied, "denied"));
+        assert!(!is_broken_pipe(&other));
     }
 }

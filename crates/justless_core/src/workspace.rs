@@ -425,6 +425,15 @@ pub fn user_filters_path() -> Option<PathBuf> {
     user_home().map(|home| home.join(".config").join("justless").join("filters.toml"))
 }
 
+/// Hard ceiling for `.justless.toml` / `filters.toml` config files.
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+/// Upper bounds for numeric `.justless.toml` settings to prevent overflow or
+/// pathological allocations.
+const MAX_CONTEXT_BUDGET: usize = 64 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ADAPTIVE_CAP_BYTES: usize = 256 * 1024 * 1024;
+const MAX_READ_OUTLINE_LINES: u64 = 10_000_000;
+
 fn load_user_filters() -> Result<Vec<Rule>> {
     let Some(path) = user_filters_path() else {
         return Ok(Vec::new());
@@ -437,11 +446,12 @@ fn load_user_filters() -> Result<Vec<Rule>> {
         }
     };
     ensure!(
-        metadata.is_file(),
+        !metadata.file_type().is_symlink() && metadata.is_file(),
         "{} must be a regular file",
         path.display()
     );
-    let text = crate::text::read_regular_to_string_nofollow(&path)?;
+    let text = crate::text::read_regular_text_capped_nofollow(&path, MAX_SETTINGS_BYTES)
+        .with_context(|| format!("read {}", path.display()))?;
     let parsed = toml_edit::de::from_str::<GlobalFiltersFile>(&text)
         .with_context(|| format!("read {}", path.display()))?;
     Ok(parsed.filters)
@@ -966,6 +976,10 @@ impl Workspace {
     }
 
     pub fn source_path(&self, file: &str) -> Result<PathBuf> {
+        ensure!(
+            !file.is_empty() && !file.contains('\0'),
+            "expected a workspace-relative file path"
+        );
         let relative = Path::new(file);
         ensure!(
             relative
@@ -977,8 +991,12 @@ impl Workspace {
         let canonical = path
             .canonicalize()
             .with_context(|| format!("open {file}"))?;
+        let regular_no_symlink = fs::symlink_metadata(&path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
         ensure!(
-            (canonical == path || self.respelled(&path, &canonical)) && canonical.is_file(),
+            regular_no_symlink
+                && (canonical == path || self.respelled(&path, &canonical))
+                && canonical.is_file(),
             "expected a workspace file: {file}"
         );
         Ok(canonical)
@@ -1053,51 +1071,107 @@ impl Workspace {
                     ..Settings::default()
                 });
             }
-            Err(error) => return Err(error).context("read .justless.toml metadata"),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read .justless.toml metadata ({})", path.display()));
+            }
         };
-        ensure!(metadata.is_file(), ".justless.toml must be a regular file");
-        let text = crate::text::read_regular_to_string_nofollow(&path)?;
-        let mut settings =
-            toml_edit::de::from_str::<Settings>(&text).context("read .justless.toml")?;
+        ensure!(
+            !metadata.file_type().is_symlink() && metadata.is_file(),
+            ".justless.toml ({}) must be a regular file",
+            path.display()
+        );
+        let text = crate::text::read_regular_text_capped_nofollow(&path, MAX_SETTINGS_BYTES)
+            .with_context(|| format!("read .justless.toml ({})", path.display()))?;
+        let mut settings = toml_edit::de::from_str::<Settings>(&text)
+            .with_context(|| format!("read .justless.toml ({})", path.display()))?;
         if !user_filters.is_empty() {
             let mut merged = user_filters;
             merged.extend(settings.filters);
             settings.filters = merged;
         }
         for rule in &settings.filters {
-            rule.compile()?;
+            rule.compile()
+                .with_context(|| format!("invalid setting in {}", path.display()))?;
         }
         ensure!(
             settings.context_budget >= 128,
-            "context_budget must be at least 128"
+            "{}: context_budget must be at least 128 (got {})",
+            path.display(),
+            settings.context_budget
+        );
+        ensure!(
+            settings.context_budget <= MAX_CONTEXT_BUDGET,
+            "{}: context_budget must be at most {MAX_CONTEXT_BUDGET} (got {})",
+            path.display(),
+            settings.context_budget
+        );
+        ensure!(
+            settings.read_outline_lines <= MAX_READ_OUTLINE_LINES,
+            "{}: read_outline_lines must be at most {MAX_READ_OUTLINE_LINES} (got {})",
+            path.display(),
+            settings.read_outline_lines
         );
         ensure!(
             settings.max_output_bytes >= 512,
-            "max_output_bytes must be at least 512"
+            "{}: max_output_bytes must be at least 512 (got {})",
+            path.display(),
+            settings.max_output_bytes
+        );
+        ensure!(
+            settings.max_output_bytes <= MAX_OUTPUT_BYTES,
+            "{}: max_output_bytes must be at most {MAX_OUTPUT_BYTES} (got {})",
+            path.display(),
+            settings.max_output_bytes
         );
         ensure!(
             settings.max_file_bytes > 0,
-            "max_file_bytes must be positive"
+            "{}: max_file_bytes must be positive (got {})",
+            path.display(),
+            settings.max_file_bytes
         );
-        ensure!(settings.max_runs > 0, "max_runs must be positive");
-        ensure!(settings.max_run_bytes > 0, "max_run_bytes must be positive");
+        ensure!(
+            settings.max_runs > 0,
+            "{}: max_runs must be positive (got {})",
+            path.display(),
+            settings.max_runs
+        );
+        ensure!(
+            settings.max_run_bytes > 0,
+            "{}: max_run_bytes must be positive (got {})",
+            path.display(),
+            settings.max_run_bytes
+        );
         ensure!(
             settings
                 .adaptive_cap_bytes
                 .is_none_or(|cap| cap >= settings.max_output_bytes),
-            "adaptive_cap_bytes must be at least max_output_bytes"
+            "{}: adaptive_cap_bytes must be at least max_output_bytes ({})",
+            path.display(),
+            settings.max_output_bytes
+        );
+        ensure!(
+            settings
+                .adaptive_cap_bytes
+                .is_none_or(|cap| cap <= MAX_ADAPTIVE_CAP_BYTES),
+            "{}: adaptive_cap_bytes must be at most {MAX_ADAPTIVE_CAP_BYTES}",
+            path.display()
         );
         ensure!(
             settings
                 .adaptive_floor_bytes
                 .is_none_or(|floor| (512..=settings.max_output_bytes).contains(&floor)),
-            "adaptive_floor_bytes must be at least 512 and at most max_output_bytes"
+            "{}: adaptive_floor_bytes must be at least 512 and at most max_output_bytes ({})",
+            path.display(),
+            settings.max_output_bytes
         );
         for entry in &settings.exclude_commands {
-            check_exclusion(entry)?;
+            check_exclusion(entry)
+                .with_context(|| format!("invalid setting in {}", path.display()))?;
         }
         for entry in &settings.route_commands {
-            check_command_rule("route_commands", entry)?;
+            check_command_rule("route_commands", entry)
+                .with_context(|| format!("invalid setting in {}", path.display()))?;
         }
         Ok(settings)
     }
@@ -1740,6 +1814,149 @@ on_empty = "failed cleanly"
             let err = ws.settings().err().expect(toml);
             let msg = format!("{err:#}");
             assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
+        }
+    }
+
+    #[test]
+    fn settings_report_exact_path_bad_key_and_validate_numeric_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = workspace(&root, &root);
+        let cfg = root.join(".justless.toml");
+        let cfg_str = cfg.display().to_string();
+
+        // Unknown key and type error report exact file path and bad key/value.
+        for (toml, expected) in [
+            ("bogus_setting = 123\n", "bogus_setting"),
+            ("context_budget = \"not-a-number\"\n", "context_budget"),
+            ("max_output_bytes = -1\n", "max_output_bytes"),
+            ("read_outline_lines = \"wide\"\n", "read_outline_lines"),
+        ] {
+            fs::write(&cfg, toml).unwrap();
+            let msg = format!("{:#}", ws.settings().err().expect(toml));
+            assert!(msg.contains(&cfg_str), "missing file path in {msg:?}");
+            assert!(
+                msg.contains("read .justless.toml"),
+                "missing header in {msg:?}"
+            );
+            assert!(msg.contains(expected), "missing {expected:?} in {msg:?}");
+        }
+
+        // Numeric cap boundaries (lower and upper).
+        for (toml, expected) in [
+            (
+                "context_budget = 127\n",
+                "context_budget must be at least 128",
+            ),
+            (
+                &format!("context_budget = {}\n", MAX_CONTEXT_BUDGET + 1),
+                "context_budget must be at most",
+            ),
+            (
+                "max_output_bytes = 511\n",
+                "max_output_bytes must be at least 512",
+            ),
+            (
+                &format!("max_output_bytes = {}\n", MAX_OUTPUT_BYTES + 1),
+                "max_output_bytes must be at most",
+            ),
+            (
+                &format!("read_outline_lines = {}\n", MAX_READ_OUTLINE_LINES + 1),
+                "read_outline_lines must be at most",
+            ),
+            ("max_file_bytes = 0\n", "max_file_bytes must be positive"),
+            ("max_runs = 0\n", "max_runs must be positive"),
+            ("max_run_bytes = 0\n", "max_run_bytes must be positive"),
+            (
+                "max_output_bytes = 4096\nadaptive_cap_bytes = 2048\n",
+                "adaptive_cap_bytes must be at least max_output_bytes",
+            ),
+            (
+                &format!("adaptive_cap_bytes = {}\n", MAX_ADAPTIVE_CAP_BYTES + 1),
+                "adaptive_cap_bytes must be at most",
+            ),
+            (
+                "max_output_bytes = 4096\nadaptive_floor_bytes = 256\n",
+                "adaptive_floor_bytes must be at least 512 and at most max_output_bytes",
+            ),
+            (
+                "max_output_bytes = 4096\nadaptive_floor_bytes = 8192\n",
+                "adaptive_floor_bytes must be at least 512 and at most max_output_bytes",
+            ),
+        ] {
+            fs::write(&cfg, toml).unwrap();
+            let msg = format!("{:#}", ws.settings().err().expect(toml));
+            assert!(msg.contains(&cfg_str), "missing file path in {msg:?}");
+            assert!(msg.contains(expected), "missing {expected:?} in {msg:?}");
+        }
+
+        // Valid boundary values succeed cleanly.
+        fs::write(
+            &cfg,
+            "context_budget = 128\nmax_output_bytes = 512\nread_outline_lines = 0\nadaptive_floor_bytes = 512\nadaptive_cap_bytes = 512\n",
+        )
+        .unwrap();
+        let ok = ws.settings().expect("valid boundary settings");
+        assert_eq!(ok.context_budget, 128);
+        assert_eq!(ok.max_output_bytes, 512);
+        assert_eq!(ok.read_outline_lines, 0);
+
+        // Symlinked `.justless.toml` is strictly rejected with path context.
+        #[cfg(unix)]
+        {
+            let target = root.join("real.toml");
+            fs::write(&target, "context_budget = 2400\n").unwrap();
+            fs::remove_file(&cfg).unwrap();
+            std::os::unix::fs::symlink(&target, &cfg).unwrap();
+            let msg = format!("{:#}", ws.settings().err().unwrap());
+            assert!(msg.contains(&cfg_str), "{msg:?}");
+            assert!(msg.contains("must be a regular file"), "{msg:?}");
+        }
+    }
+
+    #[test]
+    fn source_path_rejects_traversal_empty_nul_directories_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("repo");
+        let outside = base.join("outside.txt");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(&outside, "secret").unwrap();
+        let ws = workspace(&root, &root);
+
+        assert_eq!(
+            ws.source_path("src/lib.rs").unwrap(),
+            root.join("src/lib.rs")
+        );
+
+        for bad in [
+            "",
+            ".",
+            "src",
+            "./src/lib.rs",
+            "../outside.txt",
+            "src/../../outside.txt",
+            "/etc/passwd",
+            "src/lib.rs\0extra",
+        ] {
+            assert!(
+                ws.source_path(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("escape.txt")).unwrap();
+            std::os::unix::fs::symlink(root.join("src/lib.rs"), root.join("alias.rs")).unwrap();
+            std::os::unix::fs::symlink(&base, root.join("parent_link")).unwrap();
+            for bad in ["escape.txt", "alias.rs", "parent_link/outside.txt"] {
+                assert!(
+                    ws.source_path(bad).is_err(),
+                    "expected symlink rejection for {bad:?}"
+                );
+            }
         }
     }
 }

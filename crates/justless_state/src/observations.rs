@@ -24,8 +24,20 @@ pub fn commands() -> Vec<Command<'static>> {
             .arg(justless_core::cli_args::number("keep", "3", "Number of newest tool results to retain"))
             .arg(justless_core::cli_args::number("min-bytes", "1024", "Smallest result eligible for retirement"))
             .arg(justless_core::cli_args::number("trigger-bytes", "0", "Only retire once eligible tool data reaches this size"))
-            .arg(Arg::new("keep-tool").long("keep-tool").value_name("NAME").multiple_occurrences(true))
-            .arg(Arg::new("pin").long("pin").value_name("CALL_ID").multiple_occurrences(true))
+            .arg(
+                Arg::new("keep-tool")
+                    .long("keep-tool")
+                    .value_name("NAME")
+                    .multiple_occurrences(true)
+                    .help("Never retire results from this tool name (repeatable)"),
+            )
+            .arg(
+                Arg::new("pin")
+                    .long("pin")
+                    .value_name("CALL_ID")
+                    .multiple_occurrences(true)
+                    .help("Never retire the tool call with this ID (repeatable)"),
+            )
             .arg(Arg::new("stats").long("stats").help("Write byte counts to stderr"))
             .arg(Arg::new("restore").long("restore").help("Expand all archived references in a request"))
             .arg(Arg::new("model").long("model").value_name("ID").help("Model the request is for; overrides its `model` field")),
@@ -43,6 +55,11 @@ pub fn commands() -> Vec<Command<'static>> {
 }
 
 const PREFIX: &str = "[justless recall ";
+/// Hard per-observation archive read cap so an externally planted or corrupted
+/// file cannot force an unbounded read.
+const MAX_OBSERVATION_BYTES: u64 = 128 * 1024 * 1024;
+/// Hard cap for small `.justless/tool-uses/<hash>.json` and prune-state metadata files.
+const MAX_TOOL_USE_META_BYTES: u64 = 64 * 1024;
 
 fn valid_id(id: &str) -> bool {
     id.len() == 64
@@ -51,17 +68,51 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn recover_with_cap(ws: &Workspace, id: &str, max_bytes: u64) -> Result<Value> {
+    ensure!(
+        valid_id(id),
+        "invalid observation ID {id:?}: expected 64 lowercase hex characters"
+    );
+    let rel = format!(".justless/observations/{id}.json");
+    let raw_path = ws.root.join(&rel);
+    match fs::symlink_metadata(&raw_path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            bail!(
+                "no archived observation for {id}; it may have been pruned or belong to another workspace (try `{} recall --list`)",
+                ws.justless()
+            );
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect archived observation {id}"));
+        }
+        Ok(_) => {}
+    }
+    let path = ws.source_path(&rel)?;
+    let bytes = match justless_core::text::read_regular_capped_nofollow(&path, max_bytes) {
+        Ok(bytes) => bytes,
+        Err(error) if justless_core::text::is_over_cap(&error) => {
+            bail!(
+                "archived observation {id} exceeds maximum size ({})",
+                human_bytes(max_bytes)
+            );
+        }
+        Err(error) => return Err(error).with_context(|| format!("read archived observation {id}")),
+    };
+    ensure!(
+        source_digest(&bytes) == id,
+        "observation checksum mismatch for {id}"
+    );
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("corrupt archived observation {id} (invalid UTF-8 or JSON)"))
+}
+
 fn recover(ws: &Workspace, id: &str) -> Result<Value> {
-    ensure!(valid_id(id), "invalid observation ID");
-    let path = ws.source_path(&format!(".justless/observations/{id}.json"))?;
-    let bytes = justless_core::text::read_regular(&path)?;
-    ensure!(source_digest(&bytes) == id, "observation checksum mismatch");
-    Ok(serde_json::from_slice(&bytes)?)
+    recover_with_cap(ws, id, MAX_OBSERVATION_BYTES)
 }
 
 fn verify_archived(ws: &Workspace, id: &str, meta: &fs::Metadata, expected: &[u8]) -> Result<()> {
     ensure!(
-        meta.is_file(),
+        !meta.file_type().is_symlink() && meta.is_file(),
         "expected a workspace file: .justless/observations/{id}.json"
     );
     ensure!(
@@ -69,7 +120,14 @@ fn verify_archived(ws: &Workspace, id: &str, meta: &fs::Metadata, expected: &[u8
         "observation checksum mismatch"
     );
     let path = ws.source_path(&format!(".justless/observations/{id}.json"))?;
-    let existing = justless_core::text::read_regular(&path)?;
+    let existing =
+        match justless_core::text::read_regular_capped_nofollow(&path, expected.len() as u64) {
+            Ok(bytes) => bytes,
+            Err(error) if justless_core::text::is_over_cap(&error) => {
+                bail!("observation checksum mismatch");
+            }
+            Err(error) => return Err(error.into()),
+        };
     ensure!(existing == expected, "observation checksum mismatch");
     Ok(())
 }
@@ -106,7 +164,11 @@ struct ToolUseObservationRef {
 }
 
 fn load_obs_prune_state(ws: &Workspace) -> Option<ObsPruneState> {
-    let bytes = justless_core::text::read_regular(&ws.state.join(OBS_PRUNE_STATE)).ok()?;
+    let bytes = justless_core::text::read_regular_capped_nofollow(
+        &ws.state.join(OBS_PRUNE_STATE),
+        MAX_TOOL_USE_META_BYTES,
+    )
+    .ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -282,7 +344,8 @@ fn prune_tool_uses_dir(
         }
         if !removed_obs.is_empty()
             && keep_file != Some(name)
-            && let Ok(bytes) = justless_core::text::read_regular(&path)
+            && let Ok(bytes) =
+                justless_core::text::read_regular_capped_nofollow(&path, MAX_TOOL_USE_META_BYTES)
             && let Ok(tu) = serde_json::from_slice::<ToolUseObservationRef>(&bytes)
             && removed_obs.contains(&tu.observation)
             && fs::symlink_metadata(&path).is_ok_and(|m| is_real_regular_file(&m))
@@ -664,7 +727,8 @@ fn tool_uses(ws: &Workspace) -> Result<Vec<ToolUse>> {
     for file in listing.flatten() {
         let path = file.path();
         if path.extension().is_some_and(|e| e == "json")
-            && let Ok(bytes) = justless_core::text::read_regular(&path)
+            && let Ok(bytes) =
+                justless_core::text::read_regular_capped_nofollow(&path, MAX_TOOL_USE_META_BYTES)
             && let Ok(entry) = serde_json::from_slice::<ToolUse>(&bytes)
         {
             entries.push(entry);
@@ -677,13 +741,19 @@ fn tool_uses(ws: &Workspace) -> Result<Vec<ToolUse>> {
 /// Prints an archived result by its tool_use ID. Returns the bytes printed.
 fn recall_tool_use(ws: &Workspace, id: &str, as_json: bool, selection: &Selection) -> Result<u64> {
     ensure!(valid_tool_use_id(id), "invalid tool_use ID");
-    let entry: ToolUse = match justless_core::text::read_regular(&tool_use_path(ws, id)) {
+    let entry: ToolUse = match justless_core::text::read_regular_capped_nofollow(
+        &tool_use_path(ws, id),
+        MAX_TOOL_USE_META_BYTES,
+    ) {
         Ok(bytes) => serde_json::from_slice(&bytes).context("read tool result index")?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             bail!(
                 "no archived tool result for {id}; try `{} recall --list TEXT`",
                 ws.justless()
             )
+        }
+        Err(error) if justless_core::text::is_over_cap(&error) => {
+            bail!("tool result index for {id} exceeds maximum size")
         }
         Err(error) => return Err(error.into()),
     };
@@ -859,12 +929,16 @@ fn held(request: &Value, model: Option<&str>) -> Option<&'static str> {
 
 /// Whether a model-less request carries reasoning tied to its history.
 fn reasoning_present(request: &Value) -> bool {
+    let non_empty_field = |item: &Value, key: &str| {
+        item.get(key)
+            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+    };
     let messages = request["messages"].as_array().into_iter().flatten();
     let input = request["input"].as_array().into_iter().flatten();
     if messages.chain(input).any(|item| {
         item["type"] == "reasoning"
-            || item.get("reasoning_details").is_some()
-            || item.get("thinking_blocks").is_some()
+            || non_empty_field(item, "reasoning_details")
+            || non_empty_field(item, "thinking_blocks")
             || item["content"].as_array().is_some_and(|blocks| {
                 blocks.iter().any(|block| {
                     matches!(
@@ -1574,9 +1648,73 @@ struct Output {
     call: String,
     tool: String,
     protected: bool,
+    /// Protected from retirement by a `cache_control` prefix boundary (kept
+    /// separate from `protected` so `--restore` can still expand already-retired
+    /// placeholders if a cache breakpoint later slid past them).
+    cache_protected: bool,
     target: Option<TargetKey>,
     shape: OutputShape,
     failed_exit: bool,
+}
+
+fn direct_cache_control(value: &Value) -> bool {
+    value.get("cache_control").is_some_and(|v| !v.is_null())
+        || value
+            .get("providerOptions")
+            .and_then(|p| p.get("anthropic"))
+            .and_then(|a| a.get("cacheControl"))
+            .is_some_and(|v| !v.is_null())
+}
+
+fn value_has_cache_control(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            direct_cache_control(value) || map.values().any(value_has_cache_control)
+        }
+        Value::Array(items) => items.iter().any(value_has_cache_control),
+        _ => false,
+    }
+}
+
+fn value_has_media(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            if ["inlineData", "inline_data", "fileData", "file_data"]
+                .iter()
+                .any(|k| map.get(*k).is_some_and(|v| !v.is_null()))
+            {
+                return true;
+            }
+            if map.get("type").and_then(Value::as_str).is_some_and(|t| {
+                matches!(
+                    t,
+                    "image"
+                        | "image_url"
+                        | "input_image"
+                        | "input_file"
+                        | "document"
+                        | "audio"
+                        | "video"
+                )
+            }) {
+                return true;
+            }
+            let has_binary_mime = map
+                .get("mimeType")
+                .or_else(|| map.get("mime_type"))
+                .and_then(Value::as_str)
+                .is_some_and(|m| {
+                    let lower = m.to_ascii_lowercase();
+                    !lower.starts_with("text/") && lower != "application/json"
+                });
+            if has_binary_mime && map.get("data").is_some_and(|v| !v.is_null()) {
+                return true;
+            }
+            map.values().any(value_has_media)
+        }
+        Value::Array(items) => items.iter().any(value_has_media),
+        _ => false,
+    }
 }
 
 fn escape_pointer_segment(segment: &str) -> Cow<'_, str> {
@@ -1607,46 +1745,8 @@ fn has_nonzero_exit_code(map: &serde_json::Map<String, Value>) -> bool {
         .is_some_and(|code| code != 0)
 }
 
-fn gemini_response_has_protected_media_or_cache(
-    part: &Value,
-    fr: &Value,
-    map: &serde_json::Map<String, Value>,
-) -> bool {
-    let has_non_null = |v: &Value, key: &str| v.get(key).is_some_and(|x| !x.is_null());
-    if has_non_null(part, "cache_control")
-        || has_non_null(fr, "cache_control")
-        || map.get("cache_control").is_some_and(|x| !x.is_null())
-    {
-        return true;
-    }
-    if ["inlineData", "inline_data", "fileData", "file_data"]
-        .iter()
-        .any(|k| map.get(*k).is_some_and(|x| !x.is_null()))
-    {
-        return true;
-    }
-    let has_binary_mime = map
-        .get("mimeType")
-        .or_else(|| map.get("mime_type"))
-        .and_then(Value::as_str)
-        .is_some_and(|m| {
-            let lower = m.to_ascii_lowercase();
-            !lower.starts_with("text/") && lower != "application/json"
-        });
-    if has_binary_mime && map.get("data").is_some_and(|x| !x.is_null()) {
-        return true;
-    }
-    map.values().any(|v| {
-        v.as_array().is_some_and(|arr| {
-            arr.iter().any(|item| {
-                item.get("cache_control").is_some_and(|x| !x.is_null())
-                    || item.get("type").and_then(Value::as_str) == Some("image")
-                    || ["inlineData", "inline_data", "fileData", "file_data"]
-                        .iter()
-                        .any(|k| item.get(*k).is_some_and(|x| !x.is_null()))
-            })
-        })
-    })
+fn gemini_response_has_protected_media_or_cache(content: &Value, part: &Value, fr: &Value) -> bool {
+    direct_cache_control(content) || value_has_cache_control(part) || value_has_media(fr)
 }
 
 fn classify_gemini_response(response_path: &str, response: &Value) -> (String, OutputShape, bool) {
@@ -1836,8 +1936,7 @@ fn gemini_outputs(contents: &[Value]) -> Vec<Output> {
                     || map.get("is_error").is_some_and(|v| v == true)
                     || map.get("error").is_some_and(is_truthy_error_value)
             });
-            let media_or_cache = response_map
-                .is_some_and(|map| gemini_response_has_protected_media_or_cache(part, fr, map));
+            let media_or_cache = gemini_response_has_protected_media_or_cache(content, part, fr);
             let failed_exit = response_map.is_some_and(has_nonzero_exit_code);
 
             out.push(Output {
@@ -1845,6 +1944,7 @@ fn gemini_outputs(contents: &[Value]) -> Vec<Output> {
                 call: call_id,
                 tool: tool_name,
                 protected: non_object || fr_is_error || resp_is_error || media_or_cache,
+                cache_protected: false,
                 target,
                 shape,
                 failed_exit,
@@ -1867,30 +1967,42 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
     } else {
         anyhow::bail!("expected a request with messages, input, or contents");
     };
+    // Prompt-cache prefix boundary safety: any tool output at or before the last
+    // `cache_control` breakpoint in `messages`/`input` stays unmutated so cached
+    // prompt prefixes are never invalidated.
+    let last_cc_msg = messages.iter().rposition(value_has_cache_control);
     let mut calls: HashMap<Option<&str>, (&Value, Option<&Value>)> = HashMap::new();
     let mut out = vec![];
     for (i, m) in messages.iter().enumerate() {
         let base = format!("/{key}/{i}");
-        let mut add =
-            |path: String, call: &Value, tool: &Value, protected: bool, input: Option<&Value>| {
-                if let Some(id) = call.as_str() {
-                    let tool_name = tool.as_str().unwrap_or("").to_owned();
-                    let target = if !tool_name.is_empty() {
-                        extract_target_key(&tool_name, input)
-                    } else {
-                        None
-                    };
-                    out.push(Output {
-                        path,
-                        call: id.to_owned(),
-                        tool: tool_name,
-                        protected,
-                        target,
-                        shape: OutputShape::TextField,
-                        failed_exit: false,
-                    });
-                }
-            };
+        let msg_before_cc = last_cc_msg.is_some_and(|cc_i| i < cc_i);
+        let msg_at_cc = last_cc_msg == Some(i);
+        let msg_direct_cc = msg_at_cc && direct_cache_control(m);
+        let mut add = |path: String,
+                       call: &Value,
+                       tool: &Value,
+                       protected: bool,
+                       cache_protected: bool,
+                       input: Option<&Value>| {
+            if let Some(id) = call.as_str() {
+                let tool_name = tool.as_str().unwrap_or("").to_owned();
+                let target = if !tool_name.is_empty() {
+                    extract_target_key(&tool_name, input)
+                } else {
+                    None
+                };
+                out.push(Output {
+                    path,
+                    call: id.to_owned(),
+                    tool: tool_name,
+                    protected,
+                    cache_protected,
+                    target,
+                    shape: OutputShape::TextField,
+                    failed_exit: false,
+                });
+            }
+        };
         if key == "input" {
             match m["type"].as_str() {
                 Some("function_call") => {
@@ -1901,6 +2013,7 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                     &m["call_id"],
                     &Value::Null,
                     m["status"] == "incomplete",
+                    msg_before_cc || msg_at_cc,
                     None,
                 ),
                 _ => {}
@@ -1910,6 +2023,11 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
         if m["info"]["role"] == "assistant"
             && let Some(parts) = m["parts"].as_array()
         {
+            let last_cc_part = if msg_at_cc && !msg_direct_cc {
+                parts.iter().rposition(value_has_cache_control)
+            } else {
+                None
+            };
             for (j, p) in parts
                 .iter()
                 .enumerate()
@@ -1919,11 +2037,15 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                 if matches!(state["status"].as_str(), Some("completed" | "error")) {
                     let attached = !matches!(state.get("attachments"), None | Some(Value::Null))
                         && !state["attachments"].as_array().is_some_and(Vec::is_empty);
+                    let cache_protected = msg_before_cc
+                        || msg_direct_cc
+                        || last_cc_part.is_some_and(|cc_j| j <= cc_j);
                     add(
                         format!("{base}/parts/{j}/state/output"),
                         &p["callID"],
                         &p["tool"],
                         attached || state["status"] == "error",
+                        cache_protected,
                         state.get("input").or_else(|| p.get("input")),
                     );
                 }
@@ -1949,6 +2071,11 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                 && let Some(blocks) = m["content"].as_array()
                 && blocks.iter().any(|b| b["type"] == "tool-result")
             {
+                let last_cc_block = if msg_at_cc && !msg_direct_cc {
+                    blocks.iter().rposition(value_has_cache_control)
+                } else {
+                    None
+                };
                 for (j, b) in blocks
                     .iter()
                     .enumerate()
@@ -1963,7 +2090,8 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                             Some(items)
                                 if items.len() == 1
                                     && items[0]["type"] == "text"
-                                    && items[0]["text"].is_string() =>
+                                    && items[0]["text"].is_string()
+                                    && items[0].as_object().is_some_and(|o| o.len() == 2) =>
                             {
                                 (
                                     Some(format!("{base}/content/{j}/result/value/0/text")),
@@ -1975,8 +2103,11 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                         Some("error") => (Some(format!("{base}/content/{j}/result/value")), true),
                         _ => (Some(format!("{base}/content/{j}/result")), true),
                     };
+                    let cache_protected = msg_before_cc
+                        || msg_direct_cc
+                        || last_cc_block.is_some_and(|cc_j| j <= cc_j);
                     if let Some(path) = path {
-                        add(path, &b["id"], &b["name"], protected, None);
+                        add(path, &b["id"], &b["name"], protected, cache_protected, None);
                     }
                 }
             } else {
@@ -1985,22 +2116,31 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                     &m["tool_call_id"],
                     &m["name"],
                     false,
+                    msg_before_cc || msg_at_cc,
                     None,
                 );
             }
         } else if m["role"] == "user"
             && let Some(blocks) = m["content"].as_array()
         {
+            let last_cc_block = if msg_at_cc && !msg_direct_cc {
+                blocks.iter().rposition(value_has_cache_control)
+            } else {
+                None
+            };
             for (j, b) in blocks
                 .iter()
                 .enumerate()
                 .filter(|(_, b)| b["type"] == "tool_result")
             {
+                let cache_protected =
+                    msg_before_cc || msg_direct_cc || last_cc_block.is_some_and(|cc_j| j <= cc_j);
                 add(
                     format!("{base}/content/{j}/content"),
                     &b["tool_use_id"],
                     &Value::Null,
                     b["is_error"] == true,
+                    cache_protected,
                     None,
                 );
             }
@@ -2740,7 +2880,8 @@ fn recall(ws: &Workspace, args: &ArgMatches, selection: &Selection) -> Result<(u
     if !valid_id(id) {
         ensure!(
             valid_tool_use_id(id),
-            "invalid ID: expected a 64-character recall ID or a tool_use ID"
+            "invalid ID {id:?}: expected a 64-character recall ID or a tool_use ID; try `{} recall --list`",
+            ws.justless()
         );
         return Ok((recall_tool_use(ws, id, as_json, selection)?, true));
     }
@@ -2783,6 +2924,7 @@ fn mask_request(
     let cutoff = candidates.len().saturating_sub(opts.keep);
     let allowed = |c: &Output| {
         !c.protected
+            && !c.cache_protected
             && !opts.pins.iter().any(|&s| s == c.call)
             && !opts.keep_tools.iter().any(|&s| s == c.tool)
     };
@@ -5462,5 +5604,410 @@ mod tests {
         restore_opts.restore = true;
         mask_request(&ws, &mut restored, None, &restore_opts).unwrap();
         assert_eq!(restored, original);
+    }
+
+    #[test]
+    fn cache_control_prefix_boundary_protects_cached_prefix_and_allows_restore() {
+        let (_dir, ws) = test_workspace();
+        let b1 = "turn one build log\n".repeat(90);
+        let b2 = "turn two build log\n".repeat(90);
+        let b3 = "turn three build log\n".repeat(90);
+        let b4 = "turn four build log\n".repeat(90);
+
+        // Anthropic Messages: `cache_control` on system and messages[0] leaves later
+        // tool results eligible, while `cache_control` on messages[4] protects both
+        // messages[2] (before breakpoint) and messages[4] (at breakpoint), leaving
+        // messages[6] (strictly after breakpoint) eligible to retire!
+        let original = json!({
+            "model": "claude-sonnet-4-6",
+            "system": [{"type": "text", "text": "system", "cache_control": {"type": "ephemeral"}}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "start", "cache_control": {"type": "ephemeral"}}]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "echo 1"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": b1}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "checking", "signature": "sig_t1"},
+                    {"type": "redacted_thinking", "data": "opaque_blob"},
+                    {"type": "tool_use", "id": "c2", "name": "Bash", "input": {"command": "echo 2"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c2", "content": b2, "cache_control": {"type": "ephemeral"}}
+                ]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "c3", "name": "Bash", "input": {"command": "echo 3"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c3", "content": b3}]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "c4", "name": "Bash", "input": {"command": "echo 4"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c4", "content": b4}]}
+            ]
+        });
+
+        let mut masked = original.clone();
+        let (changed, _) = mask_request(&ws, &mut masked, None, &default_opts(1)).unwrap();
+        assert_eq!(changed, 1);
+        // Cached prefix (c1 and c2) and thinking/redacted_thinking blocks stay byte-exact!
+        assert_eq!(masked["messages"][2], original["messages"][2]);
+        assert_eq!(masked["messages"][3], original["messages"][3]);
+        assert_eq!(masked["messages"][4], original["messages"][4]);
+        // Strictly after the cache_control breakpoint, c3 retires while c4 stays in keep=1.
+        assert!(marker(&masked["messages"][6]["content"][0]["content"]).is_some());
+        assert_eq!(masked["messages"][8], original["messages"][8]);
+
+        // Same-message sibling cache_control protects blocks at/before it and allows blocks after it.
+        let same_msg = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "m1", "content": b1},
+                    {"type": "text", "text": "checkpoint", "cache_control": {"type": "ephemeral"}},
+                    {"type": "tool_result", "tool_use_id": "m2", "content": b2}
+                ]}
+            ]
+        });
+        let mut masked_same = same_msg.clone();
+        let (changed, _) = mask_request(&ws, &mut masked_same, None, &default_opts(0)).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(
+            masked_same["messages"][0]["content"][0]["content"],
+            json!(b1)
+        );
+        assert!(marker(&masked_same["messages"][0]["content"][2]["content"]).is_some());
+
+        // Even if a cache_control breakpoint later slides onto a message AFTER an
+        // already-retired stub, `--restore` still expands the retired stub verbatim.
+        let mut slid = masked.clone();
+        slid["messages"][8]["content"][0]["cache_control"] = json!({"type": "ephemeral"});
+        let mut restore_opts = default_opts(1);
+        restore_opts.restore = true;
+        let (restored_n, _) = mask_request(&ws, &mut slid, None, &restore_opts).unwrap();
+        assert_eq!(restored_n, 1);
+        assert_eq!(slid["messages"][6]["content"][0]["content"], json!(b3));
+    }
+
+    #[test]
+    fn mixed_media_multipart_and_reasoning_blocks_survive_across_all_four_wire_formats() {
+        let (_dir, ws) = test_workspace();
+        let big = "verifiable wire payload line\n".repeat(90);
+
+        // 1. Anthropic mixed [text, image] + normal text round-trip.
+        let anth = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "step", "signature": "s1"},
+                    {"type": "redacted_thinking", "data": "abc"},
+                    {"type": "tool_use", "id": "a1", "name": "Read", "input": {}},
+                    {"type": "tool_use", "id": "a2", "name": "Read", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a1", "content": [
+                        {"type": "text", "text": big},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBOR"}}
+                    ]},
+                    {"type": "tool_result", "tool_use_id": "a2", "content": [{"type": "text", "text": big}]}
+                ]}
+            ]
+        });
+        let mut anth_m = anth.clone();
+        assert_eq!(
+            mask_request(&ws, &mut anth_m, None, &default_opts(0))
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(anth_m["messages"][0], anth["messages"][0]);
+        assert_eq!(
+            anth_m["messages"][1]["content"][0],
+            anth["messages"][1]["content"][0]
+        );
+        assert!(marker(&anth_m["messages"][1]["content"][1]["content"]).is_some());
+        let mut restore_opts = default_opts(0);
+        restore_opts.restore = true;
+        mask_request(&ws, &mut anth_m, None, &restore_opts).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&anth_m).unwrap(),
+            serde_json::to_vec(&anth).unwrap()
+        );
+
+        // 2. OpenAI Chat Completions mixed [text, image_url] + plain text round-trip.
+        let chat = json!({
+            "model": "gpt-5.5",
+            "messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"id": "o1", "function": {"name": "view", "arguments": "{}"}},
+                    {"id": "o2", "function": {"name": "bash", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "o1", "content": [
+                    {"type": "text", "text": big},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+                ]},
+                {"role": "tool", "tool_call_id": "o2", "content": big}
+            ]
+        });
+        let mut chat_m = chat.clone();
+        assert_eq!(
+            mask_request(&ws, &mut chat_m, None, &default_opts(0))
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(chat_m["messages"][1], chat["messages"][1]);
+        assert!(marker(&chat_m["messages"][2]["content"]).is_some());
+        mask_request(&ws, &mut chat_m, None, &restore_opts).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&chat_m).unwrap(),
+            serde_json::to_vec(&chat).unwrap()
+        );
+
+        // 3. OpenAI Responses mixed [input_text, input_image] + input_text round-trip.
+        let resp = json!({
+            "model": "gpt-5.5",
+            "input": [
+                {"type": "function_call", "call_id": "r1", "name": "view", "arguments": "{}"},
+                {"type": "function_call", "call_id": "r2", "name": "bash", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "r1", "output": [
+                    {"type": "input_text", "text": big},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAA"}
+                ]},
+                {"type": "function_call_output", "call_id": "r2", "output": [{"type": "input_text", "text": big}]}
+            ]
+        });
+        let mut resp_m = resp.clone();
+        assert_eq!(
+            mask_request(&ws, &mut resp_m, None, &default_opts(0))
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(resp_m["input"][2], resp["input"][2]);
+        assert!(marker(&resp_m["input"][3]["output"]).is_some());
+        mask_request(&ws, &mut resp_m, None, &restore_opts).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&resp_m).unwrap(),
+            serde_json::to_vec(&resp).unwrap()
+        );
+
+        // 4. Gemini nested inlineData/fileData + fr.parts media + thought/thoughtSignature preservation.
+        let gem = json!({
+            "model": "gemini-2.5-pro",
+            "contents": [
+                {"role": "model", "parts": [
+                    {"thought": true, "text": "planning"},
+                    {"thoughtSignature": "sig_abc", "functionCall": {"id": "g1", "name": "snap", "args": {}}},
+                    {"functionCall": {"id": "g2", "name": "attach", "args": {}}},
+                    {"functionCall": {"id": "g3", "name": "parts_media", "args": {}}},
+                    {"functionCall": {"id": "g4", "name": "read_file", "args": {"path": "a.rs"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "g1", "name": "snap", "response": {"nested": {"inlineData": {"mimeType": "image/png", "data": big}}}}},
+                    {"functionResponse": {"id": "g2", "name": "attach", "response": {"nested": {"fileData": {"fileUri": "gs://bucket/doc.pdf", "note": big}}}}},
+                    {"functionResponse": {"id": "g3", "name": "parts_media", "response": {"output": big}, "parts": [{"inlineData": {"mimeType": "image/jpeg", "data": "AA=="}}]}},
+                    {"functionResponse": {"id": "g4", "name": "read_file", "response": {"output": big}}}
+                ]}
+            ]
+        });
+        assert_eq!(held(&gem, None), None);
+        let mut gem_m = gem.clone();
+        assert_eq!(
+            mask_request(&ws, &mut gem_m, None, &default_opts(0))
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(gem_m["contents"][0], gem["contents"][0]);
+        for protected_part in [0, 1, 2] {
+            assert_eq!(
+                gem_m["contents"][1]["parts"][protected_part],
+                gem["contents"][1]["parts"][protected_part],
+                "media part {protected_part} must stay untouched"
+            );
+        }
+        assert!(
+            marker(&gem_m["contents"][1]["parts"][3]["functionResponse"]["response"]["output"])
+                .is_some()
+        );
+        mask_request(&ws, &mut gem_m, None, &restore_opts).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&gem_m).unwrap(),
+            serde_json::to_vec(&gem).unwrap()
+        );
+    }
+
+    #[test]
+    fn recover_rejects_missing_non_utf8_corrupt_oversized_and_symlinked_archives_cleanly() {
+        let (_dir, ws) = test_workspace();
+        ws.prepare_state().unwrap();
+        let obs_dir = ws.state.join("observations");
+        fs::create_dir_all(&obs_dir).unwrap();
+
+        // 1. Invalid ID reports clear message.
+        let err = recover(&ws, "not-a-hex-id").unwrap_err();
+        assert!(
+            err.to_string().contains("invalid observation ID"),
+            "{err:#}"
+        );
+
+        // 2. Missing valid 64-hex ID reports clear actionable message with recall --list hint.
+        let missing_id = "0".repeat(64);
+        let err = recover(&ws, &missing_id).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("no archived observation"), "{msg}");
+        assert!(msg.contains("recall --list"), "{msg}");
+
+        // 3. Non-UTF8 / corrupt JSON whose SHA-256 even matches the filename fails closed cleanly.
+        let bad_bytes: &[u8] = &[
+            0xff, 0xfe, b'{', b'n', b'o', b't', b'-', b'j', b's', b'o', b'n',
+        ];
+        let bad_id = source_digest(bad_bytes);
+        fs::write(obs_dir.join(format!("{bad_id}.json")), bad_bytes).unwrap();
+        let err = recover(&ws, &bad_id).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("corrupt archived observation"), "{msg}");
+
+        // 4. Oversized observation fails closed without unbounded allocation.
+        let big_val = json!("a".repeat(2048));
+        let big_id = archive(&ws, &big_val).unwrap();
+        let err = recover_with_cap(&ws, &big_id, 512).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum size"), "{err:#}");
+        assert_eq!(recover_with_cap(&ws, &big_id, 4096).unwrap(), big_val);
+
+        // 5. Symlinked observation file fails closed.
+        #[cfg(unix)]
+        {
+            let outside = ws.root.join("outside.json");
+            let data = b"\"outside\"";
+            let sym_id = source_digest(data);
+            fs::write(&outside, data).unwrap();
+            std::os::unix::fs::symlink(&outside, obs_dir.join(format!("{sym_id}.json"))).unwrap();
+            assert!(recover(&ws, &sym_id).is_err());
+        }
+    }
+
+    #[test]
+    fn recall_selection_and_tool_use_guards_validate_ranges_errors_and_multiformat_cache_control() {
+        let (_dir, ws) = test_workspace();
+        let recall_cmd = || {
+            commands()
+                .into_iter()
+                .find(|c| c.get_name() == "recall")
+                .unwrap()
+        };
+
+        // 1. `--from`/`--to` range validation and exact CRLF/UTF-8 slicing.
+        for bad_args in [
+            &["recall", "id1", "--from", "0"][..],
+            &["recall", "id1", "--to", "0"][..],
+            &["recall", "id1", "--from", "5", "--to", "2"][..],
+            &["recall", "id1", "--from", "abc"][..],
+        ] {
+            let matches = recall_cmd().try_get_matches_from(bad_args).unwrap();
+            assert!(
+                Selection::of(&matches).is_err(),
+                "expected range error for {bad_args:?}"
+            );
+        }
+        let matches = recall_cmd()
+            .try_get_matches_from(["recall", "id1", "--from", "2", "--to", "3"])
+            .unwrap();
+        let sel = Selection::of(&matches).unwrap();
+        let mut sliced = Vec::new();
+        sel.write(&mut sliced, "line1\nline2 🦀\r\nline3\nline4\n".as_bytes())
+            .unwrap();
+        assert_eq!(sliced, "line2 🦀\r\nline3\n".as_bytes());
+
+        // 2. Invalid recall ID prints actionable hint.
+        let bad_matches = recall_cmd()
+            .try_get_matches_from(["recall", "../bad id"])
+            .unwrap();
+        let err = recall(&ws, &bad_matches, &whole_selection()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("invalid ID"), "{msg}");
+        assert!(msg.contains("recall --list"), "{msg}");
+
+        // 3. Oversized / symlinked tool_use metadata fails closed cleanly.
+        ws.prepare_state().unwrap();
+        fs::create_dir_all(ws.state.join("tool-uses")).unwrap();
+        let huge_id = "toolu_huge_meta";
+        fs::write(
+            tool_use_path(&ws, huge_id),
+            vec![b' '; (MAX_TOOL_USE_META_BYTES + 16) as usize],
+        )
+        .unwrap();
+        let err = recall_tool_use(&ws, huge_id, false, &whole_selection()).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum size"), "{err:#}");
+        #[cfg(unix)]
+        {
+            let outside = ws.root.join("outside_tu.json");
+            fs::write(&outside, "{}").unwrap();
+            let sym_id = "toolu_sym_meta";
+            std::os::unix::fs::symlink(&outside, tool_use_path(&ws, sym_id)).unwrap();
+            assert!(recall_tool_use(&ws, sym_id, false, &whole_selection()).is_err());
+        }
+
+        // 4. `cache_control` prefix boundary across OpenAI Chat, Responses, and OpenCode v2.
+        let big = "cached prefix test payload line\n".repeat(90);
+        let mut chat = json!({
+            "model": "gpt-5.5",
+            "messages": [
+                {"role": "tool", "tool_call_id": "t1", "content": big},
+                {"role": "tool", "tool_call_id": "t2", "content": big, "cache_control": {"type": "ephemeral"}},
+                {"role": "tool", "tool_call_id": "t3", "content": big}
+            ]
+        });
+        assert_eq!(
+            mask_request(&ws, &mut chat, None, &default_opts(0))
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(chat["messages"][0]["content"], json!(big));
+        assert_eq!(chat["messages"][1]["content"], json!(big));
+        assert!(marker(&chat["messages"][2]["content"]).is_some());
+
+        let mut responses = json!({
+            "model": "gpt-5.5",
+            "input": [
+                {"type": "function_call_output", "call_id": "r1", "output": big},
+                {"type": "function_call_output", "call_id": "r2", "output": big, "cache_control": {"type": "ephemeral"}},
+                {"type": "function_call_output", "call_id": "r3", "output": big}
+            ]
+        });
+        assert_eq!(
+            mask_request(&ws, &mut responses, None, &default_opts(0))
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(responses["input"][0]["output"], json!(big));
+        assert_eq!(responses["input"][1]["output"], json!(big));
+        assert!(marker(&responses["input"][2]["output"]).is_some());
+
+        let mut oc_v2 = json!({
+            "messages": [
+                {"role": "tool", "content": [
+                    {"type": "tool-result", "id": "v1", "name": "read", "result": {"type": "text", "value": big}},
+                    {"type": "tool-result", "id": "v2", "name": "read", "providerOptions": {"anthropic": {"cacheControl": {"type": "ephemeral"}}}, "result": {"type": "text", "value": big}},
+                    {"type": "tool-result", "id": "v3", "name": "read", "result": {"type": "content", "value": [{"type": "text", "text": big, "extra": true}]}},
+                    {"type": "tool-result", "id": "v4", "name": "read", "result": {"type": "text", "value": big}}
+                ]}
+            ]
+        });
+        assert_eq!(
+            mask_request(&ws, &mut oc_v2, None, &default_opts(0))
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(
+            oc_v2["messages"][0]["content"][0]["result"]["value"],
+            json!(big)
+        );
+        assert_eq!(
+            oc_v2["messages"][0]["content"][1]["result"]["value"],
+            json!(big)
+        );
+        assert_eq!(
+            oc_v2["messages"][0]["content"][2]["result"]["value"][0]["text"],
+            json!(big)
+        );
+        assert!(marker(&oc_v2["messages"][0]["content"][3]["result"]["value"]).is_some());
     }
 }

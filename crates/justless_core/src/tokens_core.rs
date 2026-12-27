@@ -236,7 +236,7 @@ pub fn run_content(directory: &Path) -> Content {
         if len >= sample.len() {
             break;
         }
-        let Ok(mut file) = crate::text::open_regular(&directory.join(stream)) else {
+        let Ok(mut file) = crate::text::open_regular_nofollow(&directory.join(stream)) else {
             continue;
         };
         while len < sample.len() {
