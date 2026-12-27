@@ -703,7 +703,7 @@ Custom filters: 1 configured (0 user, 1 project)
 Sources:
   user:    …/justless/filters.toml (0 rules)
   project: …/.justless.toml (1 rule)
-Built-in progress filters: 60 (260 routed commands in justless_shell::known)
+Built-in progress filters: 60 (268 routed commands in justless_shell::known)
 Precedence: project overrides user on equal command length; longest command prefix wins; custom rules override built-in progress rules.
 
   [user   ] absent  …/justless/filters.toml (0 rules)
@@ -929,7 +929,7 @@ The interactive graph explorer (`justless map --html`) surfaces the same finding
 
 ## Inspect built-in structured compactors (`filters show`)
 
-`justless filters show` inspects the full built-in compactor and rule pipeline for any command without running it — reporting test summaries (`cargo test`, `bazel test`, `rails test`/Minitest, `zig test`, `mocha`, etc.), diff and lockfile summaries (`git diff`, `git show`, `git log -p`, `gh pr diff`), IaC/container/cloud plans, validations, builds and rollout histories (`terraform plan`, `terraform validate`, `docker build`, `kubectl diff`, `kubectl rollout history`, `aws ec2 describe-instances`), all 38+ compilers, linters, and security scanners (`oxlint`, `trivy`, `checkov`, `detekt`, `gitleaks`, `tflint`, `bandit`, `semgrep`, `cargo clippy`), 15-ecosystem `deptree` views (`poetry show --tree`, `dotnet list package`), and Git/ops inventories (`git worktree list`, `kubectl top pods`, `docker stats --no-stream`), while strictly gating machine-format and interactive flags back to `none (ordinary preview)`:
+`justless filters show` inspects the full built-in compactor and rule pipeline for any command without running it — reporting test summaries (`cargo test`, `bazel test`, `rails test`/Minitest, `zig test`, `mocha`, etc.), diff and lockfile summaries (`git diff`, `git show`, `git log -p`, `gh pr diff`), IaC/container/cloud plans, validations, builds, rollout histories, and service/audit views (`terraform plan`, `terraform validate`, `docker build`, `docker compose ps`, `kubectl diff`, `kubectl rollout history`, `helm history`, `aws ec2 describe-instances`, `gcloud run services list`, `az containerapp list`, `pip-audit`, `bundle-audit`), all 38+ compilers, linters, and security scanners (`oxlint`, `trivy`, `checkov`, `detekt`, `gitleaks`, `tflint`, `bandit`, `semgrep`, `cargo clippy`), 15-ecosystem `deptree` views (`poetry show --tree`, `dotnet list package`), and Git/ops inventories (`git worktree list`, `kubectl top pods`, `docker stats --no-stream`), while strictly gating machine-format and interactive flags back to `none (ordinary preview)`:
 
 ```sh
 justless filters show -- cargo test
@@ -937,6 +937,10 @@ justless filters show -- trivy fs .
 justless filters show -- gitleaks detect -v
 justless filters show -- terraform validate
 justless filters show -- kubectl rollout history deploy/api
+justless filters show -- helm history api
+justless filters show -- docker compose ps
+justless filters show -- az containerapp list -o table
+justless filters show -- pip-audit
 justless filters show -- terraform plan
 justless filters show -- trivy fs -f json .
 justless filters show -- go test -json ./...
@@ -968,6 +972,26 @@ Match:           built-in structured profile (kubectl rollout history)
 Shadowed:        none
 Routed by hooks: yes (built-in known::routes)
 
+Command:         helm history api
+Match:           built-in structured profile (helm history)
+Shadowed:        none
+Routed by hooks: yes (built-in known::routes)
+
+Command:         docker compose ps
+Match:           built-in structured profile (docker compose ps)
+Shadowed:        none
+Routed by hooks: yes (built-in structured profile)
+
+Command:         az containerapp list -o table
+Match:           built-in structured profile (az list)
+Shadowed:        none
+Routed by hooks: yes (built-in known::routes)
+
+Command:         pip-audit
+Match:           built-in structured profile (security audit)
+Shadowed:        none
+Routed by hooks: yes (built-in known::routes)
+
 Command:         terraform plan
 Match:           built-in progress rule (terraform plan)
   command:       ["terraform", "plan"]
@@ -987,9 +1011,9 @@ Shadowed:        none
 Routed by hooks: no (machine-format or interactive flag keeps command unrouted)
 ```
 
-## Outline `.env` files without exposing secret values, and filter OpenAPI specs with `--kind`
+## Outline `.env` and `.tfvars` without exposing secret values, and filter OpenAPI/AsyncAPI specs
 
-`read --outline` supports **55+ formats** including OpenAPI 3.x / Swagger 2.x, GitLab CI (`.gitlab-ci.yml`), GitHub Actions, SQL DDL, Justfile, Bazel/Starlark (`BUILD.bazel`, `*.bzl`), CMake (`CMakeLists.txt`), `.mdx`, `.json5`, `.plist`/`.svg`, and secret-safe `.env*` files. For `.env`, `.env.*`, and `*.env`, the outline prints section headers and variable key names only — zero value bytes ever appear — while preserving exact line ranges for explicit `expand`:
+`read --outline` supports **58+ formats** including OpenAPI 3.x / Swagger 2.x, **AsyncAPI 2.x / 3.x** (YAML and JSON), **Docker Compose**, secret-safe **Terraform `.tf` & `.tfvars`**, GitLab CI (`.gitlab-ci.yml`), GitHub Actions, SQL DDL, Justfile, Bazel/Starlark (`BUILD.bazel`, `*.bzl`), CMake (`CMakeLists.txt`), `.mdx`, `.json5`, `.plist`/`.svg`, and secret-safe `.env*` files. For `.env`, `.env.*`, `*.env`, and `*.tfvars`, the outline prints section headers and key names only — zero value bytes ever appear — while preserving exact line ranges for explicit `expand`:
 
 ```sh
 env_demo=$(mktemp -d)
@@ -1015,7 +1039,7 @@ revision afd8ac3fcc7349acb2d33e35 · 7 lines
 #6 L7-7 var SESSION_COOKIE_SECRET
 ```
 
-Pass `--kind KIND` (with `a|b` alternation) or `--filter TEXT` (alias for `--match`) to narrow any outline directly to operations, schemas, jobs, recipes, or functions:
+Pass `--kind KIND` (with `a|b` alternation) or `--filter TEXT` (alias for `--match`) to narrow any outline directly to operations, channels, messages, schemas, jobs, recipes, or functions:
 
 ```sh
 justless read openapi.yaml --kind 'operation|schema'
@@ -1026,4 +1050,32 @@ revision 57f09e51c2d28516de15d8a0 · 19 lines
 #5 L7-9 operation GET /v1/orders (listOrders)  summary: List orders
 #6 L10-12 operation POST /v1/orders (createOrder)  summary: Create order
 #9 L15-19 schema Order
+```
+
+AsyncAPI 3.0 YAML/JSON specs and keys-only `.tfvars` files outline with the same exact spans and zero secret-value leakage:
+
+```sh
+justless read asyncapi.yaml --outline
+justless read prod.tfvars --outline
+```
+
+```text
+revision fadcdb1e3ab11b841d6ffa95 · 26 lines
+#1 L1-1 key asyncapi  asyncapi: 3.0.0
+#2 L2-4 key info
+#3 L5-10 key channels
+#4 L6-10 channel orderCreated [orders.created]
+#5 L11-15 key operations
+#6 L12-15 operation send orderCreated (sendOrderCreated)
+#7 L16-26 key components
+#8 L17-20 section components.messages
+#9 L18-20 message OrderCreated
+#10 L21-26 section components.schemas
+#11 L22-26 schema OrderPayload
+
+revision cbd4f84a551f742138859fa7 · 4 lines
+#1 L1-1 var region
+#2 L2-2 var replicas
+#3 L3-3 var db_password
+#4 L4-4 var api_token
 ```

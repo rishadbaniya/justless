@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Wave 1-29 benchmark suite exercising 38 real Justless compactors.
+"""Reproducible Wave 1-33 benchmark suite exercising 47 real Justless compactors.
 
 Every byte measured here is genuinely produced by the target `justless` binary
 inside an isolated temporary workspace (never modifying the repository's own
@@ -6825,6 +6825,1131 @@ def case_38_wave28_outlines_lockdiffs_and_audits(
     )
 
 
+# ---------------------------------------------------------------------------
+# Case 39: helm history (30 revisions: 27 superseded + deployed/failed/pending)
+# ---------------------------------------------------------------------------
+def case_39_helm_history_30_revs(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    case_dir = work / "case39"
+    bin_dir = case_dir / "bin"
+    ws = case_dir / "ws"
+    ws.mkdir(parents=True)
+    (ws / ".justless.toml").write_text("", encoding="utf-8")
+
+    lines = [
+        "REVISION\tUPDATED                 \tSTATUS         \tCHART        \tAPP VERSION\tDESCRIPTION"
+    ]
+    for r in range(1, 16):
+        desc = "Install complete" if r == 1 else "Upgrade complete"
+        lines.append(
+            f"{r:<8}\tMon Jan {r:2d} 10:00:00 2026\tsuperseded     \tapi-1.0.{r - 1:<5}\t1.0.{r - 1:<7}\t{desc}"
+        )
+    lines.append(
+        '16      \tTue Jan 16 14:22:00 2026\tfailed         \tapi-1.1.0    \t1.1.0      \tUpgrade "api" failed: timed out waiting for the condition'
+    )
+    for r in range(17, 29):
+        lines.append(
+            f"{r:<8}\tWed Jan {(r % 28) + 1:2d} 11:00:00 2026\tsuperseded     \tapi-1.1.{r - 16:<5}\t1.1.{r - 16:<7}\tUpgrade complete"
+        )
+    lines.append(
+        "29      \tThu Jan 29 09:10:00 2026\tpending-upgrade\tapi-1.2.0    \t1.2.0      \tPreparing upgrade"
+    )
+    lines.append(
+        "30      \tThu Jan 29 09:12:00 2026\tdeployed       \tapi-1.2.1    \t1.2.1      \tUpgrade complete"
+    )
+    helm_out = "\n".join(lines) + "\n"
+    write_fixture_shim(bin_dir, "helm", case_dir, helm_out, "", exit_code=0)
+    env = clean_env(home, bin_dir)
+
+    t0 = time.monotonic()
+    raw, jl, run_id = run_hook_pair(binary, ws, env, ["helm", "history", "api"])
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    jl_out = jl.stdout.decode("utf-8", errors="replace")
+    assert_contains(
+        jl_out,
+        "helm history: 30 revisions (deployed=#30, 1 failed, 1 pending/attention, 27 superseded)",
+        "helm_history_30_revs",
+    )
+    assert_contains(jl_out, "#1..#15  superseded ×15", "helm_history_30_revs")
+    assert_contains(
+        jl_out,
+        '#16  failed  api-1.1.0 (app 1.1.0)  Upgrade "api" failed: timed out waiting for the condition',
+        "helm_history_30_revs",
+    )
+    assert_contains(jl_out, "#17..#28  superseded ×12", "helm_history_30_revs")
+    assert_contains(jl_out, "#29  pending-upgrade", "helm_history_30_revs")
+    assert_contains(jl_out, "#30  deployed", "helm_history_30_revs")
+    assert_range_replays(
+        binary, ws, env, run_id, jl_out, {"stdout": helm_out}, "helm_history_30_revs", "stdout"
+    )
+
+    return make_case(
+        case_id="helm_history_30_revs",
+        label="helm history",
+        subtitle="30 revs · 27 superseded",
+        category="infra",
+        raw_bytes=len(raw.stdout) + len(raw.stderr),
+        justless_bytes=len(jl.stdout) + len(jl.stderr),
+        raw_lines=count_lines(raw.stdout) + count_lines(raw.stderr),
+        justless_lines=count_lines(jl.stdout) + count_lines(jl.stderr),
+        exit_code=jl.returncode,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "exit 0 preserved",
+            "27 superseded revisions collapsed into contiguous ranges",
+            "deployed (#30), failed (#16), and pending-upgrade (#29) pinned + exact replay",
+        ],
+        run_id=run_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 40: docker compose ps (24 services: 21 healthy + 3 restarting/unhealthy/exited)
+# ---------------------------------------------------------------------------
+def case_40_docker_compose_ps_24(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    case_dir = work / "case40"
+    bin_dir = case_dir / "bin"
+    ws = case_dir / "ws"
+    ws.mkdir(parents=True)
+    (ws / ".justless.toml").write_text("", encoding="utf-8")
+
+    lines = [
+        "NAME                 IMAGE                  COMMAND                   SERVICE     CREATED       STATUS                       PORTS"
+    ]
+    for i in range(1, 11):
+        lines.append(
+            f"shop-worker-{i:<2}       ghcr.io/acme/wrk:1.4   \"worker --queues=all\"     worker      3 hours ago   Up 3 hours (healthy)         8080/tcp"
+        )
+    for i in range(1, 8):
+        lines.append(
+            f"shop-edge-{i:<2}         ghcr.io/acme/edge:1.4  \"nginx -g 'daemon off;'\"  edge        3 hours ago   Up 3 hours (healthy)         0.0.0.0:808{i}->80/tcp"
+        )
+    for svc in ("postgres", "redis", "kafka", "prometheus"):
+        lines.append(
+            f"shop-{svc:<10}      ghcr.io/acme/{svc:<9} \"entrypoint.sh\"           {svc:<10}  5 hours ago   Up 5 hours (healthy)         5432/tcp"
+        )
+    lines.extend(
+        [
+            'shop-migrate-1       ghcr.io/acme/api:1.4   "./migrate up"            migrate     6 min ago     Exited (1) 5 minutes ago',
+            'shop-sync-1          ghcr.io/acme/sync:1.4  "./sync-daemon"           sync        1 hour ago    Restarting (1) 3 seconds ago',
+            'shop-billing-1       ghcr.io/acme/bill:1.4  "./billing-srv"           billing     2 hours ago   Up 2 hours (unhealthy)       9000/tcp',
+        ]
+    )
+    ps_out = "\n".join(lines) + "\n"
+    write_fixture_shim(bin_dir, "docker", case_dir, ps_out, "", exit_code=0)
+    env = clean_env(home, bin_dir)
+
+    t0 = time.monotonic()
+    raw, jl, run_id = run_hook_pair(binary, ws, env, ["docker", "compose", "ps", "-a"])
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    jl_out = jl.stdout.decode("utf-8", errors="replace")
+    assert_contains(jl_out, "docker compose ps: 24 listed, 3 need attention", "docker_compose_ps_24")
+    assert_contains(jl_out, "shop-migrate-1", "docker_compose_ps_24")
+    assert_contains(jl_out, "shop-sync-1", "docker_compose_ps_24")
+    assert_contains(jl_out, "shop-billing-1", "docker_compose_ps_24")
+    assert_contains(jl_out, "Exited (1)", "docker_compose_ps_24")
+    assert_contains(jl_out, "Restarting", "docker_compose_ps_24")
+    assert_contains(jl_out, "unhealthy", "docker_compose_ps_24")
+    assert_range_replays(
+        binary, ws, env, run_id, jl_out, {"stdout": ps_out}, "docker_compose_ps_24", "stdout"
+    )
+
+    return make_case(
+        case_id="docker_compose_ps_24",
+        label="docker compose ps",
+        subtitle="24 svcs · 3 unhealthy",
+        category="infra",
+        raw_bytes=len(raw.stdout) + len(raw.stderr),
+        justless_bytes=len(jl.stdout) + len(jl.stderr),
+        raw_lines=count_lines(raw.stdout) + count_lines(raw.stderr),
+        justless_lines=count_lines(jl.stdout) + count_lines(jl.stderr),
+        exit_code=jl.returncode,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "exit 0 preserved",
+            "21 healthy containers folded by service/replica group",
+            "exited, restarting, and unhealthy services pinned + exact replay",
+        ],
+        run_id=run_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 41: az containerapp list (26 apps: 23 running + 3 degraded/stopped)
+# ---------------------------------------------------------------------------
+def case_41_az_containerapp_list_26(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    case_dir = work / "case41"
+    bin_dir = case_dir / "bin"
+    ws = case_dir / "ws"
+    ws.mkdir(parents=True)
+    (ws / ".justless.toml").write_text("", encoding="utf-8")
+
+    lines = [
+        "Name               Location    ResourceGroup    ProvisioningState    RunningStatus    Fqdn",
+        "-----------------  ----------  ---------------  -------------------  ---------------  ----------------------------------------------------------",
+    ]
+    for i in range(1, 24):
+        lines.append(
+            f"ca-worker-{i:02d}       eastus      rg-prod          Succeeded            Running          ca-worker-{i:02d}.wittysea-1234.eastus.azurecontainerapps.io"
+        )
+    lines.extend(
+        [
+            "ca-jobs-stopped    eastus      rg-prod          Succeeded            Stopped          ca-jobs-stopped.wittysea-1234.eastus.azurecontainerapps.io",
+            "ca-api-failed      eastus      rg-prod          Failed               Degraded         ca-api-failed.wittysea-1234.eastus.azurecontainerapps.io",
+            "ca-billing-deg     eastus      rg-prod          Succeeded            Degraded         ca-billing-deg.wittysea-1234.eastus.azurecontainerapps.io",
+        ]
+    )
+    az_out = "\n".join(lines) + "\n"
+    write_fixture_shim(bin_dir, "az", case_dir, az_out, "", exit_code=0)
+    env = clean_env(home, bin_dir)
+
+    t0 = time.monotonic()
+    raw, jl, run_id = run_hook_pair(
+        binary, ws, env, ["az", "containerapp", "list", "-o", "table"]
+    )
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    jl_out = jl.stdout.decode("utf-8", errors="replace")
+    assert_contains(jl_out, "Attention (3):", "az_containerapp_list_26")
+    assert_contains(jl_out, "ca-jobs-stopped", "az_containerapp_list_26")
+    assert_contains(jl_out, "ca-api-failed", "az_containerapp_list_26")
+    assert_contains(jl_out, "ca-billing-deg", "az_containerapp_list_26")
+    assert_contains(
+        jl_out, "Succeeded / Running (eastus, rg-prod) ×23", "az_containerapp_list_26"
+    )
+    assert_range_replays(
+        binary, ws, env, run_id, jl_out, {"stdout": az_out}, "az_containerapp_list_26", "stdout"
+    )
+
+    return make_case(
+        case_id="az_containerapp_list_26",
+        label="az containerapp list",
+        subtitle="26 apps · 3 attention",
+        category="infra",
+        raw_bytes=len(raw.stdout) + len(raw.stderr),
+        justless_bytes=len(jl.stdout) + len(jl.stderr),
+        raw_lines=count_lines(raw.stdout) + count_lines(raw.stderr),
+        justless_lines=count_lines(jl.stdout) + count_lines(jl.stderr),
+        exit_code=jl.returncode,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "exit 0 preserved",
+            "23 Succeeded/Running apps grouped cleanly",
+            "all 3 stopped/failed/degraded container apps pinned + exact replay",
+        ],
+        run_id=run_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 42: git diff on 500-package package-lock.json with tampered/registry-swapped pkgs
+# ---------------------------------------------------------------------------
+def case_42_lockdiff_500_pkgs_tampered(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    case_dir = work / "case42"
+    repo = case_dir / "repo"
+    (repo / "src").mkdir(parents=True)
+    env = clean_env(home)
+    git_run(repo, env, "init", "-q", "-b", "main")
+    (repo / ".justless.toml").write_text("", encoding="utf-8")
+    (repo / ".git/info/exclude").write_text(".justless/\n.justless.toml\n", encoding="utf-8")
+
+    old_packages: dict[str, Any] = {"": {"name": "monorepo", "version": "1.0.0"}}
+    new_packages: dict[str, Any] = {"": {"name": "monorepo", "version": "1.0.0"}}
+    for i in range(500):
+        name = f"pkg-{i:03d}"
+        key = f"node_modules/{name}"
+        old_packages[key] = {
+            "version": "1.0.0",
+            "resolved": f"https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz",
+            "integrity": f"sha512-old{i:03d}",
+        }
+        if i == 123:
+            # Same version, registry host swapped to external mirror!
+            new_packages[key] = {
+                "version": "1.0.0",
+                "resolved": f"https://mirror-swap.example/{name}-1.0.0.tgz",
+                "integrity": f"sha512-old{i:03d}",
+            }
+        elif i == 250:
+            # Same version, integrity checksum tampered!
+            new_packages[key] = {
+                "version": "1.0.0",
+                "resolved": f"https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz",
+                "integrity": "sha512-TAMPERED250",
+            }
+        elif i == 412:
+            # Updated version AND registry swapped to git+https host!
+            new_packages[key] = {
+                "version": "1.1.0",
+                "resolved": f"git+https://mirror-swap.example/{name}.git#deadbeef",
+            }
+        else:
+            new_packages[key] = {
+                "version": "1.1.0",
+                "resolved": f"https://registry.npmjs.org/{name}/-/{name}-1.1.0.tgz",
+                "integrity": f"sha512-new{i:03d}",
+            }
+
+    old_lock = json.dumps(
+        {"name": "monorepo", "lockfileVersion": 3, "packages": old_packages}, indent=2
+    ) + "\n"
+    new_lock = json.dumps(
+        {"name": "monorepo", "lockfileVersion": 3, "packages": new_packages}, indent=2
+    ) + "\n"
+
+    (repo / "package-lock.json").write_text(old_lock, encoding="utf-8")
+    (repo / "src/pricing.ts").write_text(
+        "export function applyDiscount(cents: number, bps: number): number {\n"
+        "  return cents - Math.floor((cents * bps) / 10000);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    git_run(repo, env, "add", "-A")
+    git_run(repo, env, "commit", "-q", "-m", "baseline 500-pkg lockfile")
+
+    (repo / "package-lock.json").write_text(new_lock, encoding="utf-8")
+    (repo / "src/pricing.ts").write_text(
+        "export function applyDiscount(cents: number, bps: number): number {\n"
+        "  const capped = Math.min(Math.max(bps, 0), 10000);\n"
+        "  return cents - Math.floor((cents * capped) / 10000);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    t0 = time.monotonic()
+    raw, jl, run_id = run_hook_pair(binary, repo, env, ["git", "diff", "HEAD"])
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    jl_out = jl.stdout.decode("utf-8", errors="replace")
+    assert_contains(jl_out, "package-lock.json", "lockdiff_500_pkgs_tampered")
+    assert_contains(
+        jl_out,
+        "source changed on existing version pkg-123 1.0.0:",
+        "lockdiff_500_pkgs_tampered",
+    )
+    assert_contains(
+        jl_out,
+        "checksum changed on existing version pkg-250 1.0.0:",
+        "lockdiff_500_pkgs_tampered",
+    )
+    assert_contains(
+        jl_out,
+        "registry/source changed on updated package pkg-412 1.0.0 -> 1.1.0:",
+        "lockdiff_500_pkgs_tampered",
+    )
+    assert_contains(jl_out, "498 updated, 3 source or checksum change(s)", "lockdiff_500_pkgs_tampered")
+    assert_contains(jl_out, "const capped = Math.min", "lockdiff_500_pkgs_tampered")
+    p_swap = jl_out.find("pkg-123 1.0.0:")
+    p_hash = jl_out.find("pkg-250 1.0.0:")
+    p_upd_swap = jl_out.find("pkg-412 1.0.0 -> 1.1.0:")
+    p_updated = jl_out.find("updated: ")
+    if p_updated != -1 and not (p_swap < p_updated and p_hash < p_updated and p_upd_swap < p_updated):
+        raise AssertionError(
+            f"[lockdiff_500_pkgs_tampered] supply-chain flags must precede updated list:\n{jl_out}"
+        )
+    assert_range_replays(
+        binary,
+        repo,
+        env,
+        run_id,
+        jl_out,
+        {"stdout": raw.stdout.decode("utf-8", errors="replace")},
+        "lockdiff_500_pkgs_tampered",
+        "stdout",
+    )
+
+    return make_case(
+        case_id="lockdiff_500_pkgs_tampered",
+        label="git diff (500-pkg lock)",
+        subtitle="tampered + registry swap",
+        category="git",
+        raw_bytes=len(raw.stdout) + len(raw.stderr),
+        justless_bytes=len(jl.stdout) + len(jl.stderr),
+        raw_lines=count_lines(raw.stdout) + count_lines(raw.stderr),
+        justless_lines=count_lines(jl.stdout) + count_lines(jl.stderr),
+        exit_code=jl.returncode,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "500-package package-lock.json diff collapsed cleanly",
+            "same-version host swap (pkg-123), checksum tamper (pkg-250), and updated-pkg registry swap (pkg-412) pinned before routine updates",
+            "src/pricing.ts logic edit preserved + exact [stdout:A-B] replay",
+        ],
+        run_id=run_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 43: git tag -l --sort=-v:refname (120 descending semver tags v3.x-v0.x)
+# ---------------------------------------------------------------------------
+def case_43_git_tag_semver_120(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    case_dir = work / "case43"
+    repo = case_dir / "repo"
+    repo.mkdir(parents=True)
+    env = clean_env(home)
+    git_run(repo, env, "init", "-q", "-b", "main")
+    (repo / ".justless.toml").write_text("", encoding="utf-8")
+    (repo / ".git/info/exclude").write_text(".justless/\n.justless.toml\n", encoding="utf-8")
+    (repo / "README.md").write_text("# semver fixture\n", encoding="utf-8")
+    git_run(repo, env, "add", "README.md")
+    git_run(repo, env, "commit", "-q", "-m", "initial commit")
+    head_sha = git_run(repo, env, "rev-parse", "HEAD").strip()
+
+    ref_updates: list[str] = []
+    for minor in range(30):
+        ref_updates.append(f"create refs/tags/v3.{minor}.0 {head_sha}")
+    for minor in range(35):
+        ref_updates.append(f"create refs/tags/v2.{minor}.0 {head_sha}")
+    for minor in range(35):
+        ref_updates.append(f"create refs/tags/v1.{minor}.0 {head_sha}")
+    for minor in range(20):
+        ref_updates.append(f"create refs/tags/v0.{minor}.0 {head_sha}")
+    upd = run_cmd(
+        ["git", "update-ref", "--stdin"],
+        repo,
+        env,
+        stdin_bytes=("\n".join(ref_updates) + "\n").encode("utf-8"),
+    )
+    if upd.returncode != 0:
+        raise AssertionError(
+            f"[git_tag_semver_120] git update-ref failed: {upd.stderr.decode('utf-8', 'replace')}"
+        )
+
+    t0 = time.monotonic()
+    raw, jl, run_id = run_hook_pair(
+        binary, repo, env, ["git", "tag", "-l", "--sort=-v:refname"]
+    )
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    jl_out = jl.stdout.decode("utf-8", errors="replace")
+    assert_contains(jl_out, "git tag: 120 tags\nv3.29.0\n", "git_tag_semver_120")
+    assert_contains(jl_out, "v3.20.0\n", "git_tag_semver_120")
+    assert_contains(
+        jl_out, "v3.x (+20 older: v3.19.0..v3.0.0) [stdout:11-30]", "git_tag_semver_120"
+    )
+    assert_contains(
+        jl_out, "v2.x (35 tags: v2.34.0..v2.0.0) [stdout:31-65]", "git_tag_semver_120"
+    )
+    assert_contains(
+        jl_out, "v1.x (35 tags: v1.34.0..v1.0.0) [stdout:66-100]", "git_tag_semver_120"
+    )
+    assert_contains(
+        jl_out, "v0.x (20 tags: v0.19.0..v0.0.0) [stdout:101-120]", "git_tag_semver_120"
+    )
+    assert_range_replays(
+        binary,
+        repo,
+        env,
+        run_id,
+        jl_out,
+        {"stdout": raw.stdout.decode("utf-8", errors="replace")},
+        "git_tag_semver_120",
+        "stdout",
+    )
+
+    return make_case(
+        case_id="git_tag_semver_120",
+        label="git tag -l",
+        subtitle="120 semver tags",
+        category="git",
+        raw_bytes=len(raw.stdout) + len(raw.stderr),
+        justless_bytes=len(jl.stdout) + len(jl.stderr),
+        raw_lines=count_lines(raw.stdout) + count_lines(raw.stderr),
+        justless_lines=count_lines(jl.stdout) + count_lines(jl.stderr),
+        exit_code=jl.returncode,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "exit 0 preserved against real git repo with 120 tags",
+            "latest v3.29.0..v3.20.0 kept verbatim",
+            "older v3.x, v2.x, v1.x, v0.x major series grouped + exact [stdout:A-B] replay",
+        ],
+        run_id=run_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 44: justless exec on noisy K8s controller-runtime / Go zap JSON logs + stacktrace
+# ---------------------------------------------------------------------------
+def case_44_k8s_zap_controller_logs(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    case_dir = work / "case44"
+    ws = case_dir / "ws"
+    ws.mkdir(parents=True)
+    ws_real = ws.resolve()
+    (ws / ".justless.toml").write_text("", encoding="utf-8")
+
+    lines: list[str] = []
+    for i in range(1, 121):
+        lines.append(
+            json.dumps(
+                {
+                    "level": "info",
+                    "ts": f"2026-12-27T10:{(i // 60) % 60:02d}:{i % 60:02d}Z",
+                    "msg": "Successfully reconciled resource",
+                    "controller": "order",
+                    "controllerGroup": "app.example.io",
+                    "controllerKind": "Order",
+                    "namespace": "prod",
+                    "name": f"ord-{i:03d}",
+                    "reconcileID": f"11111111-2222-3333-4444-{i:012d}",
+                },
+                separators=(",", ":"),
+            )
+        )
+    cr_stack = (
+        "sigs.k8s.io/controller-runtime/pkg/internal/controller.(*Controller[...]).reconcileHandler\n"
+        "\t/go/pkg/mod/sigs.k8s.io/controller-runtime@v0.19.0/pkg/internal/controller/controller.go:316\n"
+        "sigs.k8s.io/controller-runtime/pkg/internal/controller.(*Controller[...]).processNextWorkItem\n"
+        "\t/go/pkg/mod/sigs.k8s.io/controller-runtime@v0.19.0/pkg/internal/controller/controller.go:263\n"
+        "sigs.k8s.io/controller-runtime/pkg/internal/controller.(*Controller[...]).Start.func2.2\n"
+        "\t/go/pkg/mod/sigs.k8s.io/controller-runtime@v0.19.0/pkg/internal/controller/controller.go:224\n"
+        "k8s.io/apimachinery/pkg/util/wait.BackoffUntil.func1\n"
+        "\t/go/pkg/mod/k8s.io/apimachinery@v0.31.0/pkg/util/wait/backoff.go:226\n"
+        f"github.com/acme/operator/internal/controller.(*OrderReconciler).Reconcile\n"
+        f"\t{ws_real}/internal/controller/order_controller.go:88\n"
+        "net/http.HandlerFunc.ServeHTTP\n"
+        "\t/usr/local/go/src/net/http/server.go:2220\n"
+        "runtime.doInit1\n"
+        "\t/usr/local/go/src/runtime/proc.go:7290\n"
+        "runtime.main\n"
+        "\t/usr/local/go/src/runtime/proc.go:272\n"
+        "runtime.goexit\n"
+        "\t/usr/local/go/src/runtime/asm_amd64.s:1695"
+    )
+    for idx, (ord_name, req_id) in enumerate(
+        (("ord-121", "req-alpha-1"), ("ord-122", "req-beta-2")), start=1
+    ):
+        lines.append(
+            json.dumps(
+                {
+                    "level": "error",
+                    "ts": f"2026-12-27T10:03:0{idx}Z",
+                    "msg": "Reconciler error",
+                    "controller": "order",
+                    "controllerGroup": "app.example.io",
+                    "controllerKind": "Order",
+                    "namespace": "prod",
+                    "name": ord_name,
+                    "reconcileID": req_id,
+                    "error": "failed to sync pod: connection refused",
+                    "stacktrace": cr_stack,
+                },
+                separators=(",", ":"),
+            )
+        )
+    lines.append(
+        json.dumps(
+            {
+                "level": "dpanic",
+                "ts": 1735293665.123,
+                "logger": "payments",
+                "caller": "pay/charge.go:77",
+                "msg": "ledger invariant broken",
+                "error": "negative balance",
+                "errorVerbose": f"negative balance\ngithub.com/acme/pay.Charge\n\t{ws_real}/pay/charge.go:77",
+            },
+            separators=(",", ":"),
+        )
+    )
+    lines.append(
+        json.dumps(
+            {
+                "level": "error",
+                "service": "ledger",
+                "time": "2026-12-27T10:03:06Z",
+                "error": "pq: deadlock detected",
+                "stack": [
+                    {
+                        "func": "github.com/acme/ledger.Commit",
+                        "source": f"{ws_real}/ledger/tx.go",
+                        "line": "142",
+                    },
+                    {
+                        "func": "runtime.goexit",
+                        "source": "/usr/local/go/src/runtime/asm_amd64.s",
+                        "line": "1695",
+                    },
+                ],
+                "message": "transaction aborted",
+            },
+            separators=(",", ":"),
+        )
+    )
+    lines.append(
+        json.dumps(
+            {
+                "time": "2026-12-27T10:03:07.500Z",
+                "level": "ERROR",
+                "service": "ingest",
+                "source": {
+                    "function": "main.handleBatch",
+                    "file": f"{ws_real}/cmd/ingest/main.go",
+                    "line": 93,
+                },
+                "msg": "batch ingest failed",
+                "err": "context deadline exceeded",
+                "stack": f"main.handleBatch\n\t{ws_real}/cmd/ingest/main.go:93",
+            },
+            separators=(",", ":"),
+        )
+    )
+    log_text = "\n".join(lines) + "\n"
+    log_path = case_dir / "controller.log"
+    log_path.write_text(log_text, encoding="utf-8")
+    env = clean_env(home)
+
+    script = "import sys; sys.stdout.write(open(sys.argv[1], encoding='utf-8').read())"
+    t0 = time.monotonic()
+    jl = run_cmd(
+        [str(binary), "exec", "--lang", "python3", "--file", str(log_path), script],
+        ws,
+        env,
+    )
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    run_id = extract_run_id(jl)
+    if not run_id:
+        raise AssertionError(
+            f"[k8s_zap_controller_logs] missing run ID:\n{jl.stdout.decode('utf-8', 'replace')}\n{jl.stderr.decode('utf-8', 'replace')}"
+        )
+    jl_out = jl.stdout.decode("utf-8", errors="replace")
+    assert_contains(
+        jl_out, "×120 [order] INFO Successfully reconciled resource", "k8s_zap_controller_logs"
+    )
+    assert_contains(jl_out, "OrderReconciler).Reconcile", "k8s_zap_controller_logs")
+    assert_contains(jl_out, "order_controller.go:88", "k8s_zap_controller_logs")
+    assert_contains(jl_out, "runtime/dependency frames", "k8s_zap_controller_logs")
+    assert_contains(jl_out, "ledger invariant broken", "k8s_zap_controller_logs")
+    assert_contains(jl_out, "pq: deadlock detected", "k8s_zap_controller_logs")
+    assert_contains(jl_out, "batch ingest failed", "k8s_zap_controller_logs")
+    assert_range_replays(
+        binary, ws, env, run_id, jl_out, {"stdout": log_text}, "k8s_zap_controller_logs", "stdout"
+    )
+
+    raw_bytes = len(log_text.encode("utf-8"))
+    return make_case(
+        case_id="k8s_zap_controller_logs",
+        label="exec (k8s zap logs)",
+        subtitle="controller-runtime + stack",
+        category="logs",
+        raw_bytes=raw_bytes,
+        justless_bytes=len(jl.stdout) + len(jl.stderr),
+        raw_lines=log_text.count("\n"),
+        justless_lines=count_lines(jl.stdout) + count_lines(jl.stderr),
+        exit_code=jl.returncode,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "120 controller-runtime reconciles folded under [order] without service explosion",
+            "embedded Go stacktrace pins user OrderReconciler frame and folds controller-runtime/runtime frames",
+            "zap errorVerbose, zerolog stack array, and slog source preserved + exact [stdout:A-B] replay",
+        ],
+        run_id=run_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 45: justless exec on Rust anyhow Caused by: chain + noisy runtime backtrace
+# ---------------------------------------------------------------------------
+def case_45_rust_anyhow_backtrace(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    case_dir = work / "case45"
+    ws = case_dir / "ws"
+    ws.mkdir(parents=True)
+    ws_real = ws.resolve()
+    (ws / ".justless.toml").write_text("", encoding="utf-8")
+
+    bt_lines = [
+        "Error: failed to initialize billing worker",
+        "",
+        "Caused by:",
+        "    0: failed to load database connection pool",
+        "    1: sqlx::Error: pool timed out while waiting for an open connection",
+        "    2: tokio::time::error::Elapsed: deadline has elapsed",
+        "    3: std::io::Error: connection refused (os error 111)",
+        "    4: core::num::ParseIntError: invalid digit found in string",
+        "",
+        "Stack backtrace:",
+    ]
+    frame = 0
+    for sym, loc in [
+        (
+            "anyhow::error::<impl anyhow::Error>::msg",
+            "/home/ci/.cargo/registry/src/index.crates.io-6f17d22bba15001f/anyhow-1.0.86/src/backtrace.rs:27:14",
+        ),
+        (
+            "std::backtrace_rs::backtrace::libunwind::trace",
+            "/rustc/129f3b99/library/std/src/../../backtrace/src/backtrace/libunwind.rs:116:5",
+        ),
+        (
+            "std::backtrace::Backtrace::create",
+            "/rustc/129f3b99/library/std/src/backtrace.rs:331:13",
+        ),
+        (
+            "std::backtrace::Backtrace::capture",
+            "/rustc/129f3b99/library/std/src/backtrace.rs:296:9",
+        ),
+    ]:
+        bt_lines.append(f"  {frame:2d}: {sym}")
+        bt_lines.append(f"             at {loc}")
+        frame += 1
+
+    # Add deep sqlx/tokio pool/driver runtime frames before the user's workspace frames.
+    for i in range(18):
+        bt_lines.append(
+            f"  {frame:2d}: sqlx_core::pool::inner::PoolInner::acquire::{{{{closure}}}}::step_{i:02d}"
+        )
+        bt_lines.append(
+            f"             at /home/ci/.cargo/registry/src/index.crates.io-6f17d22bba15001f/sqlx-core-0.8.2/src/pool/inner.rs:{200 + i}:17"
+        )
+        frame += 1
+
+    # Two workspace frames that MUST stay pinned verbatim.
+    bt_lines.append(f"  {frame:2d}: billing_worker::db::connect_pool")
+    bt_lines.append(f"             at {ws_real}/crates/billing/src/db.rs:64:18")
+    frame += 1
+    bt_lines.append(f"  {frame:2d}: billing_worker::startup::init")
+    bt_lines.append("             at src/startup.rs:29:9")
+    frame += 1
+
+    # Add deep tokio/hyper/core/std executor frames below the user's workspace frames.
+    for i in range(28):
+        bt_lines.append(
+            f"  {frame:2d}: tokio::runtime::task::core::Core::poll::{{{{closure}}}}::stage_{i:02d}"
+        )
+        bt_lines.append(
+            f"             at /home/ci/.cargo/registry/src/index.crates.io-6f17d22bba15001f/tokio-1.40.0/src/runtime/task/core.rs:{310 + i}:13"
+        )
+        frame += 1
+    for sym, loc in [
+        (
+            "tokio::runtime::park::CachedParkThread::block_on",
+            "/home/ci/.cargo/registry/src/index.crates.io-6f17d22bba15001f/tokio-1.40.0/src/runtime/park.rs:281:31",
+        ),
+        (
+            "tokio::runtime::runtime::Runtime::block_on",
+            "/home/ci/.cargo/registry/src/index.crates.io-6f17d22bba15001f/tokio-1.40.0/src/runtime/runtime.rs:349:13",
+        ),
+        (
+            "core::ops::function::FnOnce::call_once",
+            "/rustc/129f3b99/library/core/src/ops/function.rs:250:5",
+        ),
+        (
+            "std::rt::lang_start_internal",
+            "/rustc/129f3b99/library/std/src/rt.rs:141:20",
+        ),
+    ]:
+        bt_lines.append(f"  {frame:2d}: {sym}")
+        bt_lines.append(f"             at {loc}")
+        frame += 1
+    bt_lines.append(f"  {frame:2d}: main")
+
+    bt_text = "\n".join(bt_lines) + "\n"
+    bt_path = case_dir / "anyhow.log"
+    bt_path.write_text(bt_text, encoding="utf-8")
+    env = clean_env(home)
+
+    script = (
+        "import sys; sys.stdout.write(open(sys.argv[1], encoding='utf-8').read()); sys.exit(1)"
+    )
+    t0 = time.monotonic()
+    jl = run_cmd(
+        [str(binary), "exec", "--lang", "python3", "--file", str(bt_path), script],
+        ws,
+        env,
+    )
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    run_id = extract_run_id(jl)
+    if not run_id:
+        raise AssertionError(
+            f"[rust_anyhow_backtrace] missing run ID:\n{jl.stdout.decode('utf-8', 'replace')}\n{jl.stderr.decode('utf-8', 'replace')}"
+        )
+    jl_out = jl.stdout.decode("utf-8", errors="replace")
+    for cause in (
+        "Error: failed to initialize billing worker",
+        "Caused by:",
+        "0: failed to load database connection pool",
+        "1: sqlx::Error: pool timed out while waiting for an open connection",
+        "2: tokio::time::error::Elapsed: deadline has elapsed",
+        "3: std::io::Error: connection refused (os error 111)",
+        "4: core::num::ParseIntError: invalid digit found in string",
+    ):
+        assert_contains(jl_out, cause, "rust_anyhow_backtrace")
+    assert_contains(jl_out, "billing_worker::db::connect_pool", "rust_anyhow_backtrace")
+    assert_contains(jl_out, "billing_worker::startup::init", "rust_anyhow_backtrace")
+    assert_contains(jl_out, "runtime/dependency frames", "rust_anyhow_backtrace")
+
+    m = re.search(r"in stdout:(\d+)-(\d+)\]", jl_out)
+    if not m:
+        raise AssertionError(
+            f"[rust_anyhow_backtrace] missing collapsed runtime frame range in stdout:\n{jl_out}"
+        )
+    start, end = int(m.group(1)), int(m.group(2))
+    replayed = replay_log(binary, ws, env, run_id, "stdout", start, end)
+    expected = slice_lines(bt_text, start, end)
+    if replayed != expected:
+        raise AssertionError(
+            f"[rust_anyhow_backtrace] replay mismatch for stdout:{start}-{end}"
+        )
+
+    raw_bytes = len(bt_text.encode("utf-8"))
+    return make_case(
+        case_id="rust_anyhow_backtrace",
+        label="exec (anyhow backtrace)",
+        subtitle="Caused by + 56 runtime frames",
+        category="logs",
+        raw_bytes=raw_bytes,
+        justless_bytes=len(jl.stdout) + len(jl.stderr),
+        raw_lines=bt_text.count("\n"),
+        justless_lines=count_lines(jl.stdout) + count_lines(jl.stderr),
+        exit_code=jl.returncode,
+        expected_exit=1,
+        elapsed_ms=elapsed,
+        checks=[
+            "exit 1 preserved",
+            "all 5 Caused by: chain entries and both workspace frames pinned verbatim",
+            f"runtime/dependency frames folded with exact replay [stdout:{start}-{end}]",
+        ],
+        run_id=run_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 46: gcloud run services list (24 services: 22 ready + failed/degraded)
+# ---------------------------------------------------------------------------
+def case_46_gcloud_run_services_24(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    case_dir = work / "case46"
+    bin_dir = case_dir / "bin"
+    ws = case_dir / "ws"
+    ws.mkdir(parents=True)
+    (ws / ".justless.toml").write_text("", encoding="utf-8")
+
+    lines = [
+        "   SERVICE              REGION       URL                                              LAST DEPLOYED BY        LAST DEPLOYED AT"
+    ]
+    for i in range(1, 23):
+        lines.append(
+            f"✔  api-service-{i:02}       us-central1  https://api-service-{i:02}-abc123-uc.a.run.app     ci@proj.iam.gservice    2026-01-15T10:00:00Z"
+        )
+    lines.append(
+        "X  payments-broken      us-central1  https://payments-broken-abc123-uc.a.run.app      ci@proj.iam.gservice    2026-01-15T10:05:00Z"
+    )
+    lines.append(
+        "!  search-degraded      europe-west1 https://search-degraded-abc123-ew.a.run.app      ci@proj.iam.gservice    2026-01-15T10:06:00Z"
+    )
+    gcloud_out = "\n".join(lines) + "\n"
+    write_fixture_shim(bin_dir, "gcloud", case_dir, gcloud_out, "", exit_code=0)
+    env = clean_env(home, bin_dir)
+
+    t0 = time.monotonic()
+    raw, jl, run_id = run_hook_pair(binary, ws, env, ["gcloud", "run", "services", "list"])
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    jl_out = jl.stdout.decode("utf-8", errors="replace")
+    ctx = "gcloud_run_services_24"
+    assert_contains(
+        jl_out,
+        "gcloud run services list: 24 row(s) (2 unhealthy/attention, 22 healthy)",
+        ctx,
+    )
+    assert_contains(jl_out, "Attention (2):", ctx)
+    assert_contains(jl_out, "X  payments-broken", ctx)
+    assert_contains(jl_out, "!  search-degraded", ctx)
+    assert_contains(jl_out, "READY (us-central1) ×22", ctx)
+    assert_range_replays(binary, ws, env, run_id, jl_out, {"stdout": gcloud_out}, ctx, "stdout")
+
+    return make_case(
+        case_id=ctx,
+        label="gcloud run services list",
+        subtitle="24 svcs · 2 attention",
+        category="infra",
+        raw_bytes=len(raw.stdout) + len(raw.stderr),
+        justless_bytes=len(jl.stdout) + len(jl.stderr),
+        raw_lines=count_lines(raw.stdout) + count_lines(raw.stderr),
+        justless_lines=count_lines(jl.stdout) + count_lines(jl.stderr),
+        exit_code=jl.returncode,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "exit 0 preserved",
+            "22 ready services grouped by status and region despite the multi-byte ✔ glyph column",
+            "failed (X) and degraded (!) services pinned + exact replay",
+        ],
+        run_id=run_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 47: secret-safe Terraform/tfvars + Docker Compose + AsyncAPI outlines,
+# and Next.js / SvelteKit file-route links from frontend fetch callers
+# ---------------------------------------------------------------------------
+def case_47_secret_safe_outlines_and_file_routes(
+    binary: Path, work: Path, home: Path
+) -> dict[str, Any]:
+    case_dir = work / "case47"
+    repo = case_dir / "repo"
+    repo.mkdir(parents=True)
+    env = clean_env(home)
+    git_run(repo, env, "init", "-q", "-b", "main")
+    (repo / ".justless.toml").write_text("", encoding="utf-8")
+    (repo / ".git/info/exclude").write_text(".justless/\n.justless.toml\n", encoding="utf-8")
+
+    secrets: list[str] = []
+
+    # 47a: keys-only .tfvars (3 scalars + 20 service maps, each holding a secret)
+    tfvars_lines = [
+        'region         = "us-east-1"',
+        'admin_token    = "tfvar-admin-token-Hc5Lw0"',
+        "instance_count = 3",
+    ]
+    secrets.append("tfvar-admin-token-Hc5Lw0")
+    for i in range(1, 21):
+        value = f"tfvar-secret-{i:02d}-Q9xZ7mK2pL"
+        secrets.append(value)
+        tfvars_lines.extend(
+            [
+                f"service_{i:02d} = {{",
+                f'  region   = "us-east-{i % 2 + 1}"',
+                f"  replicas = {i % 4 + 1}",
+                f'  password = "{value}"',
+                "}",
+            ]
+        )
+    tfvars_lines.extend(["tags = {", '  team = "payments"', '  env  = "prod"', "}"])
+    tfvars_text = "\n".join(tfvars_lines) + "\n"
+
+    # 47b: Terraform module with sensitive variables
+    tf_parts = []
+    for i in range(1, 13):
+        tf_parts.append(
+            f'variable "service_{i:02d}_password" {{\n'
+            f"  type      = string\n"
+            f"  sensitive = true\n"
+            f"}}\n\n"
+            f'resource "aws_db_instance" "svc_{i:02d}" {{\n'
+            f'  engine            = "postgres"\n'
+            f'  instance_class    = "db.t4g.medium"\n'
+            f"  allocated_storage = 20\n"
+            f"  password          = var.service_{i:02d}_password\n"
+            f"}}\n\n"
+        )
+    tf_parts.append('output "primary_endpoint" {\n  value = aws_db_instance.svc_01.endpoint\n}\n')
+    tf_text = "".join(tf_parts)
+
+    # 47c: Docker Compose with secrets in environment blocks
+    compose = ["services:"]
+    for i in range(1, 13):
+        pw = f"compose-pw-{i:02d}-Zr8vT1"
+        secrets.append(pw)
+        compose.extend(
+            [
+                f"  svc{i:02d}:",
+                f"    image: acme/svc{i:02d}:1.{i}.0",
+                "    ports:",
+                f'      - "{8000 + i}:8080"',
+                "    environment:",
+                f"      DATABASE_URL: postgres://svc{i:02d}:{pw}@db:5432/svc{i:02d}",
+                f"      API_KEY: {pw}",
+                "      LOG_LEVEL: info",
+                "    depends_on:",
+                "      - db",
+                "    restart: unless-stopped",
+            ]
+        )
+    compose.extend(
+        ["  db:", "    image: postgres:16", "    environment:", "      POSTGRES_PASSWORD: compose-db-root-Kq3"]
+    )
+    secrets.append("compose-db-root-Kq3")
+    compose_text = "\n".join(compose) + "\n"
+
+    # 47d: AsyncAPI 3.0 spec: 10 channels, send/receive operations, messages, one schema
+    events = ["Created", "Paid", "Shipped", "Cancelled", "Refunded",
+              "Returned", "Updated", "Archived", "Flagged", "Restored"]
+    aa = ["asyncapi: 3.0.0", "info:", "  title: Orders events", "  version: 1.0.0", "channels:"]
+    for ev in events:
+        aa.extend(
+            [
+                f"  order{ev}:",
+                f"    address: orders.{ev.lower()}",
+                "    messages:",
+                f"      Order{ev}:",
+                f"        $ref: '#/components/messages/Order{ev}'",
+            ]
+        )
+    aa.append("operations:")
+    for idx, ev in enumerate(events):
+        action = "send" if idx % 2 == 0 else "receive"
+        aa.extend(
+            [
+                f"  {action}Order{ev}:",
+                f"    action: {action}",
+                "    channel:",
+                f"      $ref: '#/channels/order{ev}'",
+            ]
+        )
+    aa.extend(["components:", "  messages:"])
+    for ev in events:
+        aa.extend([f"    Order{ev}:", "      payload:", "        $ref: '#/components/schemas/Order'"])
+    aa.extend(
+        [
+            "  schemas:",
+            "    Order:",
+            "      type: object",
+            "      properties:",
+            "        id:",
+            "          type: string",
+            "        total_cents:",
+            "          type: integer",
+        ]
+    )
+    asyncapi_text = "\n".join(aa) + "\n"
+
+    outline_files = {
+        "infra/prod.tfvars": tfvars_text,
+        "infra/main.tf": tf_text,
+        "docker-compose.yml": compose_text,
+        "events/asyncapi.yaml": asyncapi_text,
+    }
+
+    # 47e: Next.js App Router + SvelteKit file routes and a frontend client
+    route_files = {
+        "app/api/orders/[id]/route.ts": (
+            "export async function GET(request: Request, { params }: { params: { id: string } }) {\n"
+            "  return Response.json({ id: params.id });\n"
+            "}\n"
+            "export async function DELETE(request: Request) {\n"
+            "  return new Response(null, { status: 204 });\n"
+            "}\n"
+        ),
+        "src/routes/api/orders/+server.ts": (
+            "export async function POST({ request }) {\n"
+            "  const body = await request.json();\n"
+            "  return new Response(JSON.stringify(body), { status: 201 });\n"
+            "}\n"
+        ),
+        "web/client.ts": (
+            "export async function loadOrder(id: string) {\n"
+            "  return fetch(`/api/orders/${id}`);\n"
+            "}\n"
+            "export async function createOrder(order: unknown) {\n"
+            '  return fetch("/api/orders", { method: "POST", body: JSON.stringify(order) });\n'
+            "}\n"
+        ),
+    }
+    for rel, text in {**outline_files, **route_files}.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    ctx = "secret_safe_outlines_file_routes"
+    t0 = time.monotonic()
+    outline_procs: dict[str, subprocess.CompletedProcess[bytes]] = {}
+    for rel in outline_files:
+        proc = run_cmd([str(binary), "read", rel, "--outline"], repo, env)
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"[{ctx}] read {rel} --outline failed: {proc.stderr.decode('utf-8', 'replace')}"
+            )
+        outline_procs[rel] = proc
+    query_procs = {
+        name: run_cmd([str(binary), "query", name], repo, env)
+        for name in ("loadOrder", "createOrder", "orderCreated")
+    }
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    for name, proc in query_procs.items():
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"[{ctx}] query {name} failed: {proc.stderr.decode('utf-8', 'replace')}"
+            )
+
+    tfv_out = outline_procs["infra/prod.tfvars"].stdout.decode("utf-8")
+    tf_out = outline_procs["infra/main.tf"].stdout.decode("utf-8")
+    dc_out = outline_procs["docker-compose.yml"].stdout.decode("utf-8")
+    aa_out = outline_procs["events/asyncapi.yaml"].stdout.decode("utf-8")
+
+    assert_contains(tfv_out, "var admin_token", ctx)
+    assert_contains(tfv_out, "var service_20", ctx)
+    assert_contains(tfv_out, "var tags", ctx)
+    assert_contains(tf_out, "variable var.service_01_password", ctx)
+    assert_contains(tf_out, "resource aws_db_instance.svc_12", ctx)
+    assert_contains(tf_out, "output output.primary_endpoint", ctx)
+    assert_contains(
+        dc_out, "service service.svc01 [image=acme/svc01:1.1.0, ports=8001:8080, depends_on=db]", ctx
+    )
+    assert_contains(dc_out, "service service.db [image=postgres:16]", ctx)
+    assert_contains(aa_out, "channel orderCreated [orders.created]", ctx)
+    assert_contains(aa_out, "operation send orderCreated (sendOrderCreated)", ctx)
+    assert_contains(aa_out, "operation receive orderPaid (receiveOrderPaid)", ctx)
+    assert_contains(aa_out, "schema Order", ctx)
+
+    every_outline = tfv_out + tf_out + dc_out + aa_out
+    for secret in secrets:
+        if secret in every_outline:
+            raise AssertionError(f"[{ctx}] secret value leaked into an outline: {secret}")
+
+    # Exact expand on an AsyncAPI channel and a Compose service.
+    for rel, out_txt, row_pat, snippet in (
+        ("events/asyncapi.yaml", aa_out, r"^(#\d+) L\d+-\d+ channel orderShipped", "address: orders.shipped"),
+        ("docker-compose.yml", dc_out, r"^(#\d+) L\d+-\d+ service service\.svc03", "image: acme/svc03:1.3.0"),
+    ):
+        rev_m = re.search(r"^revision ([0-9a-f]+)", out_txt, re.MULTILINE)
+        row_m = re.search(row_pat, out_txt, re.MULTILINE)
+        if not rev_m or not row_m:
+            raise AssertionError(f"[{ctx}] missing revision/row ({row_pat}) in {rel}:\n{out_txt}")
+        exp = run_cmd([str(binary), "expand", rel, f"{rev_m.group(1)}{row_m.group(1)}"], repo, env)
+        if exp.returncode != 0:
+            raise AssertionError(f"[{ctx}] expand {rel} failed: {exp.stderr.decode('utf-8', 'replace')}")
+        assert_contains(exp.stdout.decode("utf-8"), snippet, f"{ctx}_expand_{rel}")
+
+    assert_contains(
+        query_procs["loadOrder"].stdout.decode("utf-8"),
+        "possible HTTP route → app/api/orders/[id]/route.ts::GET [function]",
+        ctx,
+    )
+    assert_contains(
+        query_procs["createOrder"].stdout.decode("utf-8"),
+        "possible HTTP route → src/routes/api/orders/+server.ts::POST [function]",
+        ctx,
+    )
+    chan_out = query_procs["orderCreated"].stdout.decode("utf-8")
+    assert_contains(chan_out, "events/asyncapi.yaml::orderCreated [channel]", ctx)
+    assert_contains(chan_out, "reference from events/asyncapi.yaml::sendOrderCreated", ctx)
+
+    outline_raw = sum(len(t.encode("utf-8")) for t in outline_files.values())
+    routes_raw = sum(len(t.encode("utf-8")) for t in route_files.values())
+    outline_jl = sum(len(p.stdout) + len(p.stderr) for p in outline_procs.values())
+    query_jl = sum(len(p.stdout) + len(p.stderr) for p in query_procs.values())
+    all_procs = list(outline_procs.values()) + list(query_procs.values())
+    return make_case(
+        case_id=ctx,
+        label="secret-safe outlines + file routes",
+        subtitle="tfvars/tf/Compose/AsyncAPI + Next.js/SvelteKit",
+        category="source",
+        raw_bytes=outline_raw + routes_raw,
+        justless_bytes=outline_jl + query_jl,
+        raw_lines=sum(t.count("\n") for t in {**outline_files, **route_files}.values()),
+        justless_lines=sum(count_lines(p.stdout) + count_lines(p.stderr) for p in all_procs),
+        exit_code=0,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            f"zero of {len(secrets)} tfvars/Compose secret values appear in any outline (keys-only .tfvars)",
+            "AsyncAPI 3 channels, send/receive operations, messages and schema outlined; the channel query links its operation and message",
+            "exact expand of an AsyncAPI channel and a Compose service",
+            "Next.js App Router route.ts GET and SvelteKit +server.ts POST linked from frontend fetch callers",
+        ],
+        subcases=[
+            {"id": "secret_safe_outlines", "raw_bytes": outline_raw, "justless_bytes": outline_jl},
+            {"id": "file_route_queries", "raw_bytes": routes_raw, "justless_bytes": query_jl},
+        ],
+    )
+
+
 def format_bytes(n: int) -> str:
     if n >= 1024:
         return f"{n / 1024:.1f} KB"
@@ -6911,6 +8036,15 @@ def run_suite(binary: Path) -> dict[str, Any]:
             lambda: case_36_openapi_traits_and_polyglot_routes(binary, work, home),
             lambda: case_37_security_linters_buildkit_and_cloud_views(binary, work, home),
             lambda: case_38_wave28_outlines_lockdiffs_and_audits(binary, work, home),
+            lambda: case_39_helm_history_30_revs(binary, work, home),
+            lambda: case_40_docker_compose_ps_24(binary, work, home),
+            lambda: case_41_az_containerapp_list_26(binary, work, home),
+            lambda: case_42_lockdiff_500_pkgs_tampered(binary, work, home),
+            lambda: case_43_git_tag_semver_120(binary, work, home),
+            lambda: case_44_k8s_zap_controller_logs(binary, work, home),
+            lambda: case_45_rust_anyhow_backtrace(binary, work, home),
+            lambda: case_46_gcloud_run_services_24(binary, work, home),
+            lambda: case_47_secret_safe_outlines_and_file_routes(binary, work, home),
         ]
 
         def run_repo_cases() -> list[dict[str, Any]]:
@@ -6975,15 +8109,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify all 38 invariants, exit codes, strict compression, and exact replays",
+        help="Verify all 47 invariants, exit codes, strict compression, and exact replays",
     )
     args = parser.parse_args(argv)
 
     report = run_suite(args.binary)
 
     if args.check:
-        if len(report["cases"]) != 38:
-            raise AssertionError(f"expected 38 benchmark cases, got {len(report['cases'])}")
+        if len(report["cases"]) != 47:
+            raise AssertionError(f"expected 47 benchmark cases, got {len(report['cases'])}")
         for c in report["cases"]:
             if not c["checks"]:
                 raise AssertionError(f"[{c['id']}] recorded no invariant checks")

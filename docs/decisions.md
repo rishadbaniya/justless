@@ -10,20 +10,23 @@ LLM summarization or retrieval, telemetry, client-side rewriting of earlier requ
 
 | Idea | Covered by |
 | --- | --- |
-| pytest, go test, jest, vitest and nextest summaries | `summary.rs` test parser and the JavaScript test profile in `filters.rs` |
-| Lint and typecheck formatters | `lint.rs` groups by rule for rustc, Clippy, ruff, mypy, pyright, eslint, tsc, golangci-lint, go vet, staticcheck, flake8, pylint, shellcheck, rubocop, swiftlint, hadolint |
-| Wrapper coverage | `src/wrappers.rs`; the pre-command hook never unwraps a wrapper on purpose |
+| pytest, go test, jest, vitest, nextest, bazel, mocha, minitest, and zig summaries | `summary.rs`, `js_tests.rs`, `polyglot_tests.rs`, and `filters.rs` |
+| Lint, typecheck, and security scanner formatters | `lint.rs` groups by rule for 38+ tools including rustc, Clippy, ruff, mypy, pyright, eslint, biome (v1/v2 `FIXABLE`), oxlint, tsc, golangci-lint, go vet, staticcheck, flake8, pylint, shellcheck, rubocop, swiftlint, hadolint, trivy, checkov, detekt, gitleaks, tflint, bandit, semgrep, helm lint, and cargo deny |
+| Wrapper coverage | `crates/justless_shell/src/wrappers.rs`; the pre-command hook never unwraps a wrapper on purpose |
 | Tree and listing compaction | the listing profile groups find, `ls -R`, tree, fd, `rg --files` and `git ls-files` by directory |
 | `discover --plan` | `discover --plan` |
 | Search cap per file | the search report's per-file counts, first matches, `+N more in file` and `[stdout:A-B]` tags |
-| Build progress and timing lines | the lint report summarizes non-finding output by line range |
+| Build progress and timing lines | the lint report summarizes non-finding output by line range, and `buildkit.rs` folds multi-arch BuildKit steps |
 | Compiler warning dedupe | `lint.rs` groups rustc and Clippy findings by rule |
 | File-level-only diffs | `context --changes` names mode, binary, symlink and submodule changes |
+| Zero-dependency IDL & API indexing | `idl_graph.rs` indexes Protobuf, GraphQL Federation, Prisma, OpenAPI 3.x/Swagger 2.x, and AsyncAPI 2.x/3.x with zero extra crates |
+| Sound cross-layer affected tests | `justless_affected` covers 23 test runners (including Bazel Starlark target-graph selection, Rust trait dispatch, and bounded schema-to-test selection with conservative fallbacks) |
+| Native read secret-path guards | `read_gate.rs` and `opencode.js` fail open without outlining or caching `.env*`, `*.tfvars*`, `*.tfstate*`, `kubeconfig*`, SSH private keys, and service-account credentials |
 | OpenCode native read-only tool | the OpenCode `justless` tool |
 | Paged recall | `recall --from/--to/--grep` |
 | Per-family cut thresholds | `adaptive.rs` per-family budgets (2–16 KB), shown in `stats` |
 | Transcript replay harness | `scripts/replay.py` |
-| OpenCode after-tool compaction | OpenCode `tool.execute.after` for successful results |
+| OpenCode after-tool compaction | OpenCode `tool.execute.after` for successful and non-zero results |
 
 ## Closed
 
