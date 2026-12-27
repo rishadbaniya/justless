@@ -44,6 +44,7 @@ mod review_proxy;
 mod review_source;
 mod source_upgrades;
 mod stacktrace;
+mod wave26_29_parity;
 mod wave2_wiring;
 mod worktree_stats;
 mod wrap_clients;
