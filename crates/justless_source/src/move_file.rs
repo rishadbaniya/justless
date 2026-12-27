@@ -572,14 +572,13 @@ fn resolve_new(ws: &Workspace, raw: &str, old_from_root: bool) -> Result<String>
             rest.push(name.to_owned());
             existing = parent;
         }
-        let mut resolved = existing
-            .canonicalize()
-            .unwrap_or_else(|_| existing.to_path_buf());
+        let mut resolved =
+            crate::source::canonicalize_clean(existing).unwrap_or_else(|_| existing.to_path_buf());
         // An existing NEW stays as written, so the existence check names it.
         if rest.is_empty() {
             resolved = lexical.clone();
             if let (Some(parent), Some(name)) = (lexical.parent(), lexical.file_name())
-                && let Ok(parent) = parent.canonicalize()
+                && let Ok(parent) = crate::source::canonicalize_clean(parent)
             {
                 resolved = parent.join(name);
             }
@@ -2594,14 +2593,21 @@ struct GoImport {
 
 fn go_imports(tree: &tree_sitter::Tree, text: &str) -> Vec<GoImport> {
     let mut found = Vec::new();
+    let bytes = text.as_bytes();
     walk_tree(tree, |node| {
         if node.kind() == "import_spec"
             && let Some(path) = node.child_by_field_name("path")
         {
             let range = path.byte_range();
-            if range.len() >= 2 {
+            if range.len() >= 2
+                && let (Some(&open), Some(&close)) =
+                    (bytes.get(range.start), bytes.get(range.end - 1))
+                && matches!(open, b'"' | b'`')
+                && open == close
+                && let Some(raw_value) = text.get(range.start + 1..range.end - 1)
+            {
                 let content = range.start + 1..range.end - 1;
-                let value = text[content.clone()].to_owned();
+                let value = raw_value.to_owned();
                 found.push(GoImport {
                     escaped: path.kind() == "interpreted_string_literal" && value.contains('\\'),
                     content,
@@ -11151,7 +11157,7 @@ impl Undo {
             if justless_core::text::read_regular(&path).is_ok_and(|bytes| bytes == original) {
                 continue;
             }
-            if let Err(error) = crate::source::write_rename_bytes(&path, &original) {
+            if let Err(error) = crate::source::write_rename_bytes(&path, &original, None) {
                 errors.push(format!("restore {name}: {error:#}"));
             }
         }
@@ -11253,7 +11259,7 @@ pub fn apply_move(workspace: &Workspace, plan: &MovePlan) -> Result<BTreeMap<Str
             // Recorded first, so a write that fails halfway is restored too.
             undo.written
                 .push((item.path.clone(), item.original.clone(), item.name.clone()));
-            crate::source::write_rename_bytes(&item.path, &item.edited)
+            crate::source::write_rename_bytes(&item.path, &item.edited, Some(&item.original))
                 .with_context(|| format!("write {}", item.name))?;
         }
         Ok(())
@@ -14684,5 +14690,21 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn go_broken_multibyte_import_at_eof_does_not_panic() {
+        let broken = "package main\n\nimport \"foo/é";
+        let tree = parse_tree(Grammar::Go, broken).unwrap();
+        assert!(go_imports(&tree, broken).is_empty());
+
+        let (_dir, ws) = workspace(&[
+            ("go.mod", "module example.com/demo\n\ngo 1.22\n"),
+            ("pkg/a/a.go", "package a\n\nfunc One() int { return 1 }\n"),
+            ("cmd/broken.go", broken),
+        ]);
+        let plan = plan_move(&ws, "pkg/a/a.go", "pkg/b/a.go", true).unwrap();
+        assert_eq!(plan.old, "pkg/a/a.go");
+        assert_eq!(plan.new, "pkg/b/a.go");
     }
 }

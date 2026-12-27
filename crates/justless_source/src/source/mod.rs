@@ -261,6 +261,41 @@ fn parse_expand_targets<'a>(
     }
 }
 
+/// Strips safe Windows extended-length verbatim prefixes (`\\?\C:\...`,
+/// `\\?\UNC\...`) so canonicalized paths match `ws.root`.
+fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    match justless_core::workspace::normalize_windows_verbatim_str(text) {
+        std::borrow::Cow::Borrowed(same) if same.len() == text.len() => path,
+        std::borrow::Cow::Borrowed(trimmed) => PathBuf::from(trimmed),
+        std::borrow::Cow::Owned(normalized) => PathBuf::from(normalized),
+    }
+}
+
+/// Canonicalizes `path` and strips safe Windows extended-length verbatim
+/// prefixes so the result matches `ws.root`.
+pub(crate) fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
+    let canonical = fs::canonicalize(path)?;
+    if cfg!(windows) {
+        Ok(normalize_windows_verbatim_path(canonical))
+    } else {
+        Ok(canonical)
+    }
+}
+
+/// Refuses a workspace-relative path with a `.justless` component (or, when
+/// `allow_git` is false, a `.git` component) at any depth.
+fn reject_reserved_path(path: &str, allow_git: bool) -> Result<()> {
+    if let Some(part) = path.split(['/', '\\']).find(|part| {
+        part.eq_ignore_ascii_case(".justless") || (!allow_git && part.eq_ignore_ascii_case(".git"))
+    }) {
+        bail!("{path} is inside {part}/, which is reserved");
+    }
+    Ok(())
+}
+
 /// Rejects any symlink component in `candidate` that either lies inside
 /// `ws_root` (before `lexical_path` or `canonicalize()` can hide `link/..` or
 /// `./link_dir/stdout`) or jumps from outside `ws_root` to a target strictly
@@ -276,13 +311,12 @@ fn reject_symlinks_in_path(ws_root: &Path, candidate: &Path, raw: &str) -> Resul
         }
         cur.push(part);
         if matches!(part, Component::ParentDir) {
-            inside = cur
-                .canonicalize()
+            inside = canonicalize_clean(&cur)
                 .is_ok_and(|canon| canon == ws_root || canon.starts_with(ws_root));
             continue;
         }
         if fs::symlink_metadata(&cur).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            let canon = cur.canonicalize().ok();
+            let canon = canonicalize_clean(&cur).ok();
             if inside && canon.as_deref().is_some_and(|c| !c.starts_with(ws_root)) {
                 bail!("{raw} is outside the workspace");
             }
@@ -294,7 +328,9 @@ fn reject_symlinks_in_path(ws_root: &Path, candidate: &Path, raw: &str) -> Resul
                 bail!("expected a workspace file or directory: {raw}");
             }
         }
-        if !inside && (cur == ws_root || cur.canonicalize().is_ok_and(|canon| canon == ws_root)) {
+        if !inside
+            && (cur == ws_root || canonicalize_clean(&cur).is_ok_and(|canon| canon == ws_root))
+        {
             inside = true;
         }
     }
@@ -332,7 +368,7 @@ pub fn workspace_file(ws: &Workspace, file: &str, root_given: bool) -> Result<St
     reject_workspace_symlinks(&ws.root, &joined, &local, file)?;
     // Resolve the directory, such as macOS's /tmp, but not a linked file.
     if let (Some(parent), Some(name)) = (local.parent(), local.file_name())
-        && let Ok(parent) = parent.canonicalize()
+        && let Ok(parent) = canonicalize_clean(parent)
     {
         local = parent.join(name);
     }
@@ -648,7 +684,7 @@ fn workspace_dir_at(
     let mut local = lexical_path(&joined);
     reject_workspace_symlinks(&ws.root, &joined, &local, raw)?;
     if let (Some(parent), Some(name)) = (local.parent(), local.file_name())
-        && let Ok(parent) = parent.canonicalize()
+        && let Ok(parent) = canonicalize_clean(parent)
     {
         local = parent.join(name);
     }
@@ -662,9 +698,7 @@ fn workspace_dir_at(
     if fs::symlink_metadata(&local).is_err() {
         return Ok(None);
     }
-    let canonical = local
-        .canonicalize()
-        .with_context(|| format!("open {raw}"))?;
+    let canonical = canonicalize_clean(&local).with_context(|| format!("open {raw}"))?;
     ensure!(
         canonical.starts_with(&ws.root),
         "{raw} is outside the workspace"
@@ -678,6 +712,16 @@ fn workspace_dir_at(
 }
 
 fn resolve_read_target(ws: &Workspace, raw: &str, root_given: bool) -> Result<ReadTarget> {
+    let target = resolve_read_target_inner(ws, raw, root_given)?;
+    let rel = match &target {
+        ReadTarget::File(file) => file.as_str(),
+        ReadTarget::Dir { relative, .. } => relative.as_str(),
+    };
+    reject_reserved_path(rel, true)?;
+    Ok(target)
+}
+
+fn resolve_read_target_inner(ws: &Workspace, raw: &str, root_given: bool) -> Result<ReadTarget> {
     let path = Path::new(raw);
     let bare = !raw.is_empty()
         && path
@@ -2145,6 +2189,7 @@ fn prepare_expand(
     root_given: bool,
 ) -> Result<PreparedExpand> {
     let file = workspace_file(ws, raw_file, root_given)?;
+    reject_reserved_path(&file, true)?;
     let mut source = Snapshot::open(ws, &file)?;
     if needs_outline(selector) {
         source.index(&file)?;
@@ -2376,7 +2421,9 @@ pub fn run(ws: &Workspace, name: &str, args: &ArgMatches, root_given: bool) -> R
         files.into_iter().next().unwrap()
     } else {
         let argument = args.value_of("file").unwrap();
-        workspace_file(ws, argument, root_given)?
+        let file = workspace_file(ws, argument, root_given)?;
+        reject_reserved_path(&file, false)?;
+        file
     };
     let file = resolved_single_file.as_str();
     let mut source = Snapshot::open(ws, file)?;
@@ -2510,6 +2557,7 @@ struct Edit {
 }
 
 fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> Result<()> {
+    reject_reserved_path(file, false)?;
     let mut input = String::new();
     match args.value_of("replacement-file") {
         Some(path) => {
@@ -2698,13 +2746,32 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
                 .set_permissions(target.metadata()?.permissions())?;
             temp.as_file().sync_all()?;
             unchanged()?;
-            // A bind-mounted file, for one, cannot be renamed over.
-            if temp.persist(&path).is_err() {
-                write_in_place_with_rollback(
-                    &mut target,
-                    edited.as_bytes(),
-                    source.text.as_bytes(),
-                )?;
+            // A bind-mounted file, for one, cannot be renamed over. On
+            // Windows, holding `target` open would block replacing `path` with
+            // `ERROR_SHARING_VIOLATION`, so drop it before persisting and
+            // reopen only on fallback.
+            #[cfg(windows)]
+            {
+                drop(target);
+                if temp.persist(&path).is_err() {
+                    let mut target = justless_core::text::open_regular_write_nofollow(&path)
+                        .with_context(|| format!("{file} is not writable"))?;
+                    write_in_place_with_rollback(
+                        &mut target,
+                        edited.as_bytes(),
+                        source.text.as_bytes(),
+                    )?;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if temp.persist(&path).is_err() {
+                    write_in_place_with_rollback(
+                        &mut target,
+                        edited.as_bytes(),
+                        source.text.as_bytes(),
+                    )?;
+                }
             }
         }
         _ => {
@@ -5167,6 +5234,176 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("batch_win.rs")).unwrap(),
             after
+        );
+    }
+
+    #[test]
+    fn reserved_paths_rejected_in_edit_read_and_expand() {
+        // 1. Direct component checks (case-insensitive, `/` and `\`).
+        for blocked in [
+            ".git",
+            ".git/config",
+            "vendor/.GIT/HEAD",
+            r"sub\.git\hooks\pre-commit",
+            ".justless",
+            ".justless/setup.json",
+            ".justless/runs/r1/stdout",
+            r"sub\.JUSTLESS\runs\r1\stdout",
+        ] {
+            assert!(
+                reject_reserved_path(blocked, false).is_err(),
+                "edit must reject {blocked}"
+            );
+        }
+        for blocked_read in [
+            ".justless",
+            ".justless/runs/r1/stdout",
+            r"sub\.JUSTLESS\state.json",
+        ] {
+            assert!(
+                reject_reserved_path(blocked_read, true).is_err(),
+                "read/expand must reject {blocked_read}"
+            );
+        }
+        for allowed in [
+            ".justless.toml",
+            ".justlessignore",
+            ".gitignore",
+            ".github/workflows/ci.yml",
+            "src/lib.rs",
+        ] {
+            assert!(
+                reject_reserved_path(allowed, false).is_ok(),
+                "edit must allow {allowed}"
+            );
+            assert!(
+                reject_reserved_path(allowed, true).is_ok(),
+                "read/expand must allow {allowed}"
+            );
+        }
+        assert!(reject_reserved_path(".git/config", true).is_ok());
+
+        // 2. End-to-end `source::run` + direct `edit()` + `prepare_expand` containment.
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonicalize_clean(dir.path()).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".justless/runs/r1")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let git_cfg = "[core]\n\tbare = false\n";
+        let setup_json = "{\"version\":1}\n";
+        let run_stdout = "archived log line\n";
+        fs::write(root.join(".git/config"), git_cfg).unwrap();
+        fs::write(root.join(".justless/setup.json"), setup_json).unwrap();
+        fs::write(root.join(".justless/runs/r1/stdout"), run_stdout).unwrap();
+        fs::write(root.join(".justless.toml"), "max_file_bytes = 65536\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+
+        let ws = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let repl_path = root.join("replacement.txt");
+        fs::write(&repl_path, "overwritten\n").unwrap();
+        let repl = repl_path.to_str().unwrap();
+
+        let run_sub = |sub_name: &str, argv: &[&str]| -> Result<()> {
+            let cmd = commands()
+                .into_iter()
+                .find(|c| c.get_name() == sub_name)
+                .unwrap();
+            let matches = cmd.get_matches_from(argv);
+            run(&ws, sub_name, &matches, true)
+        };
+
+        // `edit` via `run()` rejects both `.git/` and `.justless/` before Snapshot::open.
+        for target in [".git/config", "./.git/config", ".justless/setup.json"] {
+            let err = run_sub("edit", &["edit", target, "L1", "--replacement-file", repl])
+                .expect_err("edit via run must reject reserved path")
+                .to_string();
+            assert!(err.contains("reserved"), "{target}: {err}");
+        }
+
+        // Direct `edit()` rejects both `.git/` and `.justless/` at function entry.
+        for target in [".git/config", ".justless/setup.json"] {
+            let snap = Snapshot::open(&ws, target).unwrap();
+            let edit_cmd = commands()
+                .into_iter()
+                .find(|c| c.get_name() == "edit")
+                .unwrap();
+            let matches =
+                edit_cmd.get_matches_from(["edit", target, "L1", "--replacement-file", repl]);
+            let err = edit(&ws, target, snap, &matches)
+                .expect_err("direct edit() must reject reserved path")
+                .to_string();
+            assert!(err.contains("reserved"), "{target}: {err}");
+        }
+
+        // `read` and `expand` reject `.justless/` files and directories.
+        for target in [
+            ".justless/runs/r1/stdout",
+            "./.justless/runs/r1/stdout",
+            ".justless",
+        ] {
+            let err = resolve_read_target(&ws, target, true)
+                .expect_err("read target must reject reserved path")
+                .to_string();
+            assert!(err.contains("reserved"), "{target}: {err}");
+            let run_err = run_sub("read", &["read", target])
+                .expect_err("read via run must reject reserved path")
+                .to_string();
+            assert!(run_err.contains("reserved"), "{target}: {run_err}");
+        }
+        for target in [".justless/runs/r1/stdout", "./.justless/runs/r1/stdout"] {
+            let exp_err = prepare_expand(&ws, target, "L1", None, true)
+                .err()
+                .unwrap_or_else(|| panic!("prepare_expand must reject {target}"))
+                .to_string();
+            assert!(exp_err.contains("reserved"), "{target}: {exp_err}");
+            let run_err = run_sub("expand", &["expand", target, "L1"])
+                .expect_err("expand via run must reject reserved path")
+                .to_string();
+            assert!(run_err.contains("reserved"), "{target}: {run_err}");
+        }
+
+        // Benign `.justless.toml` and `src/lib.rs` still resolve cleanly.
+        assert!(resolve_read_target(&ws, ".justless.toml", true).is_ok());
+        assert!(prepare_expand(&ws, ".justless.toml", "L1", None, true).is_ok());
+        assert!(resolve_read_target(&ws, "src/lib.rs", true).is_ok());
+
+        // Reserved files remain completely untouched on disk.
+        assert_eq!(
+            fs::read_to_string(root.join(".git/config")).unwrap(),
+            git_cfg
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".justless/setup.json")).unwrap(),
+            setup_json
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".justless/runs/r1/stdout")).unwrap(),
+            run_stdout
+        );
+    }
+
+    #[test]
+    fn normalize_windows_verbatim_path_strips_safe_prefixes() {
+        assert_eq!(
+            normalize_windows_verbatim_path(PathBuf::from(r"\\?\C:\Users\dev\repo")),
+            PathBuf::from(r"C:\Users\dev\repo")
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(PathBuf::from(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(PathBuf::from(r"\\?\Volume{1234}\repo")),
+            PathBuf::from(r"\\?\Volume{1234}\repo")
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(PathBuf::from("/tmp/repo")),
+            PathBuf::from("/tmp/repo")
         );
     }
 }

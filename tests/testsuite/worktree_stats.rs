@@ -191,6 +191,7 @@ fn stats_counts_linked_worktrees_once_and_never_changes_them() {
     assert_eq!(linked_graph["calls"], 1);
     assert_eq!(linked_runs, 1);
     // A worktree whose state is a link to another's is not followed.
+    #[cfg(unix)]
     std::os::unix::fs::symlink(linked.join(".justless"), base.join("aliased/.justless")).unwrap();
     // A worktree removed without `git worktree prune`, and one whose folder now
     // holds another repository, are left out though Git still lists them.

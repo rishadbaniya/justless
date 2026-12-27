@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
@@ -16,8 +16,8 @@ use justless_syntax::rust_syntax::Kind as RefKind;
 use justless_syntax::syntax_check::{self, Change, Verdict};
 
 use super::{
-    Snapshot, clipped, format_rejection, reject_workspace_symlinks, replaceable, revision_for,
-    workspace_file, write_in_place,
+    Snapshot, canonicalize_clean, clipped, format_rejection, reject_workspace_symlinks,
+    replaceable, revision_for, workspace_file, write_in_place, write_in_place_with_rollback,
 };
 
 // ---------------------------------------------------------------------------
@@ -987,11 +987,23 @@ pub fn apply_symbol_rename(workspace: &Workspace, plan: &RenamePlan) -> Result<R
         if item.edited.as_bytes() == item.original.as_slice() {
             continue;
         }
-        if let Err(err) = write_rename_bytes(&item.abs_path, item.edited.as_bytes()) {
+        // Record before writing so a write that fails partway through is also
+        // checked and restored during rollback.
+        written.push(idx);
+        if let Err(err) =
+            write_rename_bytes(&item.abs_path, item.edited.as_bytes(), Some(&item.original))
+        {
             let mut rollback_errors = Vec::new();
             for &prev in written.iter().rev() {
                 let prev_item = &prepared[prev];
-                if let Err(rb_err) = write_rename_bytes(&prev_item.abs_path, &prev_item.original) {
+                if justless_core::text::read_regular(&prev_item.abs_path)
+                    .is_ok_and(|bytes| bytes == prev_item.original)
+                {
+                    continue;
+                }
+                if let Err(rb_err) =
+                    write_rename_bytes(&prev_item.abs_path, &prev_item.original, None)
+                {
                     rollback_errors.push(format!("{}: {rb_err}", prev_item.path));
                 }
             }
@@ -1000,7 +1012,7 @@ pub fn apply_symbol_rename(workspace: &Workspace, plan: &RenamePlan) -> Result<R
                     format!(
                         "failed writing {}; rolled back {} previously written file(s)",
                         item.path,
-                        written.len()
+                        written.len().saturating_sub(1)
                     )
                 });
             }
@@ -1012,7 +1024,6 @@ pub fn apply_symbol_rename(workspace: &Workspace, plan: &RenamePlan) -> Result<R
                 )
             });
         }
-        written.push(idx);
     }
 
     let mut total_replacements = 0;
@@ -1190,7 +1201,13 @@ pub fn rename_plan_json(plan: &RenamePlan, dry_run: bool) -> serde_json::Value {
     })
 }
 
-pub fn write_rename_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_rename_bytes(path: &Path, bytes: &[u8], original: Option<&[u8]>) -> Result<()> {
+    let write_direct = |target: &mut File| -> io::Result<()> {
+        match original {
+            Some(orig) => write_in_place_with_rollback(target, bytes, orig),
+            None => write_in_place(target, bytes),
+        }
+    };
     let mut target = justless_core::text::open_regular_write_nofollow(path)
         .with_context(|| format!("{} is not writable", path.display()))?;
     let replacement = path
@@ -1202,12 +1219,25 @@ pub fn write_rename_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
             temp.write_all(bytes)?;
             temp.as_file()
                 .set_permissions(target.metadata()?.permissions())?;
-            if temp.persist(path).is_err() {
-                write_in_place(&mut target, bytes)?;
+            temp.as_file().sync_all()?;
+            #[cfg(windows)]
+            {
+                drop(target);
+                if temp.persist(path).is_err() {
+                    let mut target = justless_core::text::open_regular_write_nofollow(path)
+                        .with_context(|| format!("{} is not writable", path.display()))?;
+                    write_direct(&mut target)?;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if temp.persist(path).is_err() {
+                    write_direct(&mut target)?;
+                }
             }
         }
         None => {
-            write_in_place(&mut target, bytes)?;
+            write_direct(&mut target)?;
         }
     }
     Ok(())
@@ -1452,7 +1482,7 @@ fn normalize_rename_filter(
         }
     }
     reject_workspace_symlinks(&workspace.root, &joined, &resolved, trimmed)?;
-    if let Ok(canon) = resolved.canonicalize()
+    if let Ok(canon) = canonicalize_clean(&resolved)
         && canon == workspace.root
     {
         return Ok(RenameFilter::WholeWorkspace);
@@ -7686,10 +7716,12 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             self.record_ident(&node.ident);
         }
         let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+        let prev_owner = std::mem::replace(&mut self.in_matching_owner, false);
         self.push_type_params(&node.generics);
         self.visit_generics(&node.generics);
         self.visit_fields_named(&node.fields);
         self.pop_type_params();
+        self.in_matching_owner = prev_owner;
         self.locals_floor = prev_floor;
     }
 
@@ -10643,7 +10675,7 @@ fn collect_other_lang_shadows(
                     }
                 }
             }
-            "import_alias" => {
+            "import" => {
                 let mut cur = node.walk();
                 if let Some(id) = node
                     .named_children(&mut cur)
@@ -11482,12 +11514,12 @@ fn collect_other_lang_shadows(
             _ => {}
         },
         Grammar::Php => match kind {
-            "namespace_aliasing_clause" => {
-                let mut cur = node.walk();
-                if let Some(id) = node.named_children(&mut cur).find(|c| c.kind() == "name") {
+            "namespace_use_clause" => {
+                if let Some(id) = node.child_by_field_name("alias") {
                     let name = node_text(id, text);
                     if tracked.contains(name) {
                         add_shadow(shadows, name, 0..text.len());
+                        add_shadow(type_shadows, name, 0..text.len());
                     }
                 }
             }
@@ -11769,8 +11801,7 @@ fn other_lang_exclude_or_fail(
                 return check_member_receiver(parent.and_then(|p| p.named_child(0)));
             }
             let is_label_or_pkg = pkind == "label"
-                || pkind == "import_alias"
-                || enclosing_kind_node(node, &["package_header"]).is_some();
+                || enclosing_kind_node(node, &["package_header", "import"]).is_some();
             if is_named_arg_label || is_label_or_pkg {
                 return Ok(true);
             }
@@ -11839,7 +11870,11 @@ fn other_lang_exclude_or_fail(
             }
             if matches!(
                 pkind,
-                "member_expression" | "null_aware_member_expression" | "cascade_call_expression"
+                "member_expression"
+                    | "null_aware_member_expression"
+                    | "cascade_call_expression"
+                    | "cascade_member_expression"
+                    | "cascade_null_aware_member_expression"
             ) && parent.is_some_and(|p| p.child_by_field_name("property") == Some(node))
             {
                 let recv = parent
@@ -11848,8 +11883,10 @@ fn other_lang_exclude_or_fail(
             }
             let is_ctor_formal = matches!(
                 pkind,
-                "initializing_formal_parameter" | "super_formal_parameter" | "library_name"
-            );
+                "field_formal_parameter" | "super_formal_parameter" | "library_name"
+            ) || (pkind == "field_initializer"
+                && parent.is_some_and(|p| p.child_by_field_name("name") == Some(node))
+                && !is_member_def);
             if is_label || is_ctor_formal {
                 return Ok(true);
             }
@@ -12001,7 +12038,7 @@ fn other_lang_exclude_or_fail(
             let is_named_arg = pkind == "argument"
                 && parent.is_some_and(|p| p.child_by_field_name("name") == Some(node));
             let is_php_var = pkind == "variable_name" && !is_var_def;
-            let is_php_alias = pkind == "namespace_aliasing_clause"
+            let is_php_alias = enclosing_kind_node(node, &["namespace_use_clause"]).is_some()
                 || (pkind == "namespace_name"
                     && parent
                         .and_then(|p| p.parent())
@@ -13186,18 +13223,20 @@ fn py_contains_qualified_ident(haystack: &str, ns: &str, name: &str) -> bool {
     if haystack.len() < needle.len() {
         return false;
     }
-    let bytes = haystack.as_bytes();
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut from = 0;
     while let Some(pos) = haystack[from..].find(&needle) {
         let start = from + pos;
         let end = start + needle.len();
-        let before_ok = start == 0 || (!is_word(bytes[start - 1]) && bytes[start - 1] != b'.');
-        let after_ok = end == bytes.len() || !is_word(bytes[end]);
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word(c) && c != '.');
+        let after_ok = haystack[end..].chars().next().is_none_or(|c| !is_word(c));
         if before_ok && after_ok {
             return true;
         }
-        from = start + 1;
+        from = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -20822,7 +20861,7 @@ mod tests {
             let out_link = root.join("src/escape.rs");
             symlink(&secret, &out_link).unwrap();
             assert!(
-                write_rename_bytes(&out_link, b"OVERWRITTEN\n").is_err(),
+                write_rename_bytes(&out_link, b"OVERWRITTEN\n", None).is_err(),
                 "write_rename_bytes must refuse symlinks"
             );
             assert_eq!(fs::read_to_string(&secret).unwrap(), "SECRET\n");
@@ -20844,7 +20883,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
                 let ws_t = test_workspace(&root_owned);
-                let write_res = write_rename_bytes(&root_owned.join("src/pipe.rs"), b"hi");
+                let write_res = write_rename_bytes(&root_owned.join("src/pipe.rs"), b"hi", None);
                 let go_res = go_module_import_path(&ws_t, "pkg/foo.go");
                 let ts_res = load_js_ts_config(&ws_t);
                 let _ = tx.send((write_res.is_err(), go_res.is_none(), ts_res.is_none()));
@@ -25028,5 +25067,362 @@ mod tests {
                 "    return y\n",
             )
         );
+    }
+
+    #[test]
+    fn py_multibyte_utf8_alias_in_forward_ref_never_panics() {
+        assert!(!py_contains_qualified_ident(
+            "\"μ.OldType_extra\"",
+            "μ",
+            "OldType"
+        ));
+        assert!(!py_contains_qualified_ident(
+            "\"αμ.OldType\"",
+            "μ",
+            "OldType"
+        ));
+        assert!(!py_contains_qualified_ident(
+            "\"μ.OldTypeβ\"",
+            "μ",
+            "OldType"
+        ));
+        assert!(py_contains_qualified_ident(
+            "\"μ.OldType_extra | μ.OldType\"",
+            "μ",
+            "OldType"
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonicalize_clean(dir.path()).unwrap();
+        fs::write(root.join("types_mod.py"), "class OldType:\n    pass\n").unwrap();
+        fs::write(
+            root.join("consumer.py"),
+            concat!(
+                "import types_mod as μ\n",
+                "\n",
+                "def build(\n",
+                "    a: \"μ.OldType_extra\",\n",
+                "    b: \"μ.OldType\",\n",
+                ") -> μ.OldType:\n",
+                "    return b\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+        let plan =
+            plan_symbol_rename(&ws, &idx, "types_mod.py::OldType", "NewType", None, true).unwrap();
+        assert!(
+            !plan.warnings.iter().any(|w| w.contains("consumer.py:L4")),
+            "prefix match `μ.OldType_extra` must not warn: {:?}",
+            plan.warnings
+        );
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("consumer.py:L5")),
+            "exact match `μ.OldType` must warn: {:?}",
+            plan.warnings
+        );
+        apply_symbol_rename(&ws, &plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("consumer.py")).unwrap(),
+            concat!(
+                "import types_mod as μ\n",
+                "\n",
+                "def build(\n",
+                "    a: \"μ.OldType_extra\",\n",
+                "    b: \"μ.OldType\",\n",
+                ") -> μ.NewType:\n",
+                "    return b\n",
+            )
+        );
+    }
+
+    #[test]
+    fn dart_kotlin_php_ast_guards_and_rust_union_field_isolation() {
+        let make_ws = |file: &str, content: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = canonicalize_clean(dir.path()).unwrap();
+            fs::write(root.join(file), content).unwrap();
+            let ws = test_workspace(&root);
+            let idx = Index::open(&ws).unwrap();
+            (dir, root, ws, idx)
+        };
+
+        // 1. Dart: `this.foo` (`field_formal_parameter`), `: foo = 0` (`field_initializer`),
+        //    and `c..a.foo` / `c..a?.foo` (`cascade_member_expression` / `cascade_null_aware_member_expression`).
+        {
+            let (_dir, root, ws, idx) = make_ws(
+                "app.dart",
+                concat!(
+                    "int foo() => 1;\n",
+                    "class Base {\n",
+                    "  int foo = 0;\n",
+                    "}\n",
+                    "class Sub extends Base {\n",
+                    "  Sub(this.foo);\n",
+                    "  Sub.zero() : foo = 0;\n",
+                    "  Sub.fromFn() : foo = foo();\n",
+                    "}\n",
+                    "void cascade(dynamic c) {\n",
+                    "  c..a.foo = foo()..a?.foo;\n",
+                    "}\n",
+                ),
+            );
+            let plan = plan_symbol_rename(&ws, &idx, "app.dart::foo", "bar", None, true).unwrap();
+            apply_symbol_rename(&ws, &plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("app.dart")).unwrap(),
+                concat!(
+                    "int bar() => 1;\n",
+                    "class Base {\n",
+                    "  int foo = 0;\n",
+                    "}\n",
+                    "class Sub extends Base {\n",
+                    "  Sub(this.foo);\n",
+                    "  Sub.zero() : foo = 0;\n",
+                    "  Sub.fromFn() : foo = bar();\n",
+                    "}\n",
+                    "void cascade(dynamic c) {\n",
+                    "  c..a.foo = bar()..a?.foo;\n",
+                    "}\n",
+                )
+            );
+        }
+
+        // 2. Kotlin: `import other.pkg.helper as foo` shadows bare `foo()` and excludes the
+        //    import alias, and `import other.pkg.foo` is excluded during same-file rename.
+        {
+            let mut parser = None;
+            let mut lang = None;
+            let empty_sources = BTreeSet::new();
+            let kt_alias = concat!(
+                "import other.pkg.helper as foo\n",
+                "fun useAlias(): Int = foo()\n",
+            );
+            let ctx = PolyglotRenameCtx {
+                file: "alias.kt",
+                def_file: "other.kt",
+                def_kind: "function",
+                def_qualified: "other.kt::foo",
+                old_name: "foo",
+                new_name: "bar",
+                allowed_sources: &empty_sources,
+                allow_bare: true,
+                go_import_path: None,
+                go_package: None,
+                ts_config: None,
+                index: None,
+                go_method: None,
+                js_member: None,
+                py_member: None,
+            };
+            let spans = find_treesitter_identifier_spans(
+                &mut parser,
+                &mut lang,
+                Grammar::Kotlin,
+                kt_alias,
+                &ctx,
+            )
+            .unwrap();
+            assert!(
+                spans.is_empty(),
+                "Kotlin `import ... as foo` must shadow and exclude `foo`: {spans:?}"
+            );
+
+            let (_dir, root, ws, idx) = make_ws(
+                "app.kt",
+                concat!(
+                    "package other.foo\n",
+                    "import other.pkg.foo\n",
+                    "fun foo(): Int = 1\n",
+                    "fun run(): Int = foo()\n",
+                ),
+            );
+            let plan = plan_symbol_rename(&ws, &idx, "app.kt::foo", "bar", None, true).unwrap();
+            apply_symbol_rename(&ws, &plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("app.kt")).unwrap(),
+                concat!(
+                    "package other.foo\n",
+                    "import other.pkg.foo\n",
+                    "fun bar(): Int = 1\n",
+                    "fun run(): Int = bar()\n",
+                )
+            );
+        }
+
+        // 3. PHP: `use Other\Helper as Foo;` shadows `new Foo()` and excludes the alias clause,
+        //    and `use Other\Foo;` is excluded during same-file rename.
+        {
+            let mut parser = None;
+            let mut lang = None;
+            let empty_sources = BTreeSet::new();
+            let php_alias = concat!(
+                "<?php\n",
+                "use Other\\Helper as Foo;\n",
+                "function run() {\n",
+                "    return new Foo();\n",
+                "}\n",
+            );
+            let ctx = PolyglotRenameCtx {
+                file: "alias.php",
+                def_file: "other.php",
+                def_kind: "class",
+                def_qualified: "other.php::Foo",
+                old_name: "Foo",
+                new_name: "Bar",
+                allowed_sources: &empty_sources,
+                allow_bare: true,
+                go_import_path: None,
+                go_package: None,
+                ts_config: None,
+                index: None,
+                go_method: None,
+                js_member: None,
+                py_member: None,
+            };
+            let spans = find_treesitter_identifier_spans(
+                &mut parser,
+                &mut lang,
+                Grammar::Php,
+                php_alias,
+                &ctx,
+            )
+            .unwrap();
+            assert!(
+                spans.is_empty(),
+                "PHP `use Other\\Helper as Foo;` must shadow and exclude `Foo`: {spans:?}"
+            );
+
+            let (_dir, root, ws, idx) = make_ws(
+                "app.php",
+                concat!(
+                    "<?php\n",
+                    "use Other\\Foo;\n",
+                    "function Foo() { return 1; }\n",
+                    "function run() { return Foo(); }\n",
+                ),
+            );
+            let plan = plan_symbol_rename(&ws, &idx, "app.php::Foo", "Bar", None, true).unwrap();
+            apply_symbol_rename(&ws, &plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("app.php")).unwrap(),
+                concat!(
+                    "<?php\n",
+                    "use Other\\Foo;\n",
+                    "function Bar() { return 1; }\n",
+                    "function run() { return Bar(); }\n",
+                )
+            );
+        }
+
+        // 4. Rust: `union U { bar: u32 }` nested inside `impl Foo` must not inherit
+        //    `in_matching_owner = true` when renaming `Foo::bar`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = canonicalize_clean(dir.path()).unwrap();
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"union_guard\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("src/lib.rs"),
+                concat!(
+                    "pub struct Foo {\n",
+                    "    pub bar: u32,\n",
+                    "}\n",
+                    "impl Foo {\n",
+                    "    pub fn f(&self) -> u32 {\n",
+                    "        union U {\n",
+                    "            bar: u32,\n",
+                    "        }\n",
+                    "        let u = U { bar: self.bar };\n",
+                    "        unsafe { u.bar }\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            )
+            .unwrap();
+            let ws = test_workspace(&root);
+            let idx = Index::open(&ws).unwrap();
+            let plan = plan_symbol_rename(&ws, &idx, "Foo::bar", "baz", None, true).unwrap();
+            apply_symbol_rename(&ws, &plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+                concat!(
+                    "pub struct Foo {\n",
+                    "    pub baz: u32,\n",
+                    "}\n",
+                    "impl Foo {\n",
+                    "    pub fn f(&self) -> u32 {\n",
+                    "        union U {\n",
+                    "            bar: u32,\n",
+                    "        }\n",
+                    "        let u = U { bar: self.baz };\n",
+                    "        unsafe { u.bar }\n",
+                    "    }\n",
+                    "}\n",
+                )
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_rename_bytes_and_apply_symbol_rename_preserve_files_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonicalize_clean(dir.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"rb_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let lib_orig = "pub mod a;\npub mod b;\n";
+        let a_orig = "pub fn old_fn() -> u32 { 1 }\n";
+        let b_orig = "pub fn call() -> u32 { crate::a::old_fn() }\n";
+        fs::write(root.join("src/lib.rs"), lib_orig).unwrap();
+        fs::write(root.join("src/a.rs"), a_orig).unwrap();
+        fs::write(root.join("src/b.rs"), b_orig).unwrap();
+
+        // 1. Atomic temp-file + sync_all + persist path with `Some(original)`.
+        let atomic_path = root.join("src/atomic.rs");
+        fs::write(&atomic_path, b"old\n").unwrap();
+        write_rename_bytes(&atomic_path, b"new\n", Some(b"old\n")).unwrap();
+        assert_eq!(fs::read(&atomic_path).unwrap(), b"new\n");
+
+        // 2. Hard-linked file (`replaceable == false`) exercises `write_in_place_with_rollback`.
+        let linked_a = root.join("src/linked_a.rs");
+        let linked_b = root.join("src/linked_b.rs");
+        fs::write(&linked_a, b"before\n").unwrap();
+        fs::hard_link(&linked_a, &linked_b).unwrap();
+        write_rename_bytes(&linked_a, b"after\n", Some(b"before\n")).unwrap();
+        assert_eq!(fs::read(&linked_a).unwrap(), b"after\n");
+        assert_eq!(fs::read(&linked_b).unwrap(), b"after\n");
+
+        // 3. Multi-file rename fails cleanly when second file is not writable, leaving all files intact.
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+        let plan = plan_symbol_rename(&ws, &idx, "old_fn", "new_fn", None, true).unwrap();
+        assert_eq!(plan.files.len(), 2);
+
+        let second = root.join(&plan.files[1].path);
+        fs::set_permissions(&second, fs::Permissions::from_mode(0o444)).unwrap();
+        // If running as root, chmod 0444 does not block writes; skip gracefully.
+        let blocked = fs::OpenOptions::new().write(true).open(&second).is_err();
+        if blocked {
+            let err = apply_symbol_rename(&ws, &plan)
+                .expect_err("write to read-only second file must fail")
+                .to_string();
+            assert!(err.contains("is not writable"), "unexpected error: {err}");
+            assert_eq!(fs::read_to_string(root.join("src/a.rs")).unwrap(), a_orig);
+            assert_eq!(fs::read_to_string(root.join("src/b.rs")).unwrap(), b_orig);
+        }
+        fs::set_permissions(&second, fs::Permissions::from_mode(0o644)).unwrap();
     }
 }
