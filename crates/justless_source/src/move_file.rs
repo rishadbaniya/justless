@@ -4,10 +4,11 @@
 //! Planning only reads. It resolves both paths strictly inside the workspace,
 //! snapshots a digest of the moved file and of every file it will edit, and
 //! finds each import with the language's parser: Tree-sitter for JavaScript,
-//! TypeScript, Python and Go, and syn for Rust. An edit replaces only the bytes
-//! of one specifier or one path segment, never text in comments or strings. A
-//! specifier is rewritten only when its new spelling resolves, after the move,
-//! to the file it named before; anything else is listed for manual review.
+//! TypeScript, Python, Go, C/C++ and Zig, and syn for Rust. An edit replaces
+//! only the bytes of one specifier or one path segment, never text in comments
+//! or strings. A specifier is rewritten only when its new spelling resolves,
+//! after the move, to the file it named before; anything else is listed for
+//! manual review.
 //!
 //! Applying takes the edit lock, checks every digest again, refuses an edit that
 //! leaves a file unparseable, moves the file without replacing anything at the
@@ -165,7 +166,25 @@ enum Family {
     Python,
     Rust,
     Go,
+    C,
+    Zig,
     Other,
+}
+
+fn c_extra_header_kind(file: &str) -> Option<Option<Grammar>> {
+    let ext = Path::new(file).extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("hh")
+        || ext.eq_ignore_ascii_case("h++")
+        || ext.eq_ignore_ascii_case("inl")
+        || ext.eq_ignore_ascii_case("tpp")
+        || ext.eq_ignore_ascii_case("ipp")
+    {
+        return Some(Some(Grammar::Cpp));
+    }
+    if ext.eq_ignore_ascii_case("inc") {
+        return Some(None);
+    }
+    None
 }
 
 fn family(file: &str, text: Option<&str>) -> (Family, Option<Grammar>) {
@@ -175,18 +194,27 @@ fn family(file: &str, text: Option<&str>) -> (Family, Option<Grammar>) {
     let grammar = text
         .and_then(|text| Grammar::detect(file, text))
         .or_else(|| Grammar::for_file(file));
-    let family = match grammar.map(Grammar::family) {
-        Some(Grammar::JavaScript) => Family::Script,
-        Some(Grammar::Python) => Family::Python,
-        Some(Grammar::Go) => Family::Go,
-        _ => Family::Other,
-    };
-    (family, grammar)
+    if let Some(family) = grammar.map(Grammar::family) {
+        let mapped = match family {
+            Grammar::JavaScript => Family::Script,
+            Grammar::Python => Family::Python,
+            Grammar::Go => Family::Go,
+            Grammar::C => Family::C,
+            Grammar::Zig => Family::Zig,
+            _ => Family::Other,
+        };
+        return (mapped, grammar);
+    }
+    if let Some(extra) = c_extra_header_kind(file) {
+        return (Family::C, extra);
+    }
+    (Family::Other, None)
 }
 
 fn language_label(family: Family, grammar: Option<Grammar>) -> String {
     match (family, grammar) {
         (Family::Rust, _) => "Rust".into(),
+        (Family::C, None) => "C/C++".into(),
         (_, Some(grammar)) => grammar.name().into(),
         (_, None) => "file".into(),
     }
@@ -293,6 +321,14 @@ pub fn plan_move(
         }
         Family::Go => {
             planner.plan_go();
+            true
+        }
+        Family::C => {
+            planner.plan_c_family();
+            true
+        }
+        Family::Zig => {
+            planner.plan_zig();
             true
         }
         Family::Other => {
@@ -3039,6 +3075,672 @@ fn go_internal_scope(dir: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// C and C++
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CIncludeKind {
+    Quoted,
+    System,
+    Dynamic,
+    IncludeNext,
+    Unparsed,
+}
+
+struct CInclude {
+    kind: CIncludeKind,
+    content: Range<usize>,
+    value: String,
+    escaped: bool,
+}
+
+/// Formats a C/C++ or Zig relative path from `dir` to `target`, keeping a
+/// leading `./` only when the original specifier wrote one.
+fn relative_preserve_dot_slash(dir: &str, target: &str, keep_dot_slash: bool) -> String {
+    let spec = relative_spec(dir, target);
+    if keep_dot_slash {
+        spec
+    } else {
+        spec.strip_prefix("./").unwrap_or(&spec).to_owned()
+    }
+}
+
+/// Whether `spec` (which did not resolve relative to the including file)
+/// matches `target` as an include-directory (`-I`) or workspace-root suffix.
+fn include_dir_suffix_matches(spec: &str, target: &str) -> bool {
+    let normalized = spec.replace('\\', "/");
+    if let Some(abs_rest) = normalized.strip_prefix('/') {
+        return abs_rest == target || abs_rest.ends_with(&format!("/{target}"));
+    }
+    let Some(clean) = clean_relative(&normalized) else {
+        return false;
+    };
+    clean == target || target.ends_with(&format!("/{clean}"))
+}
+
+fn c_parse_grammar(file: &str, text: &str) -> Grammar {
+    match Grammar::detect(file, text).or_else(|| Grammar::for_file(file)) {
+        Some(g) if g.family() == Grammar::C => g,
+        _ => Grammar::Cpp,
+    }
+}
+
+fn c_includes(file: &str, text: &str) -> Option<Vec<CInclude>> {
+    let primary = c_parse_grammar(file, text);
+    let mut tree = parse_tree(primary, text)?;
+    if primary == Grammar::C
+        && tree.root_node().has_error()
+        && let Some(cpp_tree) = parse_tree(Grammar::Cpp, text)
+        && !cpp_tree.root_node().has_error()
+    {
+        tree = cpp_tree;
+    }
+    let mut found = Vec::new();
+    walk_tree(&tree, |node| {
+        match node.kind() {
+            "preproc_include" => {
+                if let Some(path) = node.child_by_field_name("path") {
+                    let range = path.byte_range();
+                    match path.kind() {
+                        "string_literal"
+                            if range.len() >= 2
+                                && text.as_bytes().get(range.start) == Some(&b'"')
+                                && text.as_bytes().get(range.end - 1) == Some(&b'"') =>
+                        {
+                            let content = range.start + 1..range.end - 1;
+                            let value = text[content.clone()].to_owned();
+                            let escaped = value.contains('\\');
+                            found.push(CInclude {
+                                kind: CIncludeKind::Quoted,
+                                content,
+                                value,
+                                escaped,
+                            });
+                        }
+                        "system_lib_string"
+                            if range.len() >= 2
+                                && text.as_bytes().get(range.start) == Some(&b'<')
+                                && text.as_bytes().get(range.end - 1) == Some(&b'>') =>
+                        {
+                            let content = range.start + 1..range.end - 1;
+                            let value = text[content.clone()].to_owned();
+                            found.push(CInclude {
+                                kind: CIncludeKind::System,
+                                content,
+                                value,
+                                escaped: false,
+                            });
+                        }
+                        _ => {
+                            found.push(CInclude {
+                                kind: CIncludeKind::Dynamic,
+                                content: range.clone(),
+                                value: text[range].to_owned(),
+                                escaped: false,
+                            });
+                        }
+                    }
+                }
+            }
+            "preproc_call" => {
+                if let Some(directive) = node.child_by_field_name("directive")
+                    && node_text(directive, text).trim() == "#include_next"
+                    && let Some(arg) = node.child_by_field_name("argument")
+                {
+                    found.push(CInclude {
+                        kind: CIncludeKind::IncludeNext,
+                        content: arg.byte_range(),
+                        value: node_text(arg, text).trim().to_owned(),
+                        escaped: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+    if tree.root_node().has_error() {
+        let mut covered: Vec<Range<usize>> = Vec::new();
+        walk_tree(&tree, |node| {
+            let kind = node.kind();
+            if kind == "preproc_include"
+                || kind == "preproc_call"
+                || kind.contains("comment")
+                || kind == "raw_string_literal"
+                || kind == "string_literal"
+            {
+                covered.push(node.byte_range());
+                return false;
+            }
+            true
+        });
+        let mut line_off = 0usize;
+        for line in text.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            let indent = line.len() - trimmed.len();
+            if let Some(after_hash) = trimmed.strip_prefix('#') {
+                let after_ws = after_hash.trim_start();
+                if let Some(after_kw) = after_ws.strip_prefix("include").filter(|rest| {
+                    rest.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '<'))
+                }) {
+                    let arg = after_kw.trim();
+                    let line_start = line_off + indent;
+                    let line_end = line_off + line.len();
+                    let is_covered = covered
+                        .iter()
+                        .any(|r| r.start <= line_start && line_start < r.end);
+                    if !is_covered && !arg.is_empty() {
+                        found.push(CInclude {
+                            kind: CIncludeKind::Unparsed,
+                            content: line_start..line_end,
+                            value: arg.to_owned(),
+                            escaped: false,
+                        });
+                    }
+                }
+            }
+            line_off += line.len();
+        }
+    }
+    Some(found)
+}
+
+impl Planner<'_> {
+    /// Rewrites local quoted `#include "..."` directives that resolve
+    /// unambiguously relative to their including file's directory, and reports
+    /// `-I` include-dir, angle-bracket `<...>`, `#include_next`, and computed
+    /// include matches under `needs_manual_review`.
+    fn plan_c_family(&mut self) {
+        let old_name = file_name(&self.old).to_owned();
+        let new_name = file_name(&self.new).to_owned();
+        let mut parser_missing = false;
+
+        for file in self.files_of(Family::C) {
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            if !source.text.contains("include") && !source.text.contains("import") {
+                continue;
+            }
+            if file != self.old
+                && !source.text.contains(old_name.as_str())
+                && !source.text.contains(new_name.as_str())
+            {
+                continue;
+            }
+            let Some(includes) = c_includes(&file, &source.text) else {
+                parser_missing = true;
+                continue;
+            };
+            let before_dir = parent_dir(&file).to_owned();
+            let after_dir = parent_dir(self.located(&file)).to_owned();
+            let file_mentions_old = source.text.contains(old_name.as_str());
+
+            for inc in includes {
+                let line = line_of(&source.text, inc.content.start);
+                match inc.kind {
+                    CIncludeKind::Quoted => {
+                        if inc.value.starts_with('/') {
+                            if include_dir_suffix_matches(&inc.value, &self.old) {
+                                self.flag(
+                                    &file,
+                                    line,
+                                    &inc.value,
+                                    "absolute include path matches the moved file; not rewritten",
+                                );
+                            }
+                            continue;
+                        }
+                        if inc.escaped {
+                            let normalized = inc.value.replace('\\', "/");
+                            let resolved_old = join_relative(&before_dir, &normalized).as_deref()
+                                == Some(self.old.as_str());
+                            if resolved_old || include_dir_suffix_matches(&normalized, &self.old) {
+                                self.flag(
+                                    &file,
+                                    line,
+                                    &inc.value,
+                                    "include path uses backslashes or escapes; not rewritten",
+                                );
+                            }
+                            continue;
+                        }
+                        let before_target = join_relative(&before_dir, &inc.value)
+                            .filter(|path| self.before.contains(path));
+                        let after_target = join_relative(&after_dir, &inc.value)
+                            .filter(|path| self.after.contains(path));
+
+                        match before_target {
+                            Some(target) => {
+                                let names_old = target == self.old;
+                                let desired = if names_old {
+                                    self.new.clone()
+                                } else {
+                                    target.clone()
+                                };
+                                if after_target.as_deref() == Some(desired.as_str()) {
+                                    continue;
+                                }
+                                if !names_old && file != self.old {
+                                    let reason = format!(
+                                        "after the move this include resolves to {} instead of {target}; not rewritten",
+                                        after_target.as_deref().unwrap_or("no file")
+                                    );
+                                    self.flag(&file, line, &inc.value, reason);
+                                    continue;
+                                }
+                                let rewritten = relative_preserve_dot_slash(
+                                    &after_dir,
+                                    &desired,
+                                    inc.value.starts_with("./"),
+                                );
+                                let resolves = join_relative(&after_dir, &rewritten).as_deref()
+                                    == Some(desired.as_str());
+                                let printable = !rewritten.contains(['"', '\\', '\n', '\r']);
+                                if resolves && printable {
+                                    self.edit(&source, inc.content.clone(), rewritten);
+                                } else {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &inc.value,
+                                        format!(
+                                            "cannot express {desired} as a relative include from {}; not rewritten",
+                                            self.located(&file)
+                                        ),
+                                    );
+                                }
+                            }
+                            None => {
+                                if after_target.as_deref() == Some(self.new.as_str()) {
+                                    let reason = format!(
+                                        "after the move this include resolves locally to {}; check include directories",
+                                        self.new
+                                    );
+                                    self.flag(&file, line, &inc.value, reason);
+                                } else if file == self.old
+                                    && before_dir != after_dir
+                                    && let Some(shadow) = after_target
+                                {
+                                    let reason = format!(
+                                        "after moving into {after_dir}/, this include resolves locally to {shadow} instead of an -I include path; check it"
+                                    );
+                                    self.flag(&file, line, &inc.value, reason);
+                                } else if include_dir_suffix_matches(&inc.value, &self.old) {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &inc.value,
+                                        "quoted include does not resolve relative to this file; may resolve to the moved file via -I include directory; not rewritten",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    CIncludeKind::System => {
+                        if include_dir_suffix_matches(&inc.value, &self.old) {
+                            self.flag(
+                                &file,
+                                line,
+                                &format!("<{}>", inc.value),
+                                "angle-bracket include may resolve to the moved file via -I / include search path; not rewritten",
+                            );
+                        }
+                    }
+                    CIncludeKind::IncludeNext => {
+                        let inner = inc
+                            .value
+                            .trim()
+                            .trim_matches(|c| matches!(c, '"' | '<' | '>'));
+                        let resolved_old =
+                            join_relative(&before_dir, inner).as_deref() == Some(self.old.as_str());
+                        if resolved_old || include_dir_suffix_matches(inner, &self.old) {
+                            self.flag(
+                                &file,
+                                line,
+                                &format!("#include_next {}", inc.value),
+                                "#include_next depends on compiler include search order; not rewritten",
+                            );
+                        }
+                    }
+                    CIncludeKind::Dynamic => {
+                        if file_mentions_old {
+                            self.flag(
+                                &file,
+                                line,
+                                &format!("#include {}", inc.value),
+                                "computed #include directive in a file mentioning the moved header; check it by hand",
+                            );
+                        }
+                    }
+                    CIncludeKind::Unparsed => {
+                        let inner = inc
+                            .value
+                            .trim()
+                            .trim_matches(|c| matches!(c, '"' | '<' | '>'));
+                        let resolved_old =
+                            join_relative(&before_dir, inner).as_deref() == Some(self.old.as_str());
+                        if resolved_old || include_dir_suffix_matches(inner, &self.old) {
+                            self.flag(
+                                &file,
+                                line,
+                                &format!("#include {}", inc.value),
+                                "#include inside an unparseable C/C++ construct; not rewritten",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if parser_missing {
+            self.notes.push(
+                "C/C++ grammar is not enabled in this build, so #include directives were not rewritten"
+                    .to_owned(),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zig
+// ---------------------------------------------------------------------------
+
+enum ZigImport {
+    Static {
+        content: Range<usize>,
+        value: String,
+        escaped: bool,
+    },
+    Dynamic {
+        start: usize,
+        raw: String,
+    },
+}
+
+struct ZigEmbed {
+    start: usize,
+    raw: String,
+}
+
+struct ZigStringLit {
+    start: usize,
+    value: String,
+}
+
+const ZIG_BUILTIN_MODULES: &[&str] = &["std", "builtin", "root"];
+
+fn zig_imports(
+    text: &str,
+    collect_strings: bool,
+) -> Option<(Vec<ZigImport>, Vec<ZigEmbed>, Vec<ZigStringLit>)> {
+    let tree = parse_tree(Grammar::Zig, text)?;
+    let mut imports = Vec::new();
+    let mut embeds = Vec::new();
+    let mut strings = Vec::new();
+    walk_tree(&tree, |node| {
+        if node.kind() == "builtin_function" {
+            let mut cursor = node.walk();
+            let mut builtin_name = None;
+            let mut args = None;
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "builtin_identifier" {
+                    builtin_name = Some(node_text(child, text));
+                } else if child.kind() == "arguments" {
+                    args = Some(child);
+                }
+            }
+            match builtin_name {
+                Some("@import") => {
+                    if let Some(arg0) = args.and_then(|a| a.named_child(0)) {
+                        let range = arg0.byte_range();
+                        if arg0.kind() == "string"
+                            && range.len() >= 2
+                            && text.as_bytes().get(range.start) == Some(&b'"')
+                            && text.as_bytes().get(range.end - 1) == Some(&b'"')
+                        {
+                            let content = range.start + 1..range.end - 1;
+                            let value = text[content.clone()].to_owned();
+                            let escaped = value.contains('\\');
+                            imports.push(ZigImport::Static {
+                                content,
+                                value,
+                                escaped,
+                            });
+                        } else {
+                            imports.push(ZigImport::Dynamic {
+                                start: node.start_byte(),
+                                raw: node_text(node, text).to_owned(),
+                            });
+                        }
+                    }
+                    return false;
+                }
+                Some("@embedFile") => {
+                    if let Some(arg0) = args.and_then(|a| a.named_child(0)) {
+                        embeds.push(ZigEmbed {
+                            start: node.start_byte(),
+                            raw: node_text(arg0, text).to_owned(),
+                        });
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        } else if collect_strings && node.kind() == "string" {
+            let range = node.byte_range();
+            if range.len() >= 2
+                && text.as_bytes().get(range.start) == Some(&b'"')
+                && text.as_bytes().get(range.end - 1) == Some(&b'"')
+            {
+                let value = text[range.start + 1..range.end - 1].to_owned();
+                strings.push(ZigStringLit {
+                    start: range.start + 1,
+                    value,
+                });
+            }
+        }
+        true
+    });
+    Some((imports, embeds, strings))
+}
+
+impl Planner<'_> {
+    /// Rewrites relative Zig `@import("...zig")` specifiers while preserving
+    /// `.zig` extensions and leaving `@import("std")` / `@import("builtin")` /
+    /// external package imports untouched, and reports non-relative, dynamic,
+    /// `@embedFile`, and `build.zig` path references under `needs_manual_review`.
+    fn plan_zig(&mut self) {
+        let old_name = file_name(&self.old).to_owned();
+        let old_stem = old_name
+            .strip_suffix(".zig")
+            .unwrap_or(&old_name)
+            .to_owned();
+        let old_parent_name = file_name(parent_dir(&self.old)).to_owned();
+        let mut parser_missing = false;
+
+        for file in self.files_of(Family::Zig) {
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            let is_build_zig = file_name(&file) == "build.zig";
+            if !is_build_zig
+                && !source.text.contains("@import")
+                && !source.text.contains("@embedFile")
+            {
+                continue;
+            }
+            let Some((imports, embeds, strings)) = zig_imports(&source.text, is_build_zig) else {
+                parser_missing = true;
+                continue;
+            };
+            let before_dir = parent_dir(&file).to_owned();
+            let after_dir = parent_dir(self.located(&file)).to_owned();
+
+            for imp in imports {
+                match imp {
+                    ZigImport::Dynamic { start, raw } => {
+                        self.flag(
+                            &file,
+                            line_of(&source.text, start),
+                            &raw,
+                            "dynamic @import expression cannot be statically resolved; check if it references the moved file",
+                        );
+                    }
+                    ZigImport::Static {
+                        content,
+                        value,
+                        escaped,
+                    } => {
+                        let line = line_of(&source.text, content.start);
+                        if ZIG_BUILTIN_MODULES.contains(&value.as_str()) {
+                            continue;
+                        }
+                        let is_file_spec = value.ends_with(".zig")
+                            || value.starts_with("./")
+                            || value.starts_with("../")
+                            || value.contains('/');
+                        if !is_file_spec {
+                            let matches_pkg = value == old_stem
+                                || (matches!(
+                                    old_name.as_str(),
+                                    "root.zig" | "main.zig" | "lib.zig"
+                                ) && !old_parent_name.is_empty()
+                                    && value == old_parent_name);
+                            if matches_pkg {
+                                self.flag(
+                                    &file,
+                                    line,
+                                    &value,
+                                    "non-relative Zig package @import may map to the moved file in build.zig; not rewritten",
+                                );
+                            }
+                            continue;
+                        }
+                        if value.starts_with('/') {
+                            if include_dir_suffix_matches(&value, &self.old) {
+                                self.flag(
+                                    &file,
+                                    line,
+                                    &value,
+                                    "non-relative absolute @import path matches the moved file; not rewritten",
+                                );
+                            }
+                            continue;
+                        }
+                        if escaped {
+                            if value.contains(&old_name) || value.contains(&old_stem) {
+                                self.flag(
+                                    &file,
+                                    line,
+                                    &value,
+                                    "@import path uses escapes; not rewritten",
+                                );
+                            }
+                            continue;
+                        }
+
+                        let before_target = join_relative(&before_dir, &value)
+                            .filter(|path| self.before.contains(path));
+                        let after_target = join_relative(&after_dir, &value)
+                            .filter(|path| self.after.contains(path));
+
+                        match before_target {
+                            Some(target) => {
+                                let names_old = target == self.old;
+                                let desired = if names_old {
+                                    self.new.clone()
+                                } else {
+                                    target.clone()
+                                };
+                                if after_target.as_deref() == Some(desired.as_str()) {
+                                    continue;
+                                }
+                                if !names_old && file != self.old {
+                                    let reason = format!(
+                                        "after the move this @import resolves to {} instead of {target}; not rewritten",
+                                        after_target.as_deref().unwrap_or("no file")
+                                    );
+                                    self.flag(&file, line, &value, reason);
+                                    continue;
+                                }
+                                let rewritten = relative_preserve_dot_slash(
+                                    &after_dir,
+                                    &desired,
+                                    value.starts_with("./"),
+                                );
+                                let resolves = join_relative(&after_dir, &rewritten).as_deref()
+                                    == Some(desired.as_str());
+                                let printable = !rewritten.contains(['"', '\\', '\n', '\r']);
+                                if resolves && printable {
+                                    self.edit(&source, content, rewritten);
+                                } else {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        format!(
+                                            "cannot express {desired} as a relative @import from {}; not rewritten",
+                                            self.located(&file)
+                                        ),
+                                    );
+                                }
+                            }
+                            None => {
+                                if after_target.as_deref() == Some(self.new.as_str()) {
+                                    let reason = format!(
+                                        "after the move this @import resolves to {}; check it",
+                                        self.new
+                                    );
+                                    self.flag(&file, line, &value, reason);
+                                } else if include_dir_suffix_matches(&value, &self.old) {
+                                    self.flag(
+                                        &file,
+                                        line,
+                                        &value,
+                                        "non-relative @import path does not resolve from this file's directory; not rewritten",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if file == self.old && before_dir != after_dir {
+                for embed in embeds {
+                    self.flag(
+                        &file,
+                        line_of(&source.text, embed.start),
+                        &embed.raw,
+                        "@embedFile inside the moved file resolves relative to its directory; check it",
+                    );
+                }
+            }
+
+            if is_build_zig {
+                for lit in strings {
+                    let norm = lit.value.replace('\\', "/");
+                    if join_relative(&before_dir, &norm).as_deref() == Some(self.old.as_str()) {
+                        self.flag(
+                            &file,
+                            line_of(&source.text, lit.start),
+                            &lit.value,
+                            "build.zig references the moved file path; update it by hand",
+                        );
+                    }
+                }
+            }
+        }
+        if parser_missing {
+            self.notes.push(
+                "Zig grammar is not enabled in this build, so @import paths were not rewritten"
+                    .to_owned(),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rust
 // ---------------------------------------------------------------------------
 
@@ -3064,11 +3766,15 @@ struct RustDecl {
     module: Vec<String>,
     /// Declared `pub mod`.
     public: bool,
+    /// Every enclosing inline `mod { }` block around the declaration is `pub`.
+    inline_public: bool,
 }
 
 /// The module trees of one Cargo package's crates.
 #[derive(Default)]
 struct RustTree {
+    package_dir: Option<String>,
+    package_name: Option<String>,
     roots: Vec<RustRoot>,
     lib_name: Option<String>,
     /// For each file, the crates that compile it and its module path there.
@@ -3087,6 +3793,7 @@ struct RustModItem {
     inline: Vec<String>,
     path_attr: Option<(Range<usize>, String)>,
     public: bool,
+    inline_public: bool,
 }
 
 /// Crates every Rust crate can name without a dependency.
@@ -3156,6 +3863,7 @@ fn path_attribute(
 fn collect_rust_mods(
     items: &[syn::Item],
     inline: &mut Vec<String>,
+    inline_public: bool,
     text: &str,
     offset: usize,
     out: &mut Vec<RustModItem>,
@@ -3164,10 +3872,11 @@ fn collect_rust_mods(
         let syn::Item::Mod(module) = item else {
             continue;
         };
+        let is_pub = matches!(module.vis, syn::Visibility::Public(_));
         match &module.content {
             Some((_, inner)) => {
                 inline.push(clean_ident(&module.ident));
-                collect_rust_mods(inner, inline, text, offset, out);
+                collect_rust_mods(inner, inline, inline_public && is_pub, text, offset, out);
                 inline.pop();
             }
             None => {
@@ -3177,7 +3886,8 @@ fn collect_rust_mods(
                     ident: span.start + offset..span.end + offset,
                     inline: inline.clone(),
                     path_attr: path_attribute(&module.attrs, text, offset),
-                    public: matches!(module.vis, syn::Visibility::Public(_)),
+                    public: is_pub,
+                    inline_public,
                 });
             }
         }
@@ -3217,7 +3927,7 @@ fn rust_dependents(text: &str) -> RustDependents {
     };
     let offset = rust_offset(text, &file);
     let mut mods = Vec::new();
-    collect_rust_mods(&file.items, &mut Vec::new(), text, offset, &mut mods);
+    collect_rust_mods(&file.items, &mut Vec::new(), true, text, offset, &mut mods);
     for module in mods {
         if module.path_attr.is_some() {
             found.path_attrs.push(!module.inline.is_empty());
@@ -3299,8 +4009,14 @@ struct RustTarget<'a> {
     module: &'a [String],
     name: &'a str,
     new_name: &'a str,
-    /// The crate name other crates reach it through, when its crate is a library.
-    lib: Option<&'a str>,
+    /// The crate name(s) the visited file reaches this library through.
+    libs: &'a [String],
+    /// Whether `module` is directly publicly reachable from external crates
+    /// (every `mod` along the path is `pub`).
+    public_path: bool,
+    /// Whether the library crate publicly re-exports the moved module (or the
+    /// module is `pub` inside a non-public ancestor and may be re-exported).
+    reexported_externally: bool,
     /// The paths of the out-of-line modules its crate declares.
     known: &'a BTreeSet<Vec<String>>,
     /// A dependency shares the module's name, so `name::` may be that crate.
@@ -3451,7 +4167,7 @@ impl RustVisitor<'_> {
                 break;
             }
         }
-        if !self.same_crate && Some(name) == self.target.lib {
+        if !self.same_crate && self.target.libs.iter().any(|lib| lib == name) {
             return Named::Path(Vec::new(), false);
         }
         Named::Nothing
@@ -3461,7 +4177,7 @@ impl RustVisitor<'_> {
     /// explains it.
     fn first(&self, name: &str, leading_colon: bool) -> (Option<(Vec<String>, bool)>, bool) {
         if leading_colon {
-            let lib = !self.same_crate && Some(name) == self.target.lib;
+            let lib = !self.same_crate && self.target.libs.iter().any(|lib| lib == name);
             return (lib.then(|| (Vec::new(), false)), false);
         }
         let found = match name {
@@ -3516,7 +4232,7 @@ impl RustVisitor<'_> {
     /// name, reached through a path that names no known module.
     fn lost(&self, ident: &syn::Ident, next: &[String]) -> bool {
         clean_ident(ident) == self.target.name
-            && self.same_crate
+            && (self.same_crate || self.target.reexported_externally)
             && !self.target.known.contains(next)
             && next != self.target.module
     }
@@ -3526,7 +4242,73 @@ impl RustVisitor<'_> {
     fn lost_first(&self, ident: &syn::Ident) -> bool {
         clean_ident(ident) == self.target.name
             && !self.target.shared_name
-            && (self.same_crate || self.target.lib.is_some_and(|lib| self.text.contains(lib)))
+            && (self.same_crate
+                || self
+                    .target
+                    .libs
+                    .iter()
+                    .any(|lib| self.text.contains(lib.as_str())))
+    }
+
+    /// Flags a target-named segment inside a `use` subtree rooted under the
+    /// library crate when the library re-exports the moved module elsewhere.
+    fn flag_external_reexport_use(&mut self, tree: &syn::UseTree, prefix: &[String]) {
+        match tree {
+            syn::UseTree::Path(path) => {
+                let mut next = prefix.to_vec();
+                next.push(clean_ident(&path.ident));
+                if clean_ident(&path.ident) == self.target.name
+                    && !self.target.known.contains(&next)
+                    && next.as_slice() != self.target.module
+                {
+                    self.review(
+                        &path.ident,
+                        format!("use …::{}", self.target.name),
+                        "may reach the moved module through a library re-export; not rewritten",
+                    );
+                    return;
+                }
+                self.flag_external_reexport_use(&path.tree, &next);
+            }
+            syn::UseTree::Name(name) if name.ident != "self" => {
+                let mut next = prefix.to_vec();
+                next.push(clean_ident(&name.ident));
+                if clean_ident(&name.ident) == self.target.name
+                    && !self.target.known.contains(&next)
+                    && next.as_slice() != self.target.module
+                {
+                    self.review(
+                        &name.ident,
+                        format!("use …::{}", self.target.name),
+                        "may reach the moved module through a library re-export; not rewritten",
+                    );
+                }
+            }
+            syn::UseTree::Rename(rename) if rename.ident != "self" => {
+                let mut next = prefix.to_vec();
+                next.push(clean_ident(&rename.ident));
+                if clean_ident(&rename.ident) == self.target.name
+                    && !self.target.known.contains(&next)
+                    && next.as_slice() != self.target.module
+                {
+                    self.review(
+                        &rename.ident,
+                        format!("use …::{}", self.target.name),
+                        "may reach the moved module through a library re-export; not rewritten",
+                    );
+                }
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.flag_external_reexport_use(item, prefix);
+                }
+            }
+            syn::UseTree::Name(_) | syn::UseTree::Rename(_) | syn::UseTree::Glob(_) => {}
+        }
+    }
+
+    fn can_rewrite_direct(&self) -> bool {
+        self.same_crate || self.target.public_path
     }
 
     /// Checks the first `usable` segments of `path`: a segment that turns its
@@ -3558,15 +4340,53 @@ impl RustVisitor<'_> {
             };
             if next.as_slice() == self.target.module {
                 if follows && clean_ident(&segment.ident) == self.target.name {
-                    self.rename(&segment.ident);
+                    if self.can_rewrite_direct() {
+                        self.rename(&segment.ident);
+                    } else if self.target.reexported_externally {
+                        self.review(
+                            &segment.ident,
+                            shown(),
+                            "may reach the moved module through a library re-export; not rewritten",
+                        );
+                    }
                 }
                 return;
             }
             if base.is_some() && self.lost(&segment.ident, &next) {
-                self.unresolved(&segment.ident, shown());
+                if !self.same_crate {
+                    self.review(
+                        &segment.ident,
+                        shown(),
+                        "may reach the moved module through a library re-export; not rewritten",
+                    );
+                } else {
+                    self.unresolved(&segment.ident, shown());
+                }
                 return;
             }
             if !self.reaches(&next) {
+                if !self.same_crate && self.target.reexported_externally && base.is_some() {
+                    let mut prefix = next;
+                    for (rest_at, rest_seg) in segments.iter().enumerate().take(usable).skip(at + 1)
+                    {
+                        prefix.push(clean_ident(&rest_seg.ident));
+                        if clean_ident(&rest_seg.ident) == self.target.name
+                            && !self.target.known.contains(&prefix)
+                            && prefix.as_slice() != self.target.module
+                        {
+                            let parts: Vec<String> = segments[..=rest_at]
+                                .iter()
+                                .map(|s| s.ident.to_string())
+                                .collect();
+                            self.review(
+                                &rest_seg.ident,
+                                format!("{}::…", parts.join("::")),
+                                "may reach the moved module through a library re-export; not rewritten",
+                            );
+                            break;
+                        }
+                    }
+                }
                 return;
             }
             base = Some(next);
@@ -3588,7 +4408,15 @@ impl RustVisitor<'_> {
         if base.is_some() {
             let next = self.step(base, ident, leading_colon)?;
             if next.0.as_slice() != self.target.module && self.lost(ident, &next.0) {
-                self.unresolved(ident, format!("use …::{}", self.target.name));
+                if !self.same_crate {
+                    self.review(
+                        ident,
+                        format!("use …::{}", self.target.name),
+                        "may reach the moved module through a library re-export; not rewritten",
+                    );
+                } else {
+                    self.unresolved(ident, format!("use …::{}", self.target.name));
+                }
                 return None;
             }
             return Some(next);
@@ -3618,12 +4446,20 @@ impl RustVisitor<'_> {
                 };
                 if next.as_slice() == self.target.module {
                     if follows && clean_ident(&path.ident) == self.target.name {
-                        self.rename(&path.ident);
-                        if public && use_tree_reexports_self(&path.tree) {
+                        if self.can_rewrite_direct() {
+                            self.rename(&path.ident);
+                            if public && use_tree_reexports_self(&path.tree) {
+                                self.review(
+                                    &path.ident,
+                                    format!("pub use …::{}", self.target.name),
+                                    reexport,
+                                );
+                            }
+                        } else if self.target.reexported_externally {
                             self.review(
                                 &path.ident,
-                                format!("pub use …::{}", self.target.name),
-                                reexport,
+                                format!("use …::{}", self.target.name),
+                                "may reach the moved module through a library re-export; not rewritten",
                             );
                         }
                     }
@@ -3631,6 +4467,8 @@ impl RustVisitor<'_> {
                 }
                 if self.reaches(&next) {
                     self.check_use(&path.tree, Some(next), false, public);
+                } else if !self.same_crate && self.target.reexported_externally && base.is_some() {
+                    self.flag_external_reexport_use(&path.tree, &next);
                 }
             }
             syn::UseTree::Name(name) => {
@@ -3647,12 +4485,20 @@ impl RustVisitor<'_> {
                     && follows
                     && clean_ident(&name.ident) == self.target.name
                 {
-                    self.rename(&name.ident);
-                    if public {
+                    if self.can_rewrite_direct() {
+                        self.rename(&name.ident);
+                        if public {
+                            self.review(
+                                &name.ident,
+                                format!("pub use …::{}", self.target.name),
+                                reexport,
+                            );
+                        }
+                    } else if self.target.reexported_externally {
                         self.review(
                             &name.ident,
-                            format!("pub use …::{}", self.target.name),
-                            reexport,
+                            format!("use …::{}", self.target.name),
+                            "may reach the moved module through a library re-export; not rewritten",
                         );
                     }
                 }
@@ -3671,7 +4517,15 @@ impl RustVisitor<'_> {
                     && follows
                     && clean_ident(&rename.ident) == self.target.name
                 {
-                    self.rename(&rename.ident);
+                    if self.can_rewrite_direct() {
+                        self.rename(&rename.ident);
+                    } else if self.target.reexported_externally {
+                        self.review(
+                            &rename.ident,
+                            format!("use …::{}", self.target.name),
+                            "may reach the moved module through a library re-export; not rewritten",
+                        );
+                    }
                 }
             }
             syn::UseTree::Glob(_) => {}
@@ -3799,8 +4653,8 @@ impl RustVisitor<'_> {
         }
     }
 
-    /// Opens a scope for `items`, resolving its `use` bindings, which may
-    /// build on each other, until they settle.
+    /// Opens a scope for `items`, resolving its `use` and `extern crate`
+    /// bindings, which may build on each other, until they settle.
     fn open(&mut self, items: &[&syn::Item], module: bool) {
         let mut imported = BTreeSet::new();
         for item in items {
@@ -3808,14 +4662,43 @@ impl RustVisitor<'_> {
                 use_bound_names(&item.tree, None, &mut imported);
             }
         }
+        let mut decl_items = type_names(items);
+        let mut extern_bindings = BTreeMap::new();
+        if !self.same_crate {
+            for item in items {
+                if let syn::Item::ExternCrate(ec) = item {
+                    let orig = clean_ident(&ec.ident);
+                    if self.target.libs.iter().any(|lib| lib == &orig) {
+                        let local = ec
+                            .rename
+                            .as_ref()
+                            .map_or_else(|| orig.clone(), |(_, rename)| clean_ident(rename));
+                        decl_items.remove(&local);
+                        if local != "_" {
+                            extern_bindings.insert(
+                                local,
+                                Bound {
+                                    path: Vec::new(),
+                                    follows: false,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
         self.scopes.push(RustScope {
             module: module.then(|| self.module.clone()),
-            items: type_names(items),
+            items: decl_items,
             imported,
+            bindings: extern_bindings.clone(),
             ..RustScope::default()
         });
         for _ in 0..4 {
-            let mut scope = RustScope::default();
+            let mut scope = RustScope {
+                bindings: extern_bindings.clone(),
+                ..RustScope::default()
+            };
             for item in items {
                 if let syn::Item::Use(item) = item {
                     self.bind_use(&item.tree, None, item.leading_colon.is_some(), &mut scope);
@@ -3835,7 +4718,7 @@ impl RustVisitor<'_> {
 
 /// What a token stream says about a module: the first identifier `name` joined
 /// to a `::`, the first string literal that spells a path through `name`, and
-/// whether the identifier `lib` appears.
+/// whether any of `libs` appears.
 #[derive(Default)]
 struct TokenScan {
     path: Option<proc_macro2::Ident>,
@@ -3843,7 +4726,7 @@ struct TokenScan {
     lib: bool,
 }
 
-fn scan_tokens(tokens: proc_macro2::TokenStream, name: &str, lib: Option<&str>) -> TokenScan {
+fn scan_tokens(tokens: proc_macro2::TokenStream, name: &str, libs: &[String]) -> TokenScan {
     use proc_macro2::TokenTree;
     let flat: Vec<TokenTree> = tokens.into_iter().collect();
     let colon = |token: Option<&TokenTree>| matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == ':');
@@ -3851,7 +4734,7 @@ fn scan_tokens(tokens: proc_macro2::TokenStream, name: &str, lib: Option<&str>) 
     for (at, token) in flat.iter().enumerate() {
         match token {
             TokenTree::Group(group) => {
-                let inner = scan_tokens(group.stream(), name, lib);
+                let inner = scan_tokens(group.stream(), name, libs);
                 scan.lib |= inner.lib;
                 if scan.path.is_none() {
                     scan.path = inner.path;
@@ -3863,7 +4746,7 @@ fn scan_tokens(tokens: proc_macro2::TokenStream, name: &str, lib: Option<&str>) 
             TokenTree::Ident(ident) => {
                 let text = ident.to_string();
                 let text = text.strip_prefix("r#").unwrap_or(&text);
-                scan.lib |= Some(text) == lib;
+                scan.lib |= libs.iter().any(|lib| lib == text);
                 let joined = colon(flat.get(at + 1)) && colon(flat.get(at + 2))
                     || at >= 2 && colon(flat.get(at - 1)) && colon(flat.get(at - 2))
                     || at >= 1
@@ -4009,14 +4892,14 @@ impl<'ast> syn::visit::Visit<'ast> for RustVisitor<'_> {
 
     fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
         if let syn::Meta::List(list) = &node.meta {
-            let lib = if self.same_crate {
-                None
+            let libs: &[String] = if self.same_crate {
+                &[]
             } else {
-                self.target.lib
+                self.target.libs
             };
-            let scan = scan_tokens(list.tokens.clone(), self.target.name, lib);
+            let scan = scan_tokens(list.tokens.clone(), self.target.name, libs);
             let at = match (scan.path, scan.literal) {
-                (Some(ident), _) if lib.is_none() || scan.lib => {
+                (Some(ident), _) if libs.is_empty() || scan.lib => {
                     Some(ident.span().byte_range().start)
                 }
                 (_, Some(literal)) => Some(literal.span().byte_range().start),
@@ -4068,14 +4951,14 @@ impl<'ast> syn::visit::Visit<'ast> for RustVisitor<'_> {
             }
             return;
         }
-        let lib = if self.same_crate {
-            None
+        let libs: &[String] = if self.same_crate {
+            &[]
         } else {
-            self.target.lib
+            self.target.libs
         };
-        let scan = scan_tokens(node.tokens.clone(), self.target.name, lib);
+        let scan = scan_tokens(node.tokens.clone(), self.target.name, libs);
         let mention = match (scan.path, scan.literal) {
-            (Some(ident), _) if lib.is_none() || scan.lib => {
+            (Some(ident), _) if libs.is_empty() || scan.lib => {
                 Some(ident.span().byte_range().start + self.offset)
             }
             (_, Some(literal)) => Some(literal.span().byte_range().start + self.offset),
@@ -4258,12 +5141,156 @@ impl Planner<'_> {
                 deps.extend(table.iter().map(|(name, _)| name.replace('-', "_")));
             }
         }
+        let package_name = document
+            .get("package")
+            .and_then(|package| package.get("name"))
+            .and_then(|name| name.as_str())
+            .map(str::to_owned);
         RustTree {
+            package_dir: Some(dir.to_owned()),
+            package_name,
             roots,
             lib_name,
             manifest_mentions: mentions,
             deps,
             ..RustTree::default()
+        }
+    }
+
+    /// Resolves which Cargo packages in the workspace depend on `def_pkg_dir`
+    /// (directly via `path` or through root `[workspace.dependencies]`), and
+    /// under which Rust crate identifier(s) each package imports it.
+    fn rust_workspace_dependents(
+        &self,
+        def_pkg_dir: Option<&str>,
+        def_pkg_name: Option<&str>,
+        def_lib_name: &str,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut ws_deps: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+        if let Ok(root_text) =
+            justless_core::text::read_regular_to_string(&self.ws.root.join("Cargo.toml"))
+            && let Ok(root_doc) = root_text.parse::<toml_edit::DocumentMut>()
+            && let Some(table) = root_doc
+                .get("workspace")
+                .and_then(|ws| ws.get("dependencies"))
+                .and_then(|deps| deps.as_table_like())
+        {
+            for (dep_key, item) in table.iter() {
+                let pkg = item
+                    .get("package")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let resolved_path = item
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .and_then(|raw| join_relative("", &raw.replace('\\', "/")));
+                ws_deps.insert(dep_key.to_owned(), (pkg, resolved_path));
+            }
+        }
+
+        let mut packages: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for manifest in self
+            .before
+            .iter()
+            .filter(|file| file_name(file) == "Cargo.toml")
+        {
+            let Ok(text) =
+                justless_core::text::read_regular_to_string(&self.ws.root.join(manifest))
+            else {
+                continue;
+            };
+            let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+                continue;
+            };
+            if doc.get("package").is_none() {
+                continue;
+            }
+            let pkg_dir = parent_dir(manifest).to_owned();
+            if def_pkg_dir == Some(pkg_dir.as_str()) {
+                packages.insert(pkg_dir, vec![def_lib_name.to_owned()]);
+                continue;
+            }
+            let mut crate_names = Vec::new();
+            let mut tables: Vec<&toml_edit::Item> =
+                ["dependencies", "dev-dependencies", "build-dependencies"]
+                    .iter()
+                    .filter_map(|key| doc.get(key))
+                    .collect();
+            if let Some(targets) = doc.get("target").and_then(|item| item.as_table_like()) {
+                for (_, target) in targets.iter() {
+                    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                        if let Some(table) = target.get(key) {
+                            tables.push(table);
+                        }
+                    }
+                }
+            }
+            for table in tables {
+                let Some(table) = table.as_table_like() else {
+                    continue;
+                };
+                for (dep_key, item) in table.iter() {
+                    let renamed_pkg = item.get("package").and_then(|v| v.as_str());
+                    let is_ws = item
+                        .get("workspace")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let direct_path = item
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .and_then(|raw| join_relative(&pkg_dir, &raw.replace('\\', "/")));
+
+                    let (resolved_path, ws_renamed) = if direct_path.is_some() {
+                        (direct_path, false)
+                    } else if is_ws {
+                        let lookup_key = renamed_pkg.unwrap_or(dep_key);
+                        if let Some((ws_pkg, ws_path)) = ws_deps.get(lookup_key) {
+                            (ws_path.clone(), ws_pkg.is_some())
+                        } else {
+                            (None, false)
+                        }
+                    } else {
+                        (None, false)
+                    };
+
+                    let matches_target = match (def_pkg_dir, resolved_path.as_deref()) {
+                        (Some(target_dir), Some(dep_dir)) => target_dir == dep_dir,
+                        (Some(_), None) if is_ws => {
+                            let effective = renamed_pkg.unwrap_or(dep_key);
+                            def_pkg_name.is_some_and(|name| name == effective)
+                        }
+                        _ => false,
+                    };
+                    if matches_target {
+                        let crate_ident = if renamed_pkg.is_some() || ws_renamed {
+                            dep_key.replace('-', "_")
+                        } else {
+                            def_lib_name.to_owned()
+                        };
+                        if !crate_names.contains(&crate_ident) {
+                            crate_names.push(crate_ident);
+                        }
+                    }
+                }
+            }
+            packages.insert(pkg_dir, crate_names);
+        }
+        packages
+    }
+
+    fn rust_owning_package<'a>(
+        packages: &'a BTreeMap<String, Vec<String>>,
+        file: &str,
+    ) -> Option<&'a Vec<String>> {
+        let mut dir = parent_dir(file);
+        loop {
+            if let Some(names) = packages.get(dir) {
+                return Some(names);
+            }
+            if dir.is_empty() {
+                return None;
+            }
+            dir = parent_dir(dir);
         }
     }
 
@@ -4293,7 +5320,14 @@ impl Planner<'_> {
                 };
                 let offset = rust_offset(&source.text, &ast);
                 let mut mods = Vec::new();
-                collect_rust_mods(&ast.items, &mut Vec::new(), &source.text, offset, &mut mods);
+                collect_rust_mods(
+                    &ast.items,
+                    &mut Vec::new(),
+                    true,
+                    &source.text,
+                    offset,
+                    &mut mods,
+                );
                 let base = if mod_rs {
                     parent_dir(&file).to_owned()
                 } else {
@@ -4338,6 +5372,7 @@ impl Planner<'_> {
                         inline: item.inline,
                         module: child_module,
                         public: item.public,
+                        inline_public: item.inline_public,
                     });
                 }
             }
@@ -4656,9 +5691,16 @@ impl Planner<'_> {
             .lib
             .then_some(tree.lib_name.as_deref())
             .flatten();
-        if decl.public
-            && let Some(lib) = lib
-        {
+        let public_path = decl.public
+            && decl.inline_public
+            && (1..decl.module.len()).all(|depth| {
+                let prefix = &decl.module[..depth];
+                tree.decls
+                    .iter()
+                    .find(|other| other.root == decl.root && other.module.as_slice() == prefix)
+                    .is_none_or(|anc| anc.public && anc.inline_public)
+            });
+        if public_path && let Some(lib) = lib {
             let reason = format!(
                 "public module of library `{lib}`: code outside this workspace that names `{lib}::{}` must change too",
                 decl.module.join("::")
@@ -4677,22 +5719,41 @@ impl Planner<'_> {
             .filter(|other| other.root == decl.root)
             .map(|other| other.module.clone())
             .collect();
-        let target = RustTarget {
-            module: &decl.module,
-            name: &decl.name,
-            new_name: &new_name,
-            lib,
-            known: &known,
-            shared_name: tree.deps.contains(&decl.name),
-        };
-        for file in self.files_of(Family::Rust) {
+        let ws_packages = lib.map(|lib_name| {
+            self.rust_workspace_dependents(
+                tree.package_dir.as_deref(),
+                tree.package_name.as_deref(),
+                lib_name,
+            )
+        });
+        let all_rust = self.files_of(Family::Rust);
+        let mut same_crate_files = Vec::new();
+        let mut external_crate_files = Vec::new();
+        for file in all_rust {
             let unit = tree
                 .units
                 .get(&file)
                 .and_then(|units| units.iter().find(|(root, _)| *root == decl.root));
-            if unit.is_none() && lib.is_none() {
-                continue;
+            if let Some((_, module)) = unit {
+                same_crate_files.push((file, module.clone()));
+            } else if lib.is_some() {
+                external_crate_files.push(file);
             }
+        }
+
+        // Pass 1: files inside the defining crate itself.
+        let mut reexported_externally = decl.public && !public_path;
+        let same_target = RustTarget {
+            module: &decl.module,
+            name: &decl.name,
+            new_name: &new_name,
+            libs: &[],
+            public_path,
+            reexported_externally: false,
+            known: &known,
+            shared_name: tree.deps.contains(&decl.name),
+        };
+        for (file, module) in same_crate_files {
             let Some(source) = self.read(&file) else {
                 continue;
             };
@@ -4700,22 +5761,20 @@ impl Planner<'_> {
                 continue;
             }
             let Ok(ast) = justless_syntax::rust_syntax::parse_file(&source.text) else {
-                if unit.is_some() {
-                    self.flag(
-                        &file,
-                        1,
-                        &decl.name,
-                        "does not parse, so its paths to the module were not checked",
-                    );
-                }
+                self.flag(
+                    &file,
+                    1,
+                    &decl.name,
+                    "does not parse, so its paths to the module were not checked",
+                );
                 continue;
             };
             let mut visitor = RustVisitor {
                 text: &source.text,
                 offset: rust_offset(&source.text, &ast),
-                target: &target,
-                same_crate: unit.is_some(),
-                module: unit.map(|(_, module)| module.clone()).unwrap_or_default(),
+                target: &same_target,
+                same_crate: true,
+                module,
                 scopes: Vec::new(),
                 edits: Vec::new(),
                 reviews: Vec::new(),
@@ -4730,7 +5789,80 @@ impl Planner<'_> {
                 self.edit(&source, range, new);
             }
             for (at, specifier, reason) in reviews {
+                if reason.contains("re-exports the module") {
+                    reexported_externally = true;
+                }
                 self.flag(&file, line_of(&source.text, at), &specifier, reason);
+            }
+        }
+
+        // Pass 2: external crates in the workspace (same-package bins/tests/examples
+        // and sibling Cargo workspace crates that depend on this library).
+        if let Some(lib_name) = lib
+            && (public_path || reexported_externally)
+        {
+            let fallback_libs = vec![lib_name.to_owned()];
+            for file in external_crate_files {
+                let effective_libs: &[String] = match ws_packages
+                    .as_ref()
+                    .and_then(|pkgs| Self::rust_owning_package(pkgs, &file))
+                {
+                    Some(names) if names.is_empty() => continue,
+                    Some(names) => names.as_slice(),
+                    None => fallback_libs.as_slice(),
+                };
+                let Some(source) = self.read(&file) else {
+                    continue;
+                };
+                if !source.text.contains(decl.name.as_str()) {
+                    continue;
+                }
+                let Ok(ast) = justless_syntax::rust_syntax::parse_file(&source.text) else {
+                    if effective_libs
+                        .iter()
+                        .any(|crate_ident| source.text.contains(crate_ident.as_str()))
+                    {
+                        self.flag(
+                            &file,
+                            1,
+                            &decl.name,
+                            "does not parse, so its cross-crate paths to the moved module were not checked",
+                        );
+                    }
+                    continue;
+                };
+                let ext_target = RustTarget {
+                    module: &decl.module,
+                    name: &decl.name,
+                    new_name: &new_name,
+                    libs: effective_libs,
+                    public_path,
+                    reexported_externally,
+                    known: &known,
+                    shared_name: tree.deps.contains(&decl.name),
+                };
+                let mut visitor = RustVisitor {
+                    text: &source.text,
+                    offset: rust_offset(&source.text, &ast),
+                    target: &ext_target,
+                    same_crate: false,
+                    module: Vec::new(),
+                    scopes: Vec::new(),
+                    edits: Vec::new(),
+                    reviews: Vec::new(),
+                };
+                let items: Vec<&syn::Item> = ast.items.iter().collect();
+                visitor.open(&items, true);
+                for item in &ast.items {
+                    syn::visit::Visit::visit_item(&mut visitor, item);
+                }
+                let RustVisitor { edits, reviews, .. } = visitor;
+                for (range, new) in edits {
+                    self.edit(&source, range, new);
+                }
+                for (at, specifier, reason) in reviews {
+                    self.flag(&file, line_of(&source.text, at), &specifier, reason);
+                }
             }
         }
         Ok(())
@@ -6873,6 +8005,450 @@ mod tests {
                 && r.reason.contains("package other")),
             "{:?}",
             no_mod.review
+        );
+    }
+
+    #[test]
+    fn c_cpp_header_move_rewrites_relative_includes_preserves_system_and_rolls_back() {
+        let (dir, ws) = workspace(&[
+            (
+                "include/types.hpp",
+                "#pragma once\nstruct OrderId { int id; };\n",
+            ),
+            (
+                "include/order.hpp",
+                concat!(
+                    "#pragma once\n",
+                    "#include <string>\n",
+                    "#include \"types.hpp\"\n",
+                    "struct Order { OrderId id; std::string name; };\n",
+                ),
+            ),
+            (
+                "include/api.hpp",
+                concat!(
+                    "#pragma once\n",
+                    "#include \"order.hpp\"\n",
+                    "#include \"./order.hpp\"\n",
+                    "// #include \"order.hpp\"\n",
+                    "inline const char* note() { return \"#include \\\"order.hpp\\\"\"; }\n",
+                ),
+            ),
+            (
+                "src/app.cpp",
+                concat!(
+                    "#include <vector>\n",
+                    "#include <order.hpp>\n",
+                    "#include \"order.hpp\"\n",
+                    "#include \"../include/order.hpp\"\n",
+                    "int main() { return 0; }\n",
+                ),
+            ),
+            ("include/util.hh", "#pragma once\nint util_val();\n"),
+            (
+                "src/u.cc",
+                "#include \"../include/util.hh\"\nint f() { return util_val(); }\n",
+            ),
+            ("src/table.inc", "int x = 1;\n"),
+            (
+                "src/consumer.c",
+                "#include \"table.inc\"\nint f(void) { return x; }\n",
+            ),
+            (
+                "src/xmacro.c",
+                "#define X(v) v\nint val =\n#include \"table.inc\"\n;\n",
+            ),
+        ]);
+
+        // 1. Move `include/order.hpp` -> `include/billing/order.hpp`:
+        //    - rewrites resolved relative includes in `api.hpp`, `app.cpp`, and moved `order.hpp`
+        //    - preserves `<vector>`, `<string>`, comments, and string literals
+        //    - flags `-I` quoted `"order.hpp"` and `<order.hpp>` in `src/app.cpp` under `needs_manual_review`
+        let plan = plan_move(&ws, "include/order.hpp", "include/billing/order.hpp", true).unwrap();
+        assert!(plan.rewriting);
+        let json = plan_json(&plan, None);
+        assert_eq!(json["import_rewriting"], true);
+        assert_eq!(json["dry_run"], true);
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/app.cpp" && r.specifier == "<order.hpp>"),
+            "angle-bracket match must be listed for review: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review.iter().any(|r| r.file == "src/app.cpp"
+                && r.specifier == "order.hpp"
+                && r.reason.contains("-I")),
+            "unresolvable -I quoted include must be listed for review: {:?}",
+            plan.review
+        );
+        assert!(
+            !plan
+                .review
+                .iter()
+                .any(|r| r.specifier.contains("vector") || r.specifier.contains("string")),
+            "unrelated system headers must not appear in review: {:?}",
+            plan.review
+        );
+
+        // 2. Stale digest check before apply: modifying `include/api.hpp` aborts with 0 files changed.
+        let api_path = dir.path().join("include/api.hpp");
+        let api_orig = fs::read_to_string(&api_path).unwrap();
+        fs::write(&api_path, format!("{api_orig}// concurrent edit\n")).unwrap();
+        let before_abort = snapshot(dir.path());
+        let stale_err = apply_move(&ws, &plan).unwrap_err().to_string();
+        assert!(stale_err.contains("stale plan"), "{stale_err}");
+        assert_eq!(snapshot(dir.path()), before_abort);
+        fs::write(&api_path, &api_orig).unwrap();
+
+        // 3. Syntax-gate rejection aborts cleanly with 0 files changed.
+        let mut bad_plan = plan.clone();
+        let app_entry = bad_plan
+            .files
+            .iter_mut()
+            .find(|f| f.path == "src/app.cpp")
+            .unwrap();
+        app_entry.edits[0].new = "broken\"\nint ((( = ; \"".to_owned();
+        let before_gate = snapshot(dir.path());
+        let gate_err = apply_move(&ws, &bad_plan).unwrap_err().to_string();
+        assert!(gate_err.contains("unparseable"), "{gate_err}");
+        assert_eq!(snapshot(dir.path()), before_gate);
+
+        // 4. Clean apply succeeds atomically.
+        let revisions = apply_move(&ws, &plan).unwrap();
+        assert_eq!(revisions.len(), 3);
+        assert!(!dir.path().join("include/order.hpp").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("include/billing/order.hpp")).unwrap(),
+            concat!(
+                "#pragma once\n",
+                "#include <string>\n",
+                "#include \"../types.hpp\"\n",
+                "struct Order { OrderId id; std::string name; };\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("include/api.hpp")).unwrap(),
+            concat!(
+                "#pragma once\n",
+                "#include \"billing/order.hpp\"\n",
+                "#include \"./billing/order.hpp\"\n",
+                "// #include \"order.hpp\"\n",
+                "inline const char* note() { return \"#include \\\"order.hpp\\\"\"; }\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/app.cpp")).unwrap(),
+            concat!(
+                "#include <vector>\n",
+                "#include <order.hpp>\n",
+                "#include \"order.hpp\"\n",
+                "#include \"../include/billing/order.hpp\"\n",
+                "int main() { return 0; }\n",
+            )
+        );
+
+        // 5. `.hh` and `.inc` moves rewrite their relative includes cleanly.
+        let hh_plan = plan_move(&ws, "include/util.hh", "include/core/util.hh", true).unwrap();
+        apply_move(&ws, &hh_plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/u.cc")).unwrap(),
+            "#include \"../include/core/util.hh\"\nint f() { return util_val(); }\n"
+        );
+
+        let inc_plan = plan_move(&ws, "src/table.inc", "src/gen/table.inc", true).unwrap();
+        assert!(
+            inc_plan
+                .review
+                .iter()
+                .any(|r| r.file == "src/xmacro.c" && r.reason.contains("unparseable")),
+            "X-macro #include inside ERROR node must be flagged under needs_manual_review: {:?}",
+            inc_plan.review
+        );
+        apply_move(&ws, &inc_plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/consumer.c")).unwrap(),
+            "#include \"gen/table.inc\"\nint f(void) { return x; }\n"
+        );
+        // Unparseable X-macro file stays untouched rather than risking corruption.
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/xmacro.c")).unwrap(),
+            "#define X(v) v\nint val =\n#include \"table.inc\"\n;\n"
+        );
+    }
+
+    #[test]
+    fn zig_move_rewrites_relative_imports_ignores_std_and_flags_dynamic_and_build() {
+        let (dir, ws) = workspace(&[
+            ("src/helper.zig", "pub fn one() i32 { return 1; }\n"),
+            (
+                "src/math.zig",
+                concat!(
+                    "const std = @import(\"std\");\n",
+                    "const helper = @import(\"./helper.zig\");\n",
+                    "pub fn add(a: i32) i32 { return a + helper.one(); }\n",
+                ),
+            ),
+            (
+                "src/main.zig",
+                concat!(
+                    "const std = @import(\"std\");\n",
+                    "const builtin = @import(\"builtin\");\n",
+                    "const httpz = @import(\"httpz\");\n",
+                    "const m1 = @import(\"./math.zig\");\n",
+                    "const m2 = @import(\"math.zig\");\n",
+                    "const pkg = @import(\"math\");\n",
+                    "const dyn = @import(dyn_path);\n",
+                    "// @import(\"./math.zig\")\n",
+                    "const s = \"@import(\\\"./math.zig\\\")\";\n",
+                ),
+            ),
+            (
+                "src/sub/worker.zig",
+                concat!(
+                    "const math = @import(\"../math.zig\");\n",
+                    "const nonrel = @import(\"src/math.zig\");\n",
+                    "pub fn run() i32 { return math.add(1); }\n",
+                ),
+            ),
+            (
+                "build.zig",
+                concat!(
+                    "const std = @import(\"std\");\n",
+                    "pub fn build(b: *std.Build) void {\n",
+                    "    _ = b.path(\"src/math.zig\");\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        let plan = plan_move(&ws, "src/math.zig", "src/core/math.zig", true).unwrap();
+        assert!(plan.rewriting);
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/main.zig" && r.specifier == "math"),
+            "non-relative package import matching stem should be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/main.zig" && r.specifier.contains("@import(dyn_path)")),
+            "dynamic @import should be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "src/sub/worker.zig" && r.specifier == "src/math.zig"),
+            "non-relative path import should be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            plan.review
+                .iter()
+                .any(|r| r.file == "build.zig" && r.specifier == "src/math.zig"),
+            "build.zig path mention should be flagged: {:?}",
+            plan.review
+        );
+        assert!(
+            !plan
+                .review
+                .iter()
+                .any(|r| matches!(r.specifier.as_str(), "std" | "builtin" | "httpz")),
+            "std/builtin/unrelated package must never be flagged: {:?}",
+            plan.review
+        );
+
+        apply_move(&ws, &plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/core/math.zig")).unwrap(),
+            concat!(
+                "const std = @import(\"std\");\n",
+                "const helper = @import(\"../helper.zig\");\n",
+                "pub fn add(a: i32) i32 { return a + helper.one(); }\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/main.zig")).unwrap(),
+            concat!(
+                "const std = @import(\"std\");\n",
+                "const builtin = @import(\"builtin\");\n",
+                "const httpz = @import(\"httpz\");\n",
+                "const m1 = @import(\"./core/math.zig\");\n",
+                "const m2 = @import(\"core/math.zig\");\n",
+                "const pkg = @import(\"math\");\n",
+                "const dyn = @import(dyn_path);\n",
+                "// @import(\"./math.zig\")\n",
+                "const s = \"@import(\\\"./math.zig\\\")\";\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/sub/worker.zig")).unwrap(),
+            concat!(
+                "const math = @import(\"../core/math.zig\");\n",
+                "const nonrel = @import(\"src/math.zig\");\n",
+                "pub fn run() i32 { return math.add(1); }\n",
+            )
+        );
+    }
+
+    #[test]
+    fn rust_workspace_cross_crate_move_rewrites_dependents_aliases_and_flags_reexports() {
+        let (dir, ws) = workspace(&[
+            (
+                "Cargo.toml",
+                concat!(
+                    "[workspace]\n",
+                    "members = [\"crates/*\"]\n",
+                    "[workspace.dependencies]\n",
+                    "foo-ws = { package = \"foo\", path = \"crates/foo\" }\n",
+                ),
+            ),
+            (
+                "crates/foo/Cargo.toml",
+                "[package]\nname = \"foo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "crates/foo/src/lib.rs",
+                "pub mod bar;\nmod internal;\nmod priv_mod;\npub fn priv_mod() -> i32 { 9 }\npub use internal::secret;\n",
+            ),
+            ("crates/foo/src/bar.rs", "pub fn calc() -> i32 { 42 }\n"),
+            (
+                "crates/foo/src/priv_mod.rs",
+                "pub fn inner() -> i32 { 1 }\n",
+            ),
+            ("crates/foo/src/internal.rs", "pub mod secret;\n"),
+            (
+                "crates/foo/src/internal/secret.rs",
+                "pub fn hidden() -> i32 { 7 }\n",
+            ),
+            (
+                "crates/app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfoo = { path = \"../foo\" }\n",
+            ),
+            (
+                "crates/app/src/main.rs",
+                concat!(
+                    "extern crate foo as ext_foo;\n",
+                    "use foo::bar;\n",
+                    "use foo::bar::*;\n",
+                    "use foo::priv_mod;\n",
+                    "fn main() { let _ = foo::bar::calc() + bar::calc() + calc() + ext_foo::bar::calc() + priv_mod(); }\n",
+                ),
+            ),
+            (
+                "crates/aliased/Cargo.toml",
+                "[package]\nname = \"aliased\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmy_foo = { package = \"foo\", path = \"../foo\" }\n",
+            ),
+            (
+                "crates/aliased/src/lib.rs",
+                "use my_foo::bar::calc;\npub fn f() -> i32 { calc() + my_foo::bar::calc() }\n",
+            ),
+            (
+                "crates/ws_dep/Cargo.toml",
+                "[package]\nname = \"ws_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfoo-ws = { workspace = true }\n",
+            ),
+            (
+                "crates/ws_dep/src/lib.rs",
+                "use foo_ws::bar::calc;\npub fn f() -> i32 { calc() }\n",
+            ),
+            (
+                "crates/unrelated/Cargo.toml",
+                "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfoo = \"1.0\"\n",
+            ),
+            (
+                "crates/unrelated/src/lib.rs",
+                "use foo::bar::ext_fn;\npub fn keep() -> i32 { ext_fn() }\n",
+            ),
+            (
+                "crates/reexport_user/Cargo.toml",
+                "[package]\nname = \"reexport_user\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfoo = { path = \"../foo\" }\n",
+            ),
+            (
+                "crates/reexport_user/src/lib.rs",
+                "use foo::secret::hidden;\npub fn f() -> i32 { hidden() }\n",
+            ),
+        ]);
+
+        // 1. Move public module `crates/foo/src/bar.rs` -> `crates/foo/src/baz.rs`.
+        let plan = plan_move(&ws, "crates/foo/src/bar.rs", "crates/foo/src/baz.rs", true).unwrap();
+        apply_move(&ws, &plan).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join("crates/foo/src/lib.rs")).unwrap(),
+            "pub mod baz;\nmod internal;\nmod priv_mod;\npub fn priv_mod() -> i32 { 9 }\npub use internal::secret;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("crates/app/src/main.rs")).unwrap(),
+            concat!(
+                "extern crate foo as ext_foo;\n",
+                "use foo::baz;\n",
+                "use foo::baz::*;\n",
+                "use foo::priv_mod;\n",
+                "fn main() { let _ = foo::baz::calc() + baz::calc() + calc() + ext_foo::baz::calc() + priv_mod(); }\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("crates/aliased/src/lib.rs")).unwrap(),
+            "use my_foo::baz::calc;\npub fn f() -> i32 { calc() + my_foo::baz::calc() }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("crates/ws_dep/src/lib.rs")).unwrap(),
+            "use foo_ws::baz::calc;\npub fn f() -> i32 { calc() }\n"
+        );
+        // Unrelated sibling crate depending on external `foo = "1.0"` stays untouched!
+        assert_eq!(
+            fs::read_to_string(dir.path().join("crates/unrelated/src/lib.rs")).unwrap(),
+            "use foo::bar::ext_fn;\npub fn keep() -> i32 { ext_fn() }\n"
+        );
+
+        // 2. Move re-exported module `crates/foo/src/internal/secret.rs` -> `crates/foo/src/internal/vault.rs`.
+        //    Sibling crate referencing `foo::secret::hidden` via the re-export MUST be listed under
+        //    `needs_manual_review` (never silently broken!).
+        let reexport_plan = plan_move(
+            &ws,
+            "crates/foo/src/internal/secret.rs",
+            "crates/foo/src/internal/vault.rs",
+            true,
+        )
+        .unwrap();
+        assert!(
+            reexport_plan
+                .review
+                .iter()
+                .any(|r| r.file == "crates/reexport_user/src/lib.rs"
+                    && r.reason.contains("re-export")),
+            "cross-crate user of re-exported module must be flagged for manual review: {:?}",
+            reexport_plan.review
+        );
+        apply_move(&ws, &reexport_plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("crates/foo/src/lib.rs")).unwrap(),
+            "pub mod baz;\nmod internal;\nmod priv_mod;\npub fn priv_mod() -> i32 { 9 }\npub use internal::vault;\n"
+        );
+
+        // 3. Moving a PRIVATE module `crates/foo/src/priv_mod.rs` -> `crates/foo/src/priv_v2.rs`
+        //    must NOT falsely rewrite `crates/app`'s `use foo::priv_mod;` (which imports `pub fn priv_mod`).
+        let priv_plan = plan_move(
+            &ws,
+            "crates/foo/src/priv_mod.rs",
+            "crates/foo/src/priv_v2.rs",
+            true,
+        )
+        .unwrap();
+        assert!(
+            edits_of(&priv_plan, "crates/app/src/main.rs").is_empty(),
+            "private module move must not touch sibling crate's public fn import: {:?}",
+            edits_of(&priv_plan, "crates/app/src/main.rs")
+        );
+        apply_move(&ws, &priv_plan).unwrap();
+        assert!(
+            fs::read_to_string(dir.path().join("crates/app/src/main.rs"))
+                .unwrap()
+                .contains("use foo::priv_mod;")
         );
     }
 }

@@ -55,6 +55,9 @@ pub struct RenamePlan {
     pub definition_file: String,
     pub definition_line: usize,
     pub files: Vec<FileRename>,
+    /// Non-fatal manual-review notes (e.g. files referencing the symbol outside
+    /// an explicit `--file` scope).
+    pub warnings: Vec<String>,
 }
 
 impl RenamePlan {
@@ -484,6 +487,7 @@ fn plan_rust_member_rename(
         definition_file: member.def_file,
         definition_line: member.def_line,
         files,
+        warnings: Vec::new(),
     })
 }
 
@@ -786,6 +790,7 @@ pub fn plan_symbol_rename(
         definition_file: def.location.file.clone(),
         definition_line: def.declaration,
         files,
+        warnings: discovery.warnings,
     })
 }
 
@@ -1031,8 +1036,37 @@ pub fn apply_symbol_rename(workspace: &Workspace, plan: &RenamePlan) -> Result<R
     })
 }
 
+/// Reconstructs the post-rename preview of a single line from its `before`
+/// snippet and planned spans on that line. Returns `None` if a span lies
+/// outside the clipped snippet window.
+fn preview_line_after(plan: &RenamePlan, before: &str, spans: &[&RenameSpan]) -> Option<String> {
+    let mut ordered: Vec<&RenameSpan> = spans.to_vec();
+    ordered.sort_by(|a, b| b.column.cmp(&a.column));
+    let mut after = before.to_owned();
+    for span in ordered {
+        let char_idx = span.column.checked_sub(1)?;
+        let (start_byte, _) = before.char_indices().nth(char_idx)?;
+        let span_len = span.bytes.len();
+        let end_byte = start_byte.checked_add(span_len)?;
+        if end_byte > after.len() || !after.is_char_boundary(end_byte) {
+            return None;
+        }
+        let slice = &after[start_byte..end_byte];
+        let valid_slice = slice == plan.old_name
+            || slice.strip_prefix("r#") == Some(plan.old_name.as_str())
+            || (span.replacement.is_some() && is_rust_shorthand_field_pat(slice, &plan.old_name));
+        if !valid_slice {
+            return None;
+        }
+        let replacement = span.replacement.as_deref().unwrap_or(&plan.new_name);
+        after.replace_range(start_byte..end_byte, replacement);
+    }
+    Some(clipped(&after, 120))
+}
+
 /// Renders a compact, high-signal preview of `plan` with per-file revisions,
-/// occurrence counts, and `L<line>` snippets.
+/// occurrence counts, `L<line>` before → after previews, and any manual-review
+/// warnings.
 pub fn render_rename_plan(plan: &RenamePlan, dry_run: bool) -> String {
     let total = plan.total_replacements();
     let tag = if dry_run { "rename dry-run" } else { "rename" };
@@ -1067,22 +1101,91 @@ pub fn render_rename_plan(plan: &RenamePlan, dry_run: bool) -> String {
             "{} · rev {} · {count} {word}",
             file.path, file.revision
         );
-        let mut by_line: BTreeMap<usize, (&str, usize)> = BTreeMap::new();
+        let mut by_line: BTreeMap<usize, Vec<&RenameSpan>> = BTreeMap::new();
         for span in &file.replacements {
-            by_line
-                .entry(span.line)
-                .and_modify(|(_, n)| *n += 1)
-                .or_insert((span.snippet.as_str(), 1));
+            by_line.entry(span.line).or_default().push(span);
         }
-        for (line, (snippet, count)) in by_line {
-            if count > 1 {
-                let _ = writeln!(out, "  L{line} (×{count}): {snippet}");
+        for (line, spans) in by_line {
+            let before = spans[0].snippet.as_str();
+            let count = spans.len();
+            let prefix = if count > 1 {
+                format!("  L{line} (×{count}): ")
             } else {
-                let _ = writeln!(out, "  L{line}: {snippet}");
+                format!("  L{line}: ")
+            };
+            if let Some(after) = preview_line_after(plan, before, &spans)
+                && after != before
+            {
+                let _ = writeln!(out, "{prefix}{before} → {after}");
+            } else {
+                let target = spans[0].replacement.as_deref().unwrap_or(&plan.new_name);
+                let _ = writeln!(out, "{prefix}{before} ({} → {target})", plan.old_name);
             }
         }
     }
+    if !plan.warnings.is_empty() {
+        let _ = writeln!(out, "needs_manual_review ({}):", plan.warnings.len());
+        for warning in &plan.warnings {
+            let _ = writeln!(out, "  {warning}");
+        }
+    }
     out
+}
+
+/// Formats a [`RenamePlan`] as structured JSON including exact file paths,
+/// line/column offsets, before/after line previews, and `needs_manual_review`
+/// warnings.
+pub fn rename_plan_json(plan: &RenamePlan, dry_run: bool) -> serde_json::Value {
+    let files: Vec<serde_json::Value> = plan
+        .files
+        .iter()
+        .map(|file| {
+            let mut lines: Vec<usize> = file.replacements.iter().map(|span| span.line).collect();
+            lines.sort_unstable();
+            lines.dedup();
+            let occurrences: Vec<serde_json::Value> = file
+                .replacements
+                .iter()
+                .map(|span| {
+                    let after = preview_line_after(plan, &span.snippet, &[span])
+                        .unwrap_or_else(|| span.snippet.clone());
+                    let new_text = span
+                        .replacement
+                        .as_deref()
+                        .unwrap_or(plan.new_name.as_str());
+                    serde_json::json!({
+                        "line": span.line,
+                        "column": span.column,
+                        "start": span.bytes.start,
+                        "end": span.bytes.end,
+                        "old": plan.old_name,
+                        "new": new_text,
+                        "before": span.snippet,
+                        "after": after,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "path": file.path,
+                "revision": file.revision,
+                "replacements": file.replacements.len(),
+                "lines": lines,
+                "occurrences": occurrences,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "dry_run": dry_run,
+        "symbol": plan.qualified,
+        "kind": plan.kind,
+        "definition_file": plan.definition_file,
+        "definition_line": plan.definition_line,
+        "old_name": plan.old_name,
+        "new_name": plan.new_name,
+        "files": files,
+        "total_replacements": plan.total_replacements(),
+        "needs_manual_review": plan.warnings,
+    })
 }
 
 pub fn write_rename_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -3699,6 +3802,51 @@ struct RenameDiscovery {
     go_import_path: Option<String>,
     go_package: Option<String>,
     ts_config: Option<JsTsConfig>,
+    warnings: Vec<String>,
+}
+
+/// Tree-sitter language families without full cross-file import/package/overload
+/// resolution in `rename.rs`: safe same-file lexical renames are allowed, while
+/// cross-file references fail closed unless explicitly scoped with `--file`.
+fn is_same_file_only_polyglot(family: Grammar) -> bool {
+    !matches!(
+        family,
+        Grammar::JavaScript | Grammar::Python | Grammar::Go | Grammar::Sql
+    )
+}
+
+/// Returns `true` when `text` contains at least one non-comment, non-string
+/// Tree-sitter identifier leaf equal to `ident`.
+fn file_has_ts_identifier(
+    parser_slot: &mut Option<tree_sitter::Parser>,
+    cached_lang: &mut Option<Grammar>,
+    grammar: Grammar,
+    text: &str,
+    ident: &str,
+) -> bool {
+    if !contains_ident_word(text, ident) {
+        return false;
+    }
+    let Some((parse_grammar, masked, tree)) =
+        parse_polyglot_for_rename(parser_slot, cached_lang, grammar, text)
+    else {
+        return true;
+    };
+    let parse_input = masked.as_deref().unwrap_or(text);
+    let mut found = false;
+    walk_nodes(&tree, |node| {
+        if found || node.kind().contains("comment") {
+            return false;
+        }
+        if is_treesitter_identifier(parse_grammar, node)
+            && parse_input.get(node.byte_range()) == Some(ident)
+        {
+            found = true;
+            return false;
+        }
+        true
+    });
+    found
 }
 
 fn polyglot_source_stem(source_file: &str, family: Grammar) -> String {
@@ -3747,6 +3895,9 @@ fn discover_rename_files(
     let mut go_import_path = None;
     let mut go_package = None;
     let mut ts_config = None;
+    let mut warnings = Vec::new();
+    let mut same_file_only_refs: BTreeSet<String> = BTreeSet::new();
+    let mut same_file_only_lang: Option<&'static str> = None;
     candidates.insert(def.location.file.clone());
     polyglot_sources.insert(def.location.file.clone());
     polyglot_bare_allowed.insert(def.location.file.clone());
@@ -3962,6 +4113,31 @@ fn discover_rename_files(
                 candidates.retain(|file| verified_importers.contains(file.as_str()));
                 importing_target.retain(|file| candidates.contains(file.as_str()));
             }
+        } else if def_family.is_some_and(is_same_file_only_polyglot) {
+            let def_grammar = index
+                .grammar(&def.location.file)
+                .or_else(|| Grammar::for_file(&def.location.file));
+            same_file_only_lang = Some(def_grammar.map_or("this language", Grammar::name));
+            for (file, grammar) in &same_family_files {
+                if file == &def.location.file {
+                    continue;
+                }
+                let referenced = candidates.contains(file)
+                    || Snapshot::open(workspace, file).is_ok_and(|snap| {
+                        file_has_ts_identifier(
+                            &mut ts_parser,
+                            &mut ts_lang,
+                            *grammar,
+                            &snap.text,
+                            old_name,
+                        )
+                    });
+                if referenced {
+                    same_file_only_refs.insert(file.clone());
+                }
+            }
+            candidates.retain(|file| file == &def.location.file);
+            importing_target.retain(|file| file == &def.location.file);
         } else {
             if def_family == Some(Grammar::JavaScript) {
                 ts_config = load_js_ts_config(workspace);
@@ -4108,6 +4284,8 @@ fn discover_rename_files(
         }
     }
 
+    let mut filter_matches_other_ref = false;
+    let mut filter_allows_only_def = false;
     if let Some(filters) = include_files {
         let target_lang = rename_lang_for_file(index, workspace, &def.location.file);
         let mut normalized = Vec::with_capacity(filters.len());
@@ -4117,9 +4295,9 @@ fn discover_rename_files(
         let whole_workspace = normalized
             .iter()
             .any(|entry| matches!(entry, RenameFilter::WholeWorkspace));
-        if !whole_workspace {
-            candidates.retain(|file| {
-                normalized.iter().any(|entry| match entry {
+        let filter_matches = |file: &str| {
+            whole_workspace
+                || normalized.iter().any(|entry| match entry {
                     RenameFilter::WholeWorkspace => true,
                     RenameFilter::Path(prefix) => {
                         file == prefix
@@ -4128,8 +4306,17 @@ fn discover_rename_files(
                                 .is_some_and(|rest| rest.starts_with('/'))
                     }
                 })
-            });
+        };
+        if !whole_workspace {
+            candidates.retain(|file| filter_matches(file));
         }
+        filter_matches_other_ref = same_file_only_refs.iter().any(|file| filter_matches(file));
+        filter_allows_only_def = !whole_workspace
+            && !filter_matches_other_ref
+            && normalized.iter().all(|entry| match entry {
+                RenameFilter::WholeWorkspace => false,
+                RenameFilter::Path(p) => p == &def.location.file,
+            });
         for entry in &normalized {
             let RenameFilter::Path(path_str) = entry else {
                 continue;
@@ -4145,11 +4332,40 @@ fn discover_rename_files(
                     def.qualified,
                     def.location.file
                 );
+                if same_file_only_lang.is_some() && path_str != &def.location.file {
+                    filter_matches_other_ref = true;
+                }
                 if candidates.insert(path_str.clone()) {
                     polyglot_bare_allowed.insert(path_str.clone());
                 }
             }
         }
+    }
+
+    if let Some(lang_name) = same_file_only_lang
+        && !same_file_only_refs.is_empty()
+    {
+        let shown: Vec<&str> = same_file_only_refs
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect();
+        let more = same_file_only_refs.len().saturating_sub(shown.len());
+        let listed = if more > 0 {
+            format!("{} and {more} more", shown.join(", "))
+        } else {
+            shown.join(", ")
+        };
+        if include_files.is_none() || filter_matches_other_ref || !filter_allows_only_def {
+            bail!(
+                "cross-file rename of `{}` ({lang_name}) cannot be soundly resolved: `{old_name}` is also referenced in {listed} (cross-file package/import/overload resolution is not supported for {lang_name}); pass --file {} for a same-file rename or update cross-file callers manually",
+                def.qualified,
+                def.location.file
+            );
+        }
+        warnings.push(format!(
+            "other workspace file(s) also reference `{old_name}` outside --file scope: {listed}; update them manually"
+        ));
     }
 
     Ok(RenameDiscovery {
@@ -4162,6 +4378,7 @@ fn discover_rename_files(
         go_import_path,
         go_package,
         ts_config,
+        warnings,
     })
 }
 
@@ -9293,10 +9510,11 @@ fn add_shadow(map: &mut ShadowMap, name: &str, range: Range<usize>) {
 fn collect_treesitter_shadow_map(
     tree: &tree_sitter::Tree,
     text: &str,
-    family: Grammar,
+    grammar: Grammar,
     ctx: &PolyglotRenameCtx<'_>,
     namespaces: &BTreeSet<String>,
 ) -> (ShadowMap, ShadowMap) {
+    let family = grammar.family();
     let mut shadows: ShadowMap = BTreeMap::new();
     let mut type_shadows: ShadowMap = BTreeMap::new();
     let mut tracked: BTreeSet<&str> = BTreeSet::new();
@@ -9756,11 +9974,1696 @@ fn collect_treesitter_shadow_map(
                 },
                 _ => {}
             }
+            collect_other_lang_shadows(
+                grammar,
+                node,
+                text,
+                ctx,
+                &tracked,
+                &mut shadows,
+                &mut type_shadows,
+            );
         }
 
         !skip_subtree
     });
     (shadows, type_shadows)
+}
+
+fn enclosing_kind_end(node: tree_sitter::Node<'_>, kinds: &[&str], total_len: usize) -> usize {
+    let mut cur = node.parent();
+    while let Some(anc) = cur {
+        if kinds.contains(&anc.kind()) {
+            return anc.end_byte();
+        }
+        cur = anc.parent();
+    }
+    total_len
+}
+
+fn enclosing_kind_node<'a>(
+    node: tree_sitter::Node<'a>,
+    kinds: &[&str],
+) -> Option<tree_sitter::Node<'a>> {
+    let mut cur = node.parent();
+    while let Some(anc) = cur {
+        if kinds.contains(&anc.kind()) {
+            return Some(anc);
+        }
+        cur = anc.parent();
+    }
+    None
+}
+
+/// Extracts the declared identifier node from a C/C++ declarator subtree
+/// (unwrapping pointers, references, arrays, parenthesized and init declarators).
+fn cpp_declarator_ident<'a>(mut node: tree_sitter::Node<'a>) -> Option<tree_sitter::Node<'a>> {
+    for _ in 0..16 {
+        match node.kind() {
+            "identifier" => return Some(node),
+            "init_declarator"
+            | "pointer_declarator"
+            | "reference_declarator"
+            | "array_declarator"
+            | "parenthesized_declarator"
+            | "function_declarator" => {
+                node = node
+                    .child_by_field_name("declarator")
+                    .or_else(|| node.named_child(0))?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Collects lexical-scope shadows for Tree-sitter languages beyond JS/TS,
+/// Python, and Go (Kotlin, Swift, Dart, Java, C#, C/C++, Ruby, PHP, Zig).
+fn collect_other_lang_shadows(
+    grammar: Grammar,
+    node: tree_sitter::Node<'_>,
+    text: &str,
+    ctx: &PolyglotRenameCtx<'_>,
+    tracked: &BTreeSet<&str>,
+    shadows: &mut ShadowMap,
+    type_shadows: &mut ShadowMap,
+) {
+    let kind = node.kind();
+    let def_owner = symbol_short_and_scope(ctx.def_qualified)
+        .1
+        .and_then(|s| s.rsplit("::").next())
+        .filter(|s| *s != ctx.def_file);
+    let is_member_def =
+        matches!(ctx.def_kind, "method" | "field" | "property") && def_owner.is_some();
+
+    match grammar {
+        Grammar::Kotlin => match kind {
+            "function_declaration" | "secondary_constructor" => {
+                let body = (0..node.named_child_count())
+                    .filter_map(|i| node.named_child(i as u32))
+                    .find(|c| matches!(c.kind(), "function_body" | "block"));
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ch.kind() == "function_value_parameters" {
+                        let mut pcur = ch.walk();
+                        for param in ch.named_children(&mut pcur) {
+                            if param.kind() == "parameter" {
+                                let mut icur = param.walk();
+                                if let Some(id) = param.named_children(&mut icur).find(|c| {
+                                    matches!(c.kind(), "identifier" | "simple_identifier")
+                                }) {
+                                    let name = node_text(id, text);
+                                    if tracked.contains(name) {
+                                        add_shadow(shadows, name, id.byte_range());
+                                        if let Some(b) = body {
+                                            add_shadow(shadows, name, b.byte_range());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "class_parameter" => {
+                let mut cur = node.walk();
+                if let Some(id) = node
+                    .named_children(&mut cur)
+                    .find(|c| matches!(c.kind(), "identifier" | "simple_identifier"))
+                {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) && !is_member_def {
+                        add_shadow(shadows, name, id.byte_range());
+                        if let Some(cls) =
+                            enclosing_kind_node(node, &["class_declaration", "object_declaration"])
+                        {
+                            let mut ccur = cls.walk();
+                            if let Some(body) = cls
+                                .named_children(&mut ccur)
+                                .find(|c| matches!(c.kind(), "class_body" | "enum_class_body"))
+                            {
+                                add_shadow(shadows, name, body.byte_range());
+                            }
+                        }
+                    }
+                }
+            }
+            "property_declaration" => {
+                let parent_kind = node.parent().map_or("", |p| p.kind());
+                let in_block = matches!(
+                    parent_kind,
+                    "block"
+                        | "statements"
+                        | "function_body"
+                        | "lambda_literal"
+                        | "control_structure_body"
+                );
+                let in_class = matches!(parent_kind, "class_body" | "enum_class_body");
+                if in_block || (in_class && !is_member_def) {
+                    let scope_end = if in_block {
+                        enclosing_kind_end(
+                            node,
+                            &[
+                                "block",
+                                "statements",
+                                "function_body",
+                                "lambda_literal",
+                                "control_structure_body",
+                            ],
+                            text.len(),
+                        )
+                    } else {
+                        node.parent().map_or(text.len(), |p| p.end_byte())
+                    };
+                    let mut cur = node.walk();
+                    for ch in node.named_children(&mut cur) {
+                        if ch.kind() == "variable_declaration" {
+                            let mut vcur = ch.walk();
+                            if let Some(id) = ch
+                                .named_children(&mut vcur)
+                                .find(|c| matches!(c.kind(), "identifier" | "simple_identifier"))
+                            {
+                                let name = node_text(id, text);
+                                if tracked.contains(name) {
+                                    add_shadow(shadows, name, id.byte_range());
+                                    if in_block {
+                                        add_shadow(shadows, name, node.end_byte()..scope_end);
+                                    } else if let Some(p) = node.parent() {
+                                        add_shadow(shadows, name, p.byte_range());
+                                    }
+                                }
+                            }
+                        } else if ch.kind() == "multi_variable_declaration" {
+                            let mut mcur = ch.walk();
+                            for vd in ch.named_children(&mut mcur) {
+                                let mut vcur = vd.walk();
+                                if let Some(id) = vd.named_children(&mut vcur).find(|c| {
+                                    matches!(c.kind(), "identifier" | "simple_identifier")
+                                }) {
+                                    let name = node_text(id, text);
+                                    if tracked.contains(name) {
+                                        add_shadow(shadows, name, id.byte_range());
+                                        add_shadow(shadows, name, node.end_byte()..scope_end);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "lambda_literal" => {
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ch.kind() == "lambda_parameters" {
+                        let mut pcur = ch.walk();
+                        for p in ch.named_children(&mut pcur) {
+                            let mut icur = p.walk();
+                            for id in p.named_children(&mut icur) {
+                                if matches!(id.kind(), "identifier" | "simple_identifier") {
+                                    let name = node_text(id, text);
+                                    if tracked.contains(name) {
+                                        add_shadow(shadows, name, node.byte_range());
+                                    }
+                                }
+                            }
+                            if matches!(p.kind(), "identifier" | "simple_identifier") {
+                                let name = node_text(p, text);
+                                if tracked.contains(name) {
+                                    add_shadow(shadows, name, node.byte_range());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "for_statement" => {
+                let mut cur = node.walk();
+                let children: Vec<_> = node.named_children(&mut cur).collect();
+                if let Some(body) = children.last().copied() {
+                    for ch in &children[..children.len().saturating_sub(1)] {
+                        if ch.kind() == "variable_declaration" {
+                            let mut vcur = ch.walk();
+                            if let Some(id) = ch
+                                .named_children(&mut vcur)
+                                .find(|c| matches!(c.kind(), "identifier" | "simple_identifier"))
+                            {
+                                let name = node_text(id, text);
+                                if tracked.contains(name) {
+                                    add_shadow(shadows, name, id.byte_range());
+                                    add_shadow(shadows, name, body.byte_range());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "catch_block" => {
+                let mut cur = node.walk();
+                if let Some(id) = node
+                    .named_children(&mut cur)
+                    .find(|c| matches!(c.kind(), "identifier" | "simple_identifier"))
+                {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        add_shadow(shadows, name, node.byte_range());
+                    }
+                }
+            }
+            "type_parameter" => {
+                let mut cur = node.walk();
+                if let Some(id) = node
+                    .named_children(&mut cur)
+                    .find(|c| matches!(c.kind(), "identifier" | "simple_identifier"))
+                {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        let scope = node
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .map_or_else(|| node.byte_range(), |gp| gp.byte_range());
+                        add_shadow(type_shadows, name, scope.clone());
+                        add_shadow(shadows, name, scope);
+                    }
+                }
+            }
+            "import_alias" => {
+                let mut cur = node.walk();
+                if let Some(id) = node
+                    .named_children(&mut cur)
+                    .find(|c| matches!(c.kind(), "identifier" | "simple_identifier"))
+                {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        add_shadow(shadows, name, 0..text.len());
+                        add_shadow(type_shadows, name, 0..text.len());
+                    }
+                }
+            }
+            _ => {}
+        },
+        Grammar::Swift => match kind {
+            "function_declaration" | "init_declaration" | "subscript_declaration" => {
+                let body = node.child_by_field_name("body").or_else(|| {
+                    (0..node.named_child_count())
+                        .filter_map(|i| node.named_child(i as u32))
+                        .find(|c| matches!(c.kind(), "function_body" | "statements"))
+                });
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ch.kind() == "parameter" {
+                        let name_node = ch.child_by_field_name("name").or_else(|| {
+                            let mut icur = ch.walk();
+                            ch.named_children(&mut icur)
+                                .filter(|c| c.kind() == "simple_identifier")
+                                .last()
+                        });
+                        if let Some(id) = name_node {
+                            let name = node_text(id, text);
+                            if tracked.contains(name) {
+                                add_shadow(shadows, name, id.byte_range());
+                                if let Some(b) = body {
+                                    add_shadow(shadows, name, b.byte_range());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "property_declaration" => {
+                let parent_kind = node.parent().map_or("", |p| p.kind());
+                let in_block = matches!(
+                    parent_kind,
+                    "function_body" | "statements" | "block" | "lambda_literal" | "switch_entry"
+                );
+                let in_type = matches!(
+                    parent_kind,
+                    "class_body" | "enum_class_body" | "protocol_body"
+                );
+                if in_block || (in_type && !is_member_def) {
+                    let scope_end = enclosing_kind_end(
+                        node,
+                        &["function_body", "statements", "block", "lambda_literal"],
+                        text.len(),
+                    );
+                    if let Some(pat) = node.child_by_field_name("name") {
+                        let id = pat
+                            .child_by_field_name("bound_identifier")
+                            .or_else(|| (pat.kind() == "simple_identifier").then_some(pat));
+                        if let Some(id) = id {
+                            let name = node_text(id, text);
+                            if tracked.contains(name) {
+                                add_shadow(shadows, name, id.byte_range());
+                                if in_block {
+                                    add_shadow(shadows, name, node.end_byte()..scope_end);
+                                } else if let Some(p) = node.parent() {
+                                    add_shadow(shadows, name, p.byte_range());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "if_statement" | "while_statement" => {
+                let mut cur = node.walk();
+                let mut bound_idents = Vec::new();
+                let mut body_range = None;
+                for ch in node.named_children(&mut cur) {
+                    match ch.kind() {
+                        "value_binding_pattern" => {
+                            let mut pcur = ch.walk();
+                            for inner in ch.named_children(&mut pcur) {
+                                let id =
+                                    inner.child_by_field_name("bound_identifier").or_else(|| {
+                                        (inner.kind() == "simple_identifier").then_some(inner)
+                                    });
+                                if let Some(id) = id {
+                                    bound_idents.push(id);
+                                }
+                            }
+                        }
+                        "pattern" => {
+                            if let Some(id) = ch.child_by_field_name("bound_identifier") {
+                                bound_idents.push(id);
+                            }
+                        }
+                        "statements" | "block" if body_range.is_none() => {
+                            body_range = Some(ch.byte_range());
+                        }
+                        _ => {}
+                    }
+                }
+                for id in bound_idents {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        add_shadow(shadows, name, id.byte_range());
+                        if let Some(ref br) = body_range {
+                            add_shadow(shadows, name, br.clone());
+                        }
+                    }
+                }
+            }
+            "guard_statement" => {
+                let scope_end = enclosing_kind_end(
+                    node,
+                    &["function_body", "statements", "block", "lambda_literal"],
+                    text.len(),
+                );
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ch.kind() == "value_binding_pattern" {
+                        let mut pcur = ch.walk();
+                        for inner in ch.named_children(&mut pcur) {
+                            let id = inner
+                                .child_by_field_name("bound_identifier")
+                                .or_else(|| (inner.kind() == "simple_identifier").then_some(inner));
+                            if let Some(id) = id {
+                                let name = node_text(id, text);
+                                if tracked.contains(name) {
+                                    add_shadow(shadows, name, id.byte_range());
+                                    add_shadow(shadows, name, node.end_byte()..scope_end);
+                                }
+                            }
+                        }
+                    } else if ch.kind() == "pattern"
+                        && let Some(id) = ch.child_by_field_name("bound_identifier")
+                    {
+                        let name = node_text(id, text);
+                        if tracked.contains(name) {
+                            add_shadow(shadows, name, id.byte_range());
+                            add_shadow(shadows, name, node.end_byte()..scope_end);
+                        }
+                    }
+                }
+            }
+            "for_statement" => {
+                let item = node.child_by_field_name("item").and_then(|p| {
+                    p.child_by_field_name("bound_identifier")
+                        .or_else(|| (p.kind() == "simple_identifier").then_some(p))
+                });
+                let body = (0..node.named_child_count())
+                    .filter_map(|i| node.named_child(i as u32))
+                    .find(|c| matches!(c.kind(), "statements" | "block"));
+                if let Some(id) = item {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        add_shadow(shadows, name, id.byte_range());
+                        if let Some(b) = body {
+                            add_shadow(shadows, name, b.byte_range());
+                        }
+                    }
+                }
+            }
+            "lambda_literal" => {
+                let mut stack = vec![node];
+                let mut lambda_params = Vec::new();
+                while let Some(cur) = stack.pop() {
+                    if cur.kind() == "lambda_parameter" {
+                        let mut pcur = cur.walk();
+                        for ch in cur.named_children(&mut pcur) {
+                            if ch.kind() == "simple_identifier" {
+                                lambda_params.push(ch);
+                            }
+                        }
+                    } else if cur == node
+                        || matches!(
+                            cur.kind(),
+                            "lambda_function_type" | "lambda_function_type_parameters"
+                        )
+                    {
+                        let mut ccur = cur.walk();
+                        stack.extend(cur.named_children(&mut ccur));
+                    }
+                }
+                for id in lambda_params {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        add_shadow(shadows, name, node.byte_range());
+                    }
+                }
+            }
+            "type_parameter" => {
+                let mut cur = node.walk();
+                if let Some(id) = node
+                    .named_children(&mut cur)
+                    .find(|c| matches!(c.kind(), "type_identifier" | "simple_identifier"))
+                {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        let scope = node
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .map_or_else(|| node.byte_range(), |gp| gp.byte_range());
+                        add_shadow(type_shadows, name, scope.clone());
+                        add_shadow(shadows, name, scope);
+                    }
+                }
+            }
+            _ => {}
+        },
+        Grammar::Dart => match kind {
+            "function_declaration" | "method_declaration" | "function_expression" => {
+                if kind == "method_declaration"
+                    && !is_member_def
+                    && let Some(body) = node.parent()
+                    && let Some(sig) = node.child_by_field_name("signature")
+                {
+                    let inner = if sig.kind() == "method_signature" {
+                        sig.named_child(0)
+                    } else {
+                        Some(sig)
+                    };
+                    if let Some(id) = inner.and_then(|s| s.child_by_field_name("name")) {
+                        let name = node_text(id, text);
+                        if tracked.contains(name) {
+                            add_shadow(shadows, name, id.byte_range());
+                            add_shadow(shadows, name, body.byte_range());
+                        }
+                    }
+                }
+                let body = node.child_by_field_name("body").or_else(|| {
+                    (0..node.named_child_count())
+                        .filter_map(|i| node.named_child(i as u32))
+                        .find(|c| matches!(c.kind(), "function_body" | "block"))
+                });
+                let params = node
+                    .child_by_field_name("parameters")
+                    .or_else(|| {
+                        let sig = node.child_by_field_name("signature")?;
+                        let inner = if sig.kind() == "method_signature" {
+                            sig.named_child(0)?
+                        } else {
+                            sig
+                        };
+                        inner.child_by_field_name("parameters")
+                    })
+                    .or_else(|| {
+                        (0..node.named_child_count())
+                            .filter_map(|i| node.named_child(i as u32))
+                            .find(|c| c.kind() == "formal_parameter_list")
+                    });
+                if let Some(params) = params {
+                    let mut stack = vec![params];
+                    while let Some(cur) = stack.pop() {
+                        if matches!(
+                            cur.kind(),
+                            "formal_parameter"
+                                | "default_formal_parameter"
+                                | "default_named_parameter"
+                        ) {
+                            let param_node = if cur.kind() == "formal_parameter" {
+                                Some(cur)
+                            } else {
+                                (0..cur.named_child_count())
+                                    .filter_map(|i| cur.named_child(i as u32))
+                                    .find(|c| c.kind() == "formal_parameter")
+                            };
+                            if let Some(p) = param_node {
+                                let name_node = p.child_by_field_name("name").or_else(|| {
+                                    let mut pcur = p.walk();
+                                    p.named_children(&mut pcur)
+                                        .find(|c| c.kind() == "identifier")
+                                });
+                                if let Some(id) = name_node {
+                                    let name = node_text(id, text);
+                                    if tracked.contains(name) {
+                                        add_shadow(shadows, name, id.byte_range());
+                                        if let Some(b) = body {
+                                            add_shadow(shadows, name, b.byte_range());
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut ccur = cur.walk();
+                            stack.extend(cur.named_children(&mut ccur));
+                        }
+                    }
+                }
+            }
+            "local_variable_declaration" => {
+                let scope_end = enclosing_kind_end(node, &["block", "for_statement"], text.len());
+                let mut stack = vec![node];
+                while let Some(cur) = stack.pop() {
+                    if matches!(
+                        cur.kind(),
+                        "initialized_variable_declaration" | "initialized_identifier"
+                    ) && let Some(id) = cur.child_by_field_name("name")
+                    {
+                        let name = node_text(id, text);
+                        if tracked.contains(name) {
+                            add_shadow(shadows, name, id.byte_range());
+                            add_shadow(shadows, name, node.end_byte()..scope_end);
+                        }
+                    }
+                    if matches!(
+                        cur.kind(),
+                        "local_variable_declaration" | "initialized_variable_declaration"
+                    ) {
+                        let mut ccur = cur.walk();
+                        stack.extend(cur.named_children(&mut ccur));
+                    }
+                }
+            }
+            "for_statement" | "for_element" => {
+                if let Some(id) = node.child_by_field_name("name") {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        add_shadow(shadows, name, id.byte_range());
+                        if let Some(body) = node.child_by_field_name("body") {
+                            add_shadow(shadows, name, body.byte_range());
+                        }
+                    }
+                }
+            }
+            "catch_clause" => {
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ch.kind() == "catch_parameters" {
+                        let mut pcur = ch.walk();
+                        for id in ch.named_children(&mut pcur) {
+                            if id.kind() == "identifier" {
+                                let name = node_text(id, text);
+                                if tracked.contains(name) {
+                                    add_shadow(shadows, name, node.byte_range());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "member_declaration" | "class_member_definition" if !is_member_def => {
+                if let Some(body) = node.parent() {
+                    let mut stack = vec![node];
+                    while let Some(cur) = stack.pop() {
+                        match cur.kind() {
+                            "initialized_identifier"
+                            | "static_final_declaration"
+                            | "function_signature"
+                            | "getter_signature"
+                            | "setter_signature" => {
+                                if let Some(id) = cur.child_by_field_name("name") {
+                                    let name = node_text(id, text);
+                                    if tracked.contains(name) {
+                                        add_shadow(shadows, name, id.byte_range());
+                                        add_shadow(shadows, name, body.byte_range());
+                                    }
+                                }
+                            }
+                            "member_declaration"
+                            | "class_member_definition"
+                            | "declaration"
+                            | "initialized_identifier_list"
+                            | "static_final_declaration_list" => {
+                                let mut ccur = cur.walk();
+                                stack.extend(cur.named_children(&mut ccur));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "type_parameter" => {
+                if let Some(id) = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.named_child(0))
+                {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        let scope = node
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .map_or_else(|| node.byte_range(), |gp| gp.byte_range());
+                        add_shadow(type_shadows, name, scope.clone());
+                        add_shadow(shadows, name, scope);
+                    }
+                }
+            }
+            _ => {}
+        },
+        Grammar::Java => match kind {
+            "method_declaration"
+            | "constructor_declaration"
+            | "compact_constructor_declaration" => {
+                let body = node.child_by_field_name("body");
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    let mut pcur = params.walk();
+                    for param in params.named_children(&mut pcur) {
+                        let id = match param.kind() {
+                            "formal_parameter" => param.child_by_field_name("name"),
+                            "spread_parameter" => {
+                                let mut scur = param.walk();
+                                param
+                                    .named_children(&mut scur)
+                                    .find(|c| c.kind() == "variable_declarator")
+                                    .and_then(|vd| vd.child_by_field_name("name"))
+                            }
+                            _ => None,
+                        };
+                        if let Some(id) = id {
+                            let name = node_text(id, text);
+                            if tracked.contains(name) {
+                                add_shadow(shadows, name, id.byte_range());
+                                if let Some(b) = body {
+                                    add_shadow(shadows, name, b.byte_range());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "lambda_expression" => {
+                let body = node.child_by_field_name("body");
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    let mut ids = Vec::new();
+                    match params.kind() {
+                        "identifier" => ids.push(params),
+                        "inferred_parameters" | "formal_parameters" => {
+                            let mut pcur = params.walk();
+                            for ch in params.named_children(&mut pcur) {
+                                if ch.kind() == "identifier" {
+                                    ids.push(ch);
+                                } else if let Some(id) = ch.child_by_field_name("name") {
+                                    ids.push(id);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    for id in ids {
+                        let name = node_text(id, text);
+                        if tracked.contains(name) {
+                            add_shadow(shadows, name, id.byte_range());
+                            if let Some(b) = body {
+                                add_shadow(shadows, name, b.byte_range());
+                            }
+                        }
+                    }
+                }
+            }
+            "local_variable_declaration" => {
+                let scope_end = enclosing_kind_end(
+                    node,
+                    &["block", "switch_block_statement_group", "for_statement"],
+                    text.len(),
+                );
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ch.kind() == "variable_declarator"
+                        && let Some(id) = ch.child_by_field_name("name")
+                    {
+                        let name = node_text(id, text);
+                        if tracked.contains(name) {
+                            add_shadow(shadows, name, id.byte_range());
+                            add_shadow(shadows, name, node.end_byte()..scope_end);
+                        }
+                    }
+                }
+            }
+            "enhanced_for_statement" => {
+                if let Some(id) = node.child_by_field_name("name") {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        add_shadow(shadows, name, id.byte_range());
+                        if let Some(b) = node.child_by_field_name("body") {
+                            add_shadow(shadows, name, b.byte_range());
+                        }
+                    }
+                }
+            }
+            "catch_clause" => {
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ch.kind() == "catch_formal_parameter"
+                        && let Some(id) = ch.child_by_field_name("name")
+                    {
+                        let name = node_text(id, text);
+                        if tracked.contains(name) {
+                            add_shadow(shadows, name, node.byte_range());
+                        }
+                    }
+                }
+            }
+            "resource" => {
+                if let Some(id) = node.child_by_field_name("name") {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        let scope_end =
+                            enclosing_kind_end(node, &["try_with_resources_statement"], text.len());
+                        add_shadow(shadows, name, id.byte_range());
+                        add_shadow(shadows, name, node.end_byte()..scope_end);
+                    }
+                }
+            }
+            "type_parameter" => {
+                if let Some(id) = node.named_child(0) {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        let scope = node
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .map_or_else(|| node.byte_range(), |gp| gp.byte_range());
+                        add_shadow(type_shadows, name, scope.clone());
+                        add_shadow(shadows, name, scope);
+                    }
+                }
+            }
+            _ => {}
+        },
+        Grammar::CSharp => match kind {
+            "method_declaration"
+            | "constructor_declaration"
+            | "local_function_statement"
+            | "lambda_expression"
+            | "anonymous_method_expression" => {
+                let body = node.child_by_field_name("body");
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    match params.kind() {
+                        "implicit_parameter" => {
+                            let name = node_text(params, text);
+                            if tracked.contains(name) {
+                                add_shadow(shadows, name, params.byte_range());
+                                if let Some(b) = body {
+                                    add_shadow(shadows, name, b.byte_range());
+                                }
+                            }
+                        }
+                        "parameter_list" => {
+                            let mut pcur = params.walk();
+                            for param in params.named_children(&mut pcur) {
+                                if param.kind() == "parameter"
+                                    && let Some(id) = param.child_by_field_name("name")
+                                {
+                                    let name = node_text(id, text);
+                                    if tracked.contains(name) {
+                                        add_shadow(shadows, name, id.byte_range());
+                                        if let Some(b) = body {
+                                            add_shadow(shadows, name, b.byte_range());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "local_declaration_statement" => {
+                let scope_end = enclosing_kind_end(
+                    node,
+                    &[
+                        "block",
+                        "switch_section",
+                        "for_statement",
+                        "using_statement",
+                    ],
+                    text.len(),
+                );
+                let mut cur = node.walk();
+                for inner in node.named_children(&mut cur) {
+                    if inner.kind() == "variable_declaration" {
+                        let mut vcur = inner.walk();
+                        for decl in inner.named_children(&mut vcur) {
+                            if decl.kind() == "variable_declarator"
+                                && let Some(id) = decl.child_by_field_name("name").or_else(|| {
+                                    let mut icur = decl.walk();
+                                    decl.named_children(&mut icur)
+                                        .find(|c| c.kind() == "identifier")
+                                })
+                            {
+                                let name = node_text(id, text);
+                                if tracked.contains(name) {
+                                    add_shadow(shadows, name, id.byte_range());
+                                    add_shadow(shadows, name, node.end_byte()..scope_end);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "foreach_statement" => {
+                if let Some(id) = node
+                    .child_by_field_name("left")
+                    .filter(|l| l.kind() == "identifier")
+                {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        add_shadow(shadows, name, id.byte_range());
+                        if let Some(b) = node.child_by_field_name("body") {
+                            add_shadow(shadows, name, b.byte_range());
+                        }
+                    }
+                }
+            }
+            "catch_clause" => {
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ch.kind() == "catch_declaration"
+                        && let Some(id) = ch.child_by_field_name("name")
+                    {
+                        let name = node_text(id, text);
+                        if tracked.contains(name) {
+                            add_shadow(shadows, name, node.byte_range());
+                        }
+                    }
+                }
+            }
+            "type_parameter" => {
+                if let Some(id) = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.named_child(0))
+                {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        let scope = node
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .map_or_else(|| node.byte_range(), |gp| gp.byte_range());
+                        add_shadow(type_shadows, name, scope.clone());
+                        add_shadow(shadows, name, scope);
+                    }
+                }
+            }
+            _ => {}
+        },
+        Grammar::C | Grammar::Cpp | Grammar::ObjectiveC => match kind {
+            "function_definition" | "lambda_expression" => {
+                // A function declared inside a named `namespace OtherNs { ... }`
+                // is distinct from a global (or different-namespace) target.
+                if kind == "function_definition"
+                    && let Some(ns) = enclosing_kind_node(node, &["namespace_definition"])
+                    && let Some(ns_name) =
+                        ns.child_by_field_name("name").map(|n| node_text(n, text))
+                    && def_owner != Some(ns_name)
+                    && let Some(decl) = node.child_by_field_name("declarator")
+                    && let Some(id) = cpp_declarator_ident(decl)
+                {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        add_shadow(shadows, name, id.byte_range());
+                        if let Some(ns_body) = ns.child_by_field_name("body") {
+                            add_shadow(shadows, name, ns_body.byte_range());
+                        }
+                    }
+                }
+                let body = node.child_by_field_name("body");
+                let mut params = None;
+                let mut stack = vec![node];
+                while let Some(cur) = stack.pop() {
+                    if cur.kind() == "parameter_list" {
+                        params = Some(cur);
+                        break;
+                    }
+                    if matches!(
+                        cur.kind(),
+                        "function_definition"
+                            | "lambda_expression"
+                            | "function_declarator"
+                            | "pointer_declarator"
+                            | "reference_declarator"
+                            | "abstract_function_declarator"
+                            | "lambda_declarator"
+                    ) {
+                        let mut ccur = cur.walk();
+                        for ch in cur.named_children(&mut ccur) {
+                            if Some(ch) != body {
+                                stack.push(ch);
+                            }
+                        }
+                    }
+                }
+                if let Some(params) = params {
+                    let mut pcur = params.walk();
+                    for param in params.named_children(&mut pcur) {
+                        if matches!(
+                            param.kind(),
+                            "parameter_declaration" | "optional_parameter_declaration"
+                        ) && let Some(decl) = param.child_by_field_name("declarator")
+                            && let Some(id) = cpp_declarator_ident(decl)
+                        {
+                            let name = node_text(id, text);
+                            if tracked.contains(name) {
+                                add_shadow(shadows, name, id.byte_range());
+                                if let Some(b) = body {
+                                    add_shadow(shadows, name, b.byte_range());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "declaration" => {
+                let parent_kind = node.parent().map_or("", |p| p.kind());
+                let is_local = matches!(
+                    parent_kind,
+                    "compound_statement" | "for_statement" | "condition_clause"
+                );
+                if is_local {
+                    let scope_end = enclosing_kind_end(
+                        node,
+                        &[
+                            "compound_statement",
+                            "for_statement",
+                            "if_statement",
+                            "while_statement",
+                            "switch_statement",
+                        ],
+                        text.len(),
+                    );
+                    let mut dcur = node.walk();
+                    for decl in node.children_by_field_name("declarator", &mut dcur) {
+                        if let Some(id) = cpp_declarator_ident(decl) {
+                            let name = node_text(id, text);
+                            if tracked.contains(name) {
+                                add_shadow(shadows, name, id.byte_range());
+                                add_shadow(shadows, name, node.end_byte()..scope_end);
+                            }
+                        }
+                    }
+                }
+            }
+            "for_range_loop" => {
+                if let Some(decl) = node.child_by_field_name("declarator")
+                    && let Some(id) = cpp_declarator_ident(decl)
+                {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        add_shadow(shadows, name, id.byte_range());
+                        if let Some(b) = node.child_by_field_name("body") {
+                            add_shadow(shadows, name, b.byte_range());
+                        }
+                    }
+                }
+            }
+            "catch_clause" => {
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    let mut pcur = params.walk();
+                    for param in params.named_children(&mut pcur) {
+                        if let Some(decl) = param.child_by_field_name("declarator")
+                            && let Some(id) = cpp_declarator_ident(decl)
+                        {
+                            let name = node_text(id, text);
+                            if tracked.contains(name) {
+                                add_shadow(shadows, name, id.byte_range());
+                                if let Some(b) = node.child_by_field_name("body") {
+                                    add_shadow(shadows, name, b.byte_range());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "type_parameter_declaration" => {
+                let mut cur = node.walk();
+                if let Some(id) = node
+                    .named_children(&mut cur)
+                    .find(|c| matches!(c.kind(), "type_identifier" | "identifier"))
+                {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        let scope = enclosing_kind_node(node, &["template_declaration"])
+                            .map_or_else(|| node.byte_range(), |t| t.byte_range());
+                        add_shadow(type_shadows, name, scope.clone());
+                        add_shadow(shadows, name, scope);
+                    }
+                }
+            }
+            _ => {}
+        },
+        Grammar::Ruby => match kind {
+            "method" | "singleton_method" | "lambda" | "do_block" | "block" => {
+                let body = node.child_by_field_name("body");
+                let params = node.child_by_field_name("parameters");
+                if let Some(params) = params {
+                    let mut pcur = params.walk();
+                    for param in params.named_children(&mut pcur) {
+                        let id = match param.kind() {
+                            "identifier" => Some(param),
+                            "optional_parameter" | "keyword_parameter" => {
+                                param.child_by_field_name("name")
+                            }
+                            "splat_parameter" | "hash_splat_parameter" | "block_parameter" => {
+                                param.child_by_field_name("name").or_else(|| {
+                                    let mut icur = param.walk();
+                                    param
+                                        .named_children(&mut icur)
+                                        .find(|c| c.kind() == "identifier")
+                                })
+                            }
+                            _ => None,
+                        };
+                        if let Some(id) = id {
+                            let name = node_text(id, text);
+                            if tracked.contains(name) {
+                                add_shadow(shadows, name, id.byte_range());
+                                if let Some(b) = body {
+                                    add_shadow(shadows, name, b.byte_range());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "assignment" | "operator_assignment" => {
+                let in_body =
+                    enclosing_kind_node(node, &["body_statement", "do_block", "block"]).is_some();
+                if in_body
+                    && let Some(lhs) = node.child_by_field_name("left")
+                    && lhs.kind() == "identifier"
+                {
+                    let name = node_text(lhs, text);
+                    if tracked.contains(name) {
+                        let scope_end = enclosing_kind_end(
+                            node,
+                            &["body_statement", "do_block", "block"],
+                            text.len(),
+                        );
+                        add_shadow(shadows, name, lhs.byte_range());
+                        add_shadow(shadows, name, node.end_byte()..scope_end);
+                    }
+                }
+            }
+            _ => {}
+        },
+        Grammar::Php => match kind {
+            "namespace_aliasing_clause" => {
+                let mut cur = node.walk();
+                if let Some(id) = node.named_children(&mut cur).find(|c| c.kind() == "name") {
+                    let name = node_text(id, text);
+                    if tracked.contains(name) {
+                        add_shadow(shadows, name, 0..text.len());
+                    }
+                }
+            }
+            "function_definition"
+            | "method_declaration"
+            | "anonymous_function_creation_expression"
+            | "arrow_function" => {
+                if matches!(ctx.def_kind, "variable" | "local")
+                    && let Some(params) = node.child_by_field_name("parameters")
+                {
+                    let body = node.child_by_field_name("body");
+                    let mut pcur = params.walk();
+                    for param in params.named_children(&mut pcur) {
+                        if let Some(var) = param.child_by_field_name("name") {
+                            let id = var.named_child(0).unwrap_or(var);
+                            let name = node_text(id, text);
+                            if tracked.contains(name) {
+                                add_shadow(shadows, name, id.byte_range());
+                                if let Some(b) = body {
+                                    add_shadow(shadows, name, b.byte_range());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+        Grammar::Zig => match kind {
+            "function_declaration" => {
+                let mut cur = node.walk();
+                let mut params = None;
+                let mut body = None;
+                for ch in node.named_children(&mut cur) {
+                    if ch.kind() == "parameters" {
+                        params = Some(ch);
+                    } else if ch.kind() == "block" {
+                        body = Some(ch);
+                    }
+                }
+                if let Some(params) = params {
+                    let mut pcur = params.walk();
+                    for param in params.named_children(&mut pcur) {
+                        if param.kind() == "parameter" {
+                            let mut icur = param.walk();
+                            if let Some(id) = param
+                                .named_children(&mut icur)
+                                .find(|c| c.kind() == "identifier")
+                            {
+                                let name = node_text(id, text);
+                                if tracked.contains(name) {
+                                    add_shadow(shadows, name, id.byte_range());
+                                    if let Some(b) = body {
+                                        add_shadow(shadows, name, b.byte_range());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "variable_declaration" => {
+                if node.parent().is_some_and(|p| p.kind() == "block") {
+                    let mut cur = node.walk();
+                    if let Some(id) = node
+                        .named_children(&mut cur)
+                        .find(|c| c.kind() == "identifier")
+                    {
+                        let name = node_text(id, text);
+                        if tracked.contains(name) {
+                            let scope_end = enclosing_kind_end(node, &["block"], text.len());
+                            add_shadow(shadows, name, id.byte_range());
+                            add_shadow(shadows, name, node.end_byte()..scope_end);
+                        }
+                    }
+                }
+            }
+            "payload" => {
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ch.kind() == "identifier" {
+                        let name = node_text(ch, text);
+                        if tracked.contains(name) {
+                            add_shadow(shadows, name, ch.byte_range());
+                            if let Some(parent) = node.parent() {
+                                add_shadow(shadows, name, node.end_byte()..parent.end_byte());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+
+    // In class/struct/enum-bearing languages, when renaming a top-level symbol,
+    // a member declaration of the same name inside a type body shadows it inside
+    // that type body (except in the target owner itself when renaming a member).
+    if !is_member_def
+        && matches!(
+            grammar,
+            Grammar::Java | Grammar::CSharp | Grammar::C | Grammar::Cpp | Grammar::Zig
+        )
+    {
+        let member_name_and_body: Option<(tree_sitter::Node<'_>, tree_sitter::Node<'_>)> =
+            match (grammar, kind) {
+                (Grammar::Java, "field_declaration") => {
+                    let body = node.parent().filter(|p| {
+                        matches!(
+                            p.kind(),
+                            "class_body" | "enum_body_declarations" | "interface_body"
+                        )
+                    });
+                    let mut cur = node.walk();
+                    let name = node
+                        .named_children(&mut cur)
+                        .find(|c| c.kind() == "variable_declarator")
+                        .and_then(|vd| vd.child_by_field_name("name"));
+                    name.zip(body)
+                }
+                (Grammar::Java, "method_declaration") => {
+                    let body = node.parent().filter(|p| {
+                        matches!(
+                            p.kind(),
+                            "class_body" | "enum_body_declarations" | "interface_body"
+                        )
+                    });
+                    node.child_by_field_name("name").zip(body)
+                }
+                (Grammar::CSharp, "field_declaration") => {
+                    let body = node.parent().filter(|p| p.kind() == "declaration_list");
+                    let mut cur = node.walk();
+                    let name = node
+                        .named_children(&mut cur)
+                        .find(|c| c.kind() == "variable_declaration")
+                        .and_then(|vd| {
+                            let mut vcur = vd.walk();
+                            vd.named_children(&mut vcur)
+                                .find(|c| c.kind() == "variable_declarator")
+                        })
+                        .and_then(|vd| {
+                            vd.child_by_field_name("name").or_else(|| vd.named_child(0))
+                        });
+                    name.zip(body)
+                }
+                (Grammar::CSharp, "method_declaration" | "property_declaration") => {
+                    let body = node.parent().filter(|p| p.kind() == "declaration_list");
+                    node.child_by_field_name("name").zip(body)
+                }
+                _ => None,
+            };
+        if let Some((id, body)) = member_name_and_body {
+            let name = node_text(id, text);
+            let same_owner = def_owner.is_some_and(|o| o == name);
+            if tracked.contains(name) && !same_owner {
+                add_shadow(shadows, name, id.byte_range());
+                add_shadow(shadows, name, body.byte_range());
+            }
+        }
+    }
+}
+
+/// Checks whether `node` appears strictly before an unnamed punctuation token
+/// `punct` (e.g. `"="` or `":"`) among direct children of `parent`.
+fn is_before_sibling_punct(
+    parent: tree_sitter::Node<'_>,
+    node: tree_sitter::Node<'_>,
+    punct: &str,
+) -> bool {
+    (0..parent.child_count())
+        .filter_map(|i| parent.child(i as u32))
+        .find(|c| c.kind() == punct)
+        .is_some_and(|tok| node.end_byte() <= tok.start_byte())
+}
+
+/// Evaluates AST-role safety for Tree-sitter languages beyond JS/TS, Python,
+/// and Go. Returns `Ok(true)` if `node` must be EXCLUDED from the rename,
+/// `Ok(false)` if it is safe to rename, or `Err` to fail closed on an unproven
+/// member receiver.
+#[allow(clippy::too_many_arguments)]
+fn other_lang_exclude_or_fail(
+    grammar: Grammar,
+    node: tree_sitter::Node<'_>,
+    parent: Option<tree_sitter::Node<'_>>,
+    text: &str,
+    ctx: &PolyglotRenameCtx<'_>,
+    is_member_def: bool,
+    is_var_def: bool,
+    is_shadowed: bool,
+    is_type_shadowed: bool,
+) -> Result<bool> {
+    let pkind = parent.map_or("", |p| p.kind());
+    let def_owner = symbol_short_and_scope(ctx.def_qualified)
+        .1
+        .and_then(|s| s.rsplit("::").next())
+        .filter(|s| *s != ctx.def_file);
+    let is_member_def = is_member_def && def_owner.is_some();
+    let check_member_receiver = |recv_node: Option<tree_sitter::Node<'_>>| -> Result<bool> {
+        if !is_member_def {
+            return Ok(true);
+        }
+        let recv_text = recv_node.map_or("", |r| node_text(r, text));
+        if matches!(recv_text, "this" | "self" | "Self" | "$this")
+            || def_owner.is_some_and(|owner| recv_text == owner)
+        {
+            return Ok(false);
+        }
+        let line = syntax_check::line_column(text, node.start_byte()).0;
+        bail!(
+            "cannot prove receiver type for `{recv_text}.{}` at {}:{line}; rename member references manually",
+            ctx.old_name,
+            ctx.file
+        );
+    };
+
+    // Helper: exclude bare / member-declaration occurrences that sit inside a
+    // different type declaration when renaming a type member (`Owner::member`).
+    let in_different_owner_type = || -> bool {
+        if !is_member_def {
+            return false;
+        }
+        let Some(owner) = def_owner else {
+            return false;
+        };
+        let enclosing_type = std::iter::successors(parent, tree_sitter::Node::parent).find(|anc| {
+            matches!(
+                anc.kind(),
+                "class_declaration"
+                    | "interface_declaration"
+                    | "annotation_type_declaration"
+                    | "struct_declaration"
+                    | "enum_declaration"
+                    | "object_declaration"
+                    | "record_declaration"
+                    | "protocol_declaration"
+                    | "mixin_declaration"
+                    | "class_specifier"
+                    | "struct_specifier"
+                    | "class"
+                    | "module"
+            )
+        });
+        enclosing_type
+            .and_then(|ty| ty.child_by_field_name("name"))
+            .is_some_and(|ty_name| node_text(ty_name, text) != owner)
+    };
+
+    match grammar {
+        Grammar::Kotlin => {
+            // Named argument label: `fn(foo = foo)` -> exclude `foo` before `=`.
+            let is_named_arg_label = pkind == "value_argument"
+                && parent.is_some_and(|p| {
+                    p.child_by_field_name("name") == Some(node)
+                        || is_before_sibling_punct(p, node, "=")
+                });
+            // Member navigation `obj.foo` / `obj?.foo`.
+            let nav_recv = if pkind == "navigation_suffix" {
+                Some(
+                    parent
+                        .and_then(|p| p.parent())
+                        .and_then(|gp| gp.named_child(0)),
+                )
+            } else if pkind == "navigation_expression"
+                && parent.is_some_and(|p| p.named_child(0) != Some(node))
+            {
+                Some(parent.and_then(|p| p.named_child(0)))
+            } else {
+                None
+            };
+            if let Some(recv) = nav_recv {
+                return check_member_receiver(recv);
+            }
+            // Callable reference `Obj::foo` (keep bare `::foo`).
+            let is_member_ref = pkind == "callable_reference"
+                && parent
+                    .is_some_and(|p| p.named_child_count() >= 2 && p.named_child(0) != Some(node));
+            if is_member_ref {
+                return check_member_receiver(parent.and_then(|p| p.named_child(0)));
+            }
+            let is_label_or_pkg = pkind == "label"
+                || pkind == "import_alias"
+                || enclosing_kind_node(node, &["package_header"]).is_some();
+            if is_named_arg_label || is_label_or_pkg {
+                return Ok(true);
+            }
+        }
+        Grammar::Swift => {
+            // Named argument label: `fn(foo: foo)` -> exclude label before `:`.
+            let is_named_arg_label = pkind == "value_argument_label"
+                || (pkind == "value_argument"
+                    && parent.is_some_and(|p| {
+                        p.child_by_field_name("label") == Some(node)
+                            || p.child_by_field_name("name") == Some(node)
+                            || is_before_sibling_punct(p, node, ":")
+                    }));
+            // Tuple label: `(foo: foo)` -> exclude label immediately followed by `:`.
+            let is_tuple_label = matches!(pkind, "tuple_expression" | "tuple_type_item")
+                && node.next_sibling().is_some_and(|s| s.kind() == ":");
+            // Function parameter external/internal labels `func g(foo x: Int)`.
+            let is_param_label = pkind == "parameter"
+                && parent.is_some_and(|p| {
+                    p.child_by_field_name("external_name") == Some(node)
+                        || p.child_by_field_name("name") == Some(node)
+                        || is_before_sibling_punct(p, node, ":")
+                });
+            // Member navigation `obj.foo` and implicit member `.foo`.
+            if pkind == "navigation_suffix" {
+                let recv = parent
+                    .and_then(|p| p.parent())
+                    .filter(|gp| gp.kind() == "navigation_expression")
+                    .and_then(|gp| {
+                        gp.child_by_field_name("target")
+                            .or_else(|| gp.named_child(0))
+                    });
+                return check_member_receiver(recv);
+            }
+            let is_implicit_member = pkind == "prefix_expression"
+                && parent.is_some_and(|p| p.child(0).is_some_and(|c| c.kind() == "."));
+            let is_label_or_keypath = matches!(
+                pkind,
+                "statement_label" | "control_transfer_statement" | "key_path_expression"
+            );
+            if is_named_arg_label
+                || is_tuple_label
+                || is_param_label
+                || is_implicit_member
+                || is_label_or_keypath
+            {
+                return Ok(true);
+            }
+        }
+        Grammar::Dart => {
+            // Named argument label (`fn(foo: foo)`) parses as `(named_argument (label (identifier) ":") expr)`.
+            let is_label = pkind == "label"
+                || (pkind == "named_argument"
+                    && parent.is_some_and(|p| is_before_sibling_punct(p, node, ":")));
+            // Member / cascade selectors `obj.foo`, `obj?.foo`, `obj..foo`.
+            if matches!(
+                pkind,
+                "unconditional_assignable_selector"
+                    | "conditional_assignable_selector"
+                    | "cascade_selector"
+            ) {
+                let recv = parent
+                    .and_then(|p| p.parent())
+                    .and_then(|gp| gp.prev_named_sibling());
+                return check_member_receiver(recv);
+            }
+            if matches!(
+                pkind,
+                "member_expression" | "null_aware_member_expression" | "cascade_call_expression"
+            ) && parent.is_some_and(|p| p.child_by_field_name("property") == Some(node))
+            {
+                let recv = parent
+                    .and_then(|p| p.child_by_field_name("object").or_else(|| p.named_child(0)));
+                return check_member_receiver(recv);
+            }
+            let is_ctor_formal = matches!(
+                pkind,
+                "initializing_formal_parameter" | "super_formal_parameter" | "library_name"
+            );
+            if is_label || is_ctor_formal {
+                return Ok(true);
+            }
+        }
+        Grammar::Java => {
+            // Annotation element pair `@Ann(foo = foo)` -> exclude key before `=`.
+            let is_ann_key = pkind == "element_value_pair"
+                && parent.is_some_and(|p| {
+                    p.child_by_field_name("key") == Some(node)
+                        || p.child_by_field_name("name") == Some(node)
+                        || is_before_sibling_punct(p, node, "=")
+                });
+            if pkind == "field_access"
+                && parent.is_some_and(|p| p.child_by_field_name("field") == Some(node))
+            {
+                return check_member_receiver(parent.and_then(|p| p.child_by_field_name("object")));
+            }
+            if pkind == "method_invocation"
+                && parent.is_some_and(|p| {
+                    p.child_by_field_name("name") == Some(node)
+                        && p.child_by_field_name("object").is_some()
+                })
+            {
+                return check_member_receiver(parent.and_then(|p| p.child_by_field_name("object")));
+            }
+            if pkind == "method_reference" && parent.is_some_and(|p| p.named_child(0) != Some(node))
+            {
+                return check_member_receiver(parent.and_then(|p| p.named_child(0)));
+            }
+            let is_label_or_pkg = (pkind == "labeled_statement"
+                && parent.is_some_and(|p| p.named_child(0) == Some(node)))
+                || matches!(pkind, "break_statement" | "continue_statement")
+                || enclosing_kind_node(node, &["package_declaration"]).is_some();
+            if is_ann_key || is_label_or_pkg {
+                return Ok(true);
+            }
+        }
+        Grammar::CSharp => {
+            // Named arguments `Fn(foo: foo)` -> `name_colon` or `argument` `name`/`:`,
+            // `[Attr(foo = foo)]` -> `name_equals` or `attribute_argument`.
+            let is_named_label = matches!(pkind, "name_colon" | "name_equals")
+                || (matches!(pkind, "argument" | "attribute_argument")
+                    && parent.is_some_and(|p| {
+                        p.child_by_field_name("name") == Some(node)
+                            || is_before_sibling_punct(p, node, ":")
+                            || is_before_sibling_punct(p, node, "=")
+                    }));
+            // Object initializer property keys `new S { foo = foo }`.
+            let is_init_key = pkind == "assignment_expression"
+                && parent.is_some_and(|p| {
+                    p.child_by_field_name("left") == Some(node)
+                        && p.parent()
+                            .is_some_and(|gp| gp.kind() == "initializer_expression")
+                });
+            if pkind == "member_access_expression"
+                && parent.is_some_and(|p| p.child_by_field_name("name") == Some(node))
+            {
+                return check_member_receiver(
+                    parent.and_then(|p| p.child_by_field_name("expression")),
+                );
+            }
+            if pkind == "member_binding_expression"
+                && parent.is_some_and(|p| p.child_by_field_name("name") == Some(node))
+            {
+                let recv = parent
+                    .and_then(|p| p.parent())
+                    .and_then(|gp| gp.child_by_field_name("condition"));
+                return check_member_receiver(recv);
+            }
+            let is_label_or_ns = (pkind == "labeled_statement"
+                && parent.is_some_and(|p| p.named_child(0) == Some(node)))
+                || pkind == "goto_statement"
+                || enclosing_kind_node(
+                    node,
+                    &["namespace_declaration", "file_scoped_namespace_declaration"],
+                )
+                .is_some_and(|ns| {
+                    ns.child_by_field_name("name").is_some_and(|n| {
+                        node.start_byte() >= n.start_byte() && node.end_byte() <= n.end_byte()
+                    })
+                });
+            if is_named_label || is_init_key || is_label_or_ns {
+                return Ok(true);
+            }
+        }
+        Grammar::C | Grammar::Cpp | Grammar::ObjectiveC => {
+            // Designated initializer `.foo = foo` and member initializers `: foo(foo)`.
+            let is_designator = pkind == "field_designator"
+                || (pkind == "field_initializer"
+                    && parent.is_some_and(|p| p.named_child(0) == Some(node))
+                    && !is_member_def);
+            if pkind == "field_expression"
+                && parent.is_some_and(|p| p.child_by_field_name("field") == Some(node))
+            {
+                return check_member_receiver(
+                    parent.and_then(|p| p.child_by_field_name("argument")),
+                );
+            }
+            let is_other_ns = pkind == "qualified_identifier"
+                && parent.is_some_and(|p| {
+                    p.child_by_field_name("name") == Some(node)
+                        && p.child_by_field_name("scope").is_some_and(|sc| {
+                            let sc_text = node_text(sc, text);
+                            !sc_text.is_empty() && def_owner != Some(sc_text)
+                        })
+                });
+            let is_field_decl = !is_member_def
+                && enclosing_kind_node(node, &["field_declaration"]).is_some_and(|fd| {
+                    fd.child_by_field_name("declarator").is_some_and(|d| {
+                        node.start_byte() >= d.start_byte() && node.end_byte() <= d.end_byte()
+                    })
+                });
+            let is_label = pkind == "labeled_statement"
+                && parent.is_some_and(|p| p.named_child(0) == Some(node));
+            if is_designator || is_other_ns || is_field_decl || is_label {
+                return Ok(true);
+            }
+        }
+        Grammar::Ruby => {
+            // Keyword args / hash keys `fn(foo: foo)` / `{ foo: foo }` / `def g(foo: foo)`.
+            let is_kw_or_key = (pkind == "pair"
+                && parent.is_some_and(|p| p.child_by_field_name("key") == Some(node)))
+                || (pkind == "keyword_parameter"
+                    && parent.is_some_and(|p| p.child_by_field_name("name") == Some(node)));
+            if pkind == "call"
+                && parent.is_some_and(|p| {
+                    p.child_by_field_name("method") == Some(node)
+                        && p.child_by_field_name("receiver").is_some()
+                })
+            {
+                return check_member_receiver(
+                    parent.and_then(|p| p.child_by_field_name("receiver")),
+                );
+            }
+            let is_other_scope = pkind == "scope_resolution"
+                && parent.is_some_and(|p| {
+                    p.child_by_field_name("name") == Some(node)
+                        && p.child_by_field_name("scope").is_some_and(|sc| {
+                            let sc_text = node_text(sc, text);
+                            !sc_text.is_empty() && def_owner != Some(sc_text)
+                        })
+                });
+            if is_kw_or_key || is_other_scope {
+                return Ok(true);
+            }
+        }
+        Grammar::Php => {
+            // PHP 8 named arguments `fn(foo: $x)`.
+            let is_named_arg = pkind == "argument"
+                && parent.is_some_and(|p| p.child_by_field_name("name") == Some(node));
+            let is_php_var = pkind == "variable_name" && !is_var_def;
+            let is_php_alias = pkind == "namespace_aliasing_clause"
+                || (pkind == "namespace_name"
+                    && parent
+                        .and_then(|p| p.parent())
+                        .is_some_and(|gp| gp.kind() == "namespace_definition"));
+            if matches!(
+                pkind,
+                "member_access_expression"
+                    | "member_call_expression"
+                    | "nullsafe_member_access_expression"
+                    | "nullsafe_member_call_expression"
+            ) && parent.is_some_and(|p| p.child_by_field_name("name") == Some(node))
+            {
+                return check_member_receiver(parent.and_then(|p| p.child_by_field_name("object")));
+            }
+            if matches!(
+                pkind,
+                "scoped_call_expression"
+                    | "scoped_property_access_expression"
+                    | "class_constant_access_expression"
+            ) && parent.is_some_and(|p| p.child_by_field_name("name") == Some(node))
+            {
+                return check_member_receiver(parent.and_then(|p| p.child_by_field_name("scope")));
+            }
+            if is_named_arg || is_php_var || is_php_alias {
+                return Ok(true);
+            }
+        }
+        Grammar::Zig => {
+            // Struct literal field initializer `.{ .foo = foo }`.
+            let is_field_init = pkind == "field_initializer"
+                && parent.is_some_and(|p| {
+                    p.named_child(0) == Some(node) || is_before_sibling_punct(p, node, "=")
+                });
+            // Field access `obj.foo`.
+            if pkind == "field_expression"
+                && parent.is_some_and(|p| p.child_by_field_name("member") == Some(node))
+            {
+                return check_member_receiver(parent.and_then(|p| p.child_by_field_name("object")));
+            }
+            // Enum literal `.foo`, struct/enum/union field declarations, labels.
+            let is_other_role = pkind == "enum_literal"
+                || matches!(pkind, "block_label" | "break_label")
+                || (pkind == "container_field"
+                    && parent.is_some_and(|p| p.named_child(0) == Some(node))
+                    && !is_member_def);
+            if is_field_init || is_other_role {
+                return Ok(true);
+            }
+        }
+        _ => {}
+    }
+
+    if in_different_owner_type()
+        || is_shadowed
+        || (node.kind() == "type_identifier" && is_type_shadowed)
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn py_enclosing_fn_body_node(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
@@ -10283,7 +12186,9 @@ fn find_treesitter_identifier_spans(
     let parse_input = masked.as_deref().unwrap_or(text);
 
     let family = parse_grammar.family();
-    let is_member_def = matches!(def_kind, "method" | "field" | "property");
+    let is_member_def = matches!(def_kind, "method" | "field")
+        || (def_kind == "property"
+            && symbol_short_and_scope(ctx.def_qualified).1 != Some(ctx.def_file));
     let is_var_def = matches!(def_kind, "variable" | "local");
     let is_module_def = matches!(def_kind, "module" | "mod");
     let namespaces = collect_treesitter_namespace_imports(&tree, parse_input, parse_grammar, ctx);
@@ -10303,7 +12208,7 @@ fn find_treesitter_identifier_spans(
         return py_member_spans(&tree, parse_input, ctx, facts);
     }
     let (shadow_map, type_shadow_map) =
-        collect_treesitter_shadow_map(&tree, parse_input, family, ctx, &namespaces);
+        collect_treesitter_shadow_map(&tree, parse_input, parse_grammar, ctx, &namespaces);
     let js_alias_import_as_old = family == Grammar::JavaScript
         && !is_member_def
         && js_named_import_needs_alias(&tree, parse_input, ctx, &shadow_map, &type_shadow_map)?;
@@ -10589,17 +12494,23 @@ fn find_treesitter_identifier_spans(
                         }
                     }
 
-                    // 5. PHP AST-role filtering (`$var` inside `variable_name` & member accesses).
-                    if include && family == Grammar::Php {
-                        let is_php_var = pkind == "variable_name" && !is_var_def;
-                        let is_unrelated_member =
-                            matches!(pkind, "member_access_expression" | "member_call_expression")
-                                && parent.and_then(|p| p.child_by_field_name("name")) == Some(node)
-                                && !is_member_def;
-                        let is_php_alias = pkind == "namespace_aliasing_clause";
-                        if is_php_var || is_unrelated_member || is_php_alias {
-                            include = false;
-                        }
+                    // 5. AST-role, named-argument, property-key, member-access, and lexical
+                    //    shadowing guards for Kotlin, Swift, Dart, Java, C#, C/C++, Ruby, PHP, Zig.
+                    if include
+                        && is_same_file_only_polyglot(family)
+                        && other_lang_exclude_or_fail(
+                            parse_grammar,
+                            node,
+                            parent,
+                            parse_input,
+                            ctx,
+                            is_member_def,
+                            is_var_def,
+                            is_shadowed,
+                            is_type_shadowed,
+                        )?
+                    {
+                        include = false;
                     }
 
                     if include {
@@ -16318,6 +18229,7 @@ mod tests {
                     None,
                 )],
             }],
+            warnings: Vec::new(),
         };
         let syntax_err = apply_symbol_rename(&ws, &broken_plan)
             .unwrap_err()
@@ -18026,6 +19938,7 @@ mod tests {
                         replacement: None,
                     }],
                 }],
+                warnings: Vec::new(),
             };
             assert!(
                 apply_symbol_rename(&ws, &crafted).is_err(),
@@ -20796,5 +22709,491 @@ mod tests {
                 "must not rename field key"
             );
         }
+    }
+
+    #[test]
+    fn rename_polyglot_named_arguments_and_shadowing_across_kotlin_swift_dart_java_cpp_csharp_ruby_php_zig()
+     {
+        let make_ws = |file: &str, src: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            fs::write(root.join(file), src).unwrap();
+            let ws = test_workspace(&root);
+            let idx = Index::open(&ws).unwrap();
+            (dir, root, ws, idx)
+        };
+
+        // 1. Kotlin: named argument `greet(foo = foo)` + param/local shadowing + member access + comments/strings.
+        {
+            let (_dir, root, ws, idx) = make_ws(
+                "app.kt",
+                concat!(
+                    "// foo comment\n",
+                    "val foo = 10\n",
+                    "class Holder(val foo: Int)\n",
+                    "fun greet(foo: Int): Int {\n",
+                    "    return foo * 2\n",
+                    "}\n",
+                    "fun run(h: Holder): Int {\n",
+                    "    val a = greet(foo = foo)\n",
+                    "    val tag = \"foo\"\n",
+                    "    val foo = foo + 1\n",
+                    "    return a + foo + h.foo + tag.length\n",
+                    "}\n",
+                ),
+            );
+            let kt_plan = plan_symbol_rename(&ws, &idx, "app.kt::foo", "bar", None, true).unwrap();
+            let kt_preview = render_rename_plan(&kt_plan, true);
+            assert!(
+                kt_preview.contains("greet(foo = foo)")
+                    && kt_preview.contains("→")
+                    && kt_preview.contains("greet(foo = bar)"),
+                "dry-run preview must show exact before → after for Kotlin named arg:\n{kt_preview}"
+            );
+            let kt_json = rename_plan_json(&kt_plan, true);
+            assert!(
+                kt_json["files"][0]["occurrences"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(
+                        |o| o["before"].as_str().unwrap().contains("greet(foo = foo)")
+                            && o["after"].as_str().unwrap().contains("greet(foo = bar)")
+                    ),
+                "JSON plan must include exact before/after previews: {kt_json}"
+            );
+            apply_symbol_rename(&ws, &kt_plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("app.kt")).unwrap(),
+                concat!(
+                    "// foo comment\n",
+                    "val bar = 10\n",
+                    "class Holder(val foo: Int)\n",
+                    "fun greet(foo: Int): Int {\n",
+                    "    return foo * 2\n",
+                    "}\n",
+                    "fun run(h: Holder): Int {\n",
+                    "    val a = greet(foo = bar)\n",
+                    "    val tag = \"foo\"\n",
+                    "    val foo = bar + 1\n",
+                    "    return a + foo + h.foo + tag.length\n",
+                    "}\n",
+                )
+            );
+        }
+
+        // 2. Swift: named argument `greet(foo: foo)` + tuple label `(foo: foo)` + param/local shadowing + member.
+        {
+            let (_dir, root, ws, idx) = make_ws(
+                "app.swift",
+                concat!(
+                    "// foo comment\n",
+                    "let foo = 10\n",
+                    "func greet(foo: Int) -> Int {\n",
+                    "    return foo * 2\n",
+                    "}\n",
+                    "func run() -> Int {\n",
+                    "    let a = greet(foo: foo)\n",
+                    "    let pair = (foo: foo, other: 1)\n",
+                    "    let tag = \"foo\"\n",
+                    "    let foo = foo + 1\n",
+                    "    return a + pair.foo + foo + tag.count\n",
+                    "}\n",
+                ),
+            );
+            let swift_plan =
+                plan_symbol_rename(&ws, &idx, "app.swift::foo", "bar", None, true).unwrap();
+            apply_symbol_rename(&ws, &swift_plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("app.swift")).unwrap(),
+                concat!(
+                    "// foo comment\n",
+                    "let bar = 10\n",
+                    "func greet(foo: Int) -> Int {\n",
+                    "    return foo * 2\n",
+                    "}\n",
+                    "func run() -> Int {\n",
+                    "    let a = greet(foo: bar)\n",
+                    "    let pair = (foo: bar, other: 1)\n",
+                    "    let tag = \"foo\"\n",
+                    "    let foo = bar + 1\n",
+                    "    return a + pair.foo + foo + tag.count\n",
+                    "}\n",
+                )
+            );
+        }
+
+        // 3. Dart: named argument `greet(foo: foo)` + param/local shadowing + member access.
+        {
+            let (_dir, root, ws, idx) = make_ws(
+                "app.dart",
+                concat!(
+                    "// foo comment\n",
+                    "final int foo = 10;\n",
+                    "int greet({required int foo}) {\n",
+                    "  return foo * 2;\n",
+                    "}\n",
+                    "class Box { int foo = 3; }\n",
+                    "int run(Box b) {\n",
+                    "  final a = greet(foo: foo);\n",
+                    "  final tag = 'foo';\n",
+                    "  final foo = foo + 1;\n",
+                    "  return a + foo + b.foo + tag.length;\n",
+                    "}\n",
+                ),
+            );
+            let dart_plan =
+                plan_symbol_rename(&ws, &idx, "app.dart::foo", "bar", None, true).unwrap();
+            apply_symbol_rename(&ws, &dart_plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("app.dart")).unwrap(),
+                concat!(
+                    "// foo comment\n",
+                    "final int bar = 10;\n",
+                    "int greet({required int foo}) {\n",
+                    "  return foo * 2;\n",
+                    "}\n",
+                    "class Box { int foo = 3; }\n",
+                    "int run(Box b) {\n",
+                    "  final a = greet(foo: bar);\n",
+                    "  final tag = 'foo';\n",
+                    "  final foo = bar + 1;\n",
+                    "  return a + foo + b.foo + tag.length;\n",
+                    "}\n",
+                )
+            );
+        }
+
+        // 4. Java: annotation key `@Tag(foo = 1)` + parameter shadowing + `App.foo(2)` static call.
+        {
+            let (_dir, root, ws, idx) = make_ws(
+                "App.java",
+                concat!(
+                    "@interface Tag { int foo(); }\n",
+                    "public class App {\n",
+                    "    static int foo(int x) { return x + 1; }\n",
+                    "    @Tag(foo = 1)\n",
+                    "    static int run(int foo) {\n",
+                    "        String s = \"foo\";\n",
+                    "        return foo + App.foo(2) + s.length();\n",
+                    "    }\n",
+                    "    static int call() {\n",
+                    "        return foo(3);\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            );
+            let java_plan =
+                plan_symbol_rename(&ws, &idx, "App.java::App::foo", "bar", None, true).unwrap();
+            apply_symbol_rename(&ws, &java_plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("App.java")).unwrap(),
+                concat!(
+                    "@interface Tag { int foo(); }\n",
+                    "public class App {\n",
+                    "    static int bar(int x) { return x + 1; }\n",
+                    "    @Tag(foo = 1)\n",
+                    "    static int run(int foo) {\n",
+                    "        String s = \"foo\";\n",
+                    "        return foo + App.bar(2) + s.length();\n",
+                    "    }\n",
+                    "    static int call() {\n",
+                    "        return bar(3);\n",
+                    "    }\n",
+                    "}\n",
+                )
+            );
+        }
+
+        // 5. C++: designated initializer `{ .foo = foo(1) }`, field access, local shadowing, OtherNs::foo.
+        {
+            let (_dir, root, ws, idx) = make_ws(
+                "app.cpp",
+                concat!(
+                    "namespace OtherNs { int foo(int x) { return x; } }\n",
+                    "struct Point { int foo; };\n",
+                    "int foo(int x) { return x + 1; }\n",
+                    "int run(Point p) {\n",
+                    "    Point q = { .foo = foo(1) };\n",
+                    "    int a = p.foo + q.foo + OtherNs::foo(2);\n",
+                    "    {\n",
+                    "        int foo = foo(3);\n",
+                    "        a += foo;\n",
+                    "    }\n",
+                    "    return a + foo(4);\n",
+                    "}\n",
+                ),
+            );
+            let cpp_plan =
+                plan_symbol_rename(&ws, &idx, "app.cpp::foo@app.cpp:3", "bar", None, true).unwrap();
+            apply_symbol_rename(&ws, &cpp_plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("app.cpp")).unwrap(),
+                concat!(
+                    "namespace OtherNs { int foo(int x) { return x; } }\n",
+                    "struct Point { int foo; };\n",
+                    "int bar(int x) { return x + 1; }\n",
+                    "int run(Point p) {\n",
+                    "    Point q = { .foo = bar(1) };\n",
+                    "    int a = p.foo + q.foo + OtherNs::foo(2);\n",
+                    "    {\n",
+                    "        int foo = bar(3);\n",
+                    "        a += foo;\n",
+                    "    }\n",
+                    "    return a + bar(4);\n",
+                    "}\n",
+                )
+            );
+        }
+
+        // 6. C#: named argument `Take(foo: foo(2))`, object initializer `new Box { foo = foo(1) }`, local shadow.
+        {
+            let (_dir, root, ws, idx) = make_ws(
+                "App.cs",
+                concat!(
+                    "public class Box { public int foo; }\n",
+                    "public class Calc {\n",
+                    "    static int foo(int x) { return x + 1; }\n",
+                    "    static int Take(int foo) { return foo; }\n",
+                    "    static int Run() {\n",
+                    "        var b = new Box { foo = foo(1) };\n",
+                    "        var t = Take(foo: foo(2));\n",
+                    "        var foo = Calc.foo(3);\n",
+                    "        return t + foo;\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            );
+            let cs_plan =
+                plan_symbol_rename(&ws, &idx, "App.cs::Calc::foo", "bar", None, true).unwrap();
+            apply_symbol_rename(&ws, &cs_plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("App.cs")).unwrap(),
+                concat!(
+                    "public class Box { public int foo; }\n",
+                    "public class Calc {\n",
+                    "    static int bar(int x) { return x + 1; }\n",
+                    "    static int Take(int foo) { return foo; }\n",
+                    "    static int Run() {\n",
+                    "        var b = new Box { foo = bar(1) };\n",
+                    "        var t = Take(foo: bar(2));\n",
+                    "        var foo = Calc.bar(3);\n",
+                    "        return t + foo;\n",
+                    "    }\n",
+                    "}\n",
+                )
+            );
+        }
+
+        // 7. Ruby: keyword arg `take(foo: foo)` and hash `{ foo: foo }` and local shadowing.
+        {
+            let (_dir, root, ws, idx) = make_ws(
+                "app.rb",
+                concat!(
+                    "def foo\n",
+                    "  10\n",
+                    "end\n",
+                    "def take(foo: 1)\n",
+                    "  foo\n",
+                    "end\n",
+                    "def run(obj)\n",
+                    "  h = { foo: foo }\n",
+                    "  a = take(foo: foo)\n",
+                    "  sym = :foo\n",
+                    "  a + h[:foo] + obj.foo\n",
+                    "end\n",
+                ),
+            );
+            let rb_plan = plan_symbol_rename(&ws, &idx, "app.rb::foo", "bar", None, true).unwrap();
+            apply_symbol_rename(&ws, &rb_plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("app.rb")).unwrap(),
+                concat!(
+                    "def bar\n",
+                    "  10\n",
+                    "end\n",
+                    "def take(foo: 1)\n",
+                    "  foo\n",
+                    "end\n",
+                    "def run(obj)\n",
+                    "  h = { foo: bar }\n",
+                    "  a = take(foo: bar)\n",
+                    "  sym = :foo\n",
+                    "  a + h[:foo] + obj.foo\n",
+                    "end\n",
+                )
+            );
+        }
+
+        // 8. PHP: PHP 8 named argument `take(foo: foo())` + `$foo` variable exclusion.
+        {
+            let (_dir, root, ws, idx) = make_ws(
+                "app.php",
+                concat!(
+                    "<?php\n",
+                    "function foo() { return 10; }\n",
+                    "function take($foo) { return $foo; }\n",
+                    "function run($obj) {\n",
+                    "    $foo = take(foo: foo());\n",
+                    "    return $foo + $obj->foo;\n",
+                    "}\n",
+                ),
+            );
+            let php_plan =
+                plan_symbol_rename(&ws, &idx, "app.php::foo", "bar", None, true).unwrap();
+            apply_symbol_rename(&ws, &php_plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("app.php")).unwrap(),
+                concat!(
+                    "<?php\n",
+                    "function bar() { return 10; }\n",
+                    "function take($foo) { return $foo; }\n",
+                    "function run($obj) {\n",
+                    "    $foo = take(foo: bar());\n",
+                    "    return $foo + $obj->foo;\n",
+                    "}\n",
+                )
+            );
+        }
+
+        // 9. Zig: struct field initializer `.{ .foo = foo }`, field access `p.foo`, enum `.foo`, local shadow.
+        {
+            let (_dir, root, ws, idx) = make_ws(
+                "app.zig",
+                concat!(
+                    "const Point = struct { foo: i32 };\n",
+                    "const foo: i32 = 10;\n",
+                    "fn run(p: Point) i32 {\n",
+                    "    const q = Point{ .foo = foo };\n",
+                    "    var a = p.foo + q.foo;\n",
+                    "    {\n",
+                    "        const foo = foo + 1;\n",
+                    "        a += foo;\n",
+                    "    }\n",
+                    "    return a + foo;\n",
+                    "}\n",
+                ),
+            );
+            let zig_plan =
+                plan_symbol_rename(&ws, &idx, "app.zig::foo", "bar", None, true).unwrap();
+            apply_symbol_rename(&ws, &zig_plan).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("app.zig")).unwrap(),
+                concat!(
+                    "const Point = struct { foo: i32 };\n",
+                    "const bar: i32 = 10;\n",
+                    "fn run(p: Point) i32 {\n",
+                    "    const q = Point{ .foo = bar };\n",
+                    "    var a = p.foo + q.foo;\n",
+                    "    {\n",
+                    "        const foo = bar + 1;\n",
+                    "        a += foo;\n",
+                    "    }\n",
+                    "    return a + bar;\n",
+                    "}\n",
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn rename_polyglot_fails_closed_on_cross_file_and_unproven_receivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let a_orig = "fun helper(x: Int): Int = x + 1\nfun local(): Int = helper(2)\n";
+        let b_orig = "fun caller(): Int = helper(3)\n";
+        let c_orig = "// helper mentioned only in a comment\nfun other(): Int = 0\n";
+        fs::write(root.join("A.kt"), a_orig).unwrap();
+        fs::write(root.join("B.kt"), b_orig).unwrap();
+        fs::write(root.join("C.kt"), c_orig).unwrap();
+
+        // Java file with an unproven member receiver call `other.ping()`.
+        fs::write(
+            root.join("Unproven.java"),
+            concat!(
+                "public class Unproven {\n",
+                "    void ping() {}\n",
+                "    void run(Object other) { other.ping(); }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+
+        // 1. Cross-file Kotlin rename MUST fail closed, naming `B.kt`, and NOT naming comment-only `C.kt`.
+        let err = plan_symbol_rename(&ws, &idx, "A.kt::helper", "assist", None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cross-file rename"), "{err}");
+        assert!(err.contains("B.kt"), "{err}");
+        assert!(
+            !err.contains("C.kt"),
+            "comment-only file should not be listed: {err}"
+        );
+        assert_eq!(fs::read_to_string(root.join("A.kt")).unwrap(), a_orig);
+        assert_eq!(fs::read_to_string(root.join("B.kt")).unwrap(), b_orig);
+
+        // 2. Explicit `--file A.kt` permits same-file rename AND emits manual-review warning for `B.kt`.
+        let only_a = vec!["A.kt".to_owned()];
+        let plan =
+            plan_symbol_rename(&ws, &idx, "A.kt::helper", "assist", Some(&only_a), true).unwrap();
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].path, "A.kt");
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("B.kt")),
+            "same-file override must warn about cross-file callers: {:?}",
+            plan.warnings
+        );
+        let preview = render_rename_plan(&plan, true);
+        assert!(preview.contains("needs_manual_review (1):"), "{preview}");
+        assert!(preview.contains("B.kt"), "{preview}");
+        let json = rename_plan_json(&plan, true);
+        assert_eq!(json["needs_manual_review"].as_array().unwrap().len(), 1);
+        apply_symbol_rename(&ws, &plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("A.kt")).unwrap(),
+            "fun assist(x: Int): Int = x + 1\nfun local(): Int = assist(2)\n"
+        );
+        assert_eq!(fs::read_to_string(root.join("B.kt")).unwrap(), b_orig);
+
+        // 3. Unproven receiver call `other.ping()` in Java MUST fail closed.
+        let recv_err = plan_symbol_rename(
+            &ws,
+            &idx,
+            "Unproven.java::Unproven::ping",
+            "pong",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            recv_err.contains("cannot prove receiver type"),
+            "{recv_err}"
+        );
+
+        // 4. Unproven receiver member access `b.foo` in C# when renaming `Calc::foo` MUST fail closed.
+        fs::write(
+            root.join("Unproven.cs"),
+            concat!(
+                "public class Box { public int foo; }\n",
+                "public class Calc {\n",
+                "    static int foo(int x) { return x; }\n",
+                "    static int Run() { var b = new Box { foo = 1 }; return b.foo; }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let idx = Index::open(&ws).unwrap();
+        let cs_recv_err =
+            plan_symbol_rename(&ws, &idx, "Unproven.cs::Calc::foo", "bar", None, true)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            cs_recv_err.contains("cannot prove receiver type"),
+            "{cs_recv_err}"
+        );
     }
 }
