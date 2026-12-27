@@ -52,6 +52,13 @@ const PROXY_SCAN_BYTES: u64 = 8 << 20;
 const PROXY_MAX_FILES: usize = 2;
 /// Maximum TOML configuration file size read by `doctor` (matching `filters_cli`).
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+/// Binary header constants matching `justless_graph::index::binary` (`JLIX` + u64
+/// checksum + u32 format version + u32 cache schema version + u64 fast section len).
+const INDEX_BIN_MAGIC: &[u8; 4] = b"JLIX";
+const INDEX_BIN_FORMAT_VERSION: u32 = 4;
+const INDEX_BIN_HEADER_BYTES: usize = 28;
+/// Prefix bytes read from legacy `.justless/index.json` to inspect its schema version.
+const INDEX_JSON_HEADER_SCAN: u64 = 512;
 /// Directories in `.justless/` that Justless creates files in.
 const STATE_DIRECTORIES: &[&str] = &[
     "",
@@ -172,12 +179,17 @@ fn user_config_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = variable(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
         let home = PathBuf::from(home);
-        dirs.extend([".claude", ".codex", ".gemini"].map(|folder| home.join(folder)));
+        dirs.extend([".claude", ".codex", ".gemini", ".kiro"].map(|folder| home.join(folder)));
     }
     dirs.extend(
-        ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CONFIG_DIR"]
-            .iter()
-            .filter_map(|name| variable(name).map(PathBuf::from)),
+        [
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "GEMINI_CONFIG_DIR",
+            "KIRO_HOME",
+        ]
+        .iter()
+        .filter_map(|name| variable(name).map(PathBuf::from)),
     );
     if let Some(gemini) = variable("GEMINI_CLI_HOME") {
         dirs.push(PathBuf::from(gemini).join(".gemini"));
@@ -336,6 +348,10 @@ struct Report {
     project: bool,
     /// The project root, or the directory checked outside a project.
     place: PathBuf,
+    /// Whether `JUSTLESS_DISABLE` currently disables every client hook.
+    hooks_disabled: bool,
+    /// Active `exclude_commands` from `.justless.toml`, when valid.
+    exclude_commands: Vec<String>,
     sections: Vec<Section>,
     agents: Vec<Value>,
     facts: Option<Facts>,
@@ -470,6 +486,10 @@ struct Doctor<'a> {
 
 impl Doctor<'_> {
     fn report(&self, here: Option<&Path>) -> Report {
+        self.report_with(here, justless_hooks::rewrite::disabled())
+    }
+
+    fn report_with(&self, here: Option<&Path>, hooks_disabled: bool) -> Report {
         let root = &self.workspace.root;
         let profiles = profiles();
         let clis: Vec<Option<PathBuf>> = profiles
@@ -481,12 +501,12 @@ impl Doctor<'_> {
                     .find_map(|program| on_path(program).into_iter().next())
             })
             .collect();
-        let mut sections = vec![self.binary()];
+        let mut sections = vec![self.binary(hooks_disabled)];
         let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());
         let at_home = !self.explicit_root
             && (home.as_deref() == Some(root.as_path()) || root.parent().is_none());
         if at_home {
-            return self.outside(sections, &profiles, &clis, true);
+            return self.outside(sections, &profiles, &clis, true, hooks_disabled);
         }
         let installed = justless_hooks::global::installed();
         let mut audits: Vec<AgentAudit> = profiles
@@ -513,7 +533,7 @@ impl Doctor<'_> {
             .any(|name| fs::symlink_metadata(root.join(name)).is_ok())
             || PROJECT_MARKERS.iter().any(|name| root.join(name).is_file());
         if !self.explicit_root && !set_up && !marked && here == Some(root.as_path()) {
-            return self.outside(sections, &profiles, &clis, false);
+            return self.outside(sections, &profiles, &clis, false, hooks_disabled);
         }
         let facts = Facts::collect(&self.workspace.state);
         let mut others = Section::new("agents", if set_up { "Other agents" } else { "Agents" });
@@ -654,12 +674,27 @@ impl Doctor<'_> {
             section.checks = mcp;
             sections.push(section);
         }
+        let project_audit = audit_project_settings(&root.join(".justless.toml"));
+        let exclude_commands = match &project_audit {
+            ProjectSettingsAudit::Loaded {
+                settings,
+                settings_error: None,
+                ..
+            } => settings.exclude_commands.clone(),
+            _ => Vec::new(),
+        };
         let mut state = Section::new("state", "State (.justless/)");
-        state.checks = self.state_checks(&facts);
+        state.checks = self.state_checks_with_audits(
+            &facts,
+            &project_audit,
+            &audit_user_filters(user_filters_path().as_deref()),
+        );
         sections.push(state);
         Report {
             project: true,
             place: root.clone(),
+            hooks_disabled,
+            exclude_commands,
             sections,
             agents: agents_json,
             facts: Some(facts),
@@ -673,6 +708,7 @@ impl Doctor<'_> {
         profiles: &[Profile],
         clis: &[Option<PathBuf>],
         at_home: bool,
+        hooks_disabled: bool,
     ) -> Report {
         let place = if at_home {
             self.workspace.root.clone()
@@ -751,6 +787,8 @@ impl Doctor<'_> {
         Report {
             project: false,
             place,
+            hooks_disabled,
+            exclude_commands: Vec::new(),
             sections,
             agents: agents_json,
             facts: None,
@@ -879,7 +917,7 @@ impl Doctor<'_> {
         }
     }
 
-    fn binary(&self) -> Section {
+    fn binary(&self, hooks_disabled: bool) -> Section {
         let mut section = Section::new("binary", "Binary");
         let exe = std::env::current_exe().ok();
         let canonical = exe.as_ref().and_then(|exe| exe.canonicalize().ok());
@@ -887,6 +925,15 @@ impl Doctor<'_> {
             Some(exe) => format!("justless {VERSION} at {}", exe.display()),
             None => format!("justless {VERSION}"),
         }));
+        if hooks_disabled {
+            section.push(
+                Check::warn(format!(
+                    "Hooks are currently disabled because {} is set in the environment; every client hook leaves commands and tool calls unchanged",
+                    justless_hooks::rewrite::DISABLE
+                ))
+                .manual_fix(format!("unset {}", justless_hooks::rewrite::DISABLE)),
+            );
+        }
         if cfg!(windows) {
             section.push(Check::warn(
                 "On Windows the command hooks pass every command through unchanged. Run commands as `justless run -- COMMAND`, or use the MCP tools.",
@@ -1202,12 +1249,28 @@ impl Doctor<'_> {
                     "Plugin: {file} is from another version of Justless"
                 ))
                 .fix(init_fix()),
-                Err(_) => {
-                    let path = self.shell_path(&file);
-                    Check::fail(format!(
-                        "Plugin: {file} is not managed by Justless, so setup will not replace it"
-                    ))
-                    .cmd_fix(format!("mv {path} {path}.bak && {}", init_cmd()))
+                Err(error) => {
+                    if !text.is_empty() && !text.starts_with("// Managed by Justless.") {
+                        if let Some(blocker) = self.hook_blocker(Agent::OpenCode) {
+                            Check::fail(format!(
+                                "Plugin: setup cannot update {file}: {}",
+                                self.relative(&format!("{error:#}"))
+                            ))
+                            .manual_fix(format!("{blocker}, then run `{}`", init_cmd()))
+                        } else {
+                            let path = self.shell_path(&file);
+                            Check::fail(format!(
+                                "Plugin: {file} is not managed by Justless, so setup will not replace it"
+                            ))
+                            .cmd_fix(format!("mv {path} {path}.bak && {}", init_cmd()))
+                        }
+                    } else {
+                        Check::fail(format!(
+                            "Plugin: setup cannot update {file}: {}",
+                            self.relative(&format!("{error:#}"))
+                        ))
+                        .fix(init_fix())
+                    }
                 }
             });
         }
@@ -1345,6 +1408,25 @@ impl Doctor<'_> {
                 }
             }
         }
+        if disk.disabled_group {
+            problems.push(
+                Check::warn(format!(
+                    "Hooks: the \"{group}\" hook group in {file} sets \"enabled\": false, so {} will not run Justless hooks",
+                    profile.label
+                ))
+                .manual_fix(format!(
+                    "In {file}, remove \"enabled\": false from \"{group}\" (or set it to true)"
+                )),
+            );
+        }
+        problems.extend(disk.duplicates.iter().map(|(mode, event, count)| {
+            Check::warn(format!(
+                "Hooks: {file} defines the {mode} hook {count} times under {event}, so it may run more than once"
+            ))
+            .manual_fix(format!(
+                "Remove the duplicate {mode} hook entries under {event} in {file}"
+            ))
+        }));
         problems.extend(after.drift.iter().map(|drift| drift.check(&file)));
         problems.extend(disk.unexpected.iter().map(|entry| {
             Check::warn(format!(
@@ -1578,14 +1660,27 @@ impl Doctor<'_> {
         checks
     }
 
+    #[cfg(test)]
     fn state_checks(&self, facts: &Facts) -> Vec<Check> {
         self.state_checks_with_user_filters(facts, user_filters_path().as_deref())
     }
 
+    #[cfg(test)]
     fn state_checks_with_user_filters(
         &self,
         facts: &Facts,
         user_filters: Option<&Path>,
+    ) -> Vec<Check> {
+        let project_audit = audit_project_settings(&self.workspace.root.join(".justless.toml"));
+        let user_audit = audit_user_filters(user_filters);
+        self.state_checks_with_audits(facts, &project_audit, &user_audit)
+    }
+
+    fn state_checks_with_audits(
+        &self,
+        facts: &Facts,
+        project_audit: &ProjectSettingsAudit,
+        user_audit: &UserFiltersAudit,
     ) -> Vec<Check> {
         let root = &self.workspace.root;
         let state = &self.workspace.state;
@@ -1687,8 +1782,6 @@ impl Doctor<'_> {
                 }
             }
         }
-        let project_audit = audit_project_settings(&root.join(".justless.toml"));
-        let user_audit = audit_user_filters(user_filters);
         if exists {
             checks.push(match facts.index_bytes {
                 Some(bytes) => {
@@ -1700,14 +1793,38 @@ impl Doctor<'_> {
                     let saved = facts
                         .index_saved
                         .map_or_else(String::new, |s| format!(", saved {}", ago(s)));
-                    Check::ok(format!("Index: {}{kind}{saved}", human_bytes(bytes)))
+                    if facts.index_corrupt {
+                        Check::warn(format!(
+                            "Index: {}{kind}{saved} has a corrupt or truncated header, so the next query will rebuild it",
+                            human_bytes(bytes)
+                        ))
+                        .cmd_fix(format!("{} index", self.justless()))
+                    } else if facts.index_stale {
+                        let detail = match (facts.index_format_version, facts.index_schema_version) {
+                            (Some(fmt), _) if fmt != INDEX_BIN_FORMAT_VERSION => format!(
+                                "uses format v{fmt} (this binary expects v{INDEX_BIN_FORMAT_VERSION})"
+                            ),
+                            (_, Some(ver)) => format!(
+                                "uses schema v{ver} (this binary expects v{})",
+                                justless_graph::index::VERSION
+                            ),
+                            _ => "is from another schema version".to_owned(),
+                        };
+                        Check::warn(format!(
+                            "Index: {}{kind}{saved} {detail}, so the next query will rebuild it",
+                            human_bytes(bytes)
+                        ))
+                        .cmd_fix(format!("{} index", self.justless()))
+                    } else {
+                        Check::ok(format!("Index: {}{kind}{saved}", human_bytes(bytes)))
+                    }
                 }
                 None => Check::info(
                     "No index yet. The session-start hook or the first query builds it.",
                 ),
             });
             checks.push(facts.runs_check());
-            let limits = match &project_audit {
+            let limits = match project_audit {
                 ProjectSettingsAudit::Loaded {
                     settings,
                     settings_error: None,
@@ -1737,7 +1854,7 @@ impl Doctor<'_> {
             };
             checks.push(Check::info(message));
         }
-        match &project_audit {
+        match project_audit {
             ProjectSettingsAudit::Loaded {
                 settings,
                 settings_error: None,
@@ -1745,6 +1862,29 @@ impl Doctor<'_> {
             } => {
                 if filter_errors.is_empty() {
                     checks.push(Check::ok(".justless.toml is valid"));
+                }
+                if !settings.exclude_commands.is_empty() {
+                    let count = settings.exclude_commands.len();
+                    let verb = if count == 1 { "leaves" } else { "leave" };
+                    checks.push(Check::info(format!(
+                        "exclude_commands: {} {verb} matching commands as written ({})",
+                        plural(count, "rule"),
+                        format_rule_preview(&settings.exclude_commands)
+                    )));
+                }
+                if !settings.route_commands.is_empty() {
+                    let count = settings.route_commands.len();
+                    let verb = if count == 1 { "routes" } else { "route" };
+                    checks.push(Check::info(format!(
+                        "route_commands: {} {verb} extra commands ({})",
+                        plural(count, "rule"),
+                        format_rule_preview(&settings.route_commands)
+                    )));
+                }
+                if !settings.redact {
+                    checks.push(Check::warn(
+                        "redact = false in .justless.toml: secret redaction is disabled for captured command output",
+                    ));
                 }
                 if settings.lossless_only {
                     checks.push(Check::info(
@@ -1773,7 +1913,7 @@ impl Doctor<'_> {
             }
             | ProjectSettingsAudit::Absent => {}
         }
-        checks.extend(self.filter_checks(&project_audit, &user_audit));
+        checks.extend(self.filter_checks(project_audit, user_audit));
         checks
     }
 
@@ -2120,6 +2260,8 @@ impl Doctor<'_> {
             "root": report.project.then(|| report.place.display().to_string()),
             "directory": report.place.display().to_string(),
             "healthy": problems == 0,
+            "hooks_disabled": report.hooks_disabled,
+            "exclude_commands": report.exclude_commands,
             "problems": problems,
             "warnings": report.count(Status::Warn),
             "sections": sections,
@@ -2257,7 +2399,29 @@ fn validate_project_settings(settings: &Settings) -> Result<()> {
     for entry in &settings.route_commands {
         check_command_rule("route_commands", entry)?;
     }
+    for pattern in &settings.redact_allow {
+        let re = regex::bytes::Regex::new(pattern).map_err(|error| {
+            anyhow::anyhow!("redact_allow: invalid pattern '{pattern}': {error}")
+        })?;
+        ensure!(
+            !re.is_match(b""),
+            "redact_allow: pattern '{pattern}' matches empty text"
+        );
+    }
     Ok(())
+}
+
+fn format_rule_preview(entries: &[String]) -> String {
+    const MAX_SHOWN: usize = 5;
+    let mut parts: Vec<String> = entries
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|entry| format!("`{entry}`"))
+        .collect();
+    if entries.len() > MAX_SHOWN {
+        parts.push(format!("and {} more", entries.len() - MAX_SHOWN));
+    }
+    parts.join(", ")
 }
 
 fn single_line_error(text: &str) -> String {
@@ -2650,6 +2814,10 @@ struct Audit {
     found: usize,
     /// Indexes of expected hooks the file lacks.
     missing: Vec<usize>,
+    /// Expected hooks defined more than once in the same event array: `(mode, event, count)`.
+    duplicates: Vec<(String, String, usize)>,
+    /// Antigravity hook group explicitly sets `"enabled": false`.
+    disabled_group: bool,
     drift: Vec<Drift>,
     /// Justless handlers that setup does not write, such as another client's.
     unexpected: Vec<String>,
@@ -2724,23 +2892,38 @@ fn audit_config(agent: Agent, config: &Value, group: &str, expected: &[Expected]
             return audit;
         }
     };
+    if agent == Agent::Agy && hooks.get("enabled") == Some(&Value::Bool(false)) {
+        audit.disabled_group = true;
+    }
     for (index, hook) in expected.iter().enumerate() {
-        let hit = hooks
+        let matches: Vec<(&Value, &Value)> = hooks
             .get(&hook.event)
             .and_then(Value::as_array)
-            .and_then(|entries| {
-                entries.iter().find_map(|entry| {
-                    handler_for(agent, entry, hook).map(|handler| (entry, handler))
-                })
-            });
-        match hit {
+            .into_iter()
+            .flatten()
+            .flat_map(|entry| {
+                handlers_for(agent, entry, hook)
+                    .into_iter()
+                    .map(move |handler| (entry, handler))
+            })
+            .collect();
+        match matches.first().copied() {
             Some((entry, handler)) => {
                 audit.found += 1;
-                for text in direct_commands(handler) {
-                    if let (_, Some(path)) = unqualified(text)
-                        && !audit.paths.contains(&path)
-                    {
-                        audit.paths.push(path);
+                if matches.len() > 1 {
+                    audit.duplicates.push((
+                        hook.mode().to_owned(),
+                        hook.event.clone(),
+                        matches.len(),
+                    ));
+                }
+                for &(_, matched) in &matches {
+                    for text in direct_commands(matched) {
+                        if let (_, Some(path)) = unqualified(text)
+                            && !audit.paths.contains(&path)
+                        {
+                            audit.paths.push(path);
+                        }
                     }
                 }
                 compare(hook, entry, handler, &mut audit.drift);
@@ -2780,10 +2963,10 @@ fn commands(entry: &Value) -> Vec<&str> {
     found
 }
 
-/// The handler in `entry` that setup would count as `hook`, matched the way setup
-/// matches it, so doctor and setup agree on what is missing. A handler that calls
-/// justless by path also counts, although setup would not see it.
-fn handler_for<'v>(agent: Agent, entry: &'v Value, hook: &Expected) -> Option<&'v Value> {
+/// All handlers in `entry` that setup would count as `hook`, matched the way setup
+/// matches it, so doctor and setup agree on what is missing and detect duplicates.
+/// A handler that calls justless by path also counts, although setup would not see it.
+fn handlers_for<'v>(agent: Agent, entry: &'v Value, hook: &Expected) -> Vec<&'v Value> {
     let loose = agent.loose_hook_commands();
     let runs = |value: &Value| {
         value.as_str().is_some_and(|text| {
@@ -2795,17 +2978,16 @@ fn handler_for<'v>(agent: Agent, entry: &'v Value, hook: &Expected) -> Option<&'
             }
         })
     };
+    let mut found = Vec::new();
     if (hook.flat || loose) && (runs(&entry["command"]) || runs(&entry["bash"])) {
-        return Some(entry);
+        found.push(entry);
     }
-    if hook.flat && !loose {
-        return None;
+    if (!hook.flat || loose)
+        && let Some(handlers) = entry.get("hooks").and_then(Value::as_array)
+    {
+        found.extend(handlers.iter().filter(|handler| runs(&handler["command"])));
     }
-    entry
-        .get("hooks")?
-        .as_array()?
-        .iter()
-        .find(|handler| runs(&handler["command"]))
+    found
 }
 
 fn compare(hook: &Expected, entry: &Value, handler: &Value, drift: &mut Vec<Drift>) {
@@ -2992,6 +3174,10 @@ struct Facts {
     index_bytes: Option<u64>,
     index_saved: Option<u64>,
     index_format: Option<&'static str>,
+    index_format_version: Option<u32>,
+    index_schema_version: Option<u32>,
+    index_stale: bool,
+    index_corrupt: bool,
     /// Commands the hooks saw and passed through unchanged.
     passed_through: u64,
     /// Commands the Claude Code command hook left as written for the permission
@@ -3106,12 +3292,14 @@ impl Facts {
             }
         }
         for name in ["index.bin", "index.json"] {
-            if let Ok(metadata) = fs::symlink_metadata(state.join(name))
+            let path = state.join(name);
+            if let Ok(metadata) = fs::symlink_metadata(&path)
                 && metadata.is_file()
             {
                 facts.index_bytes = Some(metadata.len());
                 facts.index_saved = metadata.modified().ok().map(millis);
                 facts.index_format = Some(name);
+                facts.inspect_index(&path, name, metadata.len());
                 break;
             }
         }
@@ -3123,6 +3311,54 @@ impl Facts {
         facts.left = activity.permission_leaves;
         facts.collect_proxy(state);
         facts
+    }
+
+    /// Read-only header inspection for `.justless/index.bin` (28 bytes) or
+    /// legacy `.justless/index.json` (first 512 bytes). Never follows symlinks,
+    /// never blocks on FIFOs, never takes locks, and never rebuilds the index.
+    fn inspect_index(&mut self, path: &Path, name: &str, file_len: u64) {
+        let Ok(file) = justless_core::text::open_regular_nofollow(path) else {
+            return;
+        };
+        if name == "index.bin" {
+            let mut hdr = Vec::with_capacity(INDEX_BIN_HEADER_BYTES);
+            if file
+                .take(INDEX_BIN_HEADER_BYTES as u64)
+                .read_to_end(&mut hdr)
+                .is_err()
+                || hdr.len() < INDEX_BIN_HEADER_BYTES
+                || &hdr[0..4] != INDEX_BIN_MAGIC
+            {
+                self.index_corrupt = true;
+                return;
+            }
+            let format_version = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+            let schema_version = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+            let fast_len = u64::from_le_bytes(hdr[20..28].try_into().unwrap());
+            self.index_format_version = Some(format_version);
+            self.index_schema_version = Some(schema_version);
+            if (INDEX_BIN_HEADER_BYTES as u64).saturating_add(fast_len) > file_len {
+                self.index_corrupt = true;
+            } else if format_version != INDEX_BIN_FORMAT_VERSION
+                || schema_version != justless_graph::index::VERSION
+            {
+                self.index_stale = true;
+            }
+            return;
+        }
+        let mut head = Vec::new();
+        if file
+            .take(INDEX_JSON_HEADER_SCAN)
+            .read_to_end(&mut head)
+            .is_ok()
+            && let Ok(text) = std::str::from_utf8(&head)
+            && let Some(version) = parse_json_u32_field(text, "version")
+        {
+            self.index_schema_version = Some(version);
+            if version != justless_graph::index::VERSION {
+                self.index_stale = true;
+            }
+        }
     }
 
     /// Bounded read-only scan of recent `.justless/proxy/requests-*.jsonl` files
@@ -3380,6 +3616,11 @@ impl Facts {
             "index_bytes": self.index_bytes,
             "index_saved_ms": self.index_saved,
             "index_format": self.index_format,
+            "index_format_version": self.index_format_version,
+            "index_schema_version": self.index_schema_version,
+            "expected_index_schema_version": justless_graph::index::VERSION,
+            "index_stale": self.index_stale,
+            "index_corrupt": self.index_corrupt,
             "proxy_requests": self.proxy_requests,
             "proxy_prefix_drifts": self.proxy_prefix_drifts,
             "proxy_refusals": self.proxy_refusals,
@@ -3628,6 +3869,19 @@ fn machine_section(project: Option<&Workspace>) -> Section {
     section
 }
 
+/// Extracts a shallow unsigned integer JSON field (such as `"version": 27`)
+/// from a bounded prefix without loading the whole file.
+fn parse_json_u32_field(prefix: &str, key: &str) -> Option<u32> {
+    let needle = format!("\"{key}\"");
+    let (_, after_key) = prefix.split_once(&needle)?;
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = after_colon
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+}
+
 /// The registered projects whose own client settings run Justless hooks, with
 /// the files that do, for `doctor`. Reads only.
 fn hooked_projects() -> Vec<(PathBuf, Vec<String>)> {
@@ -3638,7 +3892,7 @@ fn hooked_projects() -> Vec<(PathBuf, Vec<String>)> {
             .filter(|(_, agent)| agent.has_hooks())
             .map(|(_, agent)| agent.hook_file())
             .filter(|file| {
-                justless_core::text::read_regular_to_string(&entry.root.join(file)).is_ok_and(
+                justless_hooks::global::read_project_file(&entry.root.join(file)).is_some_and(
                     |text| {
                         text.contains("justless hook-")
                             || text.starts_with("// Managed by Justless.")
@@ -3732,6 +3986,10 @@ fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
             } else {
                 let both = if hooks.global > 0 {
                     " as well as the global ones, so a command can be handled twice"
+                } else if project
+                    .is_some_and(|ws| justless_hooks::global::hooked_at(hooks.agent, &ws.root))
+                {
+                    " while this project also has its own hooks, so a command can be handled twice"
                 } else {
                     ""
                 };
@@ -3766,7 +4024,7 @@ fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
                     "The global {label} hooks leave this folder alone: neither it nor a parent has .git, .justless/, .justless.toml or a project file"
                 ),
                 Some(Skip::Outside) => format!(
-                    "The global {label} hooks leave this folder alone: it is the home directory, the filesystem root or a client's config directory"
+                    "The global {label} hooks leave this folder alone: it is the home directory, the filesystem root, a temporary directory or a client's config directory"
                 ),
                 None => format!("The global {label} hooks serve this project"),
             },
@@ -4295,7 +4553,11 @@ mod tests {
         let bin_state = bin_root.join(".justless");
         fs::create_dir_all(&bin_state).unwrap();
         fs::write(bin_state.join(".gitignore"), "*\n").unwrap();
-        let bin_payload = vec![b'B'; 4096];
+        let mut bin_payload = vec![0u8; 4096];
+        bin_payload[0..4].copy_from_slice(INDEX_BIN_MAGIC);
+        bin_payload[12..16].copy_from_slice(&INDEX_BIN_FORMAT_VERSION.to_le_bytes());
+        bin_payload[16..20].copy_from_slice(&justless_graph::index::VERSION.to_le_bytes());
+        bin_payload[20..28].copy_from_slice(&0u64.to_le_bytes());
         fs::write(bin_state.join("index.bin"), &bin_payload).unwrap();
         fs::write(
             bin_state.join("index.json"),
@@ -4774,6 +5036,8 @@ mod tests {
         let report = Report {
             project: true,
             place: root.clone(),
+            hooks_disabled: false,
+            exclude_commands: Vec::new(),
             sections: vec![state_section],
             agents: Vec::new(),
             facts: Some(Facts::default()),
@@ -4827,5 +5091,257 @@ mod tests {
             );
         }
         assert!(!root.join(".justless").exists());
+    }
+
+    #[test]
+    fn justless_disable_warns_with_manual_unset_and_stays_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+        fs::write(
+            root.join(".justless.toml"),
+            "exclude_commands = [\"cargo bench\", \"^git log\"]\nroute_commands = [\"python3\"]\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::discover_from(&root).unwrap();
+        let doctor = Doctor {
+            workspace: &ws,
+            explicit_root: true,
+            at_root: true,
+        };
+        let report = doctor.report_with(Some(&root), true);
+        // Strictly read-only: never creates `.justless/`.
+        assert!(!root.join(".justless").exists());
+
+        let text = doctor.text(&report);
+        assert!(
+            text.contains("JUSTLESS_DISABLE is set in the environment"),
+            "{text}"
+        );
+        assert!(text.contains("by hand: unset JUSTLESS_DISABLE"), "{text}");
+        assert!(
+            text.contains("exclude_commands: 2 rules leave matching commands as written (`cargo bench`, `^git log`)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("route_commands: 1 rule routes extra commands (`python3`)"),
+            "{text}"
+        );
+
+        let json_report = doctor.json(&report);
+        assert_eq!(json_report["hooks_disabled"], json!(true));
+        assert_eq!(
+            json_report["exclude_commands"],
+            json!(["cargo bench", "^git log"])
+        );
+
+        // When not disabled, the warning is absent and `hooks_disabled` is false.
+        let enabled_report = doctor.report_with(Some(&root), false);
+        assert!(!doctor.text(&enabled_report).contains("JUSTLESS_DISABLE"));
+        assert_eq!(doctor.json(&enabled_report)["hooks_disabled"], json!(false));
+        assert!(!root.join(".justless").exists());
+    }
+
+    #[test]
+    fn index_bin_schema_staleness_and_corruption_detected_read_only() {
+        // 1. Real `Index::open` builds a current `index.bin` that doctor validates cleanly.
+        let real_dir = tempfile::tempdir().unwrap();
+        let real_root = real_dir.path().canonicalize().unwrap();
+        fs::write(real_root.join("Cargo.toml"), "[package]\nname = \"idx\"\n").unwrap();
+        fs::create_dir_all(real_root.join("src")).unwrap();
+        fs::write(real_root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+        let real_ws = Workspace::discover_from(&real_root).unwrap();
+        let _ = justless_graph::index::Index::open(&real_ws).unwrap();
+
+        let real_facts = Facts::collect(&real_ws.state);
+        assert_eq!(real_facts.index_format, Some("index.bin"));
+        assert_eq!(
+            real_facts.index_format_version,
+            Some(INDEX_BIN_FORMAT_VERSION)
+        );
+        assert_eq!(
+            real_facts.index_schema_version,
+            Some(justless_graph::index::VERSION)
+        );
+        assert!(!real_facts.index_stale);
+        assert!(!real_facts.index_corrupt);
+        let real_json = real_facts.json();
+        assert_eq!(real_json["index_stale"], json!(false));
+        assert_eq!(real_json["index_corrupt"], json!(false));
+        assert_eq!(
+            real_json["expected_index_schema_version"],
+            json!(justless_graph::index::VERSION)
+        );
+
+        let doctor = Doctor {
+            workspace: &real_ws,
+            explicit_root: false,
+            at_root: true,
+        };
+        let ok_checks = doctor.state_checks(&real_facts);
+        assert!(
+            ok_checks
+                .iter()
+                .any(|c| c.status == Status::Ok && c.message.contains("(index.bin)")),
+            "{:?}",
+            ok_checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+
+        // 2. Stale schema version in `index.bin` warns with `fix: justless index` without rewriting.
+        let bin_path = real_ws.state.join("index.bin");
+        let stale_schema = justless_graph::index::VERSION.wrapping_sub(1);
+        let mut stale_hdr = vec![0u8; 64];
+        stale_hdr[0..4].copy_from_slice(INDEX_BIN_MAGIC);
+        stale_hdr[12..16].copy_from_slice(&INDEX_BIN_FORMAT_VERSION.to_le_bytes());
+        stale_hdr[16..20].copy_from_slice(&stale_schema.to_le_bytes());
+        stale_hdr[20..28].copy_from_slice(&0u64.to_le_bytes());
+        fs::write(&bin_path, &stale_hdr).unwrap();
+        let stale_facts = Facts::collect(&real_ws.state);
+        assert!(stale_facts.index_stale);
+        assert!(!stale_facts.index_corrupt);
+        assert_eq!(stale_facts.index_schema_version, Some(stale_schema));
+        let stale_checks = doctor.state_checks(&stale_facts);
+        assert!(
+            stale_checks.iter().any(|c| {
+                c.status == Status::Warn
+                    && c.message.contains(&format!("uses schema v{stale_schema}"))
+                    && matches!(&c.fix, Some(Fix::Command(cmd)) if cmd == "justless index")
+            }),
+            "{:?}",
+            stale_checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+        // Verify read-only: bytes untouched.
+        assert_eq!(fs::read(&bin_path).unwrap(), stale_hdr);
+
+        // 3. Stale format version warns cleanly.
+        let mut old_fmt = stale_hdr.clone();
+        old_fmt[12..16].copy_from_slice(&(INDEX_BIN_FORMAT_VERSION - 1).to_le_bytes());
+        old_fmt[16..20].copy_from_slice(&justless_graph::index::VERSION.to_le_bytes());
+        fs::write(&bin_path, &old_fmt).unwrap();
+        let fmt_facts = Facts::collect(&real_ws.state);
+        assert!(fmt_facts.index_stale);
+        let fmt_checks = doctor.state_checks(&fmt_facts);
+        assert!(
+            fmt_checks
+                .iter()
+                .any(|c| c.status == Status::Warn && c.message.contains("uses format v3")),
+            "{:?}",
+            fmt_checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+
+        // 4. Corrupt / truncated `index.bin` warns cleanly.
+        fs::write(&bin_path, b"NOPE").unwrap();
+        let corrupt_facts = Facts::collect(&real_ws.state);
+        assert!(corrupt_facts.index_corrupt);
+        let corrupt_checks = doctor.state_checks(&corrupt_facts);
+        assert!(
+            corrupt_checks.iter().any(|c| c.status == Status::Warn
+                && c.message.contains("corrupt or truncated header")
+                && matches!(&c.fix, Some(Fix::Command(cmd)) if cmd == "justless index")),
+            "{:?}",
+            corrupt_checks
+                .iter()
+                .map(|c| &c.message)
+                .collect::<Vec<_>>()
+        );
+
+        // 5. Invalid `redact_allow` and `redact = false` in `.justless.toml`.
+        fs::write(real_root.join(".justless.toml"), "redact_allow = [\"[\"]\n").unwrap();
+        let bad_redact = doctor.state_checks(&real_facts);
+        assert!(
+            bad_redact
+                .iter()
+                .any(|c| c.status == Status::Fail
+                    && c.message.contains("redact_allow: invalid pattern")),
+            "{:?}",
+            bad_redact.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+        fs::write(real_root.join(".justless.toml"), "redact = false\n").unwrap();
+        let no_redact = doctor.state_checks(&real_facts);
+        assert!(
+            no_redact
+                .iter()
+                .any(|c| c.status == Status::Warn && c.message.contains("redact = false")),
+            "{:?}",
+            no_redact.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn doctor_detects_duplicate_hooks_disabled_agy_group_and_init_remove_round_trip() {
+        // 1. Duplicate Claude hook entries are flagged with a manual fix.
+        let fresh_claude: Value =
+            serde_json::from_str(&agents::fresh_hooks(Agent::Claude).unwrap()).unwrap();
+        let (group, expected) = expected_hooks(&fresh_claude).unwrap();
+        let mut dup_claude = fresh_claude.clone();
+        let pre = dup_claude["hooks"]["PreToolUse"].as_array_mut().unwrap();
+        let copy = pre[0].clone();
+        pre.push(copy);
+        let dup_audit = audit_config(Agent::Claude, &dup_claude, &group, &expected);
+        assert_eq!(
+            dup_audit.duplicates,
+            vec![("before-command".to_owned(), "PreToolUse".to_owned(), 2)]
+        );
+
+        // 2. Antigravity hook group with `"enabled": false` is flagged.
+        let mut agy_cfg: Value =
+            serde_json::from_str(&agents::fresh_hooks(Agent::Agy).unwrap()).unwrap();
+        let (agy_group, agy_expected) = expected_hooks(&agy_cfg).unwrap();
+        agy_cfg["justless"]["enabled"] = json!(false);
+        let agy_audit = audit_config(Agent::Agy, &agy_cfg, &agy_group, &agy_expected);
+        assert!(agy_audit.disabled_group);
+
+        // 3. Full round-trip: `init --hooks` (every agent) -> `doctor` (0 agent/hook/instruction
+        //    problems) -> `init --remove --purge` (zero leftover files).
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+        let ws = Workspace::discover_from(&root).unwrap();
+        let all_agents: Vec<Agent> = AGENTS.iter().map(|&(_, agent)| agent).collect();
+        agents::init(&ws, &all_agents, true).unwrap();
+
+        let doctor = Doctor {
+            workspace: &ws,
+            explicit_root: true,
+            at_root: true,
+        };
+        let report = doctor.report_with(Some(&root), false);
+        for section in &report.sections {
+            if section.id == "binary" {
+                continue;
+            }
+            let fails: Vec<&str> = section
+                .checks
+                .iter()
+                .filter(|c| c.status == Status::Fail)
+                .map(|c| c.message.as_str())
+                .collect();
+            assert!(
+                fails.is_empty(),
+                "section {} reported unexpected failures: {fails:?}",
+                section.id
+            );
+        }
+
+        // Remove everything with `--purge` and verify zero leftover files.
+        let remove_matches = clap::Command::new("init")
+            .arg(
+                clap::Arg::new("agent")
+                    .long("agent")
+                    .takes_value(true)
+                    .multiple_occurrences(true),
+            )
+            .arg(clap::Arg::new("root").long("root").takes_value(true))
+            .arg(clap::Arg::new("dry-run").long("dry-run"))
+            .arg(clap::Arg::new("purge").long("purge"))
+            .try_get_matches_from(["init", "--purge"])
+            .unwrap();
+        justless_hooks::uninstall::run(&ws, &remove_matches).unwrap();
+        let remaining: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec!["package.json"]);
     }
 }

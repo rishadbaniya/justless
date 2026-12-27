@@ -33,6 +33,7 @@ const AGENTS: [&str; 12] = [
 ];
 const RECORD: &str = "setup.json";
 const IGNORE_LINE: &str = "/.justless/";
+const STATUSLINE_IGNORE_LINE: &str = "/.claude/settings.local.json";
 const PLUGIN_HEADER: &str = "// Managed by Justless.";
 const FIX: &str = "fix it or delete its justless entries by hand, then run this again";
 
@@ -93,6 +94,7 @@ fn user_level(root: &Path) -> Option<String> {
     for (name, folder) in [
         ("CLAUDE_CONFIG_DIR", ".claude"),
         ("CODEX_HOME", ".codex"),
+        ("GEMINI_CONFIG_DIR", ".gemini"),
         ("KIRO_HOME", ".kiro"),
         ("OPENCODE_CONFIG_DIR", ".opencode"),
     ] {
@@ -107,6 +109,14 @@ fn user_level(root: &Path) -> Option<String> {
                 root.display()
             ));
         }
+    }
+    if let Some(gemini_home) = directory("GEMINI_CLI_HOME")
+        && root == gemini_home
+    {
+        return Some(format!(
+            "{} is your GEMINI_CLI_HOME, where .gemini holds your user settings",
+            root.display()
+        ));
     }
     None
 }
@@ -258,6 +268,14 @@ fn apply(workspace: &Workspace, plan: &Plan, guard: &mut Option<fs::File>) -> Ap
 fn forget(record: &mut Record, plan: &Plan, applied: &Applied, chosen: &[Agent]) -> bool {
     let mut changed = false;
     for change in &plan.changes[..applied.changes] {
+        if change.preserve_record_digest
+            && let Outcome::Write(text) = &change.outcome
+            && let Some(entry) = record.files.get_mut(&change.key)
+        {
+            entry.digest = digest(text);
+            changed = true;
+            continue;
+        }
         changed |= record.files.remove(&change.key).is_some();
         if change.instructions {
             changed |= record.readers.remove(&change.key).is_some();
@@ -451,7 +469,7 @@ enum Kind {
     Json(JsonRules),
     Toml,
     Plugin,
-    Ignore,
+    Ignore { justless: bool, statusline: bool },
 }
 
 fn all_agents() -> Vec<Agent> {
@@ -557,7 +575,10 @@ fn kind_of(key: &str) -> Kind {
         });
     }
     kind.unwrap_or(if key == ".gitignore" {
-        Kind::Ignore
+        Kind::Ignore {
+            justless: true,
+            statusline: false,
+        }
     } else {
         Kind::Instructions
     })
@@ -602,6 +623,11 @@ struct Change {
     owned_dir: bool,
     /// An instructions file.
     instructions: bool,
+    /// When true, `forget` updates `.justless/setup.json`'s stored digest for
+    /// this file (keeping its original `before` snapshot) instead of dropping
+    /// the entry, e.g. when stripping `/.claude/settings.local.json` from
+    /// `.gitignore` while keeping `/.justless/` until `--purge`.
+    preserve_record_digest: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -839,6 +865,20 @@ fn plan(workspace: &Workspace, chosen: &[Agent], purge: bool, record: &Record) -
         }
     }
 
+    let deleting_local_claude = plan.changes.iter().any(|change| {
+        change.key == ".claude/settings.local.json" && change.outcome == Outcome::Delete
+    });
+    let user_had_statusline_ignore = record
+        .files
+        .get(".gitignore")
+        .and_then(|entry| entry.before.as_deref())
+        .is_some_and(|before| {
+            before
+                .lines()
+                .any(|line| line.trim() == STATUSLINE_IGNORE_LINE)
+        });
+    let remove_statusline_ignore = deleting_local_claude && !user_had_statusline_ignore;
+
     if purge {
         let path = root.join(".gitignore");
         if let Some(change) = plan_file(
@@ -846,7 +886,10 @@ fn plan(workspace: &Workspace, chosen: &[Agent], purge: bool, record: &Record) -
             record,
             ".gitignore",
             &path,
-            Kind::Ignore,
+            Kind::Ignore {
+                justless: true,
+                statusline: remove_statusline_ignore,
+            },
             &mut plan.leftover,
         )? {
             plan.changes.push(change);
@@ -860,6 +903,47 @@ fn plan(workspace: &Workspace, chosen: &[Agent], purge: bool, record: &Record) -
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error).context("inspect .justless"),
         };
+    } else if remove_statusline_ignore {
+        let path = root.join(".gitignore");
+        if regular_file(&workspace.root, &path)? {
+            let text = justless_core::text::read_regular_to_string_nofollow(&path)
+                .context("read .gitignore")?;
+            let has_justless_ignore = text.lines().any(|line| line.trim() == IGNORE_LINE);
+            if has_justless_ignore {
+                // Keep `/.justless/` until `--purge`, stripping only the statusline line.
+                if let Some(left) = strip_ignore_line(&text, STATUSLINE_IGNORE_LINE)
+                    && left != text
+                {
+                    plan.changes.push(Change {
+                        key: ".gitignore".into(),
+                        path,
+                        what: vec![format!("the {STATUSLINE_IGNORE_LINE} line")],
+                        outcome: if left.is_empty() {
+                            Outcome::Delete
+                        } else {
+                            Outcome::Write(left)
+                        },
+                        whole: false,
+                        config: false,
+                        owned_dir: false,
+                        instructions: false,
+                        preserve_record_digest: true,
+                    });
+                }
+            } else if let Some(change) = plan_file(
+                workspace,
+                record,
+                ".gitignore",
+                &path,
+                Kind::Ignore {
+                    justless: false,
+                    statusline: true,
+                },
+                &mut plan.leftover,
+            )? {
+                plan.changes.push(change);
+            }
+        }
     }
 
     plan.directories = empty_directories(root, chosen, record, &plan.changes);
@@ -988,6 +1072,7 @@ fn plan_file(
         config,
         owned_dir: config || instructions && is_agent_rules_file(key),
         instructions,
+        preserve_record_digest: false,
     }))
 }
 
@@ -1072,10 +1157,25 @@ fn strip(key: &str, kind: Kind, text: &str) -> Result<Scan> {
             what: vec!["the Justless section".into()],
             outcome: rest(left),
         })),
-        Kind::Ignore => found(strip_ignore(text).map(|left| Found {
-            what: vec![format!("the {IGNORE_LINE} line")],
-            outcome: rest(left),
-        })),
+        Kind::Ignore {
+            justless,
+            statusline,
+        } => {
+            let mut current = text.to_owned();
+            let mut what = Vec::new();
+            if justless && let Some(left) = strip_ignore_line(&current, IGNORE_LINE) {
+                current = left;
+                what.push(format!("the {IGNORE_LINE} line"));
+            }
+            if statusline && let Some(left) = strip_ignore_line(&current, STATUSLINE_IGNORE_LINE) {
+                current = left;
+                what.push(format!("the {STATUSLINE_IGNORE_LINE} line"));
+            }
+            found((!what.is_empty()).then(|| Found {
+                what,
+                outcome: rest(current),
+            }))
+        }
         Kind::Plugin if text.starts_with(PLUGIN_HEADER) => found(Some(Found {
             what: vec!["the Justless plugin".into()],
             outcome: Outcome::Delete,
@@ -1119,7 +1219,13 @@ pub fn strip_section(key: &str, text: &str) -> Result<Option<String>> {
 }
 
 /// The text without its `/.justless/` lines, or `None` when it has none.
+#[cfg(test)]
 fn strip_ignore(text: &str) -> Option<String> {
+    strip_ignore_line(text, IGNORE_LINE)
+}
+
+/// The text without lines matching `target`, or `None` when it has none.
+fn strip_ignore_line(text: &str, target: &str) -> Option<String> {
     let mut text = text.to_owned();
     let mut found = false;
     loop {
@@ -1127,7 +1233,7 @@ fn strip_ignore(text: &str) -> Option<String> {
         let mut line = None;
         for raw in text.split_inclusive('\n') {
             let body = raw.trim_end_matches(['\n', '\r']);
-            if body.trim() == IGNORE_LINE {
+            if body.trim() == target {
                 line = Some(offset..offset + body.len());
                 break;
             }
@@ -1956,6 +2062,74 @@ mod tests {
         assert_eq!(
             fs::read_to_string(legacy_root.join(".clinerules")).unwrap(),
             original_cline
+        );
+    }
+
+    #[test]
+    fn uninstall_cleanly_undoes_all_agents_and_statusline_gitignore() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+        let original_gitignore = "target/\nnode_modules/";
+        fs::write(root.join(".gitignore"), original_gitignore).unwrap();
+
+        let ws = Workspace::discover_from(&root).unwrap();
+        let all = all_agents();
+        crate::agents::init(&ws, &all, true).unwrap();
+        // Simulate `init --statusline` writing `.claude/settings.local.json` and
+        // appending `/.claude/settings.local.json` to `.gitignore` via setup record.
+        let local_path = root.join(".claude/settings.local.json");
+        let local_contents = "{\n  \"statusLine\": {\n    \"command\": \"justless statusline\",\n    \"type\": \"command\"\n  }\n}\n";
+        remember(&ws, &local_path, local_contents);
+        write_text(&local_path, local_contents).unwrap();
+        let gitignore_path = root.join(".gitignore");
+        let after_hooks = fs::read_to_string(&gitignore_path).unwrap();
+        let after_statusline = format!("{after_hooks}{STATUSLINE_IGNORE_LINE}\n");
+        remember(&ws, &gitignore_path, &after_statusline);
+        write_text(&gitignore_path, &after_statusline).unwrap();
+
+        // Step 1: non-purge removal of Claude removes `.claude/settings.local.json`
+        // and strips `/.claude/settings.local.json` while keeping `/.justless/`.
+        remove(&ws, Some(&[Agent::Claude]), false, false).unwrap();
+        assert!(!local_path.exists());
+        assert!(!root.join(".claude").exists());
+        let mid_ignore = fs::read_to_string(&gitignore_path).unwrap();
+        assert!(mid_ignore.contains(IGNORE_LINE), "{mid_ignore:?}");
+        assert!(
+            !mid_ignore.contains(STATUSLINE_IGNORE_LINE),
+            "{mid_ignore:?}"
+        );
+
+        // Step 2: full `--purge` removal restores `.gitignore` byte-for-byte and
+        // leaves zero Justless files or empty agent directories behind.
+        remove(&ws, None, false, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(&gitignore_path).unwrap(),
+            original_gitignore
+        );
+        let remaining: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let mut sorted = remaining;
+        sorted.sort();
+        assert_eq!(sorted, vec![".gitignore", "package.json"]);
+
+        // Pre-existing user `/.claude/settings.local.json` in `.gitignore` is preserved.
+        let user_temp = tempfile::tempdir().unwrap();
+        let user_root = user_temp.path().canonicalize().unwrap();
+        fs::write(user_root.join("package.json"), "{}\n").unwrap();
+        let user_ignore = format!("target/\n{STATUSLINE_IGNORE_LINE}\n");
+        fs::write(user_root.join(".gitignore"), &user_ignore).unwrap();
+        let user_ws = Workspace::discover_from(&user_root).unwrap();
+        crate::agents::init(&user_ws, &[Agent::Claude], true).unwrap();
+        let user_local = user_root.join(".claude/settings.local.json");
+        remember(&user_ws, &user_local, local_contents);
+        write_text(&user_local, local_contents).unwrap();
+        remove(&user_ws, None, false, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(user_root.join(".gitignore")).unwrap(),
+            user_ignore
         );
     }
 }

@@ -28,29 +28,34 @@
 //! current directory with `CLAUDE_PROJECT_DIR` set to the project root where the
 //! session started.
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use clap::Command;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::history::{net_bytes, now_ms, utc_date};
 use justless_core::text::{open_regular, read_regular, read_regular_to_string};
 use justless_core::tokens_core::Content;
-use justless_core::workspace::{Workspace, lock_state, private_dir, write_text};
+use justless_core::workspace::{Workspace, lock_state, private_dir, write_json, write_text};
 
 /// The command `init --statusline` installs. Other setup code matches it to tell
 /// a Justless status line from the user's own.
 pub const COMMAND: &str = "justless statusline";
 /// What the status line prints when it cannot read the project.
 const FALLBACK: &str = "justless";
+/// Maximum session JSON bytes read from stdin.
+const STDIN_SCAN: u64 = 1 << 20;
 /// How much of a transcript is read to find when its session began.
 const TRANSCRIPT_SCAN: u64 = 1 << 20;
+/// Maximum bytes read from one run's `record.json`.
+const RECORD_SCAN: u64 = 1 << 20;
 /// A run record is written once, when its command finishes. Records modified
 /// this long before the session began are skipped without being read.
 const RECORD_SLACK_MS: u64 = 60_000;
@@ -61,10 +66,14 @@ const LEDGER_DAYS: u64 = 30;
 const LOCAL: &str = ".claude/settings.local.json";
 /// How much of a session's root list is read.
 const ROOTS_SCAN: u64 = 64 << 10;
+/// Maximum nested projects aggregated from a session's `.roots` list.
+const MAX_NESTED_WORKSPACES: usize = 64;
 /// Maximum bytes read from the tail of each monthly proxy ledger file.
 const PROXY_SCAN: u64 = 8 << 20;
 /// Maximum recent monthly proxy ledger files scanned per workspace.
 const PROXY_MAX_FILES: usize = 6;
+/// Setup record filename shared with `justless init --remove`.
+const SETUP_RECORD: &str = "setup.json";
 
 pub fn command() -> Command<'static> {
     Command::new("statusline").about(
@@ -85,8 +94,17 @@ pub fn run(root: Option<&Path>) {
     }))
     .ok()
     .flatten()
+    .map(single_line)
+    .filter(|line| !line.is_empty())
     .unwrap_or_else(|| FALLBACK.into());
     let _ = writeln!(io::stdout().lock(), "{line}");
+}
+
+fn single_line(text: String) -> String {
+    if !text.contains(['\n', '\r']) {
+        return text;
+    }
+    text.replace(['\r', '\n'], " ").trim().to_owned()
 }
 
 fn read_input() -> Value {
@@ -95,8 +113,12 @@ fn read_input() -> Value {
     if stdin.is_terminal() {
         return Value::Null;
     }
+    parse_input(stdin.lock())
+}
+
+fn parse_input(reader: impl Read) -> Value {
     let mut bytes = Vec::new();
-    if stdin.lock().take(1 << 20).read_to_end(&mut bytes).is_err() {
+    if reader.take(STDIN_SCAN).read_to_end(&mut bytes).is_err() {
         return Value::Null;
     }
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
@@ -261,18 +283,29 @@ fn workspaces(root: Option<&Path>, input: &Value, digest: Option<&str>) -> Vec<(
             continue;
         }
         for line in listed.lines() {
+            if found.len().saturating_sub(initial) >= MAX_NESTED_WORKSPACES {
+                break;
+            }
             if line.is_empty() {
                 continue;
             }
             let nested = Path::new(line);
-            // A list names only projects inside the one that holds it.
-            if nested == found[index].0.root
-                || !nested.starts_with(&found[index].0.root)
+            let parent_root = &found[index].0.root;
+            // A list names only projects strictly inside the one that holds it,
+            // with no `..` traversal or symlink escape.
+            if !nested.is_absolute()
+                || nested
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir))
+                || nested == parent_root
+                || !nested.starts_with(parent_root)
                 || found.iter().any(|(known, _)| known.root == nested)
             {
                 continue;
             }
             if let Ok(workspace) = Workspace::discover(Some(nested))
+                && workspace.root != *parent_root
+                && workspace.root.starts_with(parent_root)
                 && !found.iter().any(|(known, _)| known.root == workspace.root)
             {
                 let has_state = workspace.state.is_dir();
@@ -367,12 +400,15 @@ fn parse_timestamp(text: &str) -> Option<u64> {
     };
     let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
     let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
     let mut rest = &text[19..];
@@ -471,7 +507,7 @@ impl Tally {
             path.push("record.json");
             let matched = (|| {
                 let metadata = fs::metadata(&*path).ok()?;
-                if !metadata.is_file() {
+                if !metadata.is_file() || metadata.len() > RECORD_SCAN {
                     return None;
                 }
                 let modified = metadata.modified().map_or(0, millis);
@@ -479,7 +515,14 @@ impl Tally {
                     return None;
                 }
                 buf.clear();
-                open_regular(&*path).ok()?.read_to_end(buf).ok()?;
+                open_regular(&*path)
+                    .ok()?
+                    .take(RECORD_SCAN.saturating_add(1))
+                    .read_to_end(buf)
+                    .ok()?;
+                if buf.len() as u64 > RECORD_SCAN {
+                    return None;
+                }
                 let cost: Cost = serde_json::from_slice(buf).ok()?;
                 // Records written before completion times existed use their modification time.
                 let completed = if cost.completed_ms > 0 {
@@ -1417,6 +1460,92 @@ fn hooks_installed(workspace: &Workspace) -> bool {
     })
 }
 
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SetupRecord {
+    files: BTreeMap<String, SetupWritten>,
+    directories: BTreeSet<String>,
+    readers: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SetupWritten {
+    digest: String,
+    before: Option<String>,
+}
+
+fn setup_key(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let parts = relative
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(parts.join("/"))
+}
+
+/// Records a file `init --statusline` is about to write, and any project
+/// directories it is about to create, in `.justless/setup.json` using the same
+/// schema as `justless_hooks::uninstall::remember`, so `init --remove` restores
+/// or deletes everything cleanly. Call with `setup.lock` held before creating
+/// parent directories.
+fn remember_setup(workspace: &Workspace, path: &Path, contents: &str) {
+    let root = &workspace.root;
+    let Some(file) = setup_key(root, path) else {
+        return;
+    };
+    let current = match read_regular_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return,
+    };
+    let record_path = workspace.state.join(SETUP_RECORD);
+    let mut record: SetupRecord = read_regular(&record_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    for directory in path.ancestors().skip(1) {
+        if directory == root.as_path() || !directory.starts_with(root) {
+            break;
+        }
+        match fs::symlink_metadata(directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Some(key) = setup_key(root, directory) {
+                    record.directories.insert(key);
+                }
+            }
+            _ => break,
+        }
+    }
+    let digest = |text: &str| justless_core::text::source_digest(text.as_bytes());
+    let before = match (&current, record.files.get(&file)) {
+        (None, _) => None,
+        // Preserve the original `before` snapshot when another setup step (such
+        // as `init --hooks` adding `/.justless/` to `.gitignore`) wrote the
+        // current bytes.
+        (Some(text), Some(entry)) if entry.digest == digest(text) => entry.before.clone(),
+        // An unrecorded `.gitignore` that already holds `/.justless/` falls back
+        // to in-place stripping on removal instead of restoring `/.justless/`.
+        (Some(text), _)
+            if file == ".gitignore" && text.lines().any(|line| line.trim() == "/.justless/") =>
+        {
+            let _ = write_json(&record_path, &record);
+            return;
+        }
+        (Some(text), _) => Some(text.clone()),
+    };
+    record.files.insert(
+        file,
+        SetupWritten {
+            digest: digest(contents),
+            before,
+        },
+    );
+    let _ = write_json(&record_path, &record);
+}
+
 /// Adds the Justless status line to the project's local Claude Code settings,
 /// unless a status line already applies here. Then it leaves every file as it
 /// was and says how to show both.
@@ -1435,6 +1564,8 @@ pub fn install(workspace: &Workspace) -> Result<()> {
     match planned {
         Plan::Write(writes) => {
             for (path, contents) in writes {
+                // Record before creating directories so `init --remove` undoes both.
+                remember_setup(workspace, &path, &contents);
                 if let Some(parent) = path.parent() {
                     private_dir(parent)?;
                 }
@@ -2087,5 +2218,204 @@ mod tests {
                 Some(render(&expected_a, None).as_str())
             );
         }
+    }
+
+    #[test]
+    fn parse_input_handles_empty_huge_truncated_deeply_nested_and_invalid_utf8() {
+        assert_eq!(parse_input(&b""[..]), Value::Null);
+        assert_eq!(parse_input(&b"\xff\xfe\xfd"[..]), Value::Null);
+        assert_eq!(parse_input(&b"{\"session_id\":\"abc\""[..]), Value::Null);
+
+        // Deeply nested JSON hits serde_json's recursion limit cleanly without panicking.
+        let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+        assert_eq!(parse_input(deep.as_bytes()), Value::Null);
+
+        // Huge stdin (> STDIN_SCAN) is capped and rejected cleanly instead of OOMing.
+        let mut huge = Vec::with_capacity((STDIN_SCAN as usize) + 64);
+        huge.extend_from_slice(b"{\"pad\":\"");
+        huge.resize((STDIN_SCAN as usize) + 32, b'a');
+        huge.extend_from_slice(b"\"}");
+        assert_eq!(parse_input(huge.as_slice()), Value::Null);
+
+        // Valid JSON within the cap decodes intact.
+        let valid = br#"{"session_id":"s-ok","cost":{"total_duration_ms":500}}"#;
+        let parsed = parse_input(&valid[..]);
+        assert_eq!(parsed["session_id"], "s-ok");
+        assert_eq!(parsed["cost"]["total_duration_ms"], 500);
+    }
+
+    #[test]
+    fn line_resilience_on_malformed_inputs_oversized_records_traversal_roots_and_zero_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let project = base.join("project");
+        let outside = base.join("outside");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"proj\"\n").unwrap();
+        fs::write(outside.join("Cargo.toml"), "[package]\nname = \"out\"\n").unwrap();
+
+        // Missing workspace returns `None` (which `run()` turns into bare `justless`).
+        let missing = json!({"cwd": base.join("does-not-exist"), "session_id": "s-missing"});
+        assert_eq!(line(None, &missing, 1_700_000_000_000, None), None);
+        assert!(!project.join(".justless").exists());
+
+        // Malformed / non-object JSON and non-finite / huge duration values never panic
+        // and never create `.justless/`.
+        for weird in [
+            Value::Null,
+            json!(42),
+            json!(["array"]),
+            json!({"session_id": 123, "cwd": project, "cost": {"total_duration_ms": -5}}),
+            json!({"session_id": "", "cwd": project, "cost": {"total_duration_ms": 1e30}}),
+            json!({"session_id": "secret-token-ghp_1234567890abcdef", "cwd": project}),
+        ] {
+            let out = line(Some(&project), &weird, 1_700_000_000_000, Some(80)).unwrap();
+            assert!(
+                !out.contains(['\n', '\r']),
+                "must stay single-line: {out:?}"
+            );
+            assert!(
+                !out.contains("ghp_"),
+                "must never echo session/input text: {out:?}"
+            );
+        }
+        assert!(!project.join(".justless").exists());
+
+        // Invalid calendar dates fail cleanly while leap days parse.
+        assert_eq!(parse_timestamp("2026-02-29T00:00:00Z"), None);
+        assert_eq!(parse_timestamp("2026-04-31T00:00:00Z"), None);
+        assert!(parse_timestamp("2024-02-29T00:00:00Z").is_some());
+
+        // Set up state in `project` and an unrelated sibling `outside`:
+        // 1) `.roots` path-traversal (`../outside`) and symlink escape must be ignored.
+        // 2) An oversized `record.json` (> RECORD_SCAN) must be skipped without OOM.
+        // 3) Sensitive strings in run records never appear in the status line.
+        let now = 1_770_000_000_000u64;
+        let start = now - 5_000;
+        let secret_session = "sess-AKIAIOSFODNN7EXAMPLE";
+        let digest = session_digest(secret_session);
+
+        // Outside sibling has a big run that must NOT be counted via `../outside` traversal.
+        fs::create_dir_all(outside.join(".justless/runs/run-outside")).unwrap();
+        fs::write(
+            outside.join(".justless/runs/run-outside/record.json"),
+            json!({
+                "completed_ms": start + 1_000,
+                "raw_bytes": 999_000,
+                "preview_bytes": 1_000,
+                "footer_bytes": 0,
+                "hook": true,
+                "session": digest,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        fs::create_dir_all(project.join(".justless/runs/run-valid")).unwrap();
+        fs::write(
+            project.join(".justless/runs/run-valid/record.json"),
+            json!({
+                "completed_ms": start + 1_000,
+                "raw_bytes": 22_100,
+                "preview_bytes": 2_100,
+                "footer_bytes": 0,
+                "hook": true,
+                "session": digest,
+                "label": "secret-cmd-ghp_999999999999",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Oversized record (> 1 MiB) is skipped cleanly.
+        fs::create_dir_all(project.join(".justless/runs/run-huge")).unwrap();
+        let mut huge_record = String::with_capacity((RECORD_SCAN as usize) + 256);
+        huge_record.push_str(r#"{"completed_ms":1770000000000,"raw_bytes":500000,"preview_bytes":100,"footer_bytes":0,"hook":true,"pad":""#);
+        huge_record.extend(std::iter::repeat_n('x', (RECORD_SCAN as usize) + 64));
+        huge_record.push_str("\"}");
+        fs::write(
+            project.join(".justless/runs/run-huge/record.json"),
+            huge_record,
+        )
+        .unwrap();
+
+        let mut roots_lines = format!("{}/../outside\n", project.display());
+        #[cfg(unix)]
+        {
+            let escape_link = project.join("escape-link");
+            std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+            roots_lines.push_str(&format!("{}\n", escape_link.display()));
+        }
+        fs::create_dir_all(project.join(".justless/sessions")).unwrap();
+        fs::write(
+            project.join(format!(".justless/sessions/{digest}.roots")),
+            roots_lines,
+        )
+        .unwrap();
+
+        let input = json!({
+            "session_id": secret_session,
+            "cwd": project,
+            "workspace": {"current_dir": project, "project_dir": project},
+            "cost": {"total_duration_ms": 5_000},
+        });
+        let out = line(None, &input, now, None).expect("statusline output");
+        assert!(!out.contains(['\n', '\r']), "{out:?}");
+        assert!(!out.contains("AKIA"), "{out:?}");
+        assert!(!out.contains("ghp_"), "{out:?}");
+        assert!(
+            out.contains("1 run") && !out.contains("2 runs"),
+            "oversized record and outside traversal must both be skipped: {out}"
+        );
+        // Zero-write guarantee: no lock files created by `line()`.
+        assert!(!project.join(".justless/capture.lock").exists());
+        assert!(!project.join(".justless/setup.lock").exists());
+    }
+
+    #[test]
+    fn install_records_setup_entries_before_writing_for_clean_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+        // Run `remember_setup` directly on a new `.claude/settings.local.json` and
+        // a pre-existing `.gitignore` to verify `.justless/setup.json` records
+        // created directories and preserves `before` snapshots across chained writes.
+        let ws = Workspace::discover_from(&root).unwrap();
+        ws.prepare_state().unwrap();
+
+        let local = root.join(LOCAL);
+        let contents = "{\n  \"statusLine\": {\n    \"command\": \"justless statusline\",\n    \"type\": \"command\"\n  }\n}\n";
+        remember_setup(&ws, &local, contents);
+        fs::create_dir_all(local.parent().unwrap()).unwrap();
+        write_text(&local, contents).unwrap();
+
+        let record: SetupRecord =
+            serde_json::from_slice(&read_regular(&ws.state.join(SETUP_RECORD)).unwrap()).unwrap();
+        assert!(record.directories.contains(".claude"));
+        assert_eq!(record.files[LOCAL].before, None);
+        assert_eq!(
+            record.files[LOCAL].digest,
+            justless_core::text::source_digest(contents.as_bytes())
+        );
+
+        // Chained `.gitignore` write preserves the original pre-Justless `before`.
+        let gitignore = root.join(".gitignore");
+        let original = "target/\n";
+        let after_hooks = "target/\n\n/.justless/\n";
+        let after_statusline = "target/\n\n/.justless/\n/.claude/settings.local.json\n";
+        fs::write(&gitignore, original).unwrap();
+        remember_setup(&ws, &gitignore, after_hooks);
+        write_text(&gitignore, after_hooks).unwrap();
+        remember_setup(&ws, &gitignore, after_statusline);
+        write_text(&gitignore, after_statusline).unwrap();
+
+        let record: SetupRecord =
+            serde_json::from_slice(&read_regular(&ws.state.join(SETUP_RECORD)).unwrap()).unwrap();
+        assert_eq!(record.files[".gitignore"].before.as_deref(), Some(original));
+        assert_eq!(
+            record.files[".gitignore"].digest,
+            justless_core::text::source_digest(after_statusline.as_bytes())
+        );
     }
 }

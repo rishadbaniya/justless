@@ -314,25 +314,36 @@ pub fn init(matches: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-/// The Antigravity CLI user-level MCP config path if it currently configures a
-/// `justless` MCP server. `init --remove --global` only edits the hook files
-/// setup manages, so it prints a non-destructive note pointing to this file.
-fn agy_mcp_notice(selected: &[Agent]) -> Option<PathBuf> {
-    if !selected.contains(&Agent::Agy) {
-        return None;
+/// User-level MCP config paths (Antigravity CLI and Windsurf) that currently
+/// configure a `justless` MCP server. `init --remove --global` only edits the
+/// hook files setup manages, so it prints a non-destructive note pointing to
+/// each such file.
+fn user_mcp_notices(selected: &[Agent]) -> Vec<PathBuf> {
+    let mut notices = Vec::new();
+    for (agent, client) in [
+        (Agent::Agy, crate::mcp::Client::Agy),
+        (Agent::Windsurf, crate::mcp::Client::Windsurf),
+    ] {
+        if !selected.contains(&agent) {
+            continue;
+        }
+        let Some(path) = config_dir(agent).map(|dir| dir.join("mcp_config.json")) else {
+            continue;
+        };
+        if crate::uninstall::has_json_mcp_server(&path, client.servers_key()) {
+            notices.push(path);
+        }
     }
-    let path = config_dir(Agent::Agy)?.join("mcp_config.json");
-    crate::uninstall::has_json_mcp_server(&path, crate::mcp::Client::Agy.servers_key())
-        .then_some(path)
+    notices
 }
 
 /// `justless init --remove --global`.
 pub fn remove(matches: &ArgMatches) -> Result<()> {
     let dry_run = matches.is_present("dry-run");
     let selected = chosen(matches, false)?;
-    let agy_mcp = agy_mcp_notice(&selected);
-    let print_agy_mcp_note = || {
-        if let Some(path) = &agy_mcp {
+    let mcp_notices = user_mcp_notices(&selected);
+    let print_mcp_notes = || {
+        for path in &mcp_notices {
             println!(
                 "Note: {} still configures the user-level `justless` MCP server (`init --remove --global` removes only global hooks; edit that file to remove the MCP entry).",
                 path.display()
@@ -394,7 +405,7 @@ pub fn remove(matches: &ArgMatches) -> Result<()> {
     };
     if changes.is_empty() {
         println!("No global Justless hooks to remove.");
-        print_agy_mcp_note();
+        print_mcp_notes();
         return Ok(());
     }
     if dry_run {
@@ -402,7 +413,7 @@ pub fn remove(matches: &ArgMatches) -> Result<()> {
         for (path, what, outcome) in &changes {
             println!("  {}", line(path, what, outcome));
         }
-        print_agy_mcp_note();
+        print_mcp_notes();
         return Ok(());
     }
     println!("Removed the global Justless hooks:");
@@ -428,7 +439,7 @@ pub fn remove(matches: &ArgMatches) -> Result<()> {
         }
     }
     let _ = save(&record);
-    print_agy_mcp_note();
+    print_mcp_notes();
     println!("Start a new agent session so the clients stop loading the global hooks.");
     Ok(())
 }
@@ -442,6 +453,14 @@ pub fn remove(matches: &ArgMatches) -> Result<()> {
 /// Windsurf blocks with an outline on stderr).
 pub fn run_hook(agent: Agent, mode: &str) -> i32 {
     let input = agents::read_input();
+    if crate::rewrite::disabled() {
+        if agent != Agent::Windsurf
+            && let Some(answer) = crate::rewrite::noop(agent, mode)
+        {
+            println!("{answer}");
+        }
+        return 0;
+    }
     let workspace = std::panic::catch_unwind(|| project(agent, mode, &input))
         .ok()
         .flatten();
@@ -500,21 +519,46 @@ fn project(agent: Agent, mode: &str, input: &Value) -> Option<Workspace> {
     }
     // A `cwd` the agent removed is served from the nearest directory above it.
     let cwd = justless_core::workspace::existing_dir(&cwd)?;
-    let root = justless_core::workspace::marked_root(&cwd)?;
+    let root = marked_project_root(&cwd)?;
     let workspace = Workspace::for_hook(Some(root), None).ok()?;
     skip(agent, Some(mode), &cwd, &workspace)
         .is_none()
         .then_some(workspace)
 }
 
+/// The nearest marked project root enclosing `cwd` that stops strictly before
+/// any [`outside`] directory (such as `$HOME`, `/`, `/tmp`, or a client config
+/// directory). This resolves nested Git repositories and linked Git worktrees
+/// (`.git` files) cleanly without letting stray markers in `$HOME` or `/tmp`
+/// shadow nested projects or trigger false positives on unmarked temp/home dirs.
+pub fn marked_project_root(cwd: &Path) -> Option<&Path> {
+    let ancestors: Vec<&Path> = cwd.ancestors().take_while(|dir| !outside(dir)).collect();
+    ancestors
+        .iter()
+        .copied()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .or_else(|| {
+            ancestors.iter().copied().find(|ancestor| {
+                ancestor.join(".justless").is_dir() || ancestor.join(".justless.toml").is_file()
+            })
+        })
+        .or_else(|| {
+            ancestors.iter().copied().find(|ancestor| {
+                justless_core::workspace::PROJECT_MARKERS
+                    .iter()
+                    .any(|name| ancestor.join(name).is_file())
+            })
+        })
+}
+
 /// Why the global hooks leave a project alone.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Skip {
     /// Neither the directory nor a parent has `.git`, `.justless/`,
     /// `.justless.toml` or a project file.
     Unmarked,
-    /// The root is the filesystem root, the home directory or a client's config
-    /// directory, whose settings are the user's own.
+    /// The root is the filesystem root, the home directory, a system temporary
+    /// directory, or a client's config directory, whose settings are the user's own.
     Outside,
     /// Its `.justless.toml` sets `global_hooks = false`.
     OptedOut,
@@ -525,18 +569,33 @@ pub enum Skip {
     ProjectHooks,
 }
 
-/// Whether `root` is the filesystem root, the home folder or inside a client's
+/// Whether `root` is the filesystem root, the home folder, a system temporary
+/// directory itself (`/tmp`, `/var/tmp`, `$TMPDIR`), or inside a client's
 /// configuration folder, whose settings are the user's own. That includes the
 /// folder `GEMINI_CONFIG_DIR` names, where an earlier setup wrote Gemini CLI's
-/// hooks, which `doctor --fix` leaves alone too.
+/// hooks, and `KIRO_HOME` / `~/.kiro`, which `doctor --fix` leaves alone too.
 pub fn outside(root: &Path) -> bool {
     let canonical = |path: Option<PathBuf>| path.and_then(|path| path.canonicalize().ok());
+    let resolved = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = resolved.as_path();
+    let is_temp_root = [
+        std::env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var/tmp"),
+    ]
+    .into_iter()
+    .filter_map(|dir| dir.canonicalize().ok())
+    .any(|dir| dir == root);
     root.parent().is_none()
         || canonical(home()).as_deref() == Some(root)
+        || is_temp_root
         || CLIENTS
             .into_iter()
             .filter_map(|client| canonical(config_dir(client)))
             .chain(canonical(variable("GEMINI_CONFIG_DIR")))
+            .chain(canonical(
+                variable("KIRO_HOME").or_else(|| home().map(|home| home.join(".kiro"))),
+            ))
             .any(|directory| root.starts_with(directory))
 }
 
@@ -550,11 +609,11 @@ pub fn skip(agent: Agent, mode: Option<&str>, cwd: &Path, workspace: &Workspace)
 /// Why the global hooks leave the project of a call made in `cwd` alone whatever
 /// its own hooks are, or `None` when they would serve it.
 pub fn leaves(cwd: &Path, workspace: &Workspace) -> Option<Skip> {
-    if justless_core::workspace::marked_root(cwd).is_none() {
-        return Some(Skip::Unmarked);
-    }
     if outside(&workspace.root) {
         return Some(Skip::Outside);
+    }
+    if marked_project_root(cwd).is_none() {
+        return Some(Skip::Unmarked);
     }
     match workspace.settings() {
         Err(_) => Some(Skip::Unreadable),
@@ -719,28 +778,36 @@ fn handlers(config: &Value, agent: Agent, mode: Option<&str>, global: bool) -> u
 }
 
 /// Whether a shell command runs `justless hook-AGENT MODE`, with `--global` or not.
+/// Handles quoted paths with spaces via `shlex` and Windows backslash paths via
+/// plain whitespace splitting.
 fn runs(command: &str, agent: Agent, mode: Option<&str>, global: bool) -> bool {
-    let Some(words) = shlex::split(command) else {
-        return false;
-    };
-    let mut words = words
-        .iter()
-        .skip_while(|word| word.as_str() == "env" || word.contains('=') && !word.starts_with('-'));
-    let is_justless = words.next().is_some_and(|program| {
-        let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
-        base == "justless" || base.eq_ignore_ascii_case("justless.exe")
-    });
-    let rest: Vec<&str> = words.map(String::as_str).collect();
+    let plain: Vec<String> = command
+        .split_whitespace()
+        .map(|word| word.trim_matches(['"', '\'']).to_owned())
+        .collect();
     let subcommand = format!("hook-{}", name(agent));
-    is_justless
-        && rest.contains(&"--global") == global
-        && rest.iter().enumerate().any(|(index, word)| {
-            *word == subcommand
-                && mode.is_none_or(|mode| {
-                    rest[index + 1..]
-                        .iter()
-                        .find(|word| !word.starts_with('-'))
-                        .is_some_and(|next| *next == mode)
+    [shlex::split(command), Some(plain)]
+        .into_iter()
+        .flatten()
+        .any(|words| {
+            let mut words = words.iter().skip_while(|word| {
+                word.as_str() == "env" || word.contains('=') && !word.starts_with('-')
+            });
+            let is_justless = words.next().is_some_and(|program| {
+                let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+                base == "justless" || base.eq_ignore_ascii_case("justless.exe")
+            });
+            let rest: Vec<&str> = words.map(String::as_str).collect();
+            is_justless
+                && rest.contains(&"--global") == global
+                && rest.iter().enumerate().any(|(index, word)| {
+                    *word == subcommand
+                        && mode.is_none_or(|mode| {
+                            rest[index + 1..]
+                                .iter()
+                                .find(|word| !word.starts_with('-'))
+                                .is_some_and(|next| *next == mode)
+                        })
                 })
         })
 }
@@ -829,7 +896,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agy_mcp_notice_checks_only_when_agy_is_selected() {
+    fn user_mcp_notices_checks_only_selected_global_mcp_clients() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("mcp_config.json");
         fs::write(
@@ -841,6 +908,114 @@ mod tests {
             &config,
             crate::mcp::Client::Agy.servers_key()
         ));
-        assert_eq!(agy_mcp_notice(&[Agent::Claude, Agent::Codex]), None);
+        assert!(crate::uninstall::has_json_mcp_server(
+            &config,
+            crate::mcp::Client::Windsurf.servers_key()
+        ));
+        assert!(user_mcp_notices(&[Agent::Claude, Agent::Codex]).is_empty());
+    }
+
+    #[test]
+    fn outside_and_marked_project_root_resolve_nested_repos_and_worktrees_without_temp_or_home_false_positives()
+     {
+        // System temp root and filesystem root are always `outside`, while a
+        // project directory inside the temp folder is not.
+        assert!(outside(&std::env::temp_dir()));
+        if let Some(root) = std::env::temp_dir().ancestors().last() {
+            assert!(outside(root));
+        }
+        if let Some(home_dir) = home() {
+            assert!(outside(&home_dir));
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        assert!(!outside(&base));
+
+        // Unmarked loose folder under temp dir resolves to no project root.
+        let loose = base.join("loose");
+        fs::create_dir_all(&loose).unwrap();
+        assert_eq!(marked_project_root(&loose), None);
+
+        // Outer Git repo + nested Git repo + linked Git worktree (`.git` regular file).
+        let outer = base.join("outer");
+        let nested_repo = outer.join("vendor/nested-repo");
+        let nested_src = nested_repo.join("src");
+        let worktree = outer.join(".worktrees/feature-wt");
+        let worktree_src = worktree.join("src");
+        let wt_gitdir = outer.join(".git/worktrees/feature-wt");
+        fs::create_dir_all(&wt_gitdir).unwrap();
+        fs::create_dir_all(nested_repo.join(".git")).unwrap();
+        fs::create_dir_all(&nested_src).unwrap();
+        fs::create_dir_all(&worktree_src).unwrap();
+        fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        fs::write(
+            wt_gitdir.join("gitdir"),
+            format!("{}\n", worktree.join(".git").display()),
+        )
+        .unwrap();
+
+        assert_eq!(marked_project_root(&outer), Some(outer.as_path()));
+        assert_eq!(
+            marked_project_root(&nested_src),
+            Some(nested_repo.as_path())
+        );
+        assert_eq!(marked_project_root(&worktree_src), Some(worktree.as_path()));
+
+        // Project resolution for a linked worktree uses the worktree root cleanly,
+        // and respects its own project hooks without confusing them with `outer`.
+        let wt_ws = Workspace::for_hook(Some(&worktree), None).unwrap();
+        assert!(wt_ws.is_linked_worktree());
+        assert_eq!(
+            skip(Agent::Codex, Some("before-command"), &worktree_src, &wt_ws),
+            None
+        );
+        fs::create_dir_all(worktree.join(".codex")).unwrap();
+        fs::write(
+            worktree.join(".codex/hooks.json"),
+            agents::fresh_hooks(Agent::Codex).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            skip(Agent::Codex, Some("before-command"), &worktree_src, &wt_ws),
+            Some(Skip::ProjectHooks)
+        );
+        // Outer repo without `.codex/hooks.json` is still served by global Codex hooks.
+        let outer_ws = Workspace::for_hook(Some(&outer), None).unwrap();
+        assert_eq!(
+            skip(Agent::Codex, Some("before-command"), &outer, &outer_ws),
+            None
+        );
+
+        // `runs()` handles POSIX quoted paths and Windows backslash paths uniformly.
+        assert!(runs(
+            "justless hook-claude before-command --global",
+            Agent::Claude,
+            Some("before-command"),
+            true
+        ));
+        assert!(runs(
+            r"C:\Users\dev\.cargo\bin\justless.exe hook-claude before-command --global",
+            Agent::Claude,
+            Some("before-command"),
+            true
+        ));
+        assert!(!runs(
+            "justless hook-claude before-command",
+            Agent::Claude,
+            Some("before-command"),
+            true
+        ));
+        assert!(runs(
+            "justless hook-windsurf before-read --global",
+            Agent::Windsurf,
+            Some("before-read"),
+            true
+        ));
     }
 }

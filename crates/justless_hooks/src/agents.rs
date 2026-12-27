@@ -404,6 +404,7 @@ fn prepare_hooks(workspace: &Workspace, agent: Agent) -> Result<Option<(PathBuf,
         Err(error) => return Err(error.into()),
     }
     let path = dir.join(file);
+    check_parent_dirs(&workspace.root, &path)?;
     if matches!(
         agent,
         Agent::Cursor | Agent::Gemini | Agent::Copilot | Agent::Windsurf | Agent::Kiro
@@ -766,6 +767,10 @@ pub fn client(subcommand: &str) -> Option<Agent> {
 pub fn run_client_hook(root: Option<&Path>, agent: Agent, mode: &str) {
     let input: Value =
         serde_json::from_reader(io::stdin().take(8 * 1024 * 1024)).unwrap_or(Value::Null);
+    if crate::rewrite::disabled() {
+        let _ = io::Write::write_all(&mut io::stdout().lock(), b"{}\n");
+        return;
+    }
     let output = std::panic::catch_unwind(|| {
         let found = Workspace::for_hook(root, hook_cwd(agent, mode, &input).as_deref()).ok()?;
         client_answer(&agent_workspace(&found, &input), agent, mode, &input)
@@ -796,6 +801,9 @@ fn client_answer(workspace: &Workspace, agent: Agent, mode: &str, input: &Value)
 /// panic fails open with exit code 0.
 pub fn run_exit_hook(root: Option<&Path>, agent: Agent, mode: &str) -> i32 {
     let input = read_input();
+    if crate::rewrite::disabled() {
+        return 0;
+    }
     std::panic::catch_unwind(|| {
         let found = Workspace::for_hook(root, hook_cwd(agent, mode, &input).as_deref()).ok()?;
         Some(run_exit_hook_on(
@@ -814,6 +822,9 @@ pub fn run_exit_hook(root: Option<&Path>, agent: Agent, mode: &str) -> i32 {
 /// returning the process exit code (`0` or `2`). Shared by project-local and
 /// `--global` Windsurf invocations.
 pub fn run_exit_hook_on(workspace: &Workspace, agent: Agent, mode: &str, input: &Value) -> i32 {
+    if crate::rewrite::disabled() {
+        return 0;
+    }
     let workspace = &agent_workspace(workspace, input);
     match (agent, mode) {
         (Agent::Windsurf, "before-read") => match windsurf_before_read(workspace, input) {
@@ -1623,6 +1634,12 @@ pub fn read_input() -> Value {
 /// Print the answer of a hook to `input`: a Claude Code, Codex or Antigravity CLI
 /// hook, or a global Cursor or Gemini CLI one, which answers as `run_client_hook`.
 pub fn answer_hook(workspace: &Workspace, agent: Agent, mode: &str, input: &Value) -> Result<()> {
+    if crate::rewrite::disabled() {
+        if let Some(answer) = crate::rewrite::noop(agent, mode) {
+            println!("{answer}");
+        }
+        return Ok(());
+    }
     let workspace = &agent_workspace(workspace, input);
     let output = if agent == Agent::OpenCode {
         crate::opencode::hook(workspace, mode, input)
@@ -2674,6 +2691,9 @@ fn agy_maybe_queue_grep_hint(ws: &Workspace, conv_id: Option<&str>, command: &st
         return;
     };
     if !command_looks_like_grep(command) {
+        return;
+    }
+    if crate::rewrite::Exclusions::of(ws).map_or(true, |ex| ex.any(command).is_some()) {
         return;
     }
     let mut state = crate::read_gate::load_state(ws, crate::read_gate::AGY.state_dir, conv_id);
@@ -5577,7 +5597,10 @@ impl Agent {
 
     /// Whether setup counts a handler that runs `CMD || true` as running `CMD`.
     pub fn loose_hook_commands(self) -> bool {
-        matches!(self, Self::Cursor | Self::Gemini | Self::Copilot)
+        matches!(
+            self,
+            Self::Cursor | Self::Gemini | Self::Copilot | Self::Windsurf | Self::Kiro
+        )
     }
 }
 
@@ -7284,5 +7307,78 @@ mod tests {
             "{startup_ctx}"
         );
         assert!(!startup_ctx.contains("before compaction"), "{startup_ctx}");
+    }
+
+    #[test]
+    fn loose_hook_commands_and_opencode_nested_parent_dir_validation() {
+        use super::{Agent, Workspace, init};
+        use std::fs;
+
+        for agent in [
+            Agent::Cursor,
+            Agent::Gemini,
+            Agent::Copilot,
+            Agent::Windsurf,
+            Agent::Kiro,
+        ] {
+            assert!(agent.loose_hook_commands(), "{agent:?}");
+        }
+        for agent in [Agent::Claude, Agent::Codex, Agent::Agy, Agent::OpenCode] {
+            assert!(!agent.loose_hook_commands(), "{agent:?}");
+        }
+
+        // A file at `.opencode/plugins` must stop `init --hooks --agent opencode`
+        // before `.justless/` is created.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+        fs::create_dir_all(root.join(".opencode")).unwrap();
+        fs::write(root.join(".opencode/plugins"), "not a directory\n").unwrap();
+        let ws = Workspace::discover_from(&root).unwrap();
+        let err = init(&ws, &[Agent::OpenCode], true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(".opencode/plugins must be a directory"),
+            "{err}"
+        );
+        assert!(!root.join(".justless").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_grep_hint_honors_exclude_commands() {
+        use super::{Workspace, fs, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".justless")).unwrap();
+        fs::write(
+            root.join(".justless.toml"),
+            "exclude_commands = [\"grep\"]\n",
+        )
+        .unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+        let _ = super::agy_hook(
+            &ws,
+            "before-command",
+            &json!({
+                "cwd": root,
+                "workspacePaths": [root],
+                "conversationId": "conv-excluded-grep",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "grep -rn fn src"}}
+            }),
+        );
+        assert!(
+            super::agy_hook(
+                &ws,
+                "post-invocation",
+                &json!({
+                    "cwd": root,
+                    "workspacePaths": [root],
+                    "conversationId": "conv-excluded-grep"
+                })
+            )
+            .is_none(),
+            "excluded grep command must not queue an agy-notes tip"
+        );
     }
 }
