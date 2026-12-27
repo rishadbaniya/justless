@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Wave 1-24 benchmark suite exercising 35 real Justless compactors.
+"""Reproducible Wave 1-29 benchmark suite exercising 38 real Justless compactors.
 
 Every byte measured here is genuinely produced by the target `justless` binary
 inside an isolated temporary workspace (never modifying the repository's own
@@ -5396,6 +5396,1435 @@ def case_35_rust_enum_patterns_and_filters_show(
     )
 
 
+# ---------------------------------------------------------------------------
+# Case 36: openapi_traits_and_polyglot_routes
+# (OpenAPI 3.1 + FastAPI + TS Hono/axios + Rust trait/Display dispatch + map --html)
+# ---------------------------------------------------------------------------
+def case_36_openapi_traits_and_polyglot_routes(
+    binary: Path, work: Path, home: Path
+) -> dict[str, Any]:
+    repo = work / "case36_repo"
+    (repo / "api").mkdir(parents=True)
+    (repo / "backend").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "web").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+    (repo / "docs").mkdir(parents=True)
+    env = clean_env(home)
+    git_run(repo, env, "init", "-q", "-b", "main")
+    (repo / ".justless.toml").write_text("", encoding="utf-8")
+    (repo / ".git/info/exclude").write_text(".justless/\n.justless.toml\n", encoding="utf-8")
+
+    # 1. OpenAPI 3.1 contract (`GET /api/orders/{id}` + `Order` schema + companion schemas)
+    extra_schemas = "\n".join(
+        f"    AuditEvent{i:02d}:\n"
+        f"      type: object\n"
+        f"      description: Recorded settlement audit record for shard {i:02d}.\n"
+        f"      properties:\n"
+        f"        eventId:\n"
+        f"          type: string\n"
+        f"        orderId:\n"
+        f"          type: string\n"
+        f"        recordedAt:\n"
+        f"          type: string\n"
+        f"        statusCode:\n"
+        f"          type: integer\n"
+        for i in range(1, 17)
+    )
+    openapi_v1 = (
+        "openapi: 3.1.0\n"
+        "info:\n"
+        "  title: Orders Platform API\n"
+        "  version: 2.1.0\n"
+        "paths:\n"
+        "  /api/orders/{id}:\n"
+        "    get:\n"
+        "      operationId: getOrder\n"
+        "      summary: Fetch an order by ID\n"
+        "      responses:\n"
+        "        '200':\n"
+        "          description: Order detail\n"
+        "          content:\n"
+        "            application/json:\n"
+        "              schema:\n"
+        "                $ref: '#/components/schemas/Order'\n"
+        "  /api/orders:\n"
+        "    post:\n"
+        "      operationId: createOrder\n"
+        "      summary: Create a new order\n"
+        "      requestBody:\n"
+        "        content:\n"
+        "          application/json:\n"
+        "            schema:\n"
+        "              $ref: '#/components/schemas/Order'\n"
+        "      responses:\n"
+        "        '201':\n"
+        "          description: Created\n"
+        "components:\n"
+        "  schemas:\n"
+        "    Order:\n"
+        "      type: object\n"
+        "      properties:\n"
+        "        id:\n"
+        "          type: string\n"
+        "        status:\n"
+        "          type: string\n"
+        "        totalCents:\n"
+        "          type: integer\n"
+        f"{extra_schemas}"
+    )
+    (repo / "api/openapi.yaml").write_text(openapi_v1, encoding="utf-8")
+
+    # 2. Python FastAPI APIRouter handler + pytest coverage
+    (repo / "pytest.ini").write_text("[pytest]\ntestpaths = tests\n", encoding="utf-8")
+    py_pad = "\n".join(
+        f"def format_order_metric_{i:02d}(cents: int) -> str:\n"
+        f'    return f"py-metric-{i:02d}:{{cents}}"\n'
+        for i in range(1, 13)
+    )
+    (repo / "backend/orders.py").write_text(
+        "from fastapi import APIRouter\n\n"
+        'router = APIRouter(prefix="/api")\n\n'
+        '@router.get("/orders/{id}")\n'
+        "def get_order_handler(id: str) -> dict:\n"
+        '    return {"id": id, "status": "open", "totalCents": 1200}\n\n'
+        '@router.post("/orders")\n'
+        "def create_order_handler(payload: dict) -> dict:\n"
+        '    return {"id": payload.get("id", "new"), "status": "created"}\n\n'
+        f"{py_pad}",
+        encoding="utf-8",
+    )
+    (repo / "tests/test_orders.py").write_text(
+        "from backend.orders import get_order_handler, create_order_handler\n\n"
+        "def test_order_handlers():\n"
+        '    assert get_order_handler("ord-1")["id"] == "ord-1"\n'
+        '    assert create_order_handler({"id": "ord-2"})["status"] == "created"\n',
+        encoding="utf-8",
+    )
+
+    # 3. TypeScript Hono server route + axios.create client + Vitest test
+    (repo / "package.json").write_text(
+        '{"name":"orders-web","devDependencies":{"vitest":"^2.0.0"}}\n',
+        encoding="utf-8",
+    )
+    ts_pad = "\n".join(
+        f"export function formatEdgeBanner{i:02d}(code: number): string {{\n"
+        f'  return `edge-{i:02d}:${{code}}`;\n'
+        f"}}\n"
+        for i in range(1, 13)
+    )
+    (repo / "web/client.ts").write_text(
+        "import axios from 'axios';\n\n"
+        "const api = axios.create({ baseURL: '/api' });\n\n"
+        "export async function fetchOrderById(id: string) {\n"
+        "  return api.get(`/orders/${id}`);\n"
+        "}\n\n"
+        "export async function submitOrder(body: { id: string }) {\n"
+        "  return api.post('/orders', body);\n"
+        "}\n\n"
+        f"{ts_pad}",
+        encoding="utf-8",
+    )
+    (repo / "web/server.ts").write_text(
+        "import { Hono } from 'hono';\n\n"
+        "export function handleHonoOrder(id: string): string {\n"
+        "  return `order:${id}`;\n"
+        "}\n\n"
+        "const app = new Hono().basePath('/api');\n"
+        "app.get('/orders/:id', (c: any) => handleHonoOrder(c.req.param('id')));\n",
+        encoding="utf-8",
+    )
+    (repo / "web/client.test.ts").write_text(
+        "import { test, expect } from 'vitest';\n"
+        "import { fetchOrderById, submitOrder } from './client';\n"
+        "import { handleHonoOrder } from './server';\n\n"
+        "test('exercises order client and Hono route', () => {\n"
+        "  expect(handleHonoOrder('42')).toBe('order:42');\n"
+        "  expect(typeof fetchOrderById).toBe('function');\n"
+        "  expect(typeof submitOrder).toBe('function');\n"
+        "});\n",
+        encoding="utf-8",
+    )
+
+    # 4. Rust local trait dispatch (`&dyn Processor`, `<T: Processor>`) + external `impl Display for Worker`
+    (repo / "Cargo.toml").write_text(
+        '[package]\nname = "orders_engine"\nversion = "0.1.0"\nedition = "2024"\n',
+        encoding="utf-8",
+    )
+    rust_pad = "\n".join(
+        f"pub fn compute_worker_slot_{i:02d}(weight: u32) -> u32 {{\n"
+        f"    weight.saturating_add({i})\n"
+        f"}}\n"
+        for i in range(1, 16)
+    )
+    rust_v1 = (
+        "use std::fmt;\n\n"
+        "pub trait Processor {\n"
+        "    fn process(&self, order_id: &str) -> u32;\n"
+        "}\n\n"
+        "pub struct Worker {\n"
+        "    pub weight: u32,\n"
+        "}\n\n"
+        "impl Worker {\n"
+        "    fn process_inner(&self, order_id: &str) -> u32 {\n"
+        "        order_id.len() as u32 + self.weight\n"
+        "    }\n\n"
+        "    fn format_badge(&self) -> String {\n"
+        '        format!("worker:{}", self.weight)\n'
+        "    }\n"
+        "}\n\n"
+        "impl Processor for Worker {\n"
+        "    fn process(&self, order_id: &str) -> u32 {\n"
+        "        self.process_inner(order_id)\n"
+        "    }\n"
+        "}\n\n"
+        "impl fmt::Display for Worker {\n"
+        "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n"
+        '        write!(f, "{}", self.format_badge())\n'
+        "    }\n"
+        "}\n\n"
+        "pub fn run_processor(proc: &dyn Processor, order_id: &str) -> u32 {\n"
+        "    proc.process(order_id)\n"
+        "}\n\n"
+        "pub fn run_generic<T: Processor>(proc: &T, order_id: &str) -> u32 {\n"
+        "    proc.process(order_id)\n"
+        "}\n\n"
+        "pub fn render_worker(worker: &Worker) -> String {\n"
+        '    format!("{worker}")\n'
+        "}\n\n"
+        f"{rust_pad}\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    use super::*;\n\n"
+        "    #[test]\n"
+        "    fn test_processor_and_display() {\n"
+        "        let worker = Worker { weight: 7 };\n"
+        '        assert_eq!(run_processor(&worker, "ord-1"), 12);\n'
+        '        assert_eq!(run_generic(&worker, "ord-1"), 12);\n'
+        '        assert_eq!(render_worker(&worker), "worker:7");\n'
+        "    }\n"
+        "}\n"
+    )
+    (repo / "src/lib.rs").write_text(rust_v1, encoding="utf-8")
+
+    # Narrative doc that must not outrank trait/OpenAPI definitions in `pack`
+    (repo / "docs/architecture.md").write_text(
+        "# Orders Architecture\n\n"
+        "Overview of Processor trait, Worker implementation, and OpenAPI Order schema.\n"
+        + ("Notes discussing Processor, Worker, and Order API contracts.\n" * 16),
+        encoding="utf-8",
+    )
+
+    git_run(repo, env, "add", "-A")
+    git_run(repo, env, "commit", "-q", "-m", "initial openapi and trait workspace")
+
+    # Edit OpenAPI `Order` schema + Rust `Worker::process_inner` & `Worker::format_badge`
+    (repo / "api/openapi.yaml").write_text(
+        openapi_v1.replace(
+            "        totalCents:\n          type: integer\n",
+            "        totalCents:\n          type: integer\n        currency:\n          type: string\n",
+        ),
+        encoding="utf-8",
+    )
+    (repo / "src/lib.rs").write_text(
+        rust_v1.replace(
+            "order_id.len() as u32 + self.weight",
+            "order_id.len() as u32 + self.weight + 1",
+        ).replace(
+            'format!("worker:{}", self.weight)',
+            'format!("worker#{}", self.weight)',
+        ),
+        encoding="utf-8",
+    )
+
+    workspace_files = [
+        repo / "api/openapi.yaml",
+        repo / "backend/orders.py",
+        repo / "tests/test_orders.py",
+        repo / "web/client.ts",
+        repo / "web/server.ts",
+        repo / "web/client.test.ts",
+        repo / "src/lib.rs",
+        repo / "docs/architecture.md",
+    ]
+    raw_diff = run_cmd(["git", "diff", "HEAD"], repo, env)
+    raw_bytes = sum(p.stat().st_size for p in workspace_files) + len(raw_diff.stdout)
+    raw_lines = sum(count_lines(p.read_bytes()) for p in workspace_files) + count_lines(raw_diff.stdout)
+
+    t0 = time.monotonic()
+    q_trait = run_cmd([str(binary), "query", "Processor::process"], repo, env)
+    q_openapi = run_cmd([str(binary), "query", "getOrder"], repo, env)
+    path_route = run_cmd([str(binary), "path", "fetchOrderById", "get_order_handler"], repo, env)
+    path_trait = run_cmd([str(binary), "path", "run_processor", "Worker::process_inner"], repo, env)
+    pack_trait = run_cmd(
+        [str(binary), "pack", "Processor trait dispatch Worker"],
+        repo,
+        env,
+    )
+    pack_openapi = run_cmd(
+        [str(binary), "pack", "OpenAPI Order schema endpoint"],
+        repo,
+        env,
+    )
+    rev_text = run_cmd([str(binary), "review"], repo, env)
+    rev_json_proc = run_cmd([str(binary), "review", "--json"], repo, env)
+    unused_json_proc = run_cmd([str(binary), "map", "--unused", "--json"], repo, env)
+    html_proc = run_cmd([str(binary), "map", "--html", "--out", "-"], repo, env)
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    for name, proc in [
+        ("query Processor::process", q_trait),
+        ("query getOrder", q_openapi),
+        ("path fetchOrderById get_order_handler", path_route),
+        ("path run_processor Worker::process_inner", path_trait),
+        ("pack trait", pack_trait),
+        ("pack openapi", pack_openapi),
+        ("review", rev_text),
+        ("review --json", rev_json_proc),
+        ("map --unused --json", unused_json_proc),
+        ("map --html --out -", html_proc),
+    ]:
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"[case36] {name} failed: {proc.stderr.decode('utf-8', 'replace')}"
+            )
+
+    trait_out = q_trait.stdout.decode("utf-8")
+    openapi_out = q_openapi.stdout.decode("utf-8")
+    route_path_out = path_route.stdout.decode("utf-8")
+    trait_path_out = path_trait.stdout.decode("utf-8")
+    pack_trait_out = pack_trait.stdout.decode("utf-8")
+    pack_openapi_out = pack_openapi.stdout.decode("utf-8")
+    rev_out = rev_text.stdout.decode("utf-8")
+    rev_data = json.loads(rev_json_proc.stdout.decode("utf-8"))
+    unused_data = json.loads(unused_json_proc.stdout.decode("utf-8"))
+    html_out = html_proc.stdout.decode("utf-8")
+
+    # Verify Rust trait dispatch (`&dyn Processor` + `<T: Processor>` + concrete `Worker::process`)
+    assert_contains(trait_out, "run_processor", "case36_trait_query")
+    assert_contains(trait_out, "run_generic", "case36_trait_query")
+    assert_contains(trait_out, "Worker::process", "case36_trait_query")
+    assert_contains(trait_out, "test_processor_and_display", "case36_trait_query")
+
+    # Verify OpenAPI 3.1 operation + cross-layer HTTP route linking (TS axios -> OpenAPI/FastAPI/Hono)
+    assert_contains(openapi_out, "api/openapi.yaml", "case36_openapi_query")
+    assert_contains(openapi_out, "Order", "case36_openapi_query")
+    assert_contains(route_path_out, "fetchOrderById", "case36_route_path")
+    assert_contains(route_path_out, "get_order_handler", "case36_route_path")
+    assert_contains(trait_path_out, "run_processor", "case36_trait_path")
+    assert_contains(trait_path_out, "Worker::process", "case36_trait_path")
+    assert_contains(trait_path_out, "Worker::process_inner", "case36_trait_path")
+
+    # Verify trait-aware `pack` pulls trait & concrete Worker ahead of docs,
+    # and OpenAPI `pack` pulls Order schema + cross-layer endpoints ahead of docs.
+    assert_contains(pack_trait_out, "Processor", "case36_pack_trait")
+    assert_contains(pack_trait_out, "Worker", "case36_pack_trait")
+    doc_pos_t = pack_trait_out.find("docs/architecture.md")
+    if doc_pos_t != -1 and pack_trait_out.find("Processor") > doc_pos_t:
+        raise AssertionError(f"[case36_pack_trait] trait did not beat docs:\n{pack_trait_out}")
+    assert_contains(pack_openapi_out, "api/openapi.yaml::Order", "case36_pack_openapi")
+    assert_contains(pack_openapi_out, "getOrder", "case36_pack_openapi")
+    assert_contains(pack_openapi_out, "fetchOrderById", "case36_pack_openapi")
+    assert_contains(pack_openapi_out, "get_order_handler", "case36_pack_openapi")
+
+    # Verify `review`: OpenAPI classified as Source, 0 false Coverage gaps across trait & Display edits
+    if rev_data["files"]["source"] != 2 or rev_data["files"]["other"] != 0:
+        raise AssertionError(f"[case36] expected 2 source files (openapi + rust), got: {rev_data['files']}")
+    if rev_data["untested_symbols"]:
+        raise AssertionError(
+            f"[case36] unexpected false Coverage gaps: {rev_data['untested_symbols']}"
+        )
+    if "Coverage gaps" in rev_out:
+        raise AssertionError(f"[case36] unexpected Coverage gaps section:\n{rev_out}")
+    assert_contains(rev_out, "test_processor_and_display", "case36_review")
+
+    # Verify `map --unused` emits 0 OpenAPI false positives
+    openapi_unused = [
+        item
+        for tier in ("private", "exported")
+        for item in unused_data.get(tier, [])
+        if item.get("file") == "api/openapi.yaml"
+    ]
+    if openapi_unused:
+        raise AssertionError(f"[case36] OpenAPI false positives in map --unused: {openapi_unused}")
+
+    # Verify offline zero-CDN `map --html --out -` overlays (cycle overlay, API/Schema badges, shortcuts)
+    assert_contains(html_out, 'id="cycleOverlay"', "case36_map_html")
+    assert_contains(html_out, "layer-api", "case36_map_html")
+    assert_contains(html_out, "layer-schema", "case36_map_html")
+    assert_contains(html_out, "OpenAPI", "case36_map_html")
+    assert_contains(html_out, "Escape", "case36_map_html")
+    if "<script src=" in html_out or "<link rel=\"stylesheet\" href=" in html_out:
+        raise AssertionError("[case36] map --html must be offline with zero external CDN assets")
+
+    jl_bytes = (
+        len(q_trait.stdout)
+        + len(q_openapi.stdout)
+        + len(path_route.stdout)
+        + len(path_trait.stdout)
+        + len(pack_trait.stdout)
+        + len(rev_text.stdout)
+    )
+    jl_lines = (
+        count_lines(q_trait.stdout)
+        + count_lines(q_openapi.stdout)
+        + count_lines(path_route.stdout)
+        + count_lines(path_trait.stdout)
+        + count_lines(pack_trait.stdout)
+        + count_lines(rev_text.stdout)
+    )
+
+    return make_case(
+        case_id="openapi_traits_and_polyglot_routes",
+        label="OpenAPI + traits + routes",
+        subtitle="OpenAPI 3.1/FastAPI/Hono/axios + Rust traits + HTML",
+        category="code_graph",
+        raw_bytes=raw_bytes,
+        justless_bytes=jl_bytes,
+        raw_lines=raw_lines,
+        justless_lines=jl_lines,
+        exit_code=0,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "OpenAPI 3.1 (GET /api/orders/{id} + Order), FastAPI APIRouter, TS Hono/axios cross-layer links verified",
+            "Rust &dyn Processor, <T: Processor>, and impl Display for Worker reach tests with 0 false Coverage gaps in review",
+            "map --unused reports 0 OpenAPI false positives & offline map --html --out - ships cycle/API/Schema overlays",
+        ],
+        subcases=[
+            {"id": "trait_and_openapi_queries", "raw_bytes": (repo / "api/openapi.yaml").stat().st_size + (repo / "src/lib.rs").stat().st_size, "justless_bytes": len(q_trait.stdout) + len(q_openapi.stdout)},
+            {"id": "route_and_trait_paths", "raw_bytes": (repo / "backend/orders.py").stat().st_size + (repo / "web/client.ts").stat().st_size + (repo / "web/server.ts").stat().st_size, "justless_bytes": len(path_route.stdout) + len(path_trait.stdout)},
+            {"id": "pack_and_review", "raw_bytes": (repo / "tests/test_orders.py").stat().st_size + (repo / "web/client.test.ts").stat().st_size + (repo / "docs/architecture.md").stat().st_size + len(raw_diff.stdout), "justless_bytes": len(pack_trait.stdout) + len(rev_text.stdout)},
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 37: security_linters_buildkit_and_cloud_views
+# (trivy fs, gitleaks detect, checkov, oxlint, multi-platform BuildKit,
+#  terraform validate, kubectl rollout history)
+# ---------------------------------------------------------------------------
+def case_37_security_linters_buildkit_and_cloud_views(
+    binary: Path, work: Path, home: Path
+) -> dict[str, Any]:
+    case_dir = work / "case37"
+    bin_dir = case_dir / "bin"
+    ws = case_dir / "ws"
+    ws.mkdir(parents=True)
+    (ws / ".justless.toml").write_text("", encoding="utf-8")
+
+    # 37a: trivy fs (16 vulnerabilities across CRITICAL/HIGH/MEDIUM/LOW in box tables)
+    trivy_lines = [
+        "2026-12-27T09:00:00Z\tINFO\t[vuln] Vulnerability scanning is enabled",
+        "2026-12-27T09:00:00Z\tINFO\t[secret] Secret scanning is enabled",
+        "2026-12-27T09:00:01Z\tINFO\tNumber of language-specific files\tnum=1",
+        "",
+        "web/package-lock.json (npm)",
+        "===========================",
+        "Total: 16 (UNKNOWN: 0, LOW: 6, MEDIUM: 5, HIGH: 3, CRITICAL: 2)",
+        "",
+        "┌──────────────────┬────────────────┬──────────┬────────┬───────────────────┬───────────────┬──────────────────────────────────────────────┐",
+        "│     Library      │ Vulnerability  │ Severity │ Status │ Installed Version │ Fixed Version │                    Title                     │",
+        "├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤",
+    ]
+    trivy_rows = [
+        ("axios", "CVE-2023-45857", "CRITICAL", "0.27.2", "1.6.0", "axios: CSRF vulnerability exposing XSRF-TOKEN"),
+        ("undici", "CVE-2024-30260", "CRITICAL", "5.22.0", "5.28.4", "undici: Proxy-Authorization header cleared"),
+        ("lodash", "CVE-2021-23337", "HIGH", "4.17.15", "4.17.21", "lodash: command injection via template"),
+        ("semver", "CVE-2022-25883", "HIGH", "7.3.5", "7.5.2", "semver: regular expression denial of service"),
+        ("tar", "CVE-2024-28863", "HIGH", "6.1.11", "6.2.1", "node-tar: denial of service via folder depth"),
+    ]
+    for i in range(1, 6):
+        trivy_rows.append(
+            (f"express-mw-{i:02d}", f"CVE-2024-290{i:02d}", "MEDIUM", f"4.18.{i}", "4.19.2", f"express-mw-{i:02d}: open redirect vulnerability")
+        )
+    for i in range(1, 7):
+        trivy_rows.append(
+            (f"minimist-util-{i:02d}", f"CVE-2021-449{i:02d}", "LOW", f"1.2.{i}", "1.2.8", f"minimist-util-{i:02d}: prototype pollution")
+        )
+    for idx, (lib, cve, sev, inst, fix, title) in enumerate(trivy_rows):
+        trivy_lines.append(
+            f"│ {lib:<16} │ {cve:<14} │ {sev:<8} │ fixed  │ {inst:<17} │ {fix:<13} │ {title:<44} │"
+        )
+        trivy_lines.append(
+            f"│ {'':<16} │ {'':<14} │ {'':<8} │ {'':<6} │ {'':<17} │ {'':<13} │ {'https://avd.aquasec.com/nvd/' + cve.lower():<44} │"
+        )
+        sep = (
+            "└──────────────────┴────────────────┴──────────┴────────┴───────────────────┴───────────────┴──────────────────────────────────────────────┘"
+            if idx + 1 == len(trivy_rows)
+            else "├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤"
+        )
+        trivy_lines.append(sep)
+    trivy_out = "\n".join(trivy_lines) + "\n"
+
+    # 37b: gitleaks detect (runtime-assembled synthetic tokens; MUST leak ZERO raw snippets!)
+    tok_aws = "".join(["AKIA", "7Q5M2X4K", "6P3N5V6W"])
+    tok_gh1 = "".join(["ghp_", "BenchTokenAlpha01", "23456789abcdef12345"])
+    tok_gh2 = "".join(["ghp_", "BenchTokenBeta002", "fedcba9876543210987"])
+    tok_gh3 = "".join(["ghp_", "BenchTokenGamma03", "1122334455667788990"])
+    tok_slk = "".join(["xoxb-", "748291036452-", "918273645519-", "Q9mX7kP2vN4rL8wB3tY6zC1a"])
+    gitleaks_out = (
+        "    ○\n"
+        "    │╲\n"
+        "    │ ○\n"
+        "    ○ ░\n"
+        "    ░    gitleaks\n\n"
+        f"Finding:     AWS_KEY={tok_aws}\n"
+        f"Secret:      {tok_aws}\n"
+        "RuleID:      aws-access-token\n"
+        "Entropy:     3.684184\n"
+        "File:        config/aws.env\n"
+        "Line:        12\n"
+        "Commit:      9f8e7d6c5b4a3210fedcba9876543210abcdef01\n"
+        "Author:      Alice Dev\n"
+        "Email:       alice@example.com\n"
+        "Date:        2026-12-20T10:15:00Z\n"
+        "Message:     sensitive commit note alpha\n"
+        "Fingerprint: a1b2c3d4:config/aws.env:aws-access-token:12\n\n"
+        f"Finding:     TOKEN={tok_gh1}\n"
+        f"Secret:      {tok_gh1}\n"
+        "RuleID:      github-pat\n"
+        "Entropy:     4.123456\n"
+        "File:        scripts/deploy.sh\n"
+        "Line:        44\n"
+        "Commit:      1f2e3d4c5b6a7890fedcba9876543210abcdef02\n"
+        "Author:      Bob Ops\n"
+        "Email:       bob@example.com\n"
+        "Date:        2026-12-21T11:20:00Z\n"
+        "Message:     sensitive commit note beta\n"
+        "Fingerprint: 1f2e3d4c:scripts/deploy.sh:github-pat:44\n\n"
+        f"Finding:     BACKUP={tok_gh2}\n"
+        f"Secret:      {tok_gh2}\n"
+        "RuleID:      github-pat\n"
+        "Entropy:     4.250000\n"
+        "File:        scripts/release.sh\n"
+        "StartLine:   19\n"
+        "Fingerprint: 22334455:scripts/release.sh:github-pat:19\n\n"
+        f"Finding:     CI_PAT={tok_gh3}\n"
+        f"Secret:      {tok_gh3}\n"
+        "RuleID:      github-pat\n"
+        "Entropy:     4.310000\n"
+        "File:        scripts/publish.sh\n"
+        "StartLine:   31\n"
+        "Fingerprint: 33445566:scripts/publish.sh:github-pat:31\n\n"
+        f"Finding:     SLACK_BOT={tok_slk}\n"
+        f"Secret:      {tok_slk}\n"
+        "RuleID:      slack-bot-token\n"
+        "Entropy:     4.400000\n"
+        "File:        ops/notify.env\n"
+        "Line:        8\n"
+        "Fingerprint: 44556677:ops/notify.env:slack-bot-token:8\n\n"
+        "9:22AM INF 42 commits scanned.\n"
+        "9:22AM INF scan completed in 182ms\n"
+        "9:22AM WRN leaks found: 5\n"
+    )
+
+    # 37c: checkov (12 failed + 2 passed checks across 3 rules)
+    checkov_chunks = [
+        "       _               _\n"
+        "   ___| |__   ___  ___| | _______   __\n"
+        "  / __| '_ \\ / _ \\/ __| |/ / _ \\ \\ / /\n"
+        " | (__| | | |  __/ (__|   < (_) \\ V /\n"
+        "  \\___|_| |_|\\___|\\___|_|\\_\\___/ \\_/\n\n"
+        "By Prisma Cloud | version: 3.2.142\n\n"
+        "terraform scan results:\n\n"
+        "Passed checks: 64, Failed checks: 12, Skipped checks: 2\n\n"
+    ]
+    for i in range(1, 7):
+        checkov_chunks.append(
+            'Check: CKV_AWS_18: "Ensure the S3 bucket has access logging enabled"\n'
+            f"\tFAILED for resource: aws_s3_bucket.bucket_{i:02d}\n"
+            f"\tFile: /infra/s3_{i:02d}.tf:1-14\n"
+            "\tGuide: https://docs.prismacloud.io/aws/s3-13-enable-logging\n\n"
+            f'\t\t1  | resource "aws_s3_bucket" "bucket_{i:02d}" {{\n'
+            f'\t\t2  |   bucket = "acme-bucket-{i:02d}"\n'
+            "\t\t14 | }\n\n"
+        )
+    for i in range(1, 4):
+        checkov_chunks.append(
+            'Check: CKV_AWS_20: "S3 Bucket has an ACL defined which allows public READ access."\n'
+            f"\tFAILED for resource: aws_s3_bucket_acl.public_{i:02d}\n"
+            f"\tFile: /infra/acl_{i:02d}.tf:10-16\n"
+            "\tGuide: https://docs.prismacloud.io/aws/s3-1-acl\n\n"
+        )
+    for i in range(1, 4):
+        checkov_chunks.append(
+            'Check: CKV_K8S_43: "Image should use digest"\n'
+            f"\tFAILED for resource: Deployment.prod.svc_{i:02d}\n"
+            f"\tFile: /k8s/deploy_{i:02d}.yaml:1-42\n"
+            "\tGuide: https://docs.prismacloud.io/k8s/image-digest\n\n"
+        )
+    checkov_chunks.append(
+        'Check: CKV_AWS_19: "Ensure all data stored in the S3 bucket is securely encrypted at rest"\n'
+        "\tPASSED for resource: aws_s3_bucket.bucket_01\n"
+        "\tFile: /infra/s3_01.tf:1-14\n"
+    )
+    checkov_out = "".join(checkov_chunks)
+
+    # 37d: oxlint (16 graphical/ASCII findings across 3 rules)
+    oxlint_chunks: list[str] = []
+    for i in range(1, 7):
+        oxlint_chunks.append(
+            "  × typescript-eslint(no-explicit-any): Unexpected `any`. Specify a different type.\n"
+            f"   ╭─[src/api_{i:02d}.ts:{10 + i}:20]\n"
+            f" {9 + i:2d} │ export function send_{i:02d}(\n"
+            f" {10 + i:2d} │   body: any,\n"
+            "    ·         ───\n"
+            f" {11 + i:2d} │ ): void {{}}\n"
+            "   ╰────\n\n"
+        )
+    for i in range(1, 5):
+        oxlint_chunks.append(
+            "  x react-hooks(exhaustive-deps): React Hook useEffect has a missing dependency.\n"
+            f"   ,-[src/View_{i:02d}.tsx:{20 + i}:6]\n"
+            f" {20 + i:2d} |   }}, []);\n"
+            "    `----\n\n"
+        )
+    for i in range(1, 7):
+        oxlint_chunks.append(
+            "  ⚠ eslint(no-unused-vars): Variable 'tmp' is declared but never used.\n"
+            f"   ╭─[src/util_{i:02d}.ts:{4 + i}:7]\n"
+            f"  {3 + i:2d} │ export function helper_{i:02d}() {{\n"
+            f"  {4 + i:2d} │   const tmp = {i};\n"
+            "    ·         ───\n"
+            f"  {5 + i:2d} │ }}\n"
+            "   ╰────\n\n"
+        )
+    oxlint_chunks.append(
+        "Found 6 warnings and 10 errors.\n"
+        "Finished in 14ms on 84 files with 92 rules using 8 threads.\n"
+    )
+    oxlint_out = "".join(oxlint_chunks)
+
+    # 37e: Multi-platform BuildKit (`linux/amd64` + `linux/arm64`, 80 compile lines each)
+    mp_lines = [
+        '#0 building with "multiarch" instance using docker-container driver',
+        "#1 [internal] load build definition from Dockerfile",
+        "#1 DONE 0.0s",
+        "#2 [internal] load metadata for docker.io/library/rust:1.91-slim",
+        "#2 DONE 0.5s",
+        "#3 [linux/amd64 builder 1/4] FROM docker.io/library/rust:1.91-slim",
+        "#3 CACHED",
+        "#3 DONE 0.0s",
+        "#4 [linux/arm64 builder 1/4] FROM docker.io/library/rust:1.91-slim",
+        "#4 CACHED",
+        "#4 DONE 0.0s",
+        "#5 [linux/amd64 builder 2/4] WORKDIR /app",
+        "#5 CACHED",
+        "#6 [linux/arm64 builder 2/4] WORKDIR /app",
+        "#6 CACHED",
+        "#7 [linux/amd64 builder 3/4] COPY . .",
+        "#7 DONE 0.2s",
+        "#8 [linux/arm64 builder 3/4] COPY . .",
+        "#8 DONE 0.2s",
+        "#9 [linux/amd64 builder 4/4] RUN cargo build --release --locked",
+        "#10 [linux/arm64 builder 4/4] RUN cargo build --release --locked",
+    ]
+    for i in range(1, 81):
+        mp_lines.append(f"#9 {0.2 + i * 0.05:.3f}    Compiling dep-{i:03d} v1.0.0")
+        mp_lines.append(f"#10 {0.2 + i * 0.07:.3f}    Compiling dep-{i:03d} v1.0.0")
+    mp_lines.extend(
+        [
+            "#9 DONE 18.4s",
+            "#10 DONE 24.1s",
+            "#11 exporting to image",
+            "#11 exporting layers 2.1s done",
+            "#11 exporting manifest sha256:1111111111111111111111111111111111111111111111111111111111111111 done",
+            "#11 exporting manifest list sha256:2222222222222222222222222222222222222222222222222222222222222222 done",
+            "#11 naming to ghcr.io/acme/api:v3.0.0 done",
+            "#11 DONE 2.4s",
+            "[+] Building 27.6s (11/11) FINISHED docker-container:multiarch",
+        ]
+    )
+    mp_err = "\n".join(mp_lines) + "\n"
+
+    # 37f: terraform validate (4 errors + 8 warnings in box-bordered blocks)
+    tfv_chunks: list[str] = []
+    for i in range(1, 9):
+        tfv_chunks.append(
+            "╷\n"
+            "│ Warning: Argument is deprecated\n"
+            "│\n"
+            f"│   with module.net.aws_s3_bucket.bucket_{i:02d},\n"
+            f'│   on modules/net/s3_{i:02d}.tf line {10 + i}, in resource "aws_s3_bucket" "bucket_{i:02d}":\n'
+            f'│   {10 + i}:   acl = "private"\n'
+            "│\n"
+            "│ Use the aws_s3_bucket_acl resource instead.\n"
+            "╵\n"
+        )
+    for i in range(1, 5):
+        tfv_chunks.append(
+            "╷\n"
+            "│ Error: Missing required argument\n"
+            "│\n"
+            f'│   on modules/svc_{i:02d}/main.tf line {20 + i}, in resource "aws_instance" "web_{i:02d}":\n'
+            f'│   {20 + i}: resource "aws_instance" "web_{i:02d}" {{\n'
+            "│\n"
+            '│ The argument "ami" is required, but no definition was found.\n'
+            "╵\n"
+        )
+    tfv_out = "".join(tfv_chunks)
+
+    # 37g: kubectl rollout history (50 revisions collapsing `<none>` runs + pinning latest 5)
+    rollout_lines = ["deployment.apps/api", "REVISION  CHANGE-CAUSE"]
+    for rev in range(1, 36):
+        rollout_lines.append(f"{rev:<10}<none>")
+    rollout_lines.append(
+        "36        kubectl set image deployment/api api=ghcr.io/acme/api:1.4.0 --record=true"
+    )
+    for rev in range(37, 46):
+        rollout_lines.append(f"{rev:<10}<none>")
+    rollout_lines.extend(
+        [
+            "46        <none>",
+            "47        <none>",
+            "48        kubectl set image deployment/api api=ghcr.io/acme/api:1.4.1 --record=true",
+            "49        <none>",
+            "50        kubectl set image deployment/api api=ghcr.io/acme/api:1.4.2 --record=true",
+        ]
+    )
+    rollout_out = "\n".join(rollout_lines) + "\n"
+
+    write_fixture_shim(bin_dir, "trivy", case_dir, trivy_out, "", exit_code=1)
+    write_fixture_shim(bin_dir, "gitleaks", case_dir, gitleaks_out, "", exit_code=1)
+    write_fixture_shim(bin_dir, "checkov", case_dir, checkov_out, "", exit_code=1)
+    write_fixture_shim(bin_dir, "oxlint", case_dir, oxlint_out, "", exit_code=1)
+    write_fixture_shim(bin_dir, "docker", case_dir, "", mp_err, exit_code=0)
+    write_fixture_shim(bin_dir, "terraform", case_dir, tfv_out, "", exit_code=1)
+    write_fixture_shim(bin_dir, "kubectl", case_dir, rollout_out, "", exit_code=0)
+    env = clean_env(home, bin_dir)
+
+    t0 = time.monotonic()
+    raw_tr, jl_tr, rid_tr = run_hook_pair(binary, ws, env, ["trivy", "fs", "."])
+    raw_gl, jl_gl, rid_gl = run_hook_pair(binary, ws, env, ["gitleaks", "detect", "-v"])
+    raw_ck, jl_ck, rid_ck = run_hook_pair(binary, ws, env, ["checkov", "-d", "."])
+    raw_ox, jl_ox, rid_ox = run_hook_pair(binary, ws, env, ["oxlint", "src/"])
+    raw_bk, jl_bk, rid_bk = run_hook_pair(
+        binary,
+        ws,
+        env,
+        [
+            "docker",
+            "buildx",
+            "build",
+            "--platform",
+            "linux/amd64,linux/arm64",
+            "-t",
+            "ghcr.io/acme/api:v3.0.0",
+            ".",
+        ],
+    )
+    raw_tv, jl_tv, rid_tv = run_hook_pair(binary, ws, env, ["terraform", "validate"])
+    raw_kr, jl_kr, rid_kr = run_hook_pair(
+        binary, ws, env, ["kubectl", "-n", "prod", "rollout", "history", "deployment/api"]
+    )
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    if (
+        jl_tr.returncode != 1
+        or jl_gl.returncode != 1
+        or jl_ck.returncode != 1
+        or jl_ox.returncode != 1
+        or jl_bk.returncode != 0
+        or jl_tv.returncode != 1
+        or jl_kr.returncode != 0
+    ):
+        raise AssertionError(
+            f"[case37] unexpected exit codes: trivy={jl_tr.returncode}, gitleaks={jl_gl.returncode}, "
+            f"checkov={jl_ck.returncode}, oxlint={jl_ox.returncode}, buildkit={jl_bk.returncode}, "
+            f"tf_validate={jl_tv.returncode}, rollout_history={jl_kr.returncode}"
+        )
+
+    out_tr = jl_tr.stdout.decode("utf-8", errors="replace")
+    out_gl = jl_gl.stdout.decode("utf-8", errors="replace")
+    out_ck = jl_ck.stdout.decode("utf-8", errors="replace")
+    out_ox = jl_ox.stdout.decode("utf-8", errors="replace")
+    out_bk = (jl_bk.stdout + jl_bk.stderr).decode("utf-8", errors="replace")
+    out_tv = jl_tv.stdout.decode("utf-8", errors="replace")
+    out_kr = jl_kr.stdout.decode("utf-8", errors="replace")
+
+    # Trivy: CRITICAL pinned ahead of LOW + exact replay
+    assert_contains(out_tr, "trivy fs: 16 finding(s)", "case37_trivy")
+    assert_contains(out_tr, "CVE-2023-45857", "case37_trivy")
+    if out_tr.find("CVE-2023-45857") > out_tr.find("CVE-2021-44901"):
+        raise AssertionError(f"[case37_trivy] CRITICAL must precede LOW:\n{out_tr}")
+    assert_range_replays(binary, ws, env, rid_tr, out_tr, {"stdout": trivy_out}, "case37_trivy", "stdout")
+
+    # Gitleaks: STRICT zero raw secret snippet leaks + exact unredacted archive recall
+    assert_contains(out_gl, "gitleaks detect: 5 finding(s)", "case37_gitleaks")
+    assert_contains(out_gl, "error github-pat ×3  secret leak detected", "case37_gitleaks")
+    assert_contains(out_gl, "error aws-access-token ×1  secret leak detected", "case37_gitleaks")
+    assert_contains(out_gl, "error slack-bot-token ×1  secret leak detected", "case37_gitleaks")
+    for forbidden in (
+        tok_aws,
+        tok_gh1,
+        tok_gh2,
+        tok_gh3,
+        tok_slk,
+        "AWS_KEY=",
+        "TOKEN=",
+        "BACKUP=",
+        "CI_PAT=",
+        "SLACK_BOT=",
+        "sensitive commit note alpha",
+        "sensitive commit note beta",
+    ):
+        if forbidden in out_gl:
+            raise AssertionError(
+                f"[case37_gitleaks] SECURITY VIOLATION: raw secret/snippet {forbidden!r} leaked:\n{out_gl}"
+            )
+    unredacted_gl = run_cmd(
+        [str(binary), "log", rid_gl, "--stream", "stdout", "--unredacted"], ws, env
+    )
+    if unredacted_gl.returncode != 0 or unredacted_gl.stdout.decode("utf-8", errors="replace") != gitleaks_out:
+        raise AssertionError("[case37_gitleaks] exact unredacted archive recall mismatch")
+    # Default redacted log must never print raw tokens either
+    redacted_gl = replay_log(binary, ws, env, rid_gl, "stdout")
+    for tok in (tok_aws, tok_gh1, tok_gh2, tok_gh3, tok_slk):
+        if tok in redacted_gl:
+            raise AssertionError(f"[case37_gitleaks] default log failed to redact {tok!r}")
+
+    # Checkov: PASSED ignored, failed rules grouped + exact replay
+    assert_contains(out_ck, "checkov: 12 finding(s), 12 error(s), 0 warning(s) · 3 rule(s)", "case37_checkov")
+    assert_contains(out_ck, "error CKV_AWS_18 ×6", "case37_checkov")
+    assert_contains(out_ck, "error CKV_K8S_43 ×3", "case37_checkov")
+    if "CKV_AWS_19" in out_ck:
+        raise AssertionError(f"[case37_checkov] PASSED check leaked:\n{out_ck}")
+    assert_range_replays(binary, ws, env, rid_ck, out_ck, {"stdout": checkov_out}, "case37_checkov", "stdout")
+
+    # Oxlint: errors ahead of warnings + exact replay
+    assert_contains(out_ox, "oxlint: 16 finding(s), 10 error(s), 6 warning(s) · 3 rule(s)", "case37_oxlint")
+    if out_ox.find("error typescript-eslint(no-explicit-any) ×6") > out_ox.find("warning eslint(no-unused-vars) ×6"):
+        raise AssertionError(f"[case37_oxlint] errors must precede warnings:\n{out_ox}")
+    assert_range_replays(binary, ws, env, rid_ox, out_ox, {"stdout": oxlint_out}, "case37_oxlint", "stdout")
+
+    # Multi-platform BuildKit: deduplicated amd64+arm64 steps + >90% cut + exact stderr replay
+    assert_contains(out_bk, "ghcr.io/acme/api:v3.0.0", "case37_buildkit")
+    assert_contains(out_bk, "linux/amd64", "case37_buildkit")
+    assert_contains(out_bk, "linux/arm64", "case37_buildkit")
+    bk_cut, _ = make_metrics(len(raw_bk.stderr), len(jl_bk.stdout) + len(jl_bk.stderr))
+    if bk_cut < 90.0:
+        raise AssertionError(f"[case37_buildkit] expected >=90% cut on multi-platform buildkit, got {bk_cut}%\n{out_bk}")
+    if replay_log(binary, ws, env, rid_bk, "stderr") != mp_err:
+        raise AssertionError("[case37_buildkit] exact stderr replay mismatch")
+
+    # Terraform validate: errors pinned before warnings + exact replay
+    assert_contains(
+        out_tv,
+        "terraform validate: 12 diagnostic(s) (4 error(s), 8 warning(s)) · 2 rule(s)",
+        "case37_tf_validate",
+    )
+    if out_tv.find("error Missing required argument ×4") > out_tv.find("warning Argument is deprecated ×8"):
+        raise AssertionError(f"[case37_tf_validate] errors must precede warnings:\n{out_tv}")
+    assert_range_replays(binary, ws, env, rid_tv, out_tv, {"stdout": tfv_out}, "case37_tf_validate", "stdout")
+
+    # Kubectl rollout history: collapsed `<none>` ranges + annotated revisions + latest 5 pinned + exact replay
+    assert_contains(
+        out_kr,
+        "kubectl rollout history: deployment.apps/api (50 revisions, latest=#50) [stdout:1-52]",
+        "case37_rollout_history",
+    )
+    assert_contains(out_kr, "#1..#35 (35 revisions, <none>) [stdout:3-37]", "case37_rollout_history")
+    assert_contains(out_kr, "#36  kubectl set image deployment/api api=ghcr.io/acme/api:1.4.0 --record=true [stdout:38]", "case37_rollout_history")
+    assert_contains(out_kr, "#50  kubectl set image deployment/api api=ghcr.io/acme/api:1.4.2 --record=true [stdout:52]", "case37_rollout_history")
+    assert_range_replays(binary, ws, env, rid_kr, out_kr, {"stdout": rollout_out}, "case37_rollout_history", "stdout")
+
+    raw_bytes = (
+        len(raw_tr.stdout)
+        + len(raw_gl.stdout)
+        + len(raw_ck.stdout)
+        + len(raw_ox.stdout)
+        + len(raw_bk.stderr)
+        + len(raw_tv.stdout)
+        + len(raw_kr.stdout)
+    )
+    jl_bytes = (
+        len(jl_tr.stdout) + len(jl_tr.stderr)
+        + len(jl_gl.stdout) + len(jl_gl.stderr)
+        + len(jl_ck.stdout) + len(jl_ck.stderr)
+        + len(jl_ox.stdout) + len(jl_ox.stderr)
+        + len(jl_bk.stdout) + len(jl_bk.stderr)
+        + len(jl_tv.stdout) + len(jl_tv.stderr)
+        + len(jl_kr.stdout) + len(jl_kr.stderr)
+    )
+    raw_lines = (
+        count_lines(raw_tr.stdout)
+        + count_lines(raw_gl.stdout)
+        + count_lines(raw_ck.stdout)
+        + count_lines(raw_ox.stdout)
+        + count_lines(raw_bk.stderr)
+        + count_lines(raw_tv.stdout)
+        + count_lines(raw_kr.stdout)
+    )
+    jl_lines = (
+        count_lines(jl_tr.stdout) + count_lines(jl_tr.stderr)
+        + count_lines(jl_gl.stdout) + count_lines(jl_gl.stderr)
+        + count_lines(jl_ck.stdout) + count_lines(jl_ck.stderr)
+        + count_lines(jl_ox.stdout) + count_lines(jl_ox.stderr)
+        + count_lines(jl_bk.stdout) + count_lines(jl_bk.stderr)
+        + count_lines(jl_tv.stdout) + count_lines(jl_tv.stderr)
+        + count_lines(jl_kr.stdout) + count_lines(jl_kr.stderr)
+    )
+
+    return make_case(
+        case_id="security_linters_buildkit_and_cloud_views",
+        label="trivy/gitleaks/checkov/oxlint + cloud",
+        subtitle="security linters, multi-arch BuildKit, tf validate & rollout",
+        category="lint",
+        raw_bytes=raw_bytes,
+        justless_bytes=jl_bytes,
+        raw_lines=raw_lines,
+        justless_lines=jl_lines,
+        exit_code=0,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "trivy fs (CRITICAL-first), checkov (PASSED dropped), oxlint (errors-first), terraform validate & kubectl rollout history compacted with exact log replays",
+            "gitleaks detect groups 5 findings across 3 rules with ZERO raw secret/Finding/Commit snippet leaks",
+            f"multi-platform BuildKit (amd64 + arm64) deduplicates shared steps ({bk_cut:.1f}% cut) with exact stderr replay",
+        ],
+        subcases=[
+            {"id": "trivy_fs", "raw_bytes": len(raw_tr.stdout), "justless_bytes": len(jl_tr.stdout) + len(jl_tr.stderr), "run_id": rid_tr},
+            {"id": "gitleaks_detect", "raw_bytes": len(raw_gl.stdout), "justless_bytes": len(jl_gl.stdout) + len(jl_gl.stderr), "run_id": rid_gl},
+            {"id": "checkov", "raw_bytes": len(raw_ck.stdout), "justless_bytes": len(jl_ck.stdout) + len(jl_ck.stderr), "run_id": rid_ck},
+            {"id": "oxlint", "raw_bytes": len(raw_ox.stdout), "justless_bytes": len(jl_ox.stdout) + len(jl_ox.stderr), "run_id": rid_ox},
+            {"id": "buildkit_multiplatform", "raw_bytes": len(raw_bk.stderr), "justless_bytes": len(jl_bk.stdout) + len(jl_bk.stderr), "run_id": rid_bk},
+            {"id": "terraform_validate", "raw_bytes": len(raw_tv.stdout), "justless_bytes": len(jl_tv.stdout) + len(jl_tv.stderr), "run_id": rid_tv},
+            {"id": "kubectl_rollout_history", "raw_bytes": len(raw_kr.stdout), "justless_bytes": len(jl_kr.stdout) + len(jl_kr.stderr), "run_id": rid_kr},
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 38: wave28_outlines_lockdiffs_and_audits
+# (openapi.yaml, .gitlab-ci.yml, .github/workflows/ci.yml, Justfile, schema.sql
+#  outlines + exact expand; conan.lock & renv.lock git diff w/ tamper flagging;
+#  pip-audit & bundle-audit shims; resume handoff coalescing & staleness)
+# ---------------------------------------------------------------------------
+def case_38_wave28_outlines_lockdiffs_and_audits(
+    binary: Path, work: Path, home: Path
+) -> dict[str, Any]:
+    case_dir = work / "case38"
+    bin_dir = case_dir / "bin"
+    repo = case_dir / "repo"
+    (repo / "api").mkdir(parents=True)
+    (repo / ".github/workflows").mkdir(parents=True)
+    (repo / "db").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+    env_git = clean_env(home)
+    git_run(repo, env_git, "init", "-q", "-b", "main")
+    (repo / ".justless.toml").write_text("", encoding="utf-8")
+    (repo / ".git/info/exclude").write_text(".justless/\n.justless.toml\n", encoding="utf-8")
+
+    # 38a: Wave 28-3 outlines (openapi.yaml, .gitlab-ci.yml, .github/workflows/ci.yml, Justfile, schema.sql)
+    openapi_text = (
+        "openapi: 3.1.0\n"
+        "info:\n"
+        "  title: Billing API\n"
+        "  version: 2.0.0\n"
+        "paths:\n"
+        "  /v1/orders:\n"
+        "    get:\n"
+        "      operationId: listOrders\n"
+        "      summary: List orders\n"
+        "      responses:\n"
+        "        '200':\n"
+        "          description: OK\n"
+        "    post:\n"
+        "      operationId: createOrder\n"
+        "      summary: Create order\n"
+        "      responses:\n"
+        "        '201':\n"
+        "          description: Created\n"
+        + "\n".join(
+            f"  /v1/reports/shard_{i:02d}:\n"
+            f"    get:\n"
+            f"      operationId: getShardReport{i:02d}\n"
+            f"      summary: Fetch report for shard {i:02d}\n"
+            f"      responses:\n"
+            f"        '200':\n"
+            f"          description: OK\n"
+            for i in range(1, 16)
+        )
+        + "\ncomponents:\n"
+        "  schemas:\n"
+        "    Order:\n"
+        "      type: object\n"
+        "      properties:\n"
+        "        id:\n"
+        "          type: string\n"
+        "        totalCents:\n"
+        "          type: integer\n"
+        + "\n".join(
+            f"    ReportShard{i:02d}:\n"
+            f"      type: object\n"
+            f"      properties:\n"
+            f"        shard:\n"
+            f"          type: string\n"
+            f"        total:\n"
+            f"          type: integer\n"
+            for i in range(1, 16)
+        )
+    )
+
+    gitlab_secret = "".join(["glpat-", "BenchGitlabOutline", "Secret0123456789"])
+    gitlab_text = (
+        "stages:\n"
+        "  - lint\n"
+        "  - test\n"
+        "  - deploy\n\n"
+        "variables:\n"
+        f'  DEPLOY_TOKEN: "{gitlab_secret}"\n'
+        "  CARGO_TERM_COLOR: always\n\n"
+        ".rust_base:\n"
+        "  image: rust:1.91\n"
+        "  cache:\n"
+        "    paths:\n"
+        "      - target/\n\n"
+        "lint:\n"
+        "  stage: lint\n"
+        "  script:\n"
+        "    - cargo clippy --locked\n\n"
+        "test:unit:\n"
+        "  stage: test\n"
+        "  extends: .rust_base\n"
+        "  script:\n"
+        "    - cargo test --locked\n\n"
+        + "\n".join(
+            f"test:shard_{i:02d}:\n"
+            f"  stage: test\n"
+            f"  extends: .rust_base\n"
+            f"  script:\n"
+            f"    - cargo test --locked shard_{i:02d}\n"
+            f"    - echo shard {i:02d} verified\n"
+            for i in range(1, 21)
+        )
+        + "\ndeploy:prod:\n"
+        "  stage: deploy\n"
+        "  script:\n"
+        "    - ./scripts/deploy.sh\n"
+    )
+
+    gha_text = (
+        "name: CI\n"
+        "on:\n"
+        "  push:\n"
+        "    branches: [main]\n"
+        "  pull_request:\n"
+        "  workflow_dispatch:\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@v4\n"
+        "      - name: Multiline quoted\n"
+        "        env:\n"
+        '          NOTE: "\n'
+        "      - name: Fake step inside quote\n"
+        '          "\n'
+        "        run: cargo test --locked\n"
+        + "\n".join(
+            f"  shard_{i:02d}:\n"
+            f"    runs-on: ubuntu-latest\n"
+            f"    steps:\n"
+            f"      - name: Checkout shard {i:02d}\n"
+            f"        uses: actions/checkout@v4\n"
+            f"      - name: Verify shard {i:02d}\n"
+            f"        run: cargo test --locked shard_{i:02d}\n"
+            for i in range(1, 16)
+        )
+    )
+
+    justfile_text = (
+        "# Workspace automation recipes \\\n"
+        'build target="release":\n'
+        "    cargo build \\\n"
+        "        --locked \\\n"
+        "        --profile {{target}}\n\n"
+        "test:\n"
+        "    cargo test --locked\n\n"
+        + "\n".join(
+            f"check_shard_{i:02d}:\n"
+            f"    cargo clippy --locked -p shard_{i:02d}\n"
+            f"    cargo test --locked -p shard_{i:02d}\n"
+            f'    echo "shard {i:02d} clean"\n'
+            for i in range(1, 25)
+        )
+    )
+
+    sql_text = (
+        "CREATE TYPE order_state AS ENUM ('pending', 'paid', 'cancelled');\n\n"
+        "CREATE TABLE purchase_orders (\n"
+        "  order_id BIGINT PRIMARY KEY,\n"
+        "  state order_state NOT NULL,\n"
+        "  total_cents BIGINT NOT NULL\n"
+        ");\n\n"
+        "CREATE VIEW open_orders AS\n"
+        "  SELECT order_id, total_cents\n"
+        "  FROM purchase_orders\n"
+        "  WHERE state = 'pending';\n\n"
+        "CREATE INDEX idx_orders_state ON purchase_orders (state);\n\n"
+        "ALTER TABLE purchase_orders ADD COLUMN currency TEXT NOT NULL DEFAULT 'USD';\n\n"
+        "CREATE FUNCTION audit_order_fn() RETURNS TRIGGER AS $$\n"
+        "BEGIN\n"
+        "  RETURN NEW;\n"
+        "END;\n"
+        "$$ LANGUAGE plpgsql;\n\n"
+        "CREATE TRIGGER trg_orders_audit\n"
+        "  AFTER INSERT ON purchase_orders\n"
+        "  FOR EACH ROW EXECUTE FUNCTION audit_order_fn();\n\n"
+        + "\n".join(
+            f"CREATE TABLE ledger_partition_{i:02d} (\n"
+            f"  entry_id BIGINT PRIMARY KEY,\n"
+            f"  order_id BIGINT NOT NULL,\n"
+            f"  amount_cents BIGINT NOT NULL,\n"
+            f"  created_at TIMESTAMPTZ NOT NULL\n"
+            f");\n"
+            for i in range(1, 21)
+        )
+    )
+
+    outline_files = {
+        "api/openapi.yaml": openapi_text,
+        ".gitlab-ci.yml": gitlab_text,
+        ".github/workflows/ci.yml": gha_text,
+        "Justfile": justfile_text,
+        "db/schema.sql": sql_text,
+    }
+    for rel, text in outline_files.items():
+        (repo / rel).write_text(text, encoding="utf-8")
+
+    # 38b: Conan 2 `conan.lock` & R `renv.lock` baseline + logic file in git
+    def make_conan(pkgs: list[str], build_pkgs: list[str]) -> str:
+        return json.dumps(
+            {"version": "0.5", "requires": pkgs, "build_requires": build_pkgs},
+            indent=2,
+        ) + "\n"
+
+    old_conan_reqs = [
+        "openssl/3.2.1#11111111111111111111111111111111",
+        "retiredlib/0.9.0#99999999999999999999999999999999",
+    ] + [
+        f"cpplib-{i:02d}/1.{i}.0#{i:032x}" for i in range(1, 17)
+    ]
+    old_conan_build = [f"cmake-tool-{i:02d}/3.{i}.0#b{i:031x}" for i in range(1, 5)]
+
+    def make_renv(pkgs: dict[str, dict[str, Any]]) -> str:
+        return json.dumps(
+            {
+                "R": {
+                    "Version": "4.4.1",
+                    "Repositories": [{"Name": "CRAN", "URL": "https://cloud.r-project.org"}],
+                },
+                "Packages": pkgs,
+            },
+            indent=2,
+        ) + "\n"
+
+    old_renv_pkgs: dict[str, dict[str, Any]] = {
+        "dplyr": {
+            "Package": "dplyr",
+            "Version": "1.1.4",
+            "Source": "Repository",
+            "Repository": "CRAN",
+            "Requirements": ["R", "cli", "rlang"],
+            "Hash": "22222222222222222222222222222222",
+        },
+        "internalpkg": {
+            "Package": "internalpkg",
+            "Version": "0.4.0",
+            "Source": "GitHub",
+            "RemoteType": "github",
+            "RemoteHost": "api.github.com",
+            "RemoteUsername": "acme",
+            "RemoteRepo": "internalpkg",
+            "RemoteSha": "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+            "Hash": "33333333333333333333333333333333",
+        },
+        "retired": {
+            "Package": "retired",
+            "Version": "0.1.0",
+            "Source": "Repository",
+            "Repository": "CRAN",
+            "Hash": "44444444444444444444444444444444",
+        },
+    }
+    for i in range(1, 16):
+        old_renv_pkgs[f"statpkg{i:02d}"] = {
+            "Package": f"statpkg{i:02d}",
+            "Version": f"2.{i}.0",
+            "Source": "Repository",
+            "Repository": "CRAN",
+            "Requirements": ["R", "cli"],
+            "Hash": f"{i:032x}",
+        }
+
+    (repo / "conan.lock").write_text(make_conan(old_conan_reqs, old_conan_build), encoding="utf-8")
+    (repo / "renv.lock").write_text(make_renv(old_renv_pkgs), encoding="utf-8")
+    (repo / "src/app.py").write_text(
+        "def compute_margin(price: int, cost: int) -> int:\n"
+        "    return price + cost\n",
+        encoding="utf-8",
+    )
+
+    git_run(repo, env_git, "add", "-A")
+    git_run(repo, env_git, "commit", "-q", "-m", "initial wave28 repo")
+
+    # Mutate conan.lock (tamper openssl 3.2.1 revision + update 12 + add 1 + remove 1)
+    new_conan_reqs = [
+        "openssl/3.2.1#deadbeefdeadbeefdeadbeefdeadbeef",
+        "fmt/10.2.1#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] + [
+        f"cpplib-{i:02d}/1.{i}.4#{(i + 100):032x}" if i <= 12 else f"cpplib-{i:02d}/1.{i}.0#{i:032x}"
+        for i in range(1, 17)
+    ]
+    (repo / "conan.lock").write_text(make_conan(new_conan_reqs, old_conan_build), encoding="utf-8")
+
+    # Mutate renv.lock (tamper dplyr Hash + tamper internalpkg GitHub owner + update 12 + add scales + remove retired)
+    new_renv_pkgs = {k: dict(v) for k, v in old_renv_pkgs.items() if k != "retired"}
+    new_renv_pkgs["dplyr"]["Hash"] = "deadbeefdeadbeefdeadbeefdeadbeef"
+    new_renv_pkgs["internalpkg"]["RemoteUsername"] = "evil"
+    new_renv_pkgs["scales"] = {
+        "Package": "scales",
+        "Version": "1.3.0",
+        "Source": "Repository",
+        "Repository": "CRAN",
+        "Hash": "66666666666666666666666666666666",
+    }
+    for i in range(1, 13):
+        new_renv_pkgs[f"statpkg{i:02d}"]["Version"] = f"2.{i}.3"
+        new_renv_pkgs[f"statpkg{i:02d}"]["Hash"] = f"{(i + 200):032x}"
+    (repo / "renv.lock").write_text(make_renv(new_renv_pkgs), encoding="utf-8")
+    (repo / "src/app.py").write_text(
+        "def compute_margin(price: int, cost: int) -> int:\n"
+        "    return price - cost\n",
+        encoding="utf-8",
+    )
+
+    # 38c: pip-audit & bundle-audit shims (sized so budget-capped severity pinning & overflow folding run)
+    pip_lines = [
+        "Found 52 known vulnerabilities in 50 packages",
+        "Name           Version  ID                  Fix Versions  Aliases         Description",
+        "-------------- -------- ------------------- ------------- --------------- --------------------------------------------------------------------",
+        "cryptography   41.0.3   PYSEC-2023-254      41.0.6        CVE-2023-49083  NULL-dereference when loading PKCS7 certificates",
+        "                                                                          using malformed ASN.1 input",
+        "requests       2.31.0   GHSA-9wx4-h78v-vm56 2.32.0        CVE-2024-35195  Session verifies cert only on first request",
+    ]
+    for i in range(1, 51):
+        pip_lines.append(
+            f"urllib3-{i:02d}     1.26.{i:<2}  GHSA-aaaa-bbbb-{i:04d} 1.26.19       CVE-2024-00{i:02d}   Proxy-Authorization header leak across cross-origin redirects in urllib3-{i:02d}"
+        )
+    pip_lines.extend(
+        [
+            "",
+            "Name      Skip Reason",
+            "--------  ----------------------------------------------",
+            "localpkg  Dependency not found on PyPI",
+        ]
+    )
+    pip_out = "\n".join(pip_lines) + "\n"
+
+    bundle_chunks = []
+    for i in range(1, 36):
+        bundle_chunks.append(
+            f"Name: lowgem-{i:02d}\n"
+            f"Version: 1.0.{i}\n"
+            f"Advisory: CVE-2024-10{i:02d}\n"
+            "Criticality: Low\n"
+            f"URL: https://example.test/adv/{i:02d}\n"
+            f"Title: Minor low-impact disclosure in lowgem-{i:02d}\n"
+            "Solution: upgrade to >= 1.0.99\n\n"
+        )
+    bundle_chunks.append(
+        "Name: rack\n"
+        "Version: 2.2.6\n"
+        "CVE: CVE-2024-99999\n"
+        "GHSA: GHSA-2222-3333-4444\n"
+        "Criticality: Critical\n"
+        "URL: https://github.com/advisories/GHSA-2222-3333-4444\n"
+        "Title: Remote code execution in Rack multipart parser\n"
+        "Solution: upgrade to >= 2.2.9\n\n"
+        "Name: actionpack\n"
+        "Version: 7.0.4\n"
+        "Advisory: CVE-2023-22795\n"
+        "Criticality: High\n"
+        "URL: https://github.com/advisories/GHSA-5555-6666-7777\n"
+        "Title: Possible ReDoS in Action Dispatch\n"
+        "Solution: upgrade to >= 7.0.4.1\n\n"
+        "Insecure Source URI found: http://rubygems.org/\n"
+        "Vulnerabilities found!\n"
+    )
+    bundle_out = "".join(bundle_chunks)
+
+    write_fixture_shim(bin_dir, "pip-audit", case_dir, pip_out, "", exit_code=1)
+    write_fixture_shim(bin_dir, "bundle-audit", case_dir, bundle_out, "", exit_code=1)
+    env = clean_env(home, bin_dir)
+
+    t0 = time.monotonic()
+    outline_procs: dict[str, subprocess.CompletedProcess[bytes]] = {}
+    for rel in outline_files:
+        p = run_cmd([str(binary), "read", rel, "--outline"], repo, env)
+        if p.returncode != 0:
+            raise AssertionError(f"[case38] read {rel} --outline failed: {p.stderr.decode('utf-8', 'replace')}")
+        outline_procs[rel] = p
+
+    # Verify `--kind` and `--filter` (alias for `--match`) on OpenAPI outline,
+    # and expand `schema Order` via the filtered anchor (proving pagination + --kind/--filter + expand).
+    oa_kind = run_cmd([str(binary), "read", "api/openapi.yaml", "--kind", "schema", "--filter", "Order"], repo, env)
+    if oa_kind.returncode != 0:
+        raise AssertionError(f"[case38] read --kind/--filter failed: {oa_kind.stderr.decode('utf-8', 'replace')}")
+    oa_kind_txt = oa_kind.stdout.decode("utf-8")
+    assert_contains(oa_kind_txt, "schema Order", "case38_kind_filter")
+
+    # Exact expand checks across all 5 outline files (and two ranges on openapi.yaml to test resume coalescing)
+    expand_checks = [
+        ("api/openapi.yaml", outline_procs["api/openapi.yaml"].stdout.decode("utf-8"), r"^(#\d+) L\d+-\d+ operation GET /v1/orders", "operationId: listOrders"),
+        ("api/openapi.yaml", oa_kind_txt, r"^(#\d+) L\d+-\d+ schema Order$", "totalCents:"),
+        (".gitlab-ci.yml", outline_procs[".gitlab-ci.yml"].stdout.decode("utf-8"), r"^(#\d+) L\d+-\d+ job lint\b", "cargo clippy --locked"),
+        (".github/workflows/ci.yml", outline_procs[".github/workflows/ci.yml"].stdout.decode("utf-8"), r"^(#\d+) L\d+-\d+ key on \[push, pull_request, workflow_dispatch\]", "workflow_dispatch:"),
+        ("Justfile", outline_procs["Justfile"].stdout.decode("utf-8"), r"^(#\d+) L\d+-\d+ recipe test$", "cargo test --locked"),
+        ("db/schema.sql", outline_procs["db/schema.sql"].stdout.decode("utf-8"), r"^(#\d+) L\d+-\d+ trigger trg_orders_audit", "EXECUTE FUNCTION audit_order_fn()"),
+    ]
+    for rel, out_txt, row_pat, expected_snippet in expand_checks:
+        rev_m = re.search(r"^revision ([0-9a-f]+)", out_txt, re.MULTILINE)
+        row_m = re.search(row_pat, out_txt, re.MULTILINE)
+        if not rev_m or not row_m:
+            raise AssertionError(f"[case38] missing revision/row ({row_pat}) in {rel}:\n{out_txt}")
+        exp = run_cmd([str(binary), "expand", rel, f"{rev_m.group(1)}{row_m.group(1)}"], repo, env)
+        if exp.returncode != 0:
+            raise AssertionError(f"[case38] expand {rel} failed: {exp.stderr.decode('utf-8', 'replace')}")
+        assert_contains(exp.stdout.decode("utf-8"), expected_snippet, f"case38_expand_{rel}")
+
+    # Run git diff (conan.lock + renv.lock w/ tamper flags) + pip-audit + bundle-audit
+    raw_diff, jl_diff, rid_diff = run_hook_pair(binary, repo, env, ["git", "diff", "HEAD"])
+    raw_pip, jl_pip, rid_pip = run_hook_pair(binary, repo, env, ["pip-audit", "--desc", "--aliases"])
+    raw_ba, jl_ba, rid_ba = run_hook_pair(binary, repo, env, ["bundle-audit", "check"])
+
+    # Edit Justfile after reading it so `resume` verifies fresh-first + `[source changed]` + same-file coalescing
+    (repo / "Justfile").write_text(justfile_text + "\nfmt:\n    cargo fmt --all -- --check\n", encoding="utf-8")
+    resume_proc = run_cmd([str(binary), "resume"], repo, env)
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    if jl_diff.returncode != 0 or jl_pip.returncode != 1 or jl_ba.returncode != 1 or resume_proc.returncode != 0:
+        raise AssertionError(
+            f"[case38] unexpected exits: diff={jl_diff.returncode}, pip={jl_pip.returncode}, "
+            f"bundle={jl_ba.returncode}, resume={resume_proc.returncode}"
+        )
+
+    # Verify outline invariants (including GitLab secret safety & GHA multiline quote safety)
+    oa_out = outline_procs["api/openapi.yaml"].stdout.decode("utf-8")
+    gl_out = outline_procs[".gitlab-ci.yml"].stdout.decode("utf-8")
+    gha_out = outline_procs[".github/workflows/ci.yml"].stdout.decode("utf-8")
+    jf_out = outline_procs["Justfile"].stdout.decode("utf-8")
+    sq_out = outline_procs["db/schema.sql"].stdout.decode("utf-8")
+
+    assert_contains(oa_out, "operation GET /v1/orders", "case38_openapi_outline")
+    assert_contains(oa_kind_txt, "schema Order", "case38_openapi_outline")
+    assert_contains(gl_out, "key stages [lint, test, deploy]", "case38_gitlab_outline")
+    assert_contains(gl_out, "job lint  stage: lint", "case38_gitlab_outline")
+    if gitlab_secret in gl_out:
+        raise AssertionError(f"[case38_gitlab_outline] DEPLOY_TOKEN secret leaked:\n{gl_out}")
+    assert_contains(gha_out, "key on [push, pull_request, workflow_dispatch]", "case38_gha_outline")
+    assert_contains(gha_out, "step Multiline quoted", "case38_gha_outline")
+    if "Fake step inside quote" in gha_out:
+        raise AssertionError(f"[case38_gha_outline] fake step inside multiline quote leaked:\n{gha_out}")
+    assert_contains(jf_out, "recipe test", "case38_justfile_outline")
+    assert_contains(sq_out, "enum order_state", "case38_sql_outline")
+    assert_contains(sq_out, "view open_orders", "case38_sql_outline")
+    assert_contains(sq_out, "trigger trg_orders_audit", "case38_sql_outline")
+
+    # Verify conan.lock + renv.lock semantic folding + supply-chain tamper flags + exact replay
+    diff_out = jl_diff.stdout.decode("utf-8", errors="replace")
+    assert_contains(diff_out, "conan.lock", "case38_lockdiff")
+    assert_contains(diff_out, "renv.lock", "case38_lockdiff")
+    assert_contains(diff_out, "checksum changed on existing version openssl 3.2.1", "case38_conan_tamper")
+    assert_contains(diff_out, "checksum changed on existing version dplyr 1.1.4", "case38_renv_tamper")
+    assert_contains(diff_out, "internalpkg 0.4.0", "case38_renv_source_tamper")
+    assert_contains(diff_out, "-    return price + cost", "case38_lockdiff_logic")
+    assert_contains(diff_out, "+    return price - cost", "case38_lockdiff_logic")
+    assert_range_replays(
+        binary, repo, env, rid_diff, diff_out, {"stdout": raw_diff.stdout.decode("utf-8", "replace")}, "case38_lockdiff", "stdout"
+    )
+
+    # Verify pip-audit & bundle-audit compaction + severity pinning + exact replay
+    pip_view = jl_pip.stdout.decode("utf-8", errors="replace")
+    ba_view = jl_ba.stdout.decode("utf-8", errors="replace")
+    assert_contains(pip_view, "cryptography 41.0.3 (PYSEC-2023-254, CVE-2023-49083)", "case38_pip_audit")
+    assert_contains(pip_view, "Found 52 known vulnerabilities in 50 packages", "case38_pip_audit")
+    assert_range_replays(binary, repo, env, rid_pip, pip_view, {"stdout": pip_out}, "case38_pip_audit", "stdout")
+
+    assert_contains(ba_view, "[critical] rack 2.2.6 (CVE-2024-99999, GHSA-2222-3333-4444)", "case38_bundle_audit")
+    assert_contains(ba_view, "[high] actionpack 7.0.4", "case38_bundle_audit")
+    assert_contains(ba_view, "[insecure-source] http://rubygems.org/: Insecure Source URI", "case38_bundle_audit")
+    if ba_view.find("[critical] rack") > ba_view.find("[high] actionpack"):
+        raise AssertionError(f"[case38_bundle_audit] critical must precede high:\n{ba_view}")
+    assert_range_replays(binary, repo, env, rid_ba, ba_view, {"stdout": bundle_out}, "case38_bundle_audit", "stdout")
+
+    # Verify Wave 27-1 `resume` handoff coalescing & fresh-first staleness
+    resume_out = resume_proc.stdout.decode("utf-8", errors="replace")
+    assert_contains(resume_out, "Read api/openapi.yaml:", "case38_resume")
+    if "Outline api/openapi.yaml" in resume_out:
+        raise AssertionError(f"[case38_resume] fresh Outline should be coalesced under Read ranges:\n{resume_out}")
+    assert_contains(resume_out, "Justfile", "case38_resume")
+    assert_contains(resume_out, "[source changed]", "case38_resume")
+    if resume_out.find("Read api/openapi.yaml:") > resume_out.find("[source changed]"):
+        raise AssertionError(f"[case38_resume] fresh reads must precede [source changed] rows:\n{resume_out}")
+
+    raw_bytes = (
+        sum(len(t.encode("utf-8")) for t in outline_files.values())
+        + len(raw_diff.stdout)
+        + len(raw_pip.stdout)
+        + len(raw_ba.stdout)
+    )
+    jl_bytes = (
+        sum(len(p.stdout) for p in outline_procs.values())
+        + len(jl_diff.stdout) + len(jl_diff.stderr)
+        + len(jl_pip.stdout) + len(jl_pip.stderr)
+        + len(jl_ba.stdout) + len(jl_ba.stderr)
+        + len(resume_proc.stdout)
+    )
+    raw_lines = (
+        sum(t.count("\n") for t in outline_files.values())
+        + count_lines(raw_diff.stdout)
+        + count_lines(raw_pip.stdout)
+        + count_lines(raw_ba.stdout)
+    )
+    jl_lines = (
+        sum(count_lines(p.stdout) for p in outline_procs.values())
+        + count_lines(jl_diff.stdout) + count_lines(jl_diff.stderr)
+        + count_lines(jl_pip.stdout) + count_lines(jl_pip.stderr)
+        + count_lines(jl_ba.stdout) + count_lines(jl_ba.stderr)
+        + count_lines(resume_proc.stdout)
+    )
+
+    return make_case(
+        case_id="wave28_outlines_lockdiffs_and_audits",
+        label="outlines + conan/renv + audits",
+        subtitle="OpenAPI/CI/Just/SQL + lock tamper + pip/bundle-audit + resume",
+        category="source",
+        raw_bytes=raw_bytes,
+        justless_bytes=jl_bytes,
+        raw_lines=raw_lines,
+        justless_lines=jl_lines,
+        exit_code=0,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "openapi.yaml, .gitlab-ci.yml (secret-safe), .github/workflows/ci.yml, Justfile, and schema.sql outlined + exact expand + --kind/--filter verified",
+            "conan.lock & renv.lock git diff folded with supply-chain checksum/source tamper flags + exact replay",
+            "pip-audit & bundle-audit compacted (Critical/High pinned) + resume coalesces same-file Outline/Read & prioritizes fresh over [source changed]",
+        ],
+        subcases=[
+            {"id": "wave28_outlines", "raw_bytes": sum(len(t.encode("utf-8")) for t in outline_files.values()), "justless_bytes": sum(len(p.stdout) for p in outline_procs.values())},
+            {"id": "conan_renv_lockdiff", "raw_bytes": len(raw_diff.stdout), "justless_bytes": len(jl_diff.stdout) + len(jl_diff.stderr), "run_id": rid_diff},
+            {"id": "pip_audit", "raw_bytes": len(raw_pip.stdout), "justless_bytes": len(jl_pip.stdout) + len(jl_pip.stderr), "run_id": rid_pip},
+            {"id": "bundle_audit", "raw_bytes": len(raw_ba.stdout), "justless_bytes": len(jl_ba.stdout) + len(jl_ba.stderr), "run_id": rid_ba},
+            {"id": "resume_handoff", "raw_bytes": 0, "justless_bytes": len(resume_proc.stdout)},
+        ],
+    )
+
+
 def format_bytes(n: int) -> str:
     if n >= 1024:
         return f"{n / 1024:.1f} KB"
@@ -5479,6 +6908,9 @@ def run_suite(binary: Path) -> dict[str, Any]:
             lambda: case_33_idl_and_sql_graph(binary, work, home),
             lambda: case_34_bazel_minitest_zig_mocha_and_build_outlines(binary, work, home),
             lambda: case_35_rust_enum_patterns_and_filters_show(binary, work, home),
+            lambda: case_36_openapi_traits_and_polyglot_routes(binary, work, home),
+            lambda: case_37_security_linters_buildkit_and_cloud_views(binary, work, home),
+            lambda: case_38_wave28_outlines_lockdiffs_and_audits(binary, work, home),
         ]
 
         def run_repo_cases() -> list[dict[str, Any]]:
@@ -5543,15 +6975,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify all 35 invariants, exit codes, strict compression, and exact replays",
+        help="Verify all 38 invariants, exit codes, strict compression, and exact replays",
     )
     args = parser.parse_args(argv)
 
     report = run_suite(args.binary)
 
     if args.check:
-        if len(report["cases"]) != 35:
-            raise AssertionError(f"expected 35 benchmark cases, got {len(report['cases'])}")
+        if len(report["cases"]) != 38:
+            raise AssertionError(f"expected 38 benchmark cases, got {len(report['cases'])}")
         for c in report["cases"]:
             if not c["checks"]:
                 raise AssertionError(f"[{c['id']}] recorded no invariant checks")

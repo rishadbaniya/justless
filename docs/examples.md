@@ -243,7 +243,7 @@ warning clippy::unnested_or_patterns ×1  unnested or-patterns
 [justless run-RoAAVolMv61r · 3.8 KB of 77.7 KB shown]
 ```
 
-Errors also keep the detail lines of their first occurrence, such as the expected and found types. A rerun lists the rules that appeared, changed count, changed findings at the same count or are no longer reported, and says when the same findings only moved to other lines. When the grouped report is not smaller than the ordinary preview, Justless shows the preview instead. That happened with `--all-targets` added here, which also lints the tests: Clippy printed 102,700 bytes, and the agent received a 4,028-byte preview. The [reference](reference.md#task-packs-and-run-history) lists all 33+ recognized compilers and linters, including security/IaC/DevOps compactors (`tflint`, `bandit`, `semgrep`, `helm lint`, and `cargo deny check`), which route via `Profile::Lint` in display mode (`justless filters show -- tflint` and `justless filters show -- cargo deny check` confirm `built-in structured profile (lint)` and hook routing while bypassing `--json`, `--sarif`, `--fix`, `--autofix`, `--init`, and `-o`).
+Errors also keep the detail lines of their first occurrence, such as the expected and found types. A rerun lists the rules that appeared, changed count, changed findings at the same count or are no longer reported, and says when the same findings only moved to other lines. When the grouped report is not smaller than the ordinary preview, Justless shows the preview instead. That happened with `--all-targets` added here, which also lints the tests: Clippy printed 102,700 bytes, and the agent received a 4,028-byte preview. The [reference](reference.md#task-packs-and-run-history) lists all 38+ recognized compilers, linters, and security scanners, including security/IaC/DevOps compactors (`tflint`, `bandit`, `semgrep`, `helm lint`, `cargo deny check`, `oxlint`, `trivy`, `checkov`, `detekt`, and `gitleaks`), which route in display mode (`justless filters show -- trivy fs .` and `justless filters show -- cargo deny check` confirm `built-in structured profile (lint)` and hook routing while bypassing `--json`, `-f json`, `--sarif`, `--fix`, `--autofix`, `--auto-correct`, `--init`, and `-o`).
 
 ## Orient in a repository and trace a request from TypeScript to SQL
 
@@ -703,7 +703,7 @@ Custom filters: 1 configured (0 user, 1 project)
 Sources:
   user:    …/justless/filters.toml (0 rules)
   project: …/.justless.toml (1 rule)
-Built-in progress filters: 60 (251 routed commands in justless_shell::known)
+Built-in progress filters: 60 (260 routed commands in justless_shell::known)
 Precedence: project overrides user on equal command length; longest command prefix wins; custom rules override built-in progress rules.
 
   [user   ] absent  …/justless/filters.toml (0 rules)
@@ -929,13 +929,16 @@ The interactive graph explorer (`justless map --html`) surfaces the same finding
 
 ## Inspect built-in structured compactors (`filters show`)
 
-`justless filters show` inspects the full built-in compactor and rule pipeline for any command without running it — reporting test summaries (`cargo test`, `bazel test`, `rails test`/Minitest, `zig test`, `mocha`, etc.), diff and lockfile summaries (`git diff`, `git show`, `git log -p`, `gh pr diff`), IaC/container/cloud plans and builds (`terraform plan`, `docker build`, `kubectl diff`), all 33+ compilers and linters (`tflint`, `bandit`, `semgrep`, `cargo clippy`), 15-ecosystem `deptree` views (`poetry show --tree`, `dotnet list package`), and Git/ops inventories (`git worktree list`, `kubectl top pods`, `docker stats --no-stream`), while strictly gating machine-format and interactive flags back to `none (ordinary preview)`:
+`justless filters show` inspects the full built-in compactor and rule pipeline for any command without running it — reporting test summaries (`cargo test`, `bazel test`, `rails test`/Minitest, `zig test`, `mocha`, etc.), diff and lockfile summaries (`git diff`, `git show`, `git log -p`, `gh pr diff`), IaC/container/cloud plans, validations, builds and rollout histories (`terraform plan`, `terraform validate`, `docker build`, `kubectl diff`, `kubectl rollout history`, `aws ec2 describe-instances`), all 38+ compilers, linters, and security scanners (`oxlint`, `trivy`, `checkov`, `detekt`, `gitleaks`, `tflint`, `bandit`, `semgrep`, `cargo clippy`), 15-ecosystem `deptree` views (`poetry show --tree`, `dotnet list package`), and Git/ops inventories (`git worktree list`, `kubectl top pods`, `docker stats --no-stream`), while strictly gating machine-format and interactive flags back to `none (ordinary preview)`:
 
 ```sh
 justless filters show -- cargo test
-justless filters show -- bazel test //...
-justless filters show -- git diff
+justless filters show -- trivy fs .
+justless filters show -- gitleaks detect -v
+justless filters show -- terraform validate
+justless filters show -- kubectl rollout history deploy/api
 justless filters show -- terraform plan
+justless filters show -- trivy fs -f json .
 justless filters show -- go test -json ./...
 ```
 
@@ -945,15 +948,25 @@ Match:           built-in structured profile (test summary (cargo))
 Shadowed:        none
 Routed by hooks: yes (built-in hook)
 
-Command:         bazel test //...
-Match:           built-in structured profile (test summary (bazel))
+Command:         trivy fs .
+Match:           built-in structured profile (lint)
 Shadowed:        none
 Routed by hooks: yes (built-in known::routes)
 
-Command:         git diff
-Match:           built-in structured profile (diff summary (git diff))
+Command:         gitleaks detect -v
+Match:           built-in structured profile (lint)
 Shadowed:        none
-Routed by hooks: yes (built-in hook)
+Routed by hooks: yes (built-in known::routes)
+
+Command:         terraform validate
+Match:           built-in structured profile (terraform validate)
+Shadowed:        none
+Routed by hooks: yes (built-in known::routes)
+
+Command:         kubectl rollout history deploy/api
+Match:           built-in structured profile (kubectl rollout history)
+Shadowed:        none
+Routed by hooks: yes (built-in known::routes)
 
 Command:         terraform plan
 Match:           built-in progress rule (terraform plan)
@@ -963,15 +976,20 @@ Structured view: plan summary (terraform) (built-in structured profile also appl
 Shadowed:        none
 Routed by hooks: yes (built-in known::routes)
 
+Command:         trivy fs -f json .
+Match:           none (ordinary preview)
+Shadowed:        none
+Routed by hooks: no
+
 Command:         go test -json ./...
 Match:           none (ordinary preview)
 Shadowed:        none
 Routed by hooks: no (machine-format or interactive flag keeps command unrouted)
 ```
 
-## Outline `.env` files without exposing secret values
+## Outline `.env` files without exposing secret values, and filter OpenAPI specs with `--kind`
 
-`read --outline` supports **54+ formats** including Bazel/Starlark (`BUILD.bazel`, `*.bzl`), CMake (`CMakeLists.txt`), `.mdx`, `.json5`, `.plist`/`.svg`, and secret-safe `.env*` files. For `.env`, `.env.*`, and `*.env`, the outline prints section headers and variable key names only — zero value bytes ever appear — while preserving exact line ranges for explicit `expand`:
+`read --outline` supports **55+ formats** including OpenAPI 3.x / Swagger 2.x, GitLab CI (`.gitlab-ci.yml`), GitHub Actions, SQL DDL, Justfile, Bazel/Starlark (`BUILD.bazel`, `*.bzl`), CMake (`CMakeLists.txt`), `.mdx`, `.json5`, `.plist`/`.svg`, and secret-safe `.env*` files. For `.env`, `.env.*`, and `*.env`, the outline prints section headers and variable key names only — zero value bytes ever appear — while preserving exact line ranges for explicit `expand`:
 
 ```sh
 env_demo=$(mktemp -d)
@@ -995,4 +1013,17 @@ revision afd8ac3fcc7349acb2d33e35 · 7 lines
 #4 L5-7 section Auth
 #5 L6-6 var JWT_SIGNING_SECRET
 #6 L7-7 var SESSION_COOKIE_SECRET
+```
+
+Pass `--kind KIND` (with `a|b` alternation) or `--filter TEXT` (alias for `--match`) to narrow any outline directly to operations, schemas, jobs, recipes, or functions:
+
+```sh
+justless read openapi.yaml --kind 'operation|schema'
+```
+
+```text
+revision 57f09e51c2d28516de15d8a0 · 19 lines
+#5 L7-9 operation GET /v1/orders (listOrders)  summary: List orders
+#6 L10-12 operation POST /v1/orders (createOrder)  summary: Create order
+#9 L15-19 schema Order
 ```
