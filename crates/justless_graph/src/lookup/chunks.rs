@@ -158,20 +158,18 @@ fn ends_with_ignore_ascii_case(text: &str, suffix: &[u8]) -> bool {
 pub fn classify(file: &str, text: &str, lines: usize) -> Class {
     let name = file_name(file);
     let extension = extension(file);
+    let is_idl = IdlLanguage::detect(file, text).is_some();
     if DATA_EXTENSIONS.contains(&extension.as_str())
         || ends_with_ignore_ascii_case(name, b".min.js")
         || ends_with_ignore_ascii_case(name, b"-lock.json")
         || LOCKFILES.contains(&name)
         || text.len() > 300 * lines.max(1)
-        || (extension == "json" && lines > 400)
+        || (!is_idl && extension == "json" && lines > 400)
     {
         Class::Data
     } else if matches!(extension.as_str(), "md" | "markdown" | "mdx") {
         Class::Doc
-    } else if extension == "rs"
-        || Grammar::detect(file, text).is_some()
-        || IdlLanguage::for_file(file).is_some()
-    {
+    } else if extension == "rs" || Grammar::detect(file, text).is_some() || is_idl {
         Class::Code
     } else {
         Class::Text
@@ -303,14 +301,29 @@ fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> V
                 test: definition.test,
             });
         }
-    } else if let Some(idl_lang) = IdlLanguage::for_file(file) {
+    } else if let Some(idl_lang) = IdlLanguage::detect(file, text) {
         let facts = idl_graph::parse(idl_lang, text);
-        for definition in facts.definitions {
+        let mut route_terms: Vec<Option<String>> = vec![None; facts.definitions.len()];
+        for route in &facts.routes {
+            if let Some(slot) = route_terms.get_mut(route.handler) {
+                let extra = match route.method {
+                    Some(m) => format!("{} {}", m.as_str(), route.path),
+                    None => route.path.clone(),
+                };
+                *slot = Some(extra);
+            }
+        }
+        for (idx, definition) in facts.definitions.into_iter().enumerate() {
+            let mut terms = format!("{} {}", definition.name, definition.path);
+            if let Some(extra) = route_terms.get(idx).and_then(Option::as_deref) {
+                terms.push(' ');
+                terms.push_str(extra);
+            }
             definitions.push(Definition {
                 start: definition.start,
                 end: definition.end,
                 declaration: definition.declaration,
-                terms: format!("{} {}", definition.name, definition.path),
+                terms,
                 display: definition.path,
                 kind: definition.kind,
                 test: definition.test,
@@ -1100,6 +1113,106 @@ type Address {
             assert!(
                 prisma_kinds.contains(&expected),
                 "missing {expected:?} in {prisma_kinds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn openapi_specs_classify_as_code_and_normal_yaml_json_do_not() {
+        let openapi_yaml = "\
+openapi: 3.0.3
+servers:
+  - url: /api/v1
+paths:
+  /orders/{id}:
+    # Fetch one order.
+    get:
+      operationId: getOrder
+      responses:
+        '200':
+          description: ok
+components:
+  schemas:
+    Order:
+      type: object
+      properties:
+        id:
+          type: string
+";
+        assert_eq!(
+            classify(
+                "api/openapi.yaml",
+                openapi_yaml,
+                openapi_yaml.lines().count()
+            ),
+            Class::Code
+        );
+        let oa_chunks = chunk("api/openapi.yaml", openapi_yaml, &mut Parsers::default());
+        assert!(oa_chunks.iter().all(|c| c.class == Class::Code));
+        let oa_kinds: Vec<(&str, &str, usize, usize)> = oa_chunks
+            .iter()
+            .map(|c| (c.kind.as_str(), c.name.as_str(), c.start, c.end))
+            .collect();
+        assert!(
+            oa_kinds.contains(&("endpoint", "getOrder", 6, 11)),
+            "expected getOrder chunk with leading comment: {oa_kinds:?}"
+        );
+        assert!(
+            oa_kinds.contains(&("schema", "Order", 14, 18)),
+            "expected Order schema chunk: {oa_kinds:?}"
+        );
+        let ep_chunk = oa_chunks.iter().find(|c| c.name == "getOrder").unwrap();
+        assert!(
+            field(ep_chunk, NAME)
+                .iter()
+                .any(|t| t.contains("/api/v1/orders/:param")),
+            "endpoint NAME terms should include normalized route path: {:?}",
+            field(ep_chunk, NAME)
+        );
+
+        // Large Swagger 2.0 JSON (>400 lines) still classifies as Class::Code (not Data).
+        let mut large_swagger = String::from(
+            "{\n  \"swagger\": \"2.0\",\n  \"basePath\": \"/v2\",\n  \"paths\": {\n    \"/items\": {\n      \"get\": {\n        \"operationId\": \"listItems\"\n      }\n    }\n  },\n  \"definitions\": {\n",
+        );
+        for i in 0..140 {
+            if i > 0 {
+                large_swagger.push_str(",\n");
+            }
+            large_swagger.push_str(&format!(
+                "    \"Model{i}\": {{\n      \"type\": \"object\",\n      \"description\": \"m{i}\"\n    }}"
+            ));
+        }
+        large_swagger.push_str("\n  }\n}\n");
+        let line_count = large_swagger.lines().count();
+        assert!(line_count > 400);
+        assert_eq!(
+            classify("api/swagger.json", &large_swagger, line_count),
+            Class::Code
+        );
+        let sw_chunks = chunk("api/swagger.json", &large_swagger, &mut Parsers::default());
+        assert!(
+            sw_chunks
+                .iter()
+                .any(|c| c.kind == "endpoint" && c.name == "listItems")
+        );
+
+        // Ordinary JSON/YAML config files MUST NOT classify as Class::Code.
+        let pkg = "{\"name\": \"app\", \"dependencies\": {\"openapi\": \"3.0.0\"}}\n";
+        let tsconfig = "{\"compilerOptions\": {\"paths\": {\"@/*\": [\"src/*\"]}}}\n";
+        let ci = "name: CI\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n";
+        let compose = "version: '3.8'\nservices:\n  api:\n    image: node:20\n";
+        let k8s = "apiVersion: v1\nkind: Service\nmetadata:\n  name: api\n";
+        for (file, text) in [
+            ("package.json", pkg),
+            ("tsconfig.json", tsconfig),
+            (".github/workflows/ci.yml", ci),
+            ("docker-compose.yml", compose),
+            ("k8s/service.yaml", k8s),
+        ] {
+            assert_eq!(
+                classify(file, text, text.lines().count()),
+                Class::Text,
+                "{file} must stay Class::Text"
             );
         }
     }

@@ -1,27 +1,33 @@
-//! Zero-dependency code-graph fact extractors for IDL schema languages:
-//! Protobuf (`.proto`), GraphQL (`.graphql`, `.gql`), and Prisma (`.prisma`).
+//! Zero-dependency code-graph fact extractors for IDL & API schema languages:
+//! Protobuf (`.proto`), GraphQL (`.graphql`, `.gql`), Prisma (`.prisma`),
+//! and OpenAPI 3.x / Swagger 2.x (content-sniffed `.yaml`, `.yml`, `.json`).
 //!
-//! Produces the same [`Definition`], [`Reference`], and [`Import`] records as
-//! [`crate::polyglot`] without Tree-sitter or any external parser crate, so IDL
-//! schemas stay indexed even under `--no-default-features`.
+//! Produces the same [`Definition`], [`Reference`], [`Import`], and [`Route`]
+//! records as [`crate::polyglot`] without Tree-sitter or any external parser
+//! crate, so IDL and OpenAPI schemas stay indexed even under
+//! `--no-default-features`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::polyglot::{Definition, Import, Reference};
-use crate::rust_syntax::Kind;
+use crate::polyglot::{Definition, Import, Reference, Route};
+use crate::rust_syntax::{HttpMethod, Kind, join_route_paths};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum IdlLanguage {
     Protobuf,
     GraphQl,
     Prisma,
+    OpenApi,
 }
 
 impl IdlLanguage {
-    /// Detects an IDL schema language from a file path's extension.
+    /// Detects an extension-unambiguous IDL schema language from a file path's
+    /// extension. Content-sniffed formats such as OpenAPI/Swagger in
+    /// `.yaml`/`.yml`/`.json` return `None` here; use [`Self::detect`] when
+    /// source text is available.
     pub fn for_file(file: &str) -> Option<Self> {
         let ext = Path::new(file).extension()?.to_str()?;
         if ext.eq_ignore_ascii_case("proto") {
@@ -35,12 +41,21 @@ impl IdlLanguage {
         }
     }
 
-    /// Display name used in `map`, `lookup --graph`, and cross-area summaries.
+    /// Detects an IDL or API schema language from both path and source content,
+    /// including content-sniffed OpenAPI 3.x and Swagger 2.x specs in
+    /// `.yaml`, `.yml`, and `.json` files.
+    pub fn detect(file: &str, text: &str) -> Option<Self> {
+        Self::for_file(file).or_else(|| is_openapi_file(file, text).then_some(Self::OpenApi))
+    }
+
+    /// Display name used in `map`, `lookup --graph`, `review`, and cross-area
+    /// summaries.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Protobuf => "Protobuf",
             Self::GraphQl => "GraphQL",
             Self::Prisma => "Prisma",
+            Self::OpenApi => "OpenAPI",
         }
     }
 }
@@ -52,11 +67,13 @@ pub struct IdlFacts {
     pub definitions: Vec<Definition>,
     pub references: Vec<Reference>,
     pub imports: Vec<Import>,
+    #[serde(default)]
+    pub routes: Vec<Route>,
 }
 
-/// Extract definitions, references, and imports from an IDL schema file.
-/// Malformed or partial input degrades gracefully and returns all valid facts
-/// parsed before/around the malformed region.
+/// Extract definitions, references, imports, and HTTP routes from an IDL or
+/// OpenAPI/Swagger schema file. Malformed or partial input degrades gracefully
+/// and returns all valid facts parsed before/around the malformed region.
 pub fn parse(language: IdlLanguage, source: &str) -> IdlFacts {
     let lines = source.lines().count().max(1);
     let line_starts = compute_line_starts(source);
@@ -66,11 +83,13 @@ pub fn parse(language: IdlLanguage, source: &str) -> IdlFacts {
         definitions: Vec::new(),
         references: Vec::new(),
         imports: Vec::new(),
+        routes: Vec::new(),
     };
     match language {
         IdlLanguage::Protobuf => parse_proto(source, &line_starts, &mut facts),
         IdlLanguage::GraphQl => parse_graphql(source, &line_starts, &mut facts),
         IdlLanguage::Prisma => parse_prisma(source, &line_starts, &mut facts),
+        IdlLanguage::OpenApi => parse_openapi(source, &line_starts, &mut facts),
     }
     facts
 }
@@ -2459,6 +2478,2025 @@ fn parse_prisma_fields(
     last_end
 }
 
+// ---------------------------------------------------------------------------
+// OpenAPI 3.x & Swagger 2.x (content-sniffed `.yaml`, `.yml`, `.json`)
+// ---------------------------------------------------------------------------
+
+const MAX_JSON_DEPTH: usize = 128;
+
+/// Fast, strict content-sniffed check for OpenAPI 3.x and Swagger 2.x specs in
+/// `.yaml`, `.yml`, and `.json` files. Ordinary configuration files
+/// (`package.json`, `tsconfig.json`, GitHub workflows, `docker-compose.yml`,
+/// Kubernetes manifests, etc.) bail out in microseconds and never match.
+pub fn is_openapi_file(file: &str, text: &str) -> bool {
+    let Some(ext) = Path::new(file).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let is_yaml = ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml");
+    let is_json = ext.eq_ignore_ascii_case("json");
+    if !is_yaml && !is_json {
+        return false;
+    }
+    // Fast substring prefilter: avoids scanning ordinary YAML/JSON files.
+    if !text.contains("openapi") && !text.contains("swagger") {
+        return false;
+    }
+    let body = &text[bom_len(text)..];
+    if is_json || body.trim_start().starts_with('{') {
+        is_openapi_json(body)
+    } else {
+        is_openapi_yaml(body)
+    }
+}
+
+fn is_openapi_3_version(val: &str) -> bool {
+    val.starts_with("3.") && val.as_bytes().get(2).is_some_and(u8::is_ascii_digit)
+}
+
+fn is_swagger_2_version(val: &str) -> bool {
+    val.starts_with("2.") && val.as_bytes().get(2).is_some_and(u8::is_ascii_digit)
+}
+
+fn is_openapi_yaml(body: &str) -> bool {
+    let mut has_spec = false;
+    let mut has_structure = false;
+    for raw_line in body.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() || line.starts_with([' ', '\t', '#']) {
+            continue;
+        }
+        if line == "---" || line.starts_with("--- ") || line.starts_with("---\t") {
+            has_spec = false;
+            has_structure = false;
+            continue;
+        }
+        if line == "..." || line.starts_with('%') {
+            continue;
+        }
+        let Some((key, rest)) = split_yaml_key_val(line) else {
+            continue;
+        };
+        let val_raw = strip_yaml_inline_comment(rest).trim();
+        match key.as_str() {
+            "openapi" => {
+                if let Some(val) = unquote_yaml_scalar(val_raw)
+                    && is_openapi_3_version(&val)
+                {
+                    has_spec = true;
+                }
+            }
+            "swagger" => {
+                if let Some(val) = unquote_yaml_scalar(val_raw)
+                    && is_swagger_2_version(&val)
+                {
+                    has_spec = true;
+                }
+            }
+            "paths" | "components" | "definitions" => {
+                if val_raw.is_empty() || val_raw.starts_with('{') {
+                    has_structure = true;
+                }
+            }
+            _ => {}
+        }
+        if has_spec && has_structure {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_openapi_json(body: &str) -> bool {
+    let mut cur = JsonCursor::new(body);
+    cur.skip_ws();
+    if cur.peek() != Some(b'{') {
+        return false;
+    }
+    cur.pos += 1;
+    let mut has_spec = false;
+    let mut has_structure = false;
+    loop {
+        cur.skip_ws();
+        match cur.peek() {
+            Some(b'}') | None => break,
+            Some(b'"') => {}
+            _ => return false,
+        }
+        let Some((key, _, _)) = cur.parse_string() else {
+            return false;
+        };
+        cur.skip_ws();
+        if cur.peek() != Some(b':') {
+            return false;
+        }
+        cur.pos += 1;
+        cur.skip_ws();
+        match key.as_str() {
+            "openapi" => {
+                if cur.peek() == Some(b'"') {
+                    let Some((val, _, _)) = cur.parse_string() else {
+                        return false;
+                    };
+                    if is_openapi_3_version(&val) {
+                        has_spec = true;
+                    }
+                } else if !cur.skip_value(0) {
+                    return false;
+                }
+            }
+            "swagger" => {
+                if cur.peek() == Some(b'"') {
+                    let Some((val, _, _)) = cur.parse_string() else {
+                        return false;
+                    };
+                    if is_swagger_2_version(&val) {
+                        has_spec = true;
+                    }
+                } else if !cur.skip_value(0) {
+                    return false;
+                }
+            }
+            "paths" | "components" | "definitions" => {
+                if cur.peek() == Some(b'{') {
+                    has_structure = true;
+                    if has_spec {
+                        return true;
+                    }
+                }
+                if !cur.skip_value(0) {
+                    return false;
+                }
+            }
+            _ => {
+                if !cur.skip_value(0) {
+                    return false;
+                }
+            }
+        }
+        if has_spec && has_structure {
+            return true;
+        }
+        cur.skip_ws();
+        match cur.peek() {
+            Some(b',') => cur.pos += 1,
+            Some(b'}') => break,
+            _ => return false,
+        }
+    }
+    has_spec && has_structure
+}
+
+/// Extracts a non-trivial path prefix from an OpenAPI 3.x `server.url` or
+/// Swagger 2.x `basePath`, stripping scheme/host so host prefixes never pollute
+/// route matching.
+fn extract_server_base_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_with_query = if let Some(scheme_pos) = trimmed.find("://") {
+        let after_scheme = &trimmed[scheme_pos + 3..];
+        let slash = after_scheme.find('/')?;
+        &after_scheme[slash..]
+    } else if let Some(after_slashes) = trimmed.strip_prefix("//") {
+        let slash = after_slashes.find('/')?;
+        &after_slashes[slash..]
+    } else if trimmed.starts_with('/') {
+        trimmed
+    } else {
+        return None;
+    };
+    let path_only = path_with_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path_with_query);
+    let cleaned = clean_openapi_path(path_only);
+    (cleaned != "/").then_some(cleaned)
+}
+
+/// Normalizes redundant and trailing slashes while preserving `{param}` names
+/// for human-readable OpenAPI endpoint display names.
+fn clean_openapi_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let mut segs = Vec::new();
+    for seg in without_query.split('/') {
+        if !seg.is_empty() {
+            segs.push(seg);
+        }
+    }
+    if segs.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", segs.join("/"))
+    }
+}
+
+fn join_openapi_display_path(base: Option<&str>, path_key: &str) -> String {
+    let clean_sub = clean_openapi_path(path_key);
+    let Some(base) = base.map(clean_openapi_path).filter(|b| b != "/") else {
+        return clean_sub;
+    };
+    if clean_sub == "/" {
+        base
+    } else {
+        format!("{base}{clean_sub}")
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ParsedOpenApiRef {
+    /// Internal schema reference (`#/components/schemas/Order` or `#/definitions/Order`).
+    InternalSchema(String),
+    /// Internal component alias (`#/components/responses/OrderResp`, etc.).
+    InternalComponent(String, String),
+    /// External relative workspace file with schema fragment.
+    ExternalSchema { file: String, name: String },
+    /// External relative workspace file without schema fragment.
+    ExternalFile(String),
+}
+
+fn decode_json_pointer_segment(raw: &str) -> String {
+    raw.replace("~1", "/").replace("~0", "~")
+}
+
+fn extract_schema_name_from_fragment(frag: &str) -> Option<String> {
+    let ptr = frag.strip_prefix('/').unwrap_or(frag);
+    if let Some(rest) = ptr.strip_prefix("components/schemas/") {
+        let name = rest.split('/').next().unwrap_or("");
+        return (!name.is_empty()).then(|| decode_json_pointer_segment(name));
+    }
+    if let Some(rest) = ptr.strip_prefix("definitions/") {
+        let name = rest.split('/').next().unwrap_or("");
+        return (!name.is_empty()).then(|| decode_json_pointer_segment(name));
+    }
+    None
+}
+
+fn extract_component_alias_from_fragment(frag: &str) -> Option<(String, String)> {
+    let ptr = frag.strip_prefix('/').unwrap_or(frag);
+    for section in ["responses", "requestBodies", "parameters"] {
+        let prefix = format!("components/{section}/");
+        if let Some(rest) = ptr.strip_prefix(&prefix) {
+            let name = rest.split('/').next().unwrap_or("");
+            if !name.is_empty() {
+                return Some((section.to_owned(), decode_json_pointer_segment(name)));
+            }
+        }
+    }
+    None
+}
+
+fn is_safe_relative_ref_file(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains("://")
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains('\0')
+    {
+        return false;
+    }
+    // Reject Windows drive-letter paths like `C:\...` or `C:/...`.
+    if path.len() >= 2 && path.as_bytes()[0].is_ascii_alphabetic() && path.as_bytes()[1] == b':' {
+        return false;
+    }
+    true
+}
+
+fn parse_openapi_ref(raw: &str) -> Option<ParsedOpenApiRef> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(frag) = trimmed.strip_prefix('#') {
+        if let Some(name) = extract_schema_name_from_fragment(frag) {
+            return Some(ParsedOpenApiRef::InternalSchema(name));
+        }
+        if let Some((section, name)) = extract_component_alias_from_fragment(frag) {
+            return Some(ParsedOpenApiRef::InternalComponent(section, name));
+        }
+        return None;
+    }
+    let (file_part, frag_part) = match trimmed.split_once('#') {
+        Some((file, frag)) => (file.trim(), Some(frag)),
+        None => (trimmed, None),
+    };
+    if !is_safe_relative_ref_file(file_part) {
+        return None;
+    }
+    if let Some(frag) = frag_part
+        && let Some(name) = extract_schema_name_from_fragment(frag)
+    {
+        return Some(ParsedOpenApiRef::ExternalSchema {
+            file: file_part.to_owned(),
+            name,
+        });
+    }
+    Some(ParsedOpenApiRef::ExternalFile(file_part.to_owned()))
+}
+
+struct OpenApiOpRaw {
+    path_key: String,
+    method: HttpMethod,
+    operation_id: Option<String>,
+    start_byte: usize,
+    end_byte: usize,
+    header_end: usize,
+    start_line: usize,
+    end_line: usize,
+    refs: Vec<(usize, String)>,
+}
+
+struct OpenApiSchemaRaw {
+    name: String,
+    start_byte: usize,
+    end_byte: usize,
+    header_end: usize,
+    start_line: usize,
+    end_line: usize,
+    refs: Vec<(usize, String)>,
+}
+
+#[derive(Default)]
+struct OpenApiCollected {
+    swagger_base_path: Option<String>,
+    server_base_path: Option<String>,
+    ops: Vec<OpenApiOpRaw>,
+    schemas: Vec<OpenApiSchemaRaw>,
+    file_refs: Vec<(usize, String)>,
+    component_aliases: HashMap<(String, String), Vec<String>>,
+}
+
+fn parse_openapi(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
+    let bom = bom_len(source);
+    let body = &source[bom..];
+    let collected = if body.trim_start().starts_with('{') {
+        collect_openapi_json(source, bom, line_starts)
+    } else {
+        collect_openapi_yaml(source, bom, line_starts)
+    };
+    finalize_openapi(collected, facts);
+}
+
+fn finalize_openapi(collected: OpenApiCollected, facts: &mut IdlFacts) {
+    let base_path = collected
+        .swagger_base_path
+        .as_deref()
+        .and_then(extract_server_base_path)
+        .or(collected.server_base_path);
+
+    let mut seen_imports = HashSet::<String>::new();
+    let mut emit_ref = |owner: Option<usize>,
+                        line: usize,
+                        raw_ref: &str,
+                        facts: &mut IdlFacts,
+                        aliases: &HashMap<(String, String), Vec<String>>| {
+        let mut stack = vec![(raw_ref.to_owned(), 0u8)];
+        let mut visited_aliases = HashSet::<(String, String)>::new();
+        while let Some((curr, depth)) = stack.pop() {
+            let Some(parsed) = parse_openapi_ref(&curr) else {
+                continue;
+            };
+            match parsed {
+                ParsedOpenApiRef::InternalSchema(name) => {
+                    facts.references.push(Reference {
+                        name,
+                        from: owner,
+                        line,
+                        kind: Kind::Reference,
+                        qualifier: None,
+                        target: None,
+                    });
+                }
+                ParsedOpenApiRef::InternalComponent(section, name) => {
+                    if depth < 2
+                        && visited_aliases.insert((section.clone(), name.clone()))
+                        && let Some(targets) = aliases.get(&(section, name))
+                    {
+                        for target in targets {
+                            stack.push((target.clone(), depth + 1));
+                        }
+                    }
+                }
+                ParsedOpenApiRef::ExternalSchema { file, name } => {
+                    if seen_imports.insert(file.clone()) {
+                        facts.imports.push(Import {
+                            path: file.clone(),
+                            line,
+                            bindings: BTreeMap::new(),
+                            reexport: false,
+                            wildcard: false,
+                            namespace: None,
+                        });
+                    }
+                    facts.references.push(Reference {
+                        name,
+                        from: owner,
+                        line,
+                        kind: Kind::Reference,
+                        qualifier: Some(file),
+                        target: None,
+                    });
+                }
+                ParsedOpenApiRef::ExternalFile(file) => {
+                    if seen_imports.insert(file.clone()) {
+                        facts.imports.push(Import {
+                            path: file,
+                            line,
+                            bindings: BTreeMap::new(),
+                            reexport: false,
+                            wildcard: false,
+                            namespace: None,
+                        });
+                    }
+                }
+            }
+        }
+    };
+
+    for (line, raw_ref) in &collected.file_refs {
+        emit_ref(None, *line, raw_ref, facts, &collected.component_aliases);
+    }
+
+    for op in collected.ops {
+        let display_path = join_openapi_display_path(base_path.as_deref(), &op.path_key);
+        let sym_name = op
+            .operation_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| format!("{} {display_path}", op.method.as_str()));
+        let def_id = facts.definitions.len();
+        facts.definitions.push(Definition {
+            bytes: op.start_byte..op.end_byte,
+            signature_start: op.start_byte,
+            header_end: op.header_end,
+            name: sym_name.clone(),
+            kind: "endpoint".to_owned(),
+            path: sym_name,
+            start: op.start_line,
+            end: op.end_line,
+            declaration: op.start_line,
+            test: false,
+        });
+        if let Some(normalized) = join_route_paths(base_path.as_deref().unwrap_or(""), &op.path_key)
+        {
+            facts.routes.push(Route {
+                method: Some(op.method),
+                path: normalized,
+                handler: def_id,
+            });
+        }
+        for (line, raw_ref) in &op.refs {
+            emit_ref(
+                Some(def_id),
+                *line,
+                raw_ref,
+                facts,
+                &collected.component_aliases,
+            );
+        }
+    }
+
+    for schema in collected.schemas {
+        let def_id = facts.definitions.len();
+        facts.definitions.push(Definition {
+            bytes: schema.start_byte..schema.end_byte,
+            signature_start: schema.start_byte,
+            header_end: schema.header_end,
+            name: schema.name.clone(),
+            kind: "schema".to_owned(),
+            path: schema.name,
+            start: schema.start_line,
+            end: schema.end_line,
+            declaration: schema.start_line,
+            test: false,
+        });
+        for (line, raw_ref) in &schema.refs {
+            emit_ref(
+                Some(def_id),
+                *line,
+                raw_ref,
+                facts,
+                &collected.component_aliases,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAPI YAML line-indentation scanner (zero external crates)
+// ---------------------------------------------------------------------------
+
+fn yaml_indent(line: &str) -> usize {
+    let mut indent = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => indent += 1,
+            b'\t' => indent += 2,
+            _ => break,
+        }
+    }
+    indent
+}
+
+fn strip_yaml_inline_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => return &s[..i],
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    s
+}
+
+fn unquote_yaml_scalar(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return Some(unquote_string(trimmed));
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        return Some(inner.replace("''", "'"));
+    }
+    Some(trimmed.to_owned())
+}
+
+fn is_yaml_block_scalar_header(val_no_comment: &str) -> bool {
+    let t = val_no_comment.trim();
+    let Some(first) = t.as_bytes().first().copied() else {
+        return false;
+    };
+    if first != b'|' && first != b'>' {
+        return false;
+    }
+    t[1..]
+        .bytes()
+        .all(|b| matches!(b, b'-' | b'+' | b'1'..=b'9'))
+}
+
+/// Parses a YAML mapping key at the start of `trimmed` (`key: rest`, `"key": rest`,
+/// or `'key': rest`), returning `(unquoted_key, rest_after_colon)`.
+fn split_yaml_key_val(trimmed: &str) -> Option<(String, &str)> {
+    let bytes = trimmed.as_bytes();
+    let first = *bytes.first()?;
+    if first == b'"' {
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let key = unquote_string(&trimmed[..=i]);
+                let after = &trimmed[i + 1..];
+                let after_ws = after.trim_start_matches([' ', '\t']);
+                let rest = after_ws.strip_prefix(':')?;
+                return Some((key, rest));
+            }
+            i += 1;
+        }
+        None
+    } else if first == b'\'' {
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                let key = trimmed[1..i].replace("''", "'");
+                let after = &trimmed[i + 1..];
+                let after_ws = after.trim_start_matches([' ', '\t']);
+                let rest = after_ws.strip_prefix(':')?;
+                return Some((key, rest));
+            }
+            i += 1;
+        }
+        None
+    } else {
+        // Unquoted key: scan until `:` followed by EOL or ASCII whitespace.
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b':' && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t')) {
+                let key = trimmed[..i].trim_end();
+                if key.is_empty() || key.starts_with(['-', '{', '}', '[', ']', '#']) {
+                    return None;
+                }
+                return Some((key.to_owned(), &trimmed[i + 1..]));
+            }
+            if bytes[i] == b'#' && i > 0 && bytes[i - 1].is_ascii_whitespace() {
+                return None;
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+/// Parses a YAML scalar starting at `s[pos..]` inside a line or flow mapping,
+/// returning `(value, new_pos)`.
+fn parse_yaml_inline_scalar(s: &str, mut pos: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return None;
+    }
+    match bytes[pos] {
+        b'"' => {
+            let start = pos;
+            pos += 1;
+            while pos < bytes.len() {
+                if bytes[pos] == b'\\' {
+                    pos = (pos + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[pos] == b'"' {
+                    let val = unquote_string(&s[start..=pos]);
+                    return Some((val, pos + 1));
+                }
+                pos += 1;
+            }
+            None
+        }
+        b'\'' => {
+            let start = pos + 1;
+            pos += 1;
+            while pos < bytes.len() {
+                if bytes[pos] == b'\'' {
+                    if bytes.get(pos + 1) == Some(&b'\'') {
+                        pos += 2;
+                        continue;
+                    }
+                    let val = s[start..pos].replace("''", "'");
+                    return Some((val, pos + 1));
+                }
+                pos += 1;
+            }
+            None
+        }
+        b'{' | b'[' | b'}' | b']' | b',' => None,
+        _ => {
+            let start = pos;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if matches!(b, b',' | b'}' | b']') {
+                    break;
+                }
+                if b == b'#' && pos > start && bytes[pos - 1].is_ascii_whitespace() {
+                    break;
+                }
+                pos += 1;
+            }
+            let raw = s[start..pos].trim_end();
+            (!raw.is_empty()).then(|| (raw.to_owned(), pos))
+        }
+    }
+}
+
+/// Extracts every `$ref` scalar on a YAML line, handling block syntax,
+/// sequence items (`- $ref: ...`), quoted keys (`"$ref": ...`), and inline
+/// flow mappings (`{ $ref: ... }`).
+fn extract_yaml_refs_on_line(line: &str, out: &mut Vec<String>) {
+    if !line.contains("$ref") {
+        return;
+    }
+    let clean = strip_yaml_inline_comment(line);
+    let bytes = clean.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Match quoted `"$ref"` or `'$ref'` followed by `:`
+        if (b == b'"' || b == b'\'') && i + 6 <= bytes.len() {
+            let quote = b;
+            if &bytes[i + 1..i + 5] == b"$ref" && bytes[i + 5] == quote {
+                let mut j = i + 6;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len()
+                    && bytes[j] == b':'
+                    && let Some((val, next)) = parse_yaml_inline_scalar(clean, j + 1)
+                {
+                    out.push(val);
+                    i = next;
+                    continue;
+                }
+            }
+            // Skip ordinary quoted string so `$ref` inside a description string isn't matched.
+            i += 1;
+            while i < bytes.len() {
+                if quote == b'"' && bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == quote {
+                    if quote == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Match unquoted `$ref` preceded by start/whitespace/flow delimiter and followed by `:`
+        if bytes[i..].starts_with(b"$ref") {
+            let before_ok =
+                i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'{' | b',' | b'[' | b'-');
+            if before_ok {
+                let mut j = i + 4;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len()
+                    && bytes[j] == b':'
+                    && (j + 1 == bytes.len() || matches!(bytes[j + 1], b' ' | b'\t'))
+                    && let Some((val, next)) = parse_yaml_inline_scalar(clean, j + 1)
+                {
+                    out.push(val);
+                    i = next;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Extracts a top-level string value for `wanted_key` from a YAML flow mapping
+/// (`{ key: val, ... }`) without descending into nested objects.
+fn extract_yaml_flow_top_key(flow: &str, wanted_key: &str) -> Option<String> {
+    let clean = strip_yaml_inline_comment(flow).trim();
+    let bytes = clean.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b'"' | b'\'' if depth != 1 => {
+                let quote = b;
+                i += 1;
+                while i < bytes.len() {
+                    if quote == b'"' && bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        if quote == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ if depth == 1 => {
+                if matches!(b, b' ' | b'\t' | b',') {
+                    i += 1;
+                    continue;
+                }
+                // Parse key at depth 1
+                let key_start = i;
+                let (key, after_key) = if b == b'"' || b == b'\'' {
+                    let quote = b;
+                    let mut j = i + 1;
+                    let mut found = None;
+                    while j < bytes.len() {
+                        if quote == b'"' && bytes[j] == b'\\' {
+                            j = (j + 2).min(bytes.len());
+                            continue;
+                        }
+                        if bytes[j] == quote {
+                            if quote == b'\'' && bytes.get(j + 1) == Some(&b'\'') {
+                                j += 2;
+                                continue;
+                            }
+                            let k = if quote == b'"' {
+                                unquote_string(&clean[key_start..=j])
+                            } else {
+                                clean[key_start + 1..j].replace("''", "'")
+                            };
+                            found = Some((k, j + 1));
+                            break;
+                        }
+                        j += 1;
+                    }
+                    found?
+                } else {
+                    let mut j = i;
+                    while j < bytes.len() && !matches!(bytes[j], b':' | b',' | b'}' | b']') {
+                        j += 1;
+                    }
+                    (clean[key_start..j].trim().to_owned(), j)
+                };
+                i = after_key;
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b':' {
+                    i += 1;
+                    if key == wanted_key {
+                        return parse_yaml_inline_scalar(clean, i).map(|(v, _)| v);
+                    }
+                    // Skip scalar value at depth 1 (nested `{`/`[` handled by loop).
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                        i += 1;
+                    }
+                    if i < bytes.len() && !matches!(bytes[i], b'{' | b'[' | b',' | b'}') {
+                        if let Some((_, next)) = parse_yaml_inline_scalar(clean, i) {
+                            i = next;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> OpenApiCollected {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TopSection {
+        None,
+        Servers,
+        Paths,
+        Components,
+        Definitions,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CompSub {
+        None,
+        Schemas,
+        Alias(&'static str),
+    }
+
+    struct ActiveOp {
+        path_key: String,
+        method: HttpMethod,
+        operation_id: Option<String>,
+        start_byte: usize,
+        header_end: usize,
+        start_line: usize,
+        last_line: usize,
+        last_byte: usize,
+        op_indent: usize,
+        child_indent: Option<usize>,
+        refs: Vec<(usize, String)>,
+    }
+
+    struct ActiveSchema {
+        name: String,
+        start_byte: usize,
+        header_end: usize,
+        start_line: usize,
+        last_line: usize,
+        last_byte: usize,
+        schema_indent: usize,
+        refs: Vec<(usize, String)>,
+    }
+
+    let mut out = OpenApiCollected::default();
+
+    // Compute per-line `(start_byte, end_byte_no_nl, text)` slices once.
+    let mut lines_info: Vec<(usize, usize, &str)> = Vec::with_capacity(line_starts.len());
+    for (idx, &start_raw) in line_starts.iter().enumerate() {
+        let start = if idx == 0 { bom } else { start_raw };
+        let next = line_starts.get(idx + 1).copied().unwrap_or(source.len());
+        if start > source.len() || (idx > 0 && start == source.len()) {
+            break;
+        }
+        let mut end = next;
+        if end > start && source.as_bytes()[end - 1] == b'\n' {
+            end -= 1;
+        }
+        if end > start && source.as_bytes()[end - 1] == b'\r' {
+            end -= 1;
+        }
+        lines_info.push((start, end, &source[start..end]));
+    }
+
+    let mut section = TopSection::None;
+    let mut block_scalar_indent: Option<usize> = None;
+
+    // Servers state (first server entry only)
+    let mut saw_first_server = false;
+    let mut server_item_indent: Option<usize> = None;
+
+    // Paths state
+    let mut path_indent: Option<usize> = None;
+    let mut current_path: Option<String> = None;
+    let mut method_indent: Option<usize> = None;
+    let mut path_first_op_idx: usize = 0;
+    let mut path_level_refs: Vec<(usize, String)> = Vec::new();
+    let mut active_op: Option<ActiveOp> = None;
+
+    // Components / Definitions state
+    let mut comp_sub_indent: Option<usize> = None;
+    let mut comp_sub = CompSub::None;
+    let mut schema_indent: Option<usize> = None;
+    let mut active_schema: Option<ActiveSchema> = None;
+    let mut alias_indent: Option<usize> = None;
+    let mut active_alias: Option<(String, String)> = None;
+
+    let close_op = |active_op: &mut Option<ActiveOp>, out: &mut OpenApiCollected| {
+        if let Some(op) = active_op.take() {
+            out.ops.push(OpenApiOpRaw {
+                path_key: op.path_key,
+                method: op.method,
+                operation_id: op.operation_id,
+                start_byte: op.start_byte,
+                end_byte: op.last_byte.max(op.header_end),
+                header_end: op.header_end,
+                start_line: op.start_line,
+                end_line: op.last_line.max(op.start_line),
+                refs: op.refs,
+            });
+        }
+    };
+
+    let flush_path_refs = |path_level_refs: &mut Vec<(usize, String)>,
+                           path_first_op_idx: usize,
+                           out: &mut OpenApiCollected| {
+        if path_level_refs.is_empty() {
+            return;
+        }
+        if out.ops.len() > path_first_op_idx {
+            for op in &mut out.ops[path_first_op_idx..] {
+                op.refs.extend(path_level_refs.iter().cloned());
+            }
+        } else {
+            out.file_refs.extend(path_level_refs.iter().cloned());
+        }
+        path_level_refs.clear();
+    };
+
+    let close_schema = |active_schema: &mut Option<ActiveSchema>, out: &mut OpenApiCollected| {
+        if let Some(schema) = active_schema.take() {
+            out.schemas.push(OpenApiSchemaRaw {
+                name: schema.name,
+                start_byte: schema.start_byte,
+                end_byte: schema.last_byte.max(schema.header_end),
+                header_end: schema.header_end,
+                start_line: schema.start_line,
+                end_line: schema.last_line.max(schema.start_line),
+                refs: schema.refs,
+            });
+        }
+    };
+
+    let mut line_refs = Vec::<String>::new();
+
+    for (idx, &(line_start, line_end, line)) in lines_info.iter().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = yaml_indent(line);
+
+        // Inside a YAML block scalar (`|` or `>`): advance active span only.
+        if let Some(bs_indent) = block_scalar_indent {
+            if indent > bs_indent {
+                if let Some(op) = active_op.as_mut() {
+                    op.last_line = line_no;
+                    op.last_byte = line_end;
+                }
+                if let Some(schema) = active_schema.as_mut() {
+                    schema.last_line = line_no;
+                    schema.last_byte = line_end;
+                }
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+
+        if indent == 0 {
+            if trimmed == "---"
+                || trimmed.starts_with("--- ")
+                || trimmed.starts_with("---\t")
+                || trimmed == "..."
+                || trimmed.starts_with('%')
+            {
+                continue;
+            }
+            close_op(&mut active_op, &mut out);
+            flush_path_refs(&mut path_level_refs, path_first_op_idx, &mut out);
+            close_schema(&mut active_schema, &mut out);
+            current_path = None;
+            path_indent = None;
+            method_indent = None;
+            comp_sub_indent = None;
+            comp_sub = CompSub::None;
+            schema_indent = None;
+            alias_indent = None;
+            active_alias = None;
+            section = TopSection::None;
+
+            let Some((key, rest)) = split_yaml_key_val(trimmed) else {
+                continue;
+            };
+            let val_clean = strip_yaml_inline_comment(rest).trim();
+            if is_yaml_block_scalar_header(val_clean) {
+                block_scalar_indent = Some(0);
+                continue;
+            }
+            match key.as_str() {
+                "basePath" => {
+                    if let Some(bp) = unquote_yaml_scalar(val_clean) {
+                        out.swagger_base_path = Some(bp);
+                    }
+                }
+                "servers" => {
+                    section = TopSection::Servers;
+                    saw_first_server = false;
+                    server_item_indent = None;
+                    // Inline flow form: `servers: [{ url: "/api/v1" }]`
+                    if let Some(brace) = val_clean.find('{')
+                        && let Some(url) = extract_yaml_flow_top_key(&val_clean[brace..], "url")
+                    {
+                        out.server_base_path = extract_server_base_path(&url);
+                        saw_first_server = true;
+                    }
+                }
+                "paths" => {
+                    section = TopSection::Paths;
+                }
+                "components" => {
+                    section = TopSection::Components;
+                }
+                "definitions" => {
+                    section = TopSection::Definitions;
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        match section {
+            TopSection::None => {}
+            TopSection::Servers => {
+                if saw_first_server {
+                    continue;
+                }
+                if let Some(after_dash) = trimmed
+                    .strip_prefix("- ")
+                    .or_else(|| trimmed.strip_prefix("-\t"))
+                    .or_else(|| (trimmed == "-").then_some(""))
+                {
+                    match server_item_indent {
+                        None => server_item_indent = Some(indent),
+                        Some(si) if indent == si => {
+                            // Second server entry: stop looking.
+                            saw_first_server = true;
+                            continue;
+                        }
+                        _ => continue,
+                    }
+                    let item = after_dash.trim_start();
+                    if let Some(brace) = item.find('{')
+                        && let Some(url) = extract_yaml_flow_top_key(&item[brace..], "url")
+                    {
+                        out.server_base_path = extract_server_base_path(&url);
+                        saw_first_server = true;
+                    } else if let Some((k, rest)) = split_yaml_key_val(item)
+                        && k == "url"
+                    {
+                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                        if let Some(url) = unquote_yaml_scalar(val_clean) {
+                            out.server_base_path = extract_server_base_path(&url);
+                            saw_first_server = true;
+                        }
+                    }
+                } else if !saw_first_server
+                    && let Some(brace) = trimmed.find('{')
+                    && let Some(url) = extract_yaml_flow_top_key(&trimmed[brace..], "url")
+                {
+                    out.server_base_path = extract_server_base_path(&url);
+                    saw_first_server = true;
+                } else if !saw_first_server
+                    && let Some((k, rest)) = split_yaml_key_val(trimmed)
+                    && k == "url"
+                {
+                    let val_clean = strip_yaml_inline_comment(rest).trim();
+                    if let Some(url) = unquote_yaml_scalar(val_clean) {
+                        out.server_base_path = extract_server_base_path(&url);
+                        saw_first_server = true;
+                    }
+                }
+            }
+            TopSection::Paths => {
+                // Close active op if dedented back to or above its indent.
+                if let Some(op) = active_op.as_ref()
+                    && indent <= op.op_indent
+                {
+                    close_op(&mut active_op, &mut out);
+                }
+
+                let p_indent = *path_indent.get_or_insert(indent);
+                if indent < p_indent {
+                    flush_path_refs(&mut path_level_refs, path_first_op_idx, &mut out);
+                    current_path = None;
+                    method_indent = None;
+                    continue;
+                }
+                if indent == p_indent {
+                    flush_path_refs(&mut path_level_refs, path_first_op_idx, &mut out);
+                    current_path = None;
+                    method_indent = None;
+                    path_first_op_idx = out.ops.len();
+                    if let Some((key, rest)) = split_yaml_key_val(trimmed) {
+                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                        if is_yaml_block_scalar_header(val_clean) {
+                            block_scalar_indent = Some(indent);
+                        } else if key.starts_with('/') {
+                            current_path = Some(key);
+                        }
+                    }
+                    continue;
+                }
+
+                let Some(path_key) = current_path.as_deref() else {
+                    continue;
+                };
+
+                if active_op.is_none() {
+                    let m_indent = *method_indent.get_or_insert(indent);
+                    if indent == m_indent {
+                        if let Some((key, rest)) = split_yaml_key_val(trimmed) {
+                            let val_clean = strip_yaml_inline_comment(rest).trim();
+                            if is_yaml_block_scalar_header(val_clean) {
+                                block_scalar_indent = Some(indent);
+                                continue;
+                            }
+                            if let Some(http_method) = HttpMethod::parse(&key) {
+                                let lead_ws = line.len() - trimmed.len();
+                                let start_byte = line_start + lead_ws;
+                                let op_id = if val_clean.starts_with('{') {
+                                    extract_yaml_flow_top_key(val_clean, "operationId")
+                                } else {
+                                    None
+                                };
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(rest, &mut line_refs);
+                                let refs = line_refs.drain(..).map(|r| (line_no, r)).collect();
+                                active_op = Some(ActiveOp {
+                                    path_key: path_key.to_owned(),
+                                    method: http_method,
+                                    operation_id: op_id,
+                                    start_byte,
+                                    header_end: line_end,
+                                    start_line: line_no,
+                                    last_line: line_no,
+                                    last_byte: line_end,
+                                    op_indent: indent,
+                                    child_indent: None,
+                                    refs,
+                                });
+                            } else {
+                                // Path-item level key (`$ref`, `parameters`, etc.)
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                                for r in line_refs.drain(..) {
+                                    path_level_refs.push((line_no, r));
+                                }
+                            }
+                        }
+                    } else if indent > m_indent {
+                        // Nested inside path-level `parameters:` / etc.
+                        if let Some((_, rest)) = split_yaml_key_val(trimmed) {
+                            let val_clean = strip_yaml_inline_comment(rest).trim();
+                            if is_yaml_block_scalar_header(val_clean) {
+                                block_scalar_indent = Some(indent);
+                                continue;
+                            }
+                        }
+                        line_refs.clear();
+                        extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                        for r in line_refs.drain(..) {
+                            path_level_refs.push((line_no, r));
+                        }
+                    }
+                } else if let Some(op) = active_op.as_mut() {
+                    op.last_line = line_no;
+                    op.last_byte = line_end;
+                    let is_direct_child = match op.child_indent {
+                        None if !trimmed.starts_with('-') => {
+                            op.child_indent = Some(indent);
+                            true
+                        }
+                        Some(ci) => indent == ci,
+                        _ => false,
+                    };
+                    if let Some((k, rest)) = split_yaml_key_val(trimmed) {
+                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                        if is_yaml_block_scalar_header(val_clean) {
+                            block_scalar_indent = Some(indent);
+                            continue;
+                        }
+                        if is_direct_child
+                            && k == "operationId"
+                            && op.operation_id.is_none()
+                            && let Some(op_id) = unquote_yaml_scalar(val_clean)
+                        {
+                            op.operation_id = Some(op_id);
+                        }
+                    }
+                    line_refs.clear();
+                    extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                    for r in line_refs.drain(..) {
+                        op.refs.push((line_no, r));
+                    }
+                }
+            }
+            TopSection::Components => {
+                if let Some(schema) = active_schema.as_ref()
+                    && indent <= schema.schema_indent
+                {
+                    close_schema(&mut active_schema, &mut out);
+                }
+                if let Some(ai) = alias_indent
+                    && indent <= ai
+                {
+                    active_alias = None;
+                }
+
+                let sub_indent = *comp_sub_indent.get_or_insert(indent);
+                if indent < sub_indent {
+                    close_schema(&mut active_schema, &mut out);
+                    schema_indent = None;
+                    alias_indent = None;
+                    active_alias = None;
+                    comp_sub = CompSub::None;
+                    continue;
+                }
+                if indent == sub_indent {
+                    close_schema(&mut active_schema, &mut out);
+                    schema_indent = None;
+                    alias_indent = None;
+                    active_alias = None;
+                    comp_sub = CompSub::None;
+                    if let Some((key, rest)) = split_yaml_key_val(trimmed) {
+                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                        if is_yaml_block_scalar_header(val_clean) {
+                            block_scalar_indent = Some(indent);
+                        } else {
+                            comp_sub = match key.as_str() {
+                                "schemas" => CompSub::Schemas,
+                                "responses" => CompSub::Alias("responses"),
+                                "requestBodies" => CompSub::Alias("requestBodies"),
+                                "parameters" => CompSub::Alias("parameters"),
+                                _ => CompSub::None,
+                            };
+                        }
+                    }
+                    continue;
+                }
+
+                match comp_sub {
+                    CompSub::None => {}
+                    CompSub::Schemas => {
+                        let s_indent = *schema_indent.get_or_insert(indent);
+                        if indent == s_indent {
+                            if let Some((name, rest)) = split_yaml_key_val(trimmed) {
+                                let val_clean = strip_yaml_inline_comment(rest).trim();
+                                let lead_ws = line.len() - trimmed.len();
+                                let start_byte = line_start + lead_ws;
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(rest, &mut line_refs);
+                                let refs = line_refs.drain(..).map(|r| (line_no, r)).collect();
+                                active_schema = Some(ActiveSchema {
+                                    name,
+                                    start_byte,
+                                    header_end: line_end,
+                                    start_line: line_no,
+                                    last_line: line_no,
+                                    last_byte: line_end,
+                                    schema_indent: indent,
+                                    refs,
+                                });
+                                if is_yaml_block_scalar_header(val_clean) {
+                                    block_scalar_indent = Some(indent);
+                                }
+                            }
+                        } else if let Some(schema) = active_schema.as_mut() {
+                            schema.last_line = line_no;
+                            schema.last_byte = line_end;
+                            if let Some((_, rest)) = split_yaml_key_val(trimmed) {
+                                let val_clean = strip_yaml_inline_comment(rest).trim();
+                                if is_yaml_block_scalar_header(val_clean) {
+                                    block_scalar_indent = Some(indent);
+                                    continue;
+                                }
+                            }
+                            line_refs.clear();
+                            extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                            for r in line_refs.drain(..) {
+                                schema.refs.push((line_no, r));
+                            }
+                        }
+                    }
+                    CompSub::Alias(section_name) => {
+                        let a_indent = *alias_indent.get_or_insert(indent);
+                        if indent == a_indent {
+                            if let Some((name, rest)) = split_yaml_key_val(trimmed) {
+                                let val_clean = strip_yaml_inline_comment(rest).trim();
+                                active_alias = Some((section_name.to_owned(), name.clone()));
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(rest, &mut line_refs);
+                                if !line_refs.is_empty() {
+                                    out.component_aliases
+                                        .entry((section_name.to_owned(), name))
+                                        .or_default()
+                                        .append(&mut line_refs);
+                                }
+                                if is_yaml_block_scalar_header(val_clean) {
+                                    block_scalar_indent = Some(indent);
+                                }
+                            }
+                        } else if let Some(alias_key) = active_alias.as_ref() {
+                            if let Some((_, rest)) = split_yaml_key_val(trimmed) {
+                                let val_clean = strip_yaml_inline_comment(rest).trim();
+                                if is_yaml_block_scalar_header(val_clean) {
+                                    block_scalar_indent = Some(indent);
+                                    continue;
+                                }
+                            }
+                            line_refs.clear();
+                            extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                            if !line_refs.is_empty() {
+                                out.component_aliases
+                                    .entry(alias_key.clone())
+                                    .or_default()
+                                    .append(&mut line_refs);
+                            }
+                        }
+                    }
+                }
+            }
+            TopSection::Definitions => {
+                if let Some(schema) = active_schema.as_ref()
+                    && indent <= schema.schema_indent
+                {
+                    close_schema(&mut active_schema, &mut out);
+                }
+                let s_indent = *schema_indent.get_or_insert(indent);
+                if indent == s_indent {
+                    if let Some((name, rest)) = split_yaml_key_val(trimmed) {
+                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                        let lead_ws = line.len() - trimmed.len();
+                        let start_byte = line_start + lead_ws;
+                        line_refs.clear();
+                        extract_yaml_refs_on_line(rest, &mut line_refs);
+                        let refs = line_refs.drain(..).map(|r| (line_no, r)).collect();
+                        active_schema = Some(ActiveSchema {
+                            name,
+                            start_byte,
+                            header_end: line_end,
+                            start_line: line_no,
+                            last_line: line_no,
+                            last_byte: line_end,
+                            schema_indent: indent,
+                            refs,
+                        });
+                        if is_yaml_block_scalar_header(val_clean) {
+                            block_scalar_indent = Some(indent);
+                        }
+                    }
+                } else if let Some(schema) = active_schema.as_mut() {
+                    schema.last_line = line_no;
+                    schema.last_byte = line_end;
+                    if let Some((_, rest)) = split_yaml_key_val(trimmed) {
+                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                        if is_yaml_block_scalar_header(val_clean) {
+                            block_scalar_indent = Some(indent);
+                            continue;
+                        }
+                    }
+                    line_refs.clear();
+                    extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                    for r in line_refs.drain(..) {
+                        schema.refs.push((line_no, r));
+                    }
+                }
+            }
+        }
+    }
+
+    close_op(&mut active_op, &mut out);
+    flush_path_refs(&mut path_level_refs, path_first_op_idx, &mut out);
+    close_schema(&mut active_schema, &mut out);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Span-preserving zero-dependency JSON parser for OpenAPI 3.x / Swagger 2.x
+// ---------------------------------------------------------------------------
+
+struct JsonCursor<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+enum JsonVal {
+    Object(Vec<JsonEntry>),
+    Array(Vec<JsonNode>),
+    Str(String),
+    Other,
+}
+
+struct JsonEntry {
+    key: String,
+    key_start: usize,
+    key_end: usize,
+    val: JsonNode,
+}
+
+struct JsonNode {
+    start: usize,
+    end: usize,
+    val: JsonVal,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        if self.pos + 4 > self.bytes.len() {
+            return None;
+        }
+        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4]).ok()?;
+        let val = u16::from_str_radix(hex, 16).ok()?;
+        self.pos += 4;
+        Some(val)
+    }
+
+    fn parse_string(&mut self) -> Option<(String, usize, usize)> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        let start = self.pos;
+        self.pos += 1;
+        let content_start = self.pos;
+        let mut escaped = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'\\' {
+                escaped = true;
+                break;
+            }
+            if b == b'"' {
+                let s = self.src[content_start..self.pos].to_owned();
+                self.pos += 1;
+                return Some((s, start, self.pos));
+            }
+            if b < 0x20 {
+                return None;
+            }
+            self.pos += 1;
+        }
+        if !escaped {
+            return None;
+        }
+        let mut out = String::from(&self.src[content_start..self.pos]);
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Some((out, start, self.pos));
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
+                        {
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                let cp = 0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(low) - 0xDC00));
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                }
+                            }
+                        } else if let Some(ch) = char::from_u32(u32::from(code)) {
+                            out.push(ch);
+                        }
+                    }
+                    _ => out.push(esc as char),
+                }
+            } else if b < 0x20 {
+                return None;
+            } else {
+                let ch = self.src[self.pos..].chars().next()?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        None
+    }
+
+    fn skip_string(&mut self) -> bool {
+        if self.peek() != Some(b'"') {
+            return false;
+        }
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'\\' {
+                self.pos = (self.pos + 2).min(self.bytes.len());
+            } else if b == b'"' {
+                self.pos += 1;
+                return true;
+            } else if b < 0x20 {
+                return false;
+            } else {
+                self.pos += 1;
+            }
+        }
+        false
+    }
+
+    fn skip_primitive(&mut self) -> bool {
+        let start = self.pos;
+        if self.bytes[self.pos..].starts_with(b"true") {
+            self.pos += 4;
+            return true;
+        }
+        if self.bytes[self.pos..].starts_with(b"false") {
+            self.pos += 5;
+            return true;
+        }
+        if self.bytes[self.pos..].starts_with(b"null") {
+            self.pos += 4;
+            return true;
+        }
+        if matches!(self.peek(), Some(b'-' | b'0'..=b'9')) {
+            self.pos += 1;
+            while let Some(b) = self.peek() {
+                if matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            return self.pos > start;
+        }
+        false
+    }
+
+    fn skip_value(&mut self, depth: usize) -> bool {
+        if depth > MAX_JSON_DEPTH {
+            return false;
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => self.skip_string(),
+            Some(b'{') => {
+                self.pos += 1;
+                loop {
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return true;
+                        }
+                        Some(b'"') => {}
+                        _ => return false,
+                    }
+                    if !self.skip_string() {
+                        return false;
+                    }
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        return false;
+                    }
+                    self.pos += 1;
+                    if !self.skip_value(depth + 1) {
+                        return false;
+                    }
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return true;
+                    }
+                    if !self.skip_value(depth + 1) {
+                        return false;
+                    }
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            _ => self.skip_primitive(),
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<JsonNode> {
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        let start = self.pos;
+        match self.peek()? {
+            b'"' => {
+                let (s, st, end) = self.parse_string()?;
+                Some(JsonNode {
+                    start: st,
+                    end,
+                    val: JsonVal::Str(s),
+                })
+            }
+            b'{' => {
+                self.pos += 1;
+                let mut entries = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        break;
+                    }
+                    let (key, key_start, key_end) = match self.parse_string() {
+                        Some(pair) => pair,
+                        None => break,
+                    };
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        break;
+                    }
+                    self.pos += 1;
+                    let Some(val) = self.parse_value(depth + 1) else {
+                        break;
+                    };
+                    entries.push(JsonEntry {
+                        key,
+                        key_start,
+                        key_end,
+                        val,
+                    });
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                Some(JsonNode {
+                    start,
+                    end: self.pos,
+                    val: JsonVal::Object(entries),
+                })
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        break;
+                    }
+                    let Some(item) = self.parse_value(depth + 1) else {
+                        break;
+                    };
+                    items.push(item);
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                Some(JsonNode {
+                    start,
+                    end: self.pos,
+                    val: JsonVal::Array(items),
+                })
+            }
+            _ => {
+                if !self.skip_primitive() {
+                    return None;
+                }
+                Some(JsonNode {
+                    start,
+                    end: self.pos,
+                    val: JsonVal::Other,
+                })
+            }
+        }
+    }
+}
+
+fn collect_json_refs(
+    node: &JsonNode,
+    bom: usize,
+    line_starts: &[usize],
+    out: &mut Vec<(usize, String)>,
+) {
+    match &node.val {
+        JsonVal::Object(entries) => {
+            for entry in entries {
+                if entry.key == "$ref"
+                    && let JsonVal::Str(ref_str) = &entry.val.val
+                {
+                    let line = line_of(line_starts, bom + entry.val.start);
+                    out.push((line, ref_str.clone()));
+                } else {
+                    collect_json_refs(&entry.val, bom, line_starts, out);
+                }
+            }
+        }
+        JsonVal::Array(items) => {
+            for item in items {
+                collect_json_refs(item, bom, line_starts, out);
+            }
+        }
+        JsonVal::Str(_) | JsonVal::Other => {}
+    }
+}
+
+fn collect_openapi_json(source: &str, bom: usize, line_starts: &[usize]) -> OpenApiCollected {
+    let mut out = OpenApiCollected::default();
+    let mut cur = JsonCursor::new(&source[bom..]);
+    let Some(root) = cur.parse_value(0) else {
+        return out;
+    };
+    let JsonVal::Object(root_entries) = root.val else {
+        return out;
+    };
+
+    for entry in &root_entries {
+        match entry.key.as_str() {
+            "basePath" => {
+                if let JsonVal::Str(bp) = &entry.val.val {
+                    out.swagger_base_path = Some(bp.clone());
+                }
+            }
+            "servers" => {
+                if let JsonVal::Array(items) = &entry.val.val
+                    && let Some(first) = items.first()
+                    && let JsonVal::Object(fields) = &first.val
+                {
+                    for f in fields {
+                        if f.key == "url"
+                            && let JsonVal::Str(url) = &f.val.val
+                        {
+                            out.server_base_path = extract_server_base_path(url);
+                            break;
+                        }
+                    }
+                }
+            }
+            "paths" => {
+                if let JsonVal::Object(paths) = &entry.val.val {
+                    for path_entry in paths {
+                        if !path_entry.key.starts_with('/') {
+                            continue;
+                        }
+                        let JsonVal::Object(methods) = &path_entry.val.val else {
+                            continue;
+                        };
+                        let path_first_op = out.ops.len();
+                        let mut path_refs = Vec::new();
+                        for method_entry in methods {
+                            if let Some(http_method) = HttpMethod::parse(&method_entry.key)
+                                && let JsonVal::Object(op_fields) = &method_entry.val.val
+                            {
+                                let op_id = op_fields.iter().find_map(|f| {
+                                    (f.key == "operationId")
+                                        .then(|| match &f.val.val {
+                                            JsonVal::Str(s) => Some(s.clone()),
+                                            _ => None,
+                                        })
+                                        .flatten()
+                                });
+                                let mut refs = Vec::new();
+                                collect_json_refs(&method_entry.val, bom, line_starts, &mut refs);
+                                let start_byte = bom + method_entry.key_start;
+                                let end_byte = bom + method_entry.val.end;
+                                let header_end = bom + method_entry.key_end;
+                                out.ops.push(OpenApiOpRaw {
+                                    path_key: path_entry.key.clone(),
+                                    method: http_method,
+                                    operation_id: op_id,
+                                    start_byte,
+                                    end_byte,
+                                    header_end,
+                                    start_line: line_of(line_starts, start_byte),
+                                    end_line: span_end_line(line_starts, start_byte, end_byte),
+                                    refs,
+                                });
+                            } else if method_entry.key == "$ref"
+                                && let JsonVal::Str(ref_str) = &method_entry.val.val
+                            {
+                                path_refs.push((
+                                    line_of(line_starts, bom + method_entry.val.start),
+                                    ref_str.clone(),
+                                ));
+                            } else {
+                                collect_json_refs(
+                                    &method_entry.val,
+                                    bom,
+                                    line_starts,
+                                    &mut path_refs,
+                                );
+                            }
+                        }
+                        if !path_refs.is_empty() {
+                            if out.ops.len() > path_first_op {
+                                for op in &mut out.ops[path_first_op..] {
+                                    op.refs.extend(path_refs.iter().cloned());
+                                }
+                            } else {
+                                out.file_refs.extend(path_refs);
+                            }
+                        }
+                    }
+                }
+            }
+            "components" => {
+                if let JsonVal::Object(sections) = &entry.val.val {
+                    for sec in sections {
+                        let JsonVal::Object(items) = &sec.val.val else {
+                            continue;
+                        };
+                        match sec.key.as_str() {
+                            "schemas" => {
+                                for schema in items {
+                                    let mut refs = Vec::new();
+                                    collect_json_refs(&schema.val, bom, line_starts, &mut refs);
+                                    let start_byte = bom + schema.key_start;
+                                    let end_byte = bom + schema.val.end;
+                                    let header_end = bom + schema.key_end;
+                                    out.schemas.push(OpenApiSchemaRaw {
+                                        name: schema.key.clone(),
+                                        start_byte,
+                                        end_byte,
+                                        header_end,
+                                        start_line: line_of(line_starts, start_byte),
+                                        end_line: span_end_line(line_starts, start_byte, end_byte),
+                                        refs,
+                                    });
+                                }
+                            }
+                            "responses" | "requestBodies" | "parameters" => {
+                                for item in items {
+                                    let mut refs = Vec::new();
+                                    collect_json_refs(&item.val, bom, line_starts, &mut refs);
+                                    if !refs.is_empty() {
+                                        out.component_aliases
+                                            .entry((sec.key.clone(), item.key.clone()))
+                                            .or_default()
+                                            .extend(refs.into_iter().map(|(_, r)| r));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "definitions" => {
+                if let JsonVal::Object(defs) = &entry.val.val {
+                    for schema in defs {
+                        let mut refs = Vec::new();
+                        collect_json_refs(&schema.val, bom, line_starts, &mut refs);
+                        let start_byte = bom + schema.key_start;
+                        let end_byte = bom + schema.val.end;
+                        let header_end = bom + schema.key_end;
+                        out.schemas.push(OpenApiSchemaRaw {
+                            name: schema.key.clone(),
+                            start_byte,
+                            end_byte,
+                            header_end,
+                            start_line: line_of(line_starts, start_byte),
+                            end_line: span_end_line(line_starts, start_byte, end_byte),
+                            refs,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2977,5 +5015,358 @@ extend Envelope {\n\
             .map(|r| r.name.as_str())
             .collect();
         assert_eq!(file_refs, vec!["Envelope", "AuditInfo"]);
+    }
+
+    #[test]
+    fn openapi_detection_accepts_valid_specs_and_rejects_normal_yaml_and_json() {
+        // Positive cases: OpenAPI 3.0/3.1 YAML & JSON, Swagger 2.0 YAML & JSON.
+        let oas3_yaml = "openapi: 3.0.3\ninfo:\n  title: Orders\npaths:\n  /orders:\n    get:\n      responses:\n        '200':\n          description: ok\n";
+        let oas31_yaml =
+            "---\n'openapi': \"3.1.0\"\ncomponents:\n  schemas:\n    Order:\n      type: object\n";
+        let swagger2_json = r#"{"swagger": "2.0", "basePath": "/api/v1", "paths": {}, "definitions": {"Order": {"type": "object"}}}"#;
+        let oas3_json_reordered = "\u{feff}{\n  \"paths\": {},\n  \"openapi\": \"3.0.1\"\n}\n";
+
+        assert!(is_openapi_file("api/openapi.yaml", oas3_yaml));
+        assert!(is_openapi_file("api/SPEC.YML", oas31_yaml));
+        assert!(is_openapi_file("api/swagger.json", swagger2_json));
+        assert!(is_openapi_file("api/spec.json", oas3_json_reordered));
+        assert_eq!(
+            IdlLanguage::detect("api/openapi.yaml", oas3_yaml),
+            Some(IdlLanguage::OpenApi)
+        );
+        // Extension-only `for_file` MUST NOT claim ordinary YAML/JSON files.
+        assert_eq!(IdlLanguage::for_file("api/openapi.yaml"), None);
+        assert_eq!(IdlLanguage::for_file("api/swagger.json"), None);
+        // Wrong extension with OpenAPI text must not match.
+        assert!(!is_openapi_file("docs/openapi.md", oas3_yaml));
+        assert!(!is_openapi_file("src/spec.txt", swagger2_json));
+
+        // Strict negative cases: normal config/CI/container/K8s files.
+        let package_json = r#"{
+  "name": "web-app",
+  "version": "1.0.0",
+  "dependencies": {
+    "openapi": "3.0.0",
+    "swagger": "2.0.0"
+  }
+}"#;
+        let tsconfig_json = r#"{
+  // TypeScript config mentioning openapi 3.0
+  "compilerOptions": {
+    "paths": { "@/*": ["src/*"] }
+  }
+}"#;
+        let github_ci = "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo 'openapi: 3.0.0'\n";
+        let docker_compose =
+            "version: '3.8'\nservices:\n  api:\n    image: swaggerapi/swagger-ui\n";
+        let k8s_crd = concat!(
+            "apiVersion: apiextensions.k8s.io/v1\n",
+            "kind: CustomResourceDefinition\n",
+            "metadata:\n",
+            "  name: orders.acme.io\n",
+            "spec:\n",
+            "  versions:\n",
+            "    - name: v1\n",
+            "      schema:\n",
+            "        openAPIV3Schema:\n",
+            "          type: object\n",
+        );
+        let no_structure_yaml = "openapi: 3.0.3\ninfo:\n  title: Incomplete\n";
+        let bad_version_yaml = "openapi: 2.0\npaths:\n  /a:\n    get: {}\n";
+        let bad_swagger_ver = "swagger: 3.0\npaths:\n  /a:\n    get: {}\n";
+        let multi_doc_split = "---\nopenapi: 3.0.3\n---\npaths:\n  /a:\n    get: {}\n";
+        let scalar_paths_json = r#"{"openapi": "3.0.3", "paths": "not-an-object"}"#;
+
+        for (file, content) in [
+            ("package.json", package_json),
+            ("tsconfig.json", tsconfig_json),
+            (".github/workflows/ci.yml", github_ci),
+            ("docker-compose.yml", docker_compose),
+            ("k8s/crd.yaml", k8s_crd),
+            ("api/partial.yaml", no_structure_yaml),
+            ("api/badver.yaml", bad_version_yaml),
+            ("api/badswag.yaml", bad_swagger_ver),
+            ("api/multidoc.yaml", multi_doc_split),
+            ("api/scalar.json", scalar_paths_json),
+        ] {
+            assert!(
+                !is_openapi_file(file, content),
+                "{file} must NOT be detected as OpenAPI"
+            );
+            assert_eq!(IdlLanguage::detect(file, content), None, "{file}");
+        }
+    }
+
+    #[test]
+    fn parses_openapi3_yaml_operations_servers_schemas_refs_and_spans() {
+        let src = "\
+openapi: 3.0.3
+info:
+  title: Orders API
+  version: 1.0.0
+servers:
+  - url: https://api.example.com/api/v1
+    description: Production
+  - url: https://staging.example.com/staging
+paths:
+  /orders/{id}:
+    # Fetch a single order
+    get:
+      summary: |
+        Returns one order.
+        Fake example: $ref: '#/components/schemas/FakeInBlock'
+      operationId: getOrder # inline comment
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+    delete: { responses: { '204': { description: Deleted } } }
+  '/orders':
+    post:
+      requestBody:
+        $ref: '#/components/requestBodies/CreateOrderBody'
+      responses:
+        '201':
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+components:
+  requestBodies:
+    CreateOrderBody:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/CreateOrderRequest'
+  schemas:
+    Order:
+      type: object
+      properties:
+        id:
+          type: string
+        total:
+          $ref: './common.yaml#/components/schemas/Money'
+    CreateOrderRequest:
+      type: object
+      allOf:
+        - $ref: './common.yaml#/components/schemas/Money'
+";
+        let facts = parse(IdlLanguage::OpenApi, src);
+        assert_eq!(facts.language, IdlLanguage::OpenApi);
+
+        let defs: Vec<(&str, &str, usize, usize)> = facts
+            .definitions
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind.as_str(), d.start, d.end))
+            .collect();
+        assert_eq!(
+            defs,
+            vec![
+                ("getOrder", "endpoint", 12, 23),
+                ("DELETE /api/v1/orders/{id}", "endpoint", 24, 24),
+                ("POST /api/v1/orders", "endpoint", 26, 33),
+                ("Order", "schema", 42, 48),
+                ("CreateOrderRequest", "schema", 49, 52),
+            ]
+        );
+
+        let routes: Vec<(Option<HttpMethod>, &str, &str)> = facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    facts.definitions[r.handler].name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                (Some(HttpMethod::Get), "/api/v1/orders/:param", "getOrder"),
+                (
+                    Some(HttpMethod::Delete),
+                    "/api/v1/orders/:param",
+                    "DELETE /api/v1/orders/{id}"
+                ),
+                (
+                    Some(HttpMethod::Post),
+                    "/api/v1/orders",
+                    "POST /api/v1/orders"
+                ),
+            ]
+        );
+
+        let refs_of = |owner_name: &str| -> Vec<(&str, Option<&str>, usize)> {
+            let idx = facts
+                .definitions
+                .iter()
+                .position(|d| d.name == owner_name)
+                .expect("owner exists");
+            facts
+                .references
+                .iter()
+                .filter(|r| r.from == Some(idx))
+                .map(|r| (r.name.as_str(), r.qualifier.as_deref(), r.line))
+                .collect()
+        };
+
+        assert_eq!(refs_of("getOrder"), vec![("Order", None, 23)]);
+        assert_eq!(
+            refs_of("POST /api/v1/orders"),
+            vec![("CreateOrderRequest", None, 28), ("Order", None, 33)]
+        );
+        assert_eq!(refs_of("Order"), vec![("Money", Some("./common.yaml"), 48)]);
+        assert_eq!(
+            refs_of("CreateOrderRequest"),
+            vec![("Money", Some("./common.yaml"), 52)]
+        );
+        // External import deduplicated once per referenced file.
+        assert_eq!(facts.imports.len(), 1);
+        assert_eq!(facts.imports[0].path, "./common.yaml");
+        assert_eq!(facts.imports[0].line, 48);
+        // Block-scalar decoy must never appear.
+        assert!(!facts.references.iter().any(|r| r.name == "FakeInBlock"));
+    }
+
+    #[test]
+    fn parses_swagger2_json_basepath_operations_definitions_and_exact_lines() {
+        let src = r##"{
+  "swagger": "2.0",
+  "basePath": "/api/v2",
+  "paths": {
+    "/orders/{orderId}": {
+      "get": {
+        "operationId": "getOrderV2",
+        "responses": {
+          "200": {
+            "schema": { "$ref": "#/definitions/Order" }
+          }
+        }
+      },
+      "patch": {
+        "parameters": [
+          {
+            "in": "body",
+            "schema": { "$ref": "./common.json#/definitions/PatchPayload" }
+          }
+        ]
+      }
+    }
+  },
+  "definitions": {
+    "Order": {
+      "type": "object",
+      "properties": {
+        "total": { "$ref": "./common.json#/definitions/Money" },
+        "customer": { "$ref": "#/definitions/Customer" }
+      }
+    },
+    "Customer": {
+      "type": "object"
+    }
+  }
+}
+"##;
+        assert!(is_openapi_file("api/swagger.json", src));
+        let facts = parse(IdlLanguage::OpenApi, src);
+
+        let defs: Vec<(&str, &str, usize, usize)> = facts
+            .definitions
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind.as_str(), d.start, d.end))
+            .collect();
+        assert_eq!(
+            defs,
+            vec![
+                ("getOrderV2", "endpoint", 6, 13),
+                ("PATCH /api/v2/orders/{orderId}", "endpoint", 14, 21),
+                ("Order", "schema", 25, 31),
+                ("Customer", "schema", 32, 34),
+            ]
+        );
+
+        let routes: Vec<(Option<HttpMethod>, &str)> = facts
+            .routes
+            .iter()
+            .map(|r| (r.method, r.path.as_str()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                (Some(HttpMethod::Get), "/api/v2/orders/:param"),
+                (Some(HttpMethod::Patch), "/api/v2/orders/:param"),
+            ]
+        );
+
+        let refs_of = |owner_name: &str| -> Vec<(&str, Option<&str>, usize)> {
+            let idx = facts
+                .definitions
+                .iter()
+                .position(|d| d.name == owner_name)
+                .expect("owner exists");
+            facts
+                .references
+                .iter()
+                .filter(|r| r.from == Some(idx))
+                .map(|r| (r.name.as_str(), r.qualifier.as_deref(), r.line))
+                .collect()
+        };
+
+        assert_eq!(refs_of("getOrderV2"), vec![("Order", None, 10)]);
+        assert_eq!(
+            refs_of("PATCH /api/v2/orders/{orderId}"),
+            vec![("PatchPayload", Some("./common.json"), 18)]
+        );
+        assert_eq!(
+            refs_of("Order"),
+            vec![("Money", Some("./common.json"), 28), ("Customer", None, 29),]
+        );
+        assert_eq!(facts.imports.len(), 1);
+        assert_eq!(facts.imports[0].path, "./common.json");
+    }
+
+    #[test]
+    fn openapi_extracts_server_base_paths_and_rejects_unsafe_refs() {
+        assert_eq!(
+            extract_server_base_path("/api/v1").as_deref(),
+            Some("/api/v1")
+        );
+        assert_eq!(
+            extract_server_base_path("/api/v1/").as_deref(),
+            Some("/api/v1")
+        );
+        assert_eq!(extract_server_base_path("/"), None);
+        assert_eq!(
+            extract_server_base_path("https://api.example.com/api/v1").as_deref(),
+            Some("/api/v1")
+        );
+        assert_eq!(
+            extract_server_base_path("https://{env}.example.com/v2/").as_deref(),
+            Some("/v2")
+        );
+        assert_eq!(extract_server_base_path("https://api.example.com"), None);
+        assert_eq!(extract_server_base_path("https://api.example.com/"), None);
+
+        // Remote URLs and absolute paths must be ignored by `parse_openapi_ref`.
+        assert!(
+            parse_openapi_ref("https://example.com/common.yaml#/components/schemas/Money")
+                .is_none()
+        );
+        assert!(parse_openapi_ref("/etc/passwd#/components/schemas/Secret").is_none());
+        assert!(parse_openapi_ref("C:\\Windows\\secret.yaml#/components/schemas/Secret").is_none());
+
+        // Malformed OpenAPI YAML and JSON never panic.
+        let _ = parse(
+            IdlLanguage::OpenApi,
+            "{\"openapi\": \"3.0.3\", \"paths\": {\"/a\": {\"get\": {",
+        );
+        let _ = parse(
+            IdlLanguage::OpenApi,
+            "openapi: 3.0.3\npaths:\n  /a:\n    get:\n      operationId: \"unclosed",
+        );
     }
 }

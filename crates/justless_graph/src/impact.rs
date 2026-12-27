@@ -698,7 +698,7 @@ struct Removal<'a> {
 fn is_member(kind: &str) -> bool {
     matches!(
         kind,
-        "method" | "rpc" | "query" | "mutation" | "subscription"
+        "method" | "rpc" | "query" | "mutation" | "subscription" | "endpoint"
     ) || kind.starts_with("associated")
 }
 
@@ -5623,6 +5623,146 @@ mod tests {
                     .iter()
                     .any(|c| c == "pytest backend/test_orders.py::test_query_orders"),
                 "affected db/schema.sql missed pytest command: {sql_cmds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn affected_propagates_from_openapi_schema_through_endpoint_to_handlers_callers_and_tests() {
+        let (_dir, workspace, index) = write_canonical_repo(&[
+            (
+                "api/common.yaml",
+                concat!(
+                    "openapi: 3.0.3\n",
+                    "components:\n",
+                    "  schemas:\n",
+                    "    Money:\n",
+                    "      type: object\n",
+                    "      properties:\n",
+                    "        amount:\n",
+                    "          type: integer\n",
+                ),
+            ),
+            (
+                "api/openapi.yaml",
+                concat!(
+                    "openapi: 3.0.3\n",
+                    "servers:\n",
+                    "  - url: /api/v1\n",
+                    "paths:\n",
+                    "  /orders/{id}:\n",
+                    "    get:\n",
+                    "      operationId: getOrder\n",
+                    "      responses:\n",
+                    "        '200':\n",
+                    "          content:\n",
+                    "            application/json:\n",
+                    "              schema:\n",
+                    "                $ref: '#/components/schemas/Order'\n",
+                    "components:\n",
+                    "  schemas:\n",
+                    "    Order:\n",
+                    "      type: object\n",
+                    "      properties:\n",
+                    "        total:\n",
+                    "          $ref: './common.yaml#/components/schemas/Money'\n",
+                ),
+            ),
+            (
+                "backend/orders.py",
+                concat!(
+                    "from fastapi import APIRouter\n",
+                    "router = APIRouter(prefix=\"/api/v1\")\n\n",
+                    "@router.get(\"/orders/{order_id}\")\n",
+                    "def get_order_handler(order_id: str):\n",
+                    "    return {\"id\": order_id}\n",
+                ),
+            ),
+            (
+                "backend/test_orders.py",
+                concat!(
+                    "from backend.orders import get_order_handler\n\n",
+                    "def test_get_order_handler():\n",
+                    "    assert get_order_handler(\"1\")\n",
+                ),
+            ),
+            (
+                "web/package.json",
+                "{\"devDependencies\":{\"vitest\":\"^1.0.0\"}}\n",
+            ),
+            (
+                "web/orders.ts",
+                concat!(
+                    "export async function fetchOrder(id: string) {\n",
+                    "  return fetch(`/api/v1/orders/${id}`);\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "web/orders.test.ts",
+                concat!(
+                    "import { fetchOrder } from './orders';\n",
+                    "it('fetches order', () => {\n",
+                    "  return fetchOrder('1');\n",
+                    "});\n",
+                ),
+            ),
+        ]);
+
+        // Seed from `Money` in `api/common.yaml`:
+        // Money -> Order -> getOrder (OpenAPI) -> get_order_handler (Py) & fetchOrder (TS) -> tests!
+        let seeds = resolve(&index, "Money").unwrap().into_seeds();
+        let w = walk(&index, &seeds, 4);
+        let reached: Vec<&str> = w
+            .levels
+            .iter()
+            .flatten()
+            .filter_map(|r| match r.dependent {
+                Dependent::Symbol(id) => Some(name(&index.definitions[id])),
+                Dependent::Scope(_) => None,
+            })
+            .collect();
+        assert!(reached.contains(&"Order"), "missed Order in {reached:?}");
+        assert!(
+            reached.contains(&"getOrder"),
+            "missed getOrder in {reached:?}"
+        );
+
+        let (found_tests, found_files, _) = tests(&workspace, &index, &seeds, &BTreeSet::new(), &w);
+        let test_names: Vec<&str> = found_tests
+            .iter()
+            .map(|&(id, _, _)| name(&index.definitions[id]))
+            .collect();
+        let (cmds, _) = commands(&workspace, &index, &found_tests, &found_files);
+
+        if Grammar::Python.is_available() {
+            assert!(
+                reached.contains(&"get_order_handler"),
+                "missed Python handler in {reached:?}"
+            );
+            assert!(
+                test_names.contains(&"test_get_order_handler"),
+                "missed Python test in {test_names:?}"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c == "pytest backend/test_orders.py::test_get_order_handler"),
+                "missed pytest command: {cmds:?}"
+            );
+        }
+        if Grammar::TypeScript.is_available() {
+            assert!(
+                reached.contains(&"fetchOrder"),
+                "missed TS caller in {reached:?}"
+            );
+            assert!(
+                test_names.contains(&"\"fetches order\""),
+                "missed TS test in {test_names:?}"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.contains("vitest") && c.contains("web/orders.test.ts")),
+                "missed vitest command: {cmds:?}"
             );
         }
     }

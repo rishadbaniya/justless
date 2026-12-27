@@ -761,6 +761,16 @@ fn handler_matches_method(
             MethodMatch::Mismatch
         };
     }
+    if def.kind == "endpoint"
+        && let Some((prefix, _)) = tail.split_once(' ')
+        && let Some(exact) = HttpMethod::parse(prefix)
+    {
+        return if exact == wanted {
+            MethodMatch::Exact
+        } else {
+            MethodMatch::Mismatch
+        };
+    }
 
     let mut load_text = |file: &str| -> Option<String> {
         texts
@@ -772,6 +782,23 @@ fn handler_matches_method(
             })
             .clone()
     };
+
+    if def.kind == "endpoint"
+        && let Some(text) = load_text(&def.location.file)
+        && let Some(decl_line) = text.lines().nth(def.declaration.saturating_sub(1))
+    {
+        let trimmed = decl_line.trim();
+        if let Some((raw_key, _)) = trimmed.split_once(':') {
+            let key = raw_key.trim().trim_matches(['"', '\'']);
+            if let Some(exact) = HttpMethod::parse(key) {
+                return if exact == wanted {
+                    MethodMatch::Exact
+                } else {
+                    MethodMatch::Mismatch
+                };
+            }
+        }
+    }
 
     let mut declared = Vec::<HttpMethod>::new();
     if let Some(text) = load_text(&def.location.file) {
@@ -1160,9 +1187,10 @@ fn trace_for_lookup(
         }
     };
 
-    for &handler_id in handlers.iter().take(2) {
+    for &handler_id in handlers.iter().take(3) {
         push_anchor(handler_id, 0.95);
-        // Upstream cross-layer `Kind::Route` callers (e.g. frontend fetch/axios).
+        // Upstream cross-layer `Kind::Route` callers (e.g. frontend fetch/axios,
+        // or backend handlers implementing an OpenAPI endpoint).
         let mut callers: Vec<(bool, usize)> = index
             .incoming(handler_id)
             .filter(|edge| edge.kind == Kind::Route)
@@ -1180,7 +1208,7 @@ fn trace_for_lookup(
             push_anchor(caller_id, 0.88);
         }
 
-        // Downstream SQL tables (`Kind::Data`) and cross-file services within 3 hops.
+        // Downstream SQL tables (`Kind::Data`), OpenAPI schemas, and cross-file services within 3 hops.
         let mut visited = BTreeSet::from([handler_id]);
         let mut queue = VecDeque::from([(handler_id, 0usize)]);
         let mut data_targets = Vec::<(usize, usize)>::new();
@@ -1198,7 +1226,7 @@ fn trace_for_lookup(
                 }
                 if edge.kind == Kind::Data {
                     data_targets.push((depth + 1, to));
-                } else if to_def.location.file != handler_file {
+                } else if to_def.location.file != handler_file || to_def.kind == "schema" {
                     service_targets.push((depth + 1, to));
                 }
                 if visited.insert(to) {
@@ -3355,5 +3383,145 @@ export class OrderService {
             assert_eq!(ts_prisma[0].end.name, "AccountHolder");
             assert_eq!(ts_prisma[0].end.language, Some("Prisma"));
         }
+    }
+
+    #[test]
+    fn lookup_and_graph_trace_openapi_endpoints_schemas_and_cross_layer_routes() {
+        if !justless_syntax::polyglot::Grammar::Python.is_available()
+            || !justless_syntax::polyglot::Grammar::TypeScript.is_available()
+        {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "api/common.yaml",
+            "openapi: 3.0.3\ncomponents:\n  schemas:\n    Money:\n      type: object\n",
+        );
+        write(
+            "api/openapi.yaml",
+            concat!(
+                "openapi: 3.0.3\n",
+                "servers:\n",
+                "  - url: /api/v1\n",
+                "paths:\n",
+                "  /orders/{id}:\n",
+                "    get:\n",
+                "      operationId: getOrder\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          content:\n",
+                "            application/json:\n",
+                "              schema:\n",
+                "                $ref: '#/components/schemas/Order'\n",
+                "components:\n",
+                "  schemas:\n",
+                "    Order:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        total:\n",
+                "          $ref: './common.yaml#/components/schemas/Money'\n",
+            ),
+        );
+        write(
+            "backend/orders.py",
+            concat!(
+                "from fastapi import APIRouter\n",
+                "router = APIRouter(prefix=\"/api/v1\")\n\n",
+                "@router.get(\"/orders/{order_id}\")\n",
+                "def get_order_handler(order_id: str):\n",
+                "    return {\"id\": order_id}\n",
+            ),
+        );
+        write(
+            "web/orders.ts",
+            concat!(
+                "export async function fetchOrder(id: string) {\n",
+                "  return fetch(`/api/v1/orders/${id}`);\n",
+                "}\n",
+            ),
+        );
+        write(
+            "package.json",
+            "{\"name\": \"demo\", \"dependencies\": {\"openapi\": \"3.0.0\"}}\n",
+        );
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+
+        // 1. Route query boosts OpenAPI endpoint AND backend handler as Source::Code.
+        let (ranking, index, route_handlers) = rank_with_routes(
+            &workspace,
+            "GET /api/v1/orders/42",
+            &Options {
+                limit: 8,
+                logs: false,
+            },
+        )
+        .unwrap();
+        let index = index.unwrap();
+        assert!(
+            ranking.hits.iter().any(|h| h.source == Source::Code
+                && h.location.file == "api/openapi.yaml"
+                && h.kind == "endpoint"
+                && h.name == "getOrder"),
+            "OpenAPI endpoint missing from route lookup: {:?}",
+            ranking
+                .hits
+                .iter()
+                .map(|h| (&h.source, &h.location.file, &h.kind, &h.name))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            ranking
+                .hits
+                .iter()
+                .any(|h| h.location.file == "backend/orders.py" && h.name == "get_order_handler"),
+            "Python handler missing from route lookup"
+        );
+        assert!(
+            !route_handlers.is_empty(),
+            "route_handlers should include matched endpoint/handler"
+        );
+
+        // 2. `lookup --graph` traces frontend fetchOrder -> OpenAPI getOrder -> Order -> Money.
+        let trace_query = |q: &str| {
+            let ranked = rank_with_routes_and_seeds(
+                &workspace,
+                q,
+                &Options {
+                    limit: 8,
+                    logs: false,
+                },
+                true,
+            )
+            .unwrap();
+            let merged = merge_graph_seeds(&ranked.ranking.hits, &ranked.graph_seeds);
+            trace_for_lookup(&index, q, &merged, &ranked.route_handlers, true)
+        };
+        let paths = trace_query("how does fetchOrder connect to Money?");
+        assert!(!paths.is_empty(), "expected TS -> OpenAPI -> Money path");
+        assert!(paths[0].directed, "{paths:?}");
+        assert_eq!(paths[0].start.name, "fetchOrder");
+        assert_eq!(paths[0].steps[0].to.name, "getOrder");
+        assert_eq!(paths[0].steps[0].to.kind, "endpoint");
+        assert_eq!(paths[0].end.name, "Money");
+        assert_eq!(paths[0].end.kind, "schema");
+
+        // Route-intent `--graph` query also traces cross-layer route paths.
+        let route_paths = trace_query("GET /api/v1/orders/42");
+        assert!(
+            !route_paths.is_empty(),
+            "route query --graph should connect frontend/OpenAPI/backend"
+        );
     }
 }

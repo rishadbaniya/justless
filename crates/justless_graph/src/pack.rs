@@ -553,19 +553,20 @@ fn file_name_and_stem(file: &str) -> (&str, &str) {
     (name, stem)
 }
 
-fn is_idl_file(file: &str) -> bool {
-    IdlLanguage::for_file(file).is_some()
+fn is_idl_file(index: &Index, file: &str) -> bool {
+    index.idl_language(file).is_some()
 }
 
-fn is_schema_file(file: &str) -> bool {
-    is_idl_file(file) || Grammar::for_file(file) == Some(Grammar::Sql)
+fn is_schema_file(index: &Index, file: &str) -> bool {
+    is_idl_file(index, file) || Grammar::for_file(file) == Some(Grammar::Sql)
 }
 
-fn schema_language_aliases(file: &str) -> &'static [&'static str] {
-    match IdlLanguage::for_file(file) {
+fn schema_language_aliases(index: &Index, file: &str) -> &'static [&'static str] {
+    match index.idl_language(file) {
         Some(IdlLanguage::Protobuf) => &["proto", "protobuf", "grpc"],
         Some(IdlLanguage::GraphQl) => &["graphql", "gql"],
         Some(IdlLanguage::Prisma) => &["prisma"],
+        Some(IdlLanguage::OpenApi) => &["openapi", "swagger", "endpoint"],
         None if Grammar::for_file(file) == Some(Grammar::Sql) => &["sql"],
         None => &[],
     }
@@ -1124,11 +1125,11 @@ fn is_cross_language(index: &Index, left_file: &str, right_file: &str) -> bool {
     (
         left_file.ends_with(".rs"),
         index.grammar(left_file),
-        IdlLanguage::for_file(left_file),
+        index.idl_language(left_file),
     ) != (
         right_file.ends_with(".rs"),
         index.grammar(right_file),
-        IdlLanguage::for_file(right_file),
+        index.idl_language(right_file),
     )
 }
 
@@ -1216,7 +1217,7 @@ struct ModuleExpansion {
 fn schema_kind_bonus(kind: &str) -> usize {
     match kind {
         "service" | "message" | "model" | "type" | "interface" | "input" | "union" | "table"
-        | "view" => 12,
+        | "view" | "endpoint" | "schema" => 12,
         "rpc" | "mutation" | "query" | "subscription" | "enum" | "scalar" | "fragment"
         | "trigger" | "function" | "procedure" => 8,
         _ => 0,
@@ -1633,7 +1634,7 @@ fn expand_schema_files(
         .iter()
         .filter_map(|(&id, &score)| {
             let def = &index.definitions[id];
-            (score > 0 && def.kind == "file" && is_schema_file(&def.location.file))
+            (score > 0 && def.kind == "file" && is_schema_file(index, &def.location.file))
                 .then_some((id, score))
         })
         .collect();
@@ -1657,7 +1658,7 @@ fn expand_schema_files(
             continue;
         }
 
-        let aliases = schema_language_aliases(file);
+        let aliases = schema_language_aliases(index, file);
         let lang_matched = aliases
             .iter()
             .any(|alias| words.contains(*alias) || stems.contains(*alias));
@@ -1900,11 +1901,11 @@ fn apply_cone_boost(
             continue;
         }
         let cand_parts = &names[cand_id].parts;
-        let cand_is_idl = is_idl_file(&index.definitions[cand_id].location.file);
+        let cand_is_idl = is_idl_file(index, &index.definitions[cand_id].location.file);
         let cone_edge = |edge: &Edge, other: usize| {
             !edge.inferred
                 || matches!(edge.kind, Kind::Route | Kind::Data)
-                || cand_is_idl != is_idl_file(&index.definitions[other].location.file)
+                || cand_is_idl != is_idl_file(index, &index.definitions[other].location.file)
         };
         let mut boost = 0usize;
         let adjacent = index
@@ -1924,7 +1925,8 @@ fn apply_cone_boost(
             if other == cand_id {
                 continue;
             }
-            let cross_idl = cand_is_idl != is_idl_file(&index.definitions[other].location.file);
+            let cross_idl =
+                cand_is_idl != is_idl_file(index, &index.definitions[other].location.file);
             let strong_edge =
                 is_call(edge.kind) || matches!(edge.kind, Kind::Route | Kind::Data) || cross_idl;
             for (mod_members, mod_stems) in &expansion.code_modules {
@@ -1944,11 +1946,19 @@ fn apply_cone_boost(
                     || pure_name_scores.get(&other).copied().unwrap_or(0) > 0)
             {
                 let other_parts = &names[other].parts;
+                let route_cross = edge.kind == Kind::Route
+                    && is_cross_language(
+                        index,
+                        &index.definitions[cand_id].location.file,
+                        &index.definitions[other].location.file,
+                    );
                 let other_has_new = names[other].is_code
                     || diagnosed.contains(&other)
                     || other_promoted
+                    || route_cross
                     || other_parts.iter().any(|part| !cand_parts.contains(part));
                 let cand_has_new = names[cand_id].is_code
+                    || route_cross
                     || cand_parts.iter().any(|part| !other_parts.contains(part));
                 if other_has_new && cand_has_new {
                     boost = boost.max(if strong_edge { 64 } else { 40 });
@@ -2070,7 +2080,7 @@ fn pack_report_with_cache(
                     .filter(|part| stems.contains(&stem(part)))
                     .count()
             });
-        let schema_aliases = schema_language_aliases(&def.location.file);
+        let schema_aliases = schema_language_aliases(index, &def.location.file);
         let schema_lang_hit = !schema_aliases.is_empty()
             && schema_aliases
                 .iter()
@@ -3872,6 +3882,146 @@ mod tests {
         assert!(
             disambig_gql.starts_with("schema/api.graphql::Mutation::createOrder [mutation]"),
             "GraphQL createOrder mutation query must beat app/dto.ts::createOrder:\n{disambig_gql}"
+        );
+    }
+
+    #[test]
+    fn pack_openapi_and_swagger_tasks_surface_spec_handler_and_caller_ahead_of_docs() {
+        if !Grammar::Python.is_available() || !Grammar::TypeScript.is_available() {
+            return;
+        }
+        let (_dir, workspace) = temp_workspace(&[
+            (
+                "docs/openapi.md",
+                concat!(
+                    "# OpenAPI Orders Endpoint\n\n",
+                    "The openapi orders endpoint returns an Order payload.\n",
+                    "Swagger orders endpoint documentation.\n",
+                ),
+            ),
+            (
+                "README.md",
+                "# Orders Service\n\nUses openapi orders endpoint and swagger.\n",
+            ),
+            (
+                "api/openapi.yaml",
+                concat!(
+                    "openapi: 3.0.3\n",
+                    "servers:\n",
+                    "  - url: /api/v1\n",
+                    "paths:\n",
+                    "  /orders/{id}:\n",
+                    "    get:\n",
+                    "      operationId: getOrder\n",
+                    "      responses:\n",
+                    "        '200':\n",
+                    "          content:\n",
+                    "            application/json:\n",
+                    "              schema:\n",
+                    "                $ref: '#/components/schemas/Order'\n",
+                    "components:\n",
+                    "  schemas:\n",
+                    "    Order:\n",
+                    "      type: object\n",
+                ),
+            ),
+            (
+                "backend/orders.py",
+                concat!(
+                    "from fastapi import APIRouter\n",
+                    "router = APIRouter(prefix=\"/api/v1\")\n\n",
+                    "@router.get(\"/orders/{order_id}\")\n",
+                    "def get_order_handler(order_id: str):\n",
+                    "    return {\"id\": order_id}\n",
+                ),
+            ),
+            (
+                "web/orders.ts",
+                concat!(
+                    "export async function fetchOrder(id: string) {\n",
+                    "  return fetch(`/api/v1/orders/${id}`);\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+        let index = Index::open(&workspace).unwrap();
+
+        let pack_out = pack_report(&workspace, &index, "openapi orders endpoint", 4096, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            pack_out.starts_with("api/openapi.yaml::getOrder [endpoint]"),
+            "openapi orders endpoint pack must lead with OpenAPI spec endpoint:\n{pack_out}"
+        );
+        assert!(
+            pack_out.contains("backend/orders.py::get_order_handler"),
+            "pack must surface backend handler:\n{pack_out}"
+        );
+        assert!(
+            pack_out.contains("web/orders.ts::fetchOrder"),
+            "pack must surface frontend caller:\n{pack_out}"
+        );
+        if let Some(doc_pos) = pack_out.find("docs/openapi.md") {
+            let spec_pos = pack_out.find("api/openapi.yaml::getOrder").unwrap();
+            let handler_pos = pack_out
+                .find("backend/orders.py::get_order_handler")
+                .unwrap();
+            let caller_pos = pack_out.find("web/orders.ts::fetchOrder").unwrap();
+            assert!(
+                spec_pos < doc_pos && handler_pos < doc_pos && caller_pos < doc_pos,
+                "spec, handler, and caller must all rank ahead of docs:\n{pack_out}"
+            );
+        }
+
+        // Swagger 2.0 JSON affinity + file expansion also ranks ahead of docs.
+        let (_dir2, ws2) = temp_workspace(&[
+            (
+                "docs/swagger.md",
+                "# Swagger Invoices Endpoint\nDescribes swagger invoices endpoint.\n",
+            ),
+            (
+                "api/swagger.json",
+                r##"{
+  "swagger": "2.0",
+  "basePath": "/api/v2",
+  "paths": {
+    "/invoices/{id}": {
+      "get": {
+        "operationId": "getInvoice",
+        "responses": {
+          "200": { "schema": { "$ref": "#/definitions/Invoice" } }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "Invoice": { "type": "object" }
+  }
+}
+"##,
+            ),
+            (
+                "web/invoices.ts",
+                concat!(
+                    "export async function fetchInvoice(id: string) {\n",
+                    "  return fetch(`/api/v2/invoices/${id}`);\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+        let idx2 = Index::open(&ws2).unwrap();
+        let swagger_pack = pack_report(&ws2, &idx2, "swagger invoices endpoint", 4096, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            swagger_pack.starts_with("api/swagger.json::getInvoice [endpoint]"),
+            "swagger invoices endpoint must lead with Swagger spec endpoint:\n{swagger_pack}"
+        );
+        assert!(
+            swagger_pack.contains("web/invoices.ts::fetchInvoice"),
+            "swagger pack must surface frontend caller:\n{swagger_pack}"
         );
     }
 }

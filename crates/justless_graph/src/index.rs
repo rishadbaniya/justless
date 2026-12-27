@@ -19,7 +19,7 @@ use justless_syntax::rust_syntax::{
 };
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 26;
+const FACTS_VERSION: u32 = 27;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -369,6 +369,7 @@ enum Source {
     Lazy {
         raw_bytes: Vec<u8>,
         grammars: BTreeMap<String, Grammar>,
+        idl_languages: BTreeMap<String, IdlLanguage>,
         loaded: OnceLock<Option<LoadedSource>>,
     },
 }
@@ -400,6 +401,20 @@ impl Source {
         match self {
             Self::Loaded { cache, .. } => Some(cache.files.get(file)?.foreign.as_ref()?.grammar),
             Self::Lazy { grammars, .. } => grammars.get(file).copied(),
+        }
+    }
+
+    fn idl_language(&self, file: &str) -> Option<IdlLanguage> {
+        match self {
+            Self::Loaded { cache, .. } => cache
+                .files
+                .get(file)
+                .and_then(|parsed| parsed.idl.as_ref().map(|f| f.language))
+                .or_else(|| IdlLanguage::for_file(file)),
+            Self::Lazy { idl_languages, .. } => idl_languages
+                .get(file)
+                .copied()
+                .or_else(|| IdlLanguage::for_file(file)),
         }
     }
 }
@@ -600,9 +615,9 @@ impl Index {
                 manifests_raw.insert(file.clone(), text.to_owned());
             }
             let digest = source_digest(&bytes);
-            // Extensionless scripts and `.m` files need their text to pick a grammar.
+            // Extensionless scripts, `.m` files, and OpenAPI specs need their text.
             let grammar = Grammar::detect(&file, text);
-            let idl_lang = IdlLanguage::for_file(&file);
+            let idl_lang = IdlLanguage::detect(&file, text);
             let structured =
                 is_rust(&file) || grammar.is_some() || idl_lang.is_some() || helm_role.is_some();
             found.insert(file.clone());
@@ -1060,6 +1075,7 @@ impl Index {
                 }
             }
         }
+        let rust_def_count = index.definitions.len();
         let idl_symbols = index.add_idl(cache, overlay, &mut restored);
         if !unresolved_rust.is_empty() && !idl_symbols.is_empty() {
             for (from, file, reference) in unresolved_rust {
@@ -1069,11 +1085,13 @@ impl Index {
                     idl_symbols
                         .resolve_member(owner, last)
                         .or_else(|| idl_symbols.resolve_type(last))
+                        .or_else(|| idl_symbols.resolve_operation(last))
                 } else {
-                    reference
-                        .path
-                        .last()
-                        .and_then(|last| idl_symbols.resolve_type(last))
+                    reference.path.last().and_then(|last| {
+                        idl_symbols
+                            .resolve_type(last)
+                            .or_else(|| idl_symbols.resolve_operation(last))
+                    })
                 };
                 if let Some((to, inferred)) = target {
                     let kind = if reference.kind == Kind::Import {
@@ -1093,6 +1111,103 @@ impl Index {
                                 end: reference.line,
                             },
                         });
+                    }
+                }
+            }
+        }
+        if idl_symbols.has_openapi() {
+            let mut rust_route_linked = HashSet::<(usize, usize)>::new();
+            let mut rust_oa_seen = HashSet::<(usize, usize, u8, usize)>::new();
+            for &(method, ref path, handler_id) in &rust_routes {
+                if let Some(ep_id) = idl_symbols.resolve_openapi_route(method, path) {
+                    let hdef = &index.definitions[handler_id];
+                    let file = hdef.location.file.clone();
+                    let line = hdef.declaration;
+                    Self::push_unique_edge(
+                        &mut index.edges,
+                        &mut rust_oa_seen,
+                        &file,
+                        handler_id,
+                        ep_id,
+                        Kind::Route,
+                        line,
+                        true,
+                    );
+                    rust_route_linked.insert((handler_id, ep_id));
+                }
+            }
+            if rust_def_count > 0 {
+                let mut rust_types = BTreeMap::<String, Vec<usize>>::new();
+                let mut rust_fns = BTreeMap::<String, Vec<usize>>::new();
+                let mut rust_fns_compact = BTreeMap::<String, Vec<usize>>::new();
+                for id in 0..rust_def_count {
+                    let def = &index.definitions[id];
+                    if def.test || looks_like_test_file(&def.location.file) {
+                        continue;
+                    }
+                    let short = def.qualified.rsplit("::").next().unwrap_or(&def.qualified);
+                    if matches!(def.kind.as_str(), "struct" | "enum" | "type" | "trait") {
+                        rust_types.entry(short.to_owned()).or_default().push(id);
+                    } else if matches!(def.kind.as_str(), "function" | "method") {
+                        rust_fns.entry(short.to_owned()).or_default().push(id);
+                        rust_fns_compact
+                            .entry(compact_ident_ascii(short))
+                            .or_default()
+                            .push(id);
+                    }
+                }
+                for (&schema_name, ids) in &idl_symbols.openapi_schemas {
+                    let Some(schema_id) = unique(ids.iter().copied()) else {
+                        continue;
+                    };
+                    if is_generic_openapi_schema_name(schema_name) {
+                        continue;
+                    }
+                    if let Some(rust_id) = only(rust_types.get(schema_name)) {
+                        let def = &index.definitions[rust_id];
+                        let file = def.location.file.clone();
+                        let line = def.declaration;
+                        Self::push_unique_edge(
+                            &mut index.edges,
+                            &mut rust_oa_seen,
+                            &file,
+                            rust_id,
+                            schema_id,
+                            Kind::Reference,
+                            line,
+                            true,
+                        );
+                    }
+                }
+                for (&op_name, ids) in &idl_symbols.openapi_ops {
+                    let Some(ep_id) = unique(ids.iter().copied()) else {
+                        continue;
+                    };
+                    if is_generic_openapi_op_name(op_name) {
+                        continue;
+                    }
+                    let compact = compact_ident_ascii(op_name);
+                    let matched = only(rust_fns.get(op_name)).or_else(|| {
+                        (compact.len() >= 5)
+                            .then(|| only(rust_fns_compact.get(&compact)))
+                            .flatten()
+                    });
+                    if let Some(rust_id) = matched
+                        && !rust_route_linked.contains(&(rust_id, ep_id))
+                    {
+                        let def = &index.definitions[rust_id];
+                        let file = def.location.file.clone();
+                        let line = def.declaration;
+                        Self::push_unique_edge(
+                            &mut index.edges,
+                            &mut rust_oa_seen,
+                            &file,
+                            rust_id,
+                            ep_id,
+                            Kind::Reference,
+                            line,
+                            true,
+                        );
                     }
                 }
             }
@@ -1146,6 +1261,11 @@ impl Index {
         // only such a reference links to.
         let mut by_path = HashMap::<(&str, &str), Vec<usize>>::new();
         let mut signatures = HashSet::<usize>::new();
+        let mut foreign_route_handlers: Vec<(&str, Option<HttpMethod>, String, usize)> = Vec::new();
+        let mut foreign_oa_types = BTreeMap::<(Grammar, &str), Vec<usize>>::new();
+        let mut foreign_oa_callables = BTreeMap::<(Grammar, &str), Vec<usize>>::new();
+        let mut foreign_oa_callables_compact = BTreeMap::<(Grammar, String), Vec<usize>>::new();
+        let has_openapi = idl_symbols.has_openapi();
 
         let register_route =
             |by_name: &mut BTreeMap<String, Vec<usize>>,
@@ -1266,6 +1386,38 @@ impl Index {
                         route_path.clone(),
                         id,
                     );
+                    if has_openapi {
+                        foreign_route_handlers.push((
+                            file.as_str(),
+                            Some(method),
+                            route_path.clone(),
+                            id,
+                        ));
+                    }
+                }
+                if has_openapi
+                    && !matches!(family, Grammar::Sql | Grammar::Hcl)
+                    && !tag.test
+                    && !looks_like_test_file(file)
+                {
+                    if matches!(
+                        tag.kind.as_str(),
+                        "class" | "interface" | "type" | "struct" | "enum" | "record" | "model"
+                    ) {
+                        foreign_oa_types
+                            .entry((family, tag.name.as_str()))
+                            .or_default()
+                            .push(id);
+                    } else if matches!(tag.kind.as_str(), "function" | "method") {
+                        foreign_oa_callables
+                            .entry((family, tag.name.as_str()))
+                            .or_default()
+                            .push(id);
+                        foreign_oa_callables_compact
+                            .entry((family, compact_ident_ascii(&tag.name)))
+                            .or_default()
+                            .push(id);
+                    }
                 }
                 if matches!(tag.kind.as_str(), "table" | "view") {
                     tables_exact.entry(&tag.name).or_default().push(id);
@@ -1317,6 +1469,35 @@ impl Index {
                     route.path.clone(),
                     id,
                 );
+                if has_openapi {
+                    foreign_route_handlers.push((
+                        file.as_str(),
+                        route.method,
+                        route.path.clone(),
+                        id,
+                    ));
+                }
+            }
+        }
+
+        let mut oa_route_linked = HashSet::<(usize, usize)>::new();
+        if has_openapi && !foreign_route_handlers.is_empty() {
+            let mut oa_seen = HashSet::<(usize, usize, u8, usize)>::new();
+            for (file, method, path, handler_id) in &foreign_route_handlers {
+                if let Some(ep_id) = idl_symbols.resolve_openapi_route(*method, path) {
+                    let line = self.definitions[*handler_id].declaration;
+                    Self::push_unique_edge(
+                        &mut self.edges,
+                        &mut oa_seen,
+                        file,
+                        *handler_id,
+                        ep_id,
+                        Kind::Route,
+                        line,
+                        true,
+                    );
+                    oa_route_linked.insert((*handler_id, ep_id));
+                }
             }
         }
 
@@ -1471,6 +1652,12 @@ impl Index {
                 let resolution = match reference.kind {
                     Kind::Route => {
                         let req_method = reference.qualifier.as_deref().and_then(HttpMethod::parse);
+                        if has_openapi
+                            && let Some(ep_id) = idl_symbols.resolve_openapi_route(req_method, name)
+                        {
+                            attach(from, ep_id, Kind::Route, reference.line, true);
+                            oa_route_linked.insert((from, ep_id));
+                        }
                         let matched = if req_method.is_some() {
                             only(routes_by_method.get(&(req_method, name.to_owned())))
                                 .or_else(|| only(routes_by_method.get(&(None, name.to_owned()))))
@@ -1629,6 +1816,7 @@ impl Index {
                                         idl_symbols
                                             .resolve_member(qualifier, name)
                                             .or_else(|| idl_symbols.resolve_type(name))
+                                            .or_else(|| idl_symbols.resolve_operation(name))
                                     } else if let Some((ns_targets, type_name)) =
                                         split_namespace_prefix(qualifier, &ns_files)
                                     {
@@ -1731,13 +1919,14 @@ impl Index {
                                                 }
                                             })
                                             .or_else(|| {
-                                                idl_symbols.resolve_member(qualifier, name).or_else(
-                                                    || {
+                                                idl_symbols
+                                                    .resolve_member(qualifier, name)
+                                                    .or_else(|| {
                                                         (reference.kind == Kind::Reference)
                                                             .then(|| idl_symbols.resolve_type(name))
                                                             .flatten()
-                                                    },
-                                                )
+                                                    })
+                                                    .or_else(|| idl_symbols.resolve_operation(name))
                                             })
                                     }
                                 } else {
@@ -1746,6 +1935,7 @@ impl Index {
                                     resolve(name)
                                         .filter(|(id, _)| !signatures.contains(id))
                                         .or_else(|| idl_symbols.resolve_type(name))
+                                        .or_else(|| idl_symbols.resolve_operation(name))
                                 }
                             }
                         }
@@ -1755,6 +1945,70 @@ impl Index {
                     && (family != Grammar::Sql || to != from)
                 {
                     attach(from, to, reference.kind, reference.line, inferred);
+                }
+            }
+        }
+
+        if has_openapi {
+            let mut oa_def_seen = HashSet::<(usize, usize, u8, usize)>::new();
+            for &family in units_by_family.keys() {
+                if matches!(family, Grammar::Sql | Grammar::Hcl) {
+                    continue;
+                }
+                for (&schema_name, ids) in &idl_symbols.openapi_schemas {
+                    let Some(schema_id) = unique(ids.iter().copied()) else {
+                        continue;
+                    };
+                    if is_generic_openapi_schema_name(schema_name) {
+                        continue;
+                    }
+                    if let Some(def_id) = only(foreign_oa_types.get(&(family, schema_name))) {
+                        let def = &self.definitions[def_id];
+                        let file = def.location.file.clone();
+                        let line = def.declaration;
+                        Self::push_unique_edge(
+                            &mut self.edges,
+                            &mut oa_def_seen,
+                            &file,
+                            def_id,
+                            schema_id,
+                            Kind::Reference,
+                            line,
+                            true,
+                        );
+                    }
+                }
+                for (&op_name, ids) in &idl_symbols.openapi_ops {
+                    let Some(ep_id) = unique(ids.iter().copied()) else {
+                        continue;
+                    };
+                    if is_generic_openapi_op_name(op_name) {
+                        continue;
+                    }
+                    let compact = compact_ident_ascii(op_name);
+                    let matched =
+                        only(foreign_oa_callables.get(&(family, op_name))).or_else(|| {
+                            (compact.len() >= 5)
+                                .then(|| only(foreign_oa_callables_compact.get(&(family, compact))))
+                                .flatten()
+                        });
+                    if let Some(def_id) = matched
+                        && !oa_route_linked.contains(&(def_id, ep_id))
+                    {
+                        let def = &self.definitions[def_id];
+                        let file = def.location.file.clone();
+                        let line = def.declaration;
+                        Self::push_unique_edge(
+                            &mut self.edges,
+                            &mut oa_def_seen,
+                            &file,
+                            def_id,
+                            ep_id,
+                            Kind::Reference,
+                            line,
+                            true,
+                        );
+                    }
                 }
             }
         }
@@ -1880,6 +2134,28 @@ impl Index {
                             .entry(compact_ident_ascii(&tag.name))
                             .or_default()
                             .push(id);
+                    } else if facts.language == IdlLanguage::OpenApi {
+                        if tag.kind == "schema" {
+                            symbols
+                                .openapi_schemas
+                                .entry(tag.name.as_str())
+                                .or_default()
+                                .push(id);
+                        } else if tag.kind == "endpoint"
+                            && !tag.name.contains(' ')
+                            && !tag.name.starts_with('/')
+                        {
+                            symbols
+                                .openapi_ops
+                                .entry(tag.name.as_str())
+                                .or_default()
+                                .push(id);
+                            symbols
+                                .openapi_ops_compact
+                                .entry(compact_ident_ascii(&tag.name))
+                                .or_default()
+                                .push(id);
+                        }
                     }
                 } else if let Some((owner, member)) = tag.path.rsplit_once("::") {
                     let owner_short = owner.rsplit("::").next().unwrap_or(owner);
@@ -1893,6 +2169,32 @@ impl Index {
                         .entry((owner_short, compact_ident_ascii(member)))
                         .or_default()
                         .push(id);
+                }
+            }
+            if facts.language == IdlLanguage::OpenApi {
+                for route in &facts.routes {
+                    if route.handler >= facts.definitions.len() {
+                        continue;
+                    }
+                    let id = origin + route.handler;
+                    let m_entry = symbols
+                        .openapi_routes_by_method
+                        .entry((route.method, route.path.clone()))
+                        .or_default();
+                    if !m_entry.contains(&id) {
+                        m_entry.push(id);
+                    }
+                    let p_entry = symbols
+                        .openapi_routes_by_path
+                        .entry(route.path.clone())
+                        .or_default();
+                    if !p_entry.contains(&id) {
+                        p_entry.push(id);
+                    }
+                    let n_entry = self.by_name.entry(route.path.clone()).or_default();
+                    if !n_entry.contains(&id) {
+                        n_entry.push(id);
+                    }
                 }
             }
         }
@@ -1962,6 +2264,15 @@ impl Index {
                                 queue.push_back((next_target, hops - 1));
                             }
                         }
+                    }
+                }
+            }
+
+            if facts.language == IdlLanguage::OpenApi {
+                for import in &facts.imports {
+                    if let Some(target) = openapi_import_target(file, &import.path, &units) {
+                        let &(target_module, _, _) = &units[target];
+                        attach(module, target_module, Kind::Import, import.line, false);
                     }
                 }
             }
@@ -2065,6 +2376,15 @@ impl Index {
                                 .or_else(|| only(by_lang_top.get(&(facts.language, name))))
                                 .or_else(|| only(by_lang_all.get(&(facts.language, name))))
                                 .map(|id| (id, false))
+                        }
+                        IdlLanguage::OpenApi => {
+                            if let Some(ext_path) = reference.qualifier.as_deref() {
+                                openapi_import_target(file, ext_path, &units)
+                                    .and_then(|target| only(by_file_path.get(&(target, name))))
+                                    .map(|id| (id, false))
+                            } else {
+                                only(by_file_path.get(&(file, name))).map(|id| (id, false))
+                            }
                         }
                     },
                 };
@@ -2273,6 +2593,20 @@ impl Index {
             Some(source) => source.grammar(file),
             None => Grammar::for_file(file),
         }
+    }
+
+    /// The IDL/API schema language the index parsed a file with, including
+    /// content-sniffed OpenAPI/Swagger specs in `.yaml`, `.yml`, and `.json`.
+    pub fn idl_language(&self, file: &str) -> Option<IdlLanguage> {
+        match &self.source {
+            Some(source) => source.idl_language(file),
+            None => IdlLanguage::for_file(file),
+        }
+    }
+
+    /// Whether `file` is an indexed IDL/OpenAPI schema or SQL schema file.
+    fn is_schema_file(&self, file: &str) -> bool {
+        self.idl_language(file).is_some() || Grammar::for_file(file) == Some(Grammar::Sql)
     }
 
     /// Names files that were left out of the index, for a search that found
@@ -2721,11 +3055,12 @@ impl Index {
             }
             expanded += 1;
             let node_def = &self.definitions[node];
-            let allow_type_ref = hops == 0 && type_seeds.contains(&node);
-            let in_schema = is_schema_file(&node_def.location.file) && node_def.kind != "file";
+            let allow_type_ref = type_seeds.contains(&node);
+            let in_schema = self.is_schema_file(&node_def.location.file) && node_def.kind != "file";
             for edge in self.incoming(node) {
                 let edge_ok = is_call(edge.kind)
-                    || (in_schema && matches!(edge.kind, Kind::Data | Kind::Reference))
+                    || (in_schema
+                        && matches!(edge.kind, Kind::Data | Kind::Reference | Kind::Route))
                     || (allow_type_ref && edge.kind == Kind::Reference);
                 if !edge_ok {
                     continue;
@@ -2739,12 +3074,18 @@ impl Index {
                 }
                 if !is_call(edge.kind) {
                     let from_schema =
-                        is_schema_file(&from_def.location.file) && from_def.kind != "file";
+                        self.is_schema_file(&from_def.location.file) && from_def.kind != "file";
+                    let schema_to_code_type =
+                        in_schema && !from_schema && is_type_like(&from_def.kind);
                     if !(from_def.test
                         || is_callable_kind(&from_def.kind)
-                        || (in_schema && from_schema))
+                        || (in_schema && from_schema)
+                        || schema_to_code_type)
                     {
                         continue;
+                    }
+                    if schema_to_code_type {
+                        type_seeds.insert(from);
                     }
                 }
                 push(
@@ -2800,6 +3141,7 @@ fn is_type_like(kind: &str) -> bool {
             | "input"
             | "view"
             | "scalar"
+            | "schema"
     )
 }
 
@@ -2817,14 +3159,130 @@ fn is_callable_kind(kind: &str) -> bool {
             | "query"
             | "mutation"
             | "subscription"
+            | "endpoint"
     )
 }
 
-/// Whether `file` is an IDL schema (`.proto`, `.graphql`, `.gql`, `.prisma`)
-/// or SQL schema file (`.sql`), whose definitions propagate test reachability
-/// across intra-schema references and data relations into downstream callers.
-fn is_schema_file(file: &str) -> bool {
-    IdlLanguage::for_file(file).is_some() || Grammar::for_file(file) == Some(Grammar::Sql)
+fn looks_like_test_file(file: &str) -> bool {
+    let norm = file.replace('\\', "/");
+    let name = norm.rsplit('/').next().unwrap_or(norm.as_str());
+    norm.split('/').rev().skip(1).any(|part| {
+        matches!(
+            part,
+            "test" | "tests" | "__tests__" | "spec" | "specs" | "e2e"
+        )
+    }) || name.starts_with("test_")
+        || name.contains(".test.")
+        || name.contains("_test.")
+        || name.contains(".spec.")
+        || name.ends_with("_tests.rs")
+}
+
+fn is_generic_openapi_schema_name(name: &str) -> bool {
+    name.len() < 3
+        || matches!(
+            name,
+            "Error"
+                | "Errors"
+                | "Response"
+                | "Request"
+                | "Result"
+                | "Object"
+                | "Value"
+                | "Type"
+                | "Data"
+                | "Meta"
+                | "Config"
+                | "Options"
+                | "Params"
+                | "Query"
+                | "Body"
+                | "Header"
+                | "Headers"
+                | "Payload"
+                | "Item"
+                | "Items"
+                | "List"
+                | "Page"
+                | "Map"
+                | "Set"
+                | "Status"
+                | "State"
+                | "Message"
+                | "Event"
+                | "Node"
+                | "Edge"
+                | "Link"
+                | "File"
+                | "Path"
+                | "Date"
+                | "Time"
+                | "Duration"
+                | "Uuid"
+                | "Url"
+                | "Uri"
+                | "String"
+                | "Number"
+                | "Boolean"
+                | "Integer"
+                | "Array"
+                | "Null"
+                | "Void"
+                | "Any"
+                | "Unknown"
+                | "Never"
+        )
+}
+
+fn is_generic_openapi_op_name(name: &str) -> bool {
+    name.len() < 4
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "get"
+                | "post"
+                | "put"
+                | "patch"
+                | "delete"
+                | "head"
+                | "options"
+                | "list"
+                | "create"
+                | "update"
+                | "remove"
+                | "show"
+                | "index"
+                | "read"
+                | "write"
+                | "send"
+                | "call"
+                | "run"
+                | "init"
+                | "main"
+                | "test"
+                | "ping"
+                | "health"
+                | "status"
+                | "info"
+                | "search"
+                | "query"
+                | "fetch"
+                | "load"
+                | "save"
+                | "open"
+                | "close"
+                | "start"
+                | "stop"
+                | "reset"
+                | "clear"
+                | "check"
+                | "parse"
+                | "build"
+                | "format"
+                | "render"
+                | "handle"
+                | "process"
+                | "execute"
+        )
 }
 
 fn compact_ident_ascii(name: &str) -> String {
@@ -2866,11 +3324,52 @@ struct IdlSymbols<'a> {
     member_by_owner_ci: BTreeMap<(&'a str, String), Vec<usize>>,
     prisma_tables: BTreeMap<String, Vec<usize>>,
     prisma_tables_compact: BTreeMap<String, Vec<usize>>,
+    openapi_schemas: BTreeMap<&'a str, Vec<usize>>,
+    openapi_ops: BTreeMap<&'a str, Vec<usize>>,
+    openapi_ops_compact: BTreeMap<String, Vec<usize>>,
+    openapi_routes_by_method: BTreeMap<(Option<HttpMethod>, String), Vec<usize>>,
+    openapi_routes_by_path: BTreeMap<String, Vec<usize>>,
 }
 
 impl<'a> IdlSymbols<'a> {
     fn is_empty(&self) -> bool {
-        self.top_by_name.is_empty() && self.member_by_owner.is_empty()
+        self.top_by_name.is_empty()
+            && self.member_by_owner.is_empty()
+            && self.openapi_ops.is_empty()
+            && self.openapi_routes_by_path.is_empty()
+    }
+
+    fn has_openapi(&self) -> bool {
+        !self.openapi_routes_by_path.is_empty()
+            || !self.openapi_schemas.is_empty()
+            || !self.openapi_ops.is_empty()
+    }
+
+    fn resolve_openapi_route(&self, method: Option<HttpMethod>, path: &str) -> Option<usize> {
+        if method.is_some() {
+            only(
+                self.openapi_routes_by_method
+                    .get(&(method, path.to_owned())),
+            )
+            .or_else(|| only(self.openapi_routes_by_method.get(&(None, path.to_owned()))))
+        } else {
+            only(self.openapi_routes_by_method.get(&(None, path.to_owned())))
+                .or_else(|| only(self.openapi_routes_by_path.get(path)))
+        }
+    }
+
+    fn resolve_operation(&self, name: &str) -> Option<(usize, bool)> {
+        if self.openapi_ops.is_empty() || is_generic_openapi_op_name(name) {
+            return None;
+        }
+        if let Some(id) = only(self.openapi_ops.get(name)) {
+            return Some((id, true));
+        }
+        let compact = compact_ident_ascii(name);
+        if compact.len() >= 5 {
+            return only(self.openapi_ops_compact.get(&compact)).map(|id| (id, true));
+        }
+        None
     }
 
     fn resolve_type(&self, name: &str) -> Option<(usize, bool)> {
@@ -2931,6 +3430,33 @@ impl<'a> IdlSymbols<'a> {
             .or_else(|| only(self.prisma_tables_compact.get(&compact_ident_ascii(name))))
             .map(|id| (id, true))
     }
+}
+
+fn openapi_import_target<'a>(
+    file: &str,
+    source: &str,
+    units: &BTreeMap<&'a str, (usize, usize, &'a idl_graph::IdlFacts)>,
+) -> Option<&'a str> {
+    if source.is_empty()
+        || source.contains("://")
+        || source.starts_with('/')
+        || source.starts_with('\\')
+        || source.contains('\0')
+    {
+        return None;
+    }
+    if source.len() >= 2
+        && source.as_bytes()[0].is_ascii_alphabetic()
+        && source.as_bytes()[1] == b':'
+    {
+        return None;
+    }
+    // Path-traversal-safe resolution strictly within workspace-relative units.
+    let resolved = normalize_rel_dir(file, source)?;
+    units
+        .get_key_value(resolved.as_str())
+        .filter(|(_, (_, _, facts))| facts.language == IdlLanguage::OpenApi)
+        .map(|(&hit, _)| hit)
 }
 
 fn proto_import_target<'a>(
@@ -6711,12 +7237,16 @@ fn try_fast_open(
     let mut errors = BTreeMap::new();
     let mut fingerprints = BTreeMap::new();
     let mut grammars = BTreeMap::new();
+    let mut idl_languages = BTreeMap::new();
     for meta in metas {
         if let Some(error) = meta.error {
             errors.insert(meta.file.clone(), error);
         }
         if let Some(grammar) = meta.grammar {
             grammars.insert(meta.file.clone(), grammar);
+        }
+        if let Some(idl_lang) = meta.idl_language {
+            idl_languages.insert(meta.file.clone(), idl_lang);
         }
         fingerprints.insert(meta.file.clone(), meta.fingerprint);
         files.insert(meta.file, meta.digest);
@@ -6742,6 +7272,7 @@ fn try_fast_open(
         source: Some(Box::new(Source::Lazy {
             raw_bytes: sections.raw.to_vec(),
             grammars,
+            idl_languages,
             loaded: OnceLock::new(),
         })),
     })
@@ -6848,6 +7379,7 @@ mod binary {
     const META_ERROR: u8 = 1 << 2;
     const META_STAMP: u8 = 1 << 3;
     const META_FINGERPRINT: u8 = 1 << 4;
+    const META_IDL: u8 = 1 << 5;
 
     const DEF_TEST: u8 = 1 << 0;
     const DEF_SAME_FILE: u8 = 1 << 1;
@@ -6886,6 +7418,7 @@ mod binary {
         pub(super) digest: String,
         pub(super) structured: bool,
         pub(super) grammar: Option<Grammar>,
+        pub(super) idl_language: Option<IdlLanguage>,
         pub(super) error: Option<String>,
         pub(super) fingerprint: Fingerprint,
         pub(super) stamp: Option<FileStamp>,
@@ -6952,6 +7485,9 @@ mod binary {
             if parsed.foreign.is_some() {
                 flags |= META_GRAMMAR;
             }
+            if parsed.idl.is_some() {
+                flags |= META_IDL;
+            }
             if parsed.error.is_some() {
                 flags |= META_ERROR;
             }
@@ -6966,6 +7502,9 @@ mod binary {
             write_raw_str(&mut out, &parsed.digest);
             if let Some(facts) = &parsed.foreign {
                 out.push(encode_grammar(facts.grammar));
+            }
+            if let Some(facts) = &parsed.idl {
+                out.push(encode_idl_language(facts.language));
             }
             if let Some(error) = &parsed.error {
                 write_raw_str(&mut out, error);
@@ -7114,6 +7653,11 @@ mod binary {
             } else {
                 None
             };
+            let idl_language = if flags & META_IDL != 0 {
+                Some(decode_idl_language(reader.read_u8()?)?)
+            } else {
+                None
+            };
             let error = if flags & META_ERROR != 0 {
                 Some(reader.read_raw_string()?)
             } else {
@@ -7135,6 +7679,7 @@ mod binary {
                 digest,
                 structured: flags & META_STRUCTURED != 0,
                 grammar,
+                idl_language,
                 error,
                 fingerprint: Fingerprint(words),
                 stamp,
@@ -8451,6 +8996,7 @@ mod binary {
             IdlLanguage::Protobuf => 0,
             IdlLanguage::GraphQl => 1,
             IdlLanguage::Prisma => 2,
+            IdlLanguage::OpenApi => 3,
         }
     }
 
@@ -8459,6 +9005,7 @@ mod binary {
             0 => IdlLanguage::Protobuf,
             1 => IdlLanguage::GraphQl,
             2 => IdlLanguage::Prisma,
+            3 => IdlLanguage::OpenApi,
             other => bail!("invalid idl language tag {other}"),
         })
     }
@@ -8473,6 +9020,12 @@ mod binary {
         encode_polyglot_defs(out, interner, &facts.definitions);
         encode_polyglot_refs(out, interner, &facts.references, true);
         encode_polyglot_imports(out, interner, &facts.imports);
+        write_varint(out, facts.routes.len() as u64);
+        for route in &facts.routes {
+            out.push(encode_opt_http_method(route.method));
+            write_varint(out, u64::from(interner.intern(&route.path)));
+            write_varint(out, route.handler as u64);
+        }
     }
 
     fn decode_idl(reader: &mut Reader<'_>, strings: &[String]) -> Result<idl_graph::IdlFacts> {
@@ -8481,12 +9034,29 @@ mod binary {
         let definitions = decode_polyglot_defs(reader, strings)?;
         let references = decode_polyglot_refs(reader, strings, definitions.len(), true, "idl")?;
         let imports = decode_polyglot_imports(reader, strings, "idl")?;
+        let route_count = reader.read_usize()?;
+        let mut routes = Vec::with_capacity(route_count.min(reader.remaining() / 3));
+        for _ in 0..route_count {
+            let method = decode_opt_http_method(reader.read_u8()?)?;
+            let path = reader.read_interned(strings)?;
+            let handler = reader.read_usize()?;
+            ensure!(
+                handler < definitions.len(),
+                "invalid idl route handler {handler}"
+            );
+            routes.push(polyglot::Route {
+                method,
+                path,
+                handler,
+            });
+        }
         Ok(idl_graph::IdlFacts {
             language,
             lines,
             definitions,
             references,
             imports,
+            routes,
         })
     }
 
@@ -13074,6 +13644,7 @@ mod related_tests_and_module_tests {
                         kind: Kind::Reference,
                     }],
                     imports: Vec::new(),
+                    routes: Vec::new(),
                 }),
                 fingerprint: Fingerprint::default(),
                 stamp: None,
@@ -13402,5 +13973,429 @@ mod related_tests_and_module_tests {
                 "TS prisma.purchaseOrder.findUnique should link to Prisma model PurchaseOrder"
             );
         }
+    }
+
+    #[test]
+    fn openapi_and_swagger_cross_layer_routes_refs_safety_and_warm_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"oa_xlink\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        // OpenAPI 3.0 shared schema file
+        write(
+            "api/common.yaml",
+            concat!(
+                "openapi: 3.0.3\n",
+                "components:\n",
+                "  schemas:\n",
+                "    Money:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        amount:\n",
+                "          type: integer\n",
+            ),
+        );
+        // OpenAPI 3.0 primary spec with server prefix, internal + external $refs, and traversal decoy
+        write(
+            "api/openapi.yaml",
+            concat!(
+                "openapi: 3.0.3\n",
+                "servers:\n",
+                "  - url: https://api.example.com/api/v1\n",
+                "paths:\n",
+                "  /orders/{id}:\n",
+                "    get:\n",
+                "      operationId: getOrder\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          content:\n",
+                "            application/json:\n",
+                "              schema:\n",
+                "                $ref: '#/components/schemas/Order'\n",
+                "  /orders:\n",
+                "    post:\n",
+                "      requestBody:\n",
+                "        content:\n",
+                "          application/json:\n",
+                "            schema:\n",
+                "              $ref: '#/components/schemas/CreateOrderRequest'\n",
+                "      responses:\n",
+                "        '201':\n",
+                "          content:\n",
+                "            application/json:\n",
+                "              schema:\n",
+                "                $ref: '#/components/schemas/Order'\n",
+                "components:\n",
+                "  schemas:\n",
+                "    Order:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        total:\n",
+                "          $ref: './common.yaml#/components/schemas/Money'\n",
+                "        traversal_attempt:\n",
+                "          $ref: '../../../../etc/passwd#/components/schemas/Secret'\n",
+                "        abs_attempt:\n",
+                "          $ref: '/etc/passwd#/components/schemas/Secret'\n",
+                "    CreateOrderRequest:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        total:\n",
+                "          $ref: './common.yaml#/components/schemas/Money'\n",
+            ),
+        );
+        // Swagger 2.0 JSON spec with basePath
+        write(
+            "api/swagger.json",
+            r##"{
+  "swagger": "2.0",
+  "basePath": "/api/v2",
+  "paths": {
+    "/invoices/{invoiceId}": {
+      "get": {
+        "operationId": "getInvoiceV2",
+        "responses": {
+          "200": {
+            "schema": { "$ref": "#/definitions/InvoiceV2" }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "InvoiceV2": {
+      "type": "object"
+    },
+    "AmbiguousDto": {
+      "type": "object"
+    }
+  }
+}
+"##,
+        );
+        // Ambiguity-safety check: two TS files define `AmbiguousDto`, so neither may falsely link.
+        write(
+            "web/dto_a.ts",
+            "export interface AmbiguousDto { a: string; }\n",
+        );
+        write(
+            "web/dto_b.ts",
+            "export interface AmbiguousDto { b: string; }\n",
+        );
+        // Ordinary YAML/JSON files that MUST NOT be treated as OpenAPI
+        write(
+            "package.json",
+            "{\"name\":\"web\",\"dependencies\":{\"openapi\":\"3.0.3\"}}\n",
+        );
+        write(
+            "tsconfig.json",
+            "{\n  // openapi: 3.0.3\n  \"compilerOptions\": {\"paths\": {\"@/*\": [\"src/*\"]}}\n}\n",
+        );
+        write(
+            ".github/workflows/ci.yml",
+            "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+        );
+        write(
+            "docker-compose.yml",
+            "version: '3.8'\nservices:\n  web:\n    image: swaggerapi/swagger-ui\n",
+        );
+        write(
+            "k8s/deploy.yaml",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n",
+        );
+        // Rust Axum route handler implementing Swagger 2.0 endpoint + type matching schema
+        write(
+            "src/lib.rs",
+            concat!(
+                "pub struct InvoiceV2 { pub id: u64 }\n",
+                "pub fn get_invoice_v2() -> InvoiceV2 { InvoiceV2 { id: 1 } }\n",
+                "pub fn mount_routes() {\n",
+                "    let _r = Router::new().route(\"/api/v2/invoices/:id\", get(get_invoice_v2));\n",
+                "}\n",
+                "#[test]\n",
+                "fn test_get_invoice_v2() {\n",
+                "    let _ = get_invoice_v2();\n",
+                "}\n",
+            ),
+        );
+        // Python FastAPI backend implementing OpenAPI 3.0 GET /api/v1/orders/{id}
+        write(
+            "backend/orders.py",
+            concat!(
+                "from fastapi import APIRouter\n",
+                "router = APIRouter(prefix=\"/api/v1\")\n\n",
+                "@router.get(\"/orders/{order_id}\")\n",
+                "def get_order_handler(order_id: str):\n",
+                "    return {\"id\": order_id}\n",
+            ),
+        );
+        write(
+            "backend/test_orders.py",
+            concat!(
+                "from backend.orders import get_order_handler\n\n",
+                "def test_get_order_handler():\n",
+                "    assert get_order_handler(\"1\")\n",
+            ),
+        );
+        // TS Express backend implementing POST /api/v1/orders + frontend fetch calling GET /api/v1/orders/${id}
+        write(
+            "server/routes.ts",
+            concat!(
+                "export function createOrderHandler(req: any, res: any) {\n",
+                "  return res.json(req.body);\n",
+                "}\n",
+                "router.post('/orders', createOrderHandler);\n",
+                "app.use('/api/v1', router);\n",
+            ),
+        );
+        write(
+            "web/orders.ts",
+            concat!(
+                "export async function fetchOrder(id: string) {\n",
+                "  return fetch(`/api/v1/orders/${id}`);\n",
+                "}\n",
+                "export async function submitOrder(payload: unknown) {\n",
+                "  return fetch('/api/v1/orders', { method: 'POST', body: JSON.stringify(payload) });\n",
+                "}\n",
+            ),
+        );
+        write(
+            "web/orders.test.ts",
+            concat!(
+                "import { fetchOrder } from './orders';\n",
+                "it('fetches order', () => {\n",
+                "  return fetchOrder('42');\n",
+                "});\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let cold = Index::open(&ws).unwrap();
+        let warm = Index::open(&ws).unwrap();
+
+        for (label, index) in [("cold", &cold), ("warm", &warm)] {
+            // Content-sniffed OpenAPI detection works on both cold and warm caches.
+            assert_eq!(
+                index.idl_language("api/openapi.yaml"),
+                Some(IdlLanguage::OpenApi),
+                "{label}"
+            );
+            assert_eq!(
+                index.idl_language("api/common.yaml"),
+                Some(IdlLanguage::OpenApi),
+                "{label}"
+            );
+            assert_eq!(
+                index.idl_language("api/swagger.json"),
+                Some(IdlLanguage::OpenApi),
+                "{label}"
+            );
+            // Normal YAML/JSON files are NEVER detected as OpenAPI or given definitions.
+            for normal in [
+                "package.json",
+                "tsconfig.json",
+                ".github/workflows/ci.yml",
+                "docker-compose.yml",
+                "k8s/deploy.yaml",
+            ] {
+                assert_eq!(index.idl_language(normal), None, "{label}: {normal}");
+                assert!(
+                    index
+                        .at(&Location {
+                            file: normal.to_owned(),
+                            start: 1,
+                            end: usize::MAX,
+                        })
+                        .is_empty(),
+                    "{label}: {normal} must have no indexed definitions"
+                );
+            }
+
+            let money_id = index.select("Money").unwrap();
+            let order_id = index.select("Order").unwrap();
+            let get_order_ep = index.select("getOrder").unwrap();
+            let post_order_ep = index.select("POST /api/v1/orders").unwrap();
+            let inv_ep = index.select("getInvoiceV2").unwrap();
+            let inv_schema = index.select("api/swagger.json::InvoiceV2").unwrap();
+            let oa_file = index.select("api/openapi.yaml").unwrap();
+            let common_file = index.select("api/common.yaml").unwrap();
+
+            // Intra-spec & external cross-file OpenAPI $ref edges are certain.
+            assert!(
+                index
+                    .outgoing(oa_file)
+                    .any(|e| e.to == common_file && e.kind == Kind::Import && !e.inferred),
+                "{label}: openapi.yaml -> common.yaml import"
+            );
+            assert!(
+                index
+                    .outgoing(order_id)
+                    .any(|e| e.to == money_id && e.kind == Kind::Reference && !e.inferred),
+                "{label}: Order -> Money external $ref"
+            );
+            assert!(
+                index
+                    .outgoing(get_order_ep)
+                    .any(|e| e.to == order_id && e.kind == Kind::Reference && !e.inferred),
+                "{label}: getOrder -> Order internal $ref"
+            );
+
+            // Rust Axum route links to Swagger 2.0 endpoint, and Rust struct links to schema.
+            let rust_handler = index.select("get_invoice_v2").unwrap();
+            assert!(
+                index
+                    .outgoing(rust_handler)
+                    .any(|e| e.to == inv_ep && e.kind == Kind::Route && e.inferred),
+                "{label}: Rust Axum get_invoice_v2 -> Swagger getInvoiceV2"
+            );
+            let rust_struct = index.select("oa_xlink::InvoiceV2").unwrap();
+            assert!(
+                index
+                    .outgoing(rust_struct)
+                    .any(|e| e.to == inv_schema && e.kind == Kind::Reference && e.inferred),
+                "{label}: Rust struct InvoiceV2 -> Swagger schema InvoiceV2"
+            );
+            let inv_tests: Vec<&str> = index
+                .related_tests(inv_schema, 8)
+                .into_iter()
+                .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                .collect();
+            assert!(
+                inv_tests.iter().any(|t| t.ends_with("test_get_invoice_v2")),
+                "{label}: related_tests(InvoiceV2) missed test_get_invoice_v2: {inv_tests:?}"
+            );
+
+            if Grammar::Python.is_available() {
+                let py_handler = index.select("get_order_handler").unwrap();
+                assert!(
+                    index
+                        .outgoing(py_handler)
+                        .any(|e| e.to == get_order_ep && e.kind == Kind::Route && e.inferred),
+                    "{label}: FastAPI get_order_handler -> OpenAPI getOrder"
+                );
+                let money_tests: Vec<&str> = index
+                    .related_tests(money_id, 8)
+                    .into_iter()
+                    .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                    .collect();
+                assert!(
+                    money_tests
+                        .iter()
+                        .any(|t| t.ends_with("test_get_order_handler")),
+                    "{label}: related_tests(Money) missed Python test: {money_tests:?}"
+                );
+            }
+
+            if Grammar::TypeScript.is_available() {
+                let ts_post = index.select("createOrderHandler").unwrap();
+                let ts_fetch = index.select("fetchOrder").unwrap();
+                let ts_submit = index.select("submitOrder").unwrap();
+                assert!(
+                    index
+                        .outgoing(ts_post)
+                        .any(|e| e.to == post_order_ep && e.kind == Kind::Route && e.inferred),
+                    "{label}: Express createOrderHandler -> OpenAPI POST /api/v1/orders"
+                );
+                assert!(
+                    index
+                        .outgoing(ts_fetch)
+                        .any(|e| e.to == get_order_ep && e.kind == Kind::Route && e.inferred),
+                    "{label}: frontend fetchOrder -> OpenAPI getOrder"
+                );
+                assert!(
+                    index
+                        .outgoing(ts_submit)
+                        .any(|e| e.to == post_order_ep && e.kind == Kind::Route && e.inferred),
+                    "{label}: frontend submitOrder -> OpenAPI POST /api/v1/orders"
+                );
+                // Existing frontend -> backend route linking must remain intact!
+                if Grammar::Python.is_available() {
+                    let py_handler = index.select("get_order_handler").unwrap();
+                    assert!(
+                        index
+                            .outgoing(ts_fetch)
+                            .any(|e| e.to == py_handler && e.kind == Kind::Route && e.inferred),
+                        "{label}: frontend fetchOrder -> backend get_order_handler must remain intact"
+                    );
+                }
+                assert!(
+                    index
+                        .outgoing(ts_submit)
+                        .any(|e| e.to == ts_post && e.kind == Kind::Route && e.inferred),
+                    "{label}: frontend submitOrder -> Express createOrderHandler must remain intact"
+                );
+                let money_tests: Vec<&str> = index
+                    .related_tests(money_id, 8)
+                    .into_iter()
+                    .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                    .collect();
+                assert!(
+                    money_tests
+                        .iter()
+                        .any(|t| t.contains("orders.test.ts") && t.contains("fetches order")),
+                    "{label}: related_tests(Money) missed TS test: {money_tests:?}"
+                );
+                // Ambiguous TS type definitions must NOT link to OpenAPI schema `AmbiguousDto`.
+                let ambig_schema = index.select("api/swagger.json::AmbiguousDto").unwrap();
+                assert!(
+                    index.incoming(ambig_schema).next().is_none(),
+                    "{label}: ambiguous AmbiguousDto must have zero incoming links"
+                );
+            }
+        }
+
+        // Corrupt OpenAPI route handler bounds check in binary cache decoder.
+        let mut corrupt = Cache {
+            version: VERSION,
+            files: BTreeMap::new(),
+            skipped_binaries: BTreeMap::new(),
+        };
+        corrupt.files.insert(
+            "bad.yaml".into(),
+            Parsed {
+                digest: "bad".into(),
+                syntax: Syntax::default(),
+                error: None,
+                foreign: None,
+                helm: None,
+                idl: Some(idl_graph::IdlFacts {
+                    language: IdlLanguage::OpenApi,
+                    lines: 1,
+                    definitions: Vec::new(),
+                    references: Vec::new(),
+                    imports: Vec::new(),
+                    routes: vec![polyglot::Route {
+                        method: Some(HttpMethod::Get),
+                        path: "/boom".into(),
+                        handler: 99,
+                    }],
+                }),
+                fingerprint: Fingerprint::default(),
+                stamp: None,
+            },
+        );
+        let (assembled, _) = Index::assemble(
+            &corrupt,
+            &BTreeMap::new(),
+            &ProjectConfigs::default(),
+            Refresh::default(),
+            &Overlay::default(),
+        );
+        assert!(!assembled.by_name.contains_key("/boom"));
+        let enc = binary::encode(&corrupt, &BTreeMap::new(), &assembled);
+        let sec = binary::split_sections(&enc).unwrap();
+        let err = binary::decode_raw_cache(sec.raw)
+            .err()
+            .expect("corrupt idl route handler must fail decode");
+        assert!(
+            err.to_string().contains("invalid idl route handler"),
+            "unexpected error: {err:#}"
+        );
     }
 }

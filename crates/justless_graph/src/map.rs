@@ -679,7 +679,8 @@ pub fn language(file: &str) -> Option<&'static str> {
 }
 
 /// The language the index parsed a file as, which also covers scripts named
-/// by their `#!` line and tells Objective-C from MATLAB in `.m` files.
+/// by their `#!` line, tells Objective-C from MATLAB in `.m` files, and
+/// detects content-sniffed OpenAPI/Swagger specs in `.yaml`/`.yml`/`.json`.
 fn indexed_language(index: &Index, file: &str) -> Option<&'static str> {
     if Path::new(file)
         .extension()
@@ -690,7 +691,7 @@ fn indexed_language(index: &Index, file: &str) -> Option<&'static str> {
     index
         .grammar(file)
         .map(Grammar::name)
-        .or_else(|| IdlLanguage::for_file(file).map(IdlLanguage::name))
+        .or_else(|| index.idl_language(file).map(IdlLanguage::name))
 }
 
 /// The name an agent passes to `expand FILE NAME` or `query`: the path within
@@ -1587,6 +1588,7 @@ impl Centrality {
                         | "input"
                         | "union"
                         | "view"
+                        | "schema"
                 ) {
                     1.25
                 } else {
@@ -5298,7 +5300,10 @@ fn is_excluded_unused_file(file: &str, lang: Option<&str>) -> bool {
     let Some(lang) = lang else {
         return true;
     };
-    if matches!(lang, "SQL" | "HCL" | "Protobuf" | "GraphQL" | "Prisma") {
+    if matches!(
+        lang,
+        "SQL" | "HCL" | "Protobuf" | "GraphQL" | "Prisma" | "OpenAPI"
+    ) {
         return true;
     }
     let path = Path::new(file);
@@ -12471,6 +12476,126 @@ def list_orders():
             assert!(
                 !unused_names.contains(idl_sym),
                 "IDL schema symbol {idl_sym} must not be flagged as unused: {unused_names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_openapi_language_cycles_and_zero_unused_false_positives() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"oa_map_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "src/lib.rs",
+            "fn truly_unused_rust_fn() -> u32 { 1 }\npub fn entry() -> u32 { 2 }\n",
+        );
+        write(
+            "api/orders.yaml",
+            concat!(
+                "openapi: 3.0.3\n",
+                "paths:\n",
+                "  /api/orders/{id}:\n",
+                "    get:\n",
+                "      operationId: getOrder\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          content:\n",
+                "            application/json:\n",
+                "              schema:\n",
+                "                $ref: '#/components/schemas/Order'\n",
+                "components:\n",
+                "  schemas:\n",
+                "    Order:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        peer:\n",
+                "          $ref: './billing.yaml#/components/schemas/BillingRef'\n",
+                "    UnusedOpenApiSchema:\n",
+                "      type: object\n",
+            ),
+        );
+        write(
+            "api/billing.yaml",
+            concat!(
+                "openapi: 3.0.3\n",
+                "components:\n",
+                "  schemas:\n",
+                "    BillingRef:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        order:\n",
+                "          $ref: './orders.yaml#/components/schemas/Order'\n",
+            ),
+        );
+        write(
+            "api/swagger.json",
+            r##"{"swagger": "2.0", "paths": {"/ping": {"get": {"operationId": "pingHealth"}}}, "definitions": {"HealthResp": {"type": "object"}}}"##,
+        );
+        // Normal YAML/JSON files must NOT be counted as OpenAPI.
+        write(
+            "package.json",
+            "{\"name\": \"demo\", \"dependencies\": {\"swagger\": \"2.0.0\"}}\n",
+        );
+        write(
+            ".github/workflows/ci.yml",
+            "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+        );
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        // 1. Language summary counts the 3 OpenAPI/Swagger specs only.
+        let (_, _, _, summary) = build(&index, 4096);
+        let langs = summary["languages"].as_object().unwrap();
+        assert_eq!(
+            langs.get("OpenAPI").and_then(Value::as_u64),
+            Some(3),
+            "{langs:?}"
+        );
+
+        // 2. `map --cycles` detects circular OpenAPI `$ref` imports.
+        let (cycle_header, cycle_sections, cycle_summary) = build_cycles(&ws, &index);
+        assert_eq!(cycle_summary["scc_count"].as_u64(), Some(1));
+        assert!(cycle_header[0].contains("1 cycle"), "{cycle_header:?}");
+        assert!(
+            cycle_sections[0].lines[0].contains("api/billing.yaml")
+                && cycle_sections[0].lines[0].contains("api/orders.yaml"),
+            "{:?}",
+            cycle_sections[0].lines
+        );
+
+        // 3. `map --unused` has ZERO false positives on OpenAPI endpoints and schemas,
+        //    while still flagging the real unused private Rust helper.
+        let unused_report = build_unused(&ws, &index);
+        let unused_names: BTreeSet<&str> = unused_report
+            .private
+            .iter()
+            .chain(&unused_report.exported)
+            .map(|item| item.name.as_str())
+            .collect();
+        assert!(
+            unused_names.contains("truly_unused_rust_fn"),
+            "real unused Rust helper should still be reported: {unused_names:?}"
+        );
+        for oa_sym in [
+            "getOrder",
+            "Order",
+            "UnusedOpenApiSchema",
+            "BillingRef",
+            "pingHealth",
+            "HealthResp",
+        ] {
+            assert!(
+                !unused_names.contains(oa_sym),
+                "OpenAPI symbol {oa_sym} must not be flagged as unused: {unused_names:?}"
             );
         }
     }

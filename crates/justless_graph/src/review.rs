@@ -181,12 +181,12 @@ impl FileCategory {
     }
 }
 
-fn is_idl_file(file: &str) -> bool {
-    IdlLanguage::for_file(file).is_some()
+fn is_idl_file(index: &Index, file: &str) -> bool {
+    index.idl_language(file).is_some()
 }
 
-fn is_schema_file(file: &str) -> bool {
-    is_idl_file(file) || Grammar::for_file(file) == Some(Grammar::Sql)
+fn is_schema_file(index: &Index, file: &str) -> bool {
+    is_idl_file(index, file) || Grammar::for_file(file) == Some(Grammar::Sql)
 }
 
 fn is_review_test_file(file: &str) -> bool {
@@ -199,9 +199,11 @@ fn classify_file(index: &Index, path: &str, churn: usize) -> FileCategory {
         || (is_svg_path(path) && churn > SVG_FOLD_CHANGED_LINES)
     {
         FileCategory::Generated
+    } else if is_schema_file(index, path) {
+        FileCategory::Source
     } else if is_review_test_file(path) {
         FileCategory::Test
-    } else if language(path).is_some() || index.grammar(path).is_some() || is_schema_file(path) {
+    } else if language(path).is_some() || index.grammar(path).is_some() {
         FileCategory::Source
     } else {
         FileCategory::Other
@@ -924,11 +926,12 @@ impl<'a> ReviewGraph<'a> {
             }
         };
 
-        let self_is_idl = is_idl_file(self_meta.path);
+        let self_is_idl = is_idl_file(index, self_meta.path);
         let structural = |edge: &Edge, other: usize| {
             !edge.inferred
                 || matches!(edge.kind, Kind::Route | Kind::Data)
-                || self_is_idl != is_idl_file(self.files.files[self.files.def_file[other]].path)
+                || self_is_idl
+                    != is_idl_file(index, self.files.files[self.files.def_file[other]].path)
         };
         for edge in index.incoming(id) {
             if let Some(from) = edge.from
@@ -975,14 +978,15 @@ fn is_entrypoint_main(def: &Definition) -> bool {
 }
 
 /// Whether a changed symbol with zero reachable tests represents a genuine
-/// unit-test coverage gap. Declarative IDL/SQL schema files (`.proto`,
-/// `.graphql`/`.gql`, `.prisma`, `.sql`) define data contracts and DDL rather
-/// than host-language unit-tested functions, so they never emit false coverage
-/// gaps while still surfacing any downstream tests reached through callers.
-fn is_coverage_gap_candidate(def: &Definition) -> bool {
+/// unit-test coverage gap. Declarative IDL/OpenAPI/SQL schema files (`.proto`,
+/// `.graphql`/`.gql`, `.prisma`, `.sql`, OpenAPI/Swagger specs) define API/data
+/// contracts and DDL rather than host-language unit-tested functions, so they
+/// never emit false coverage gaps while still surfacing any downstream tests
+/// reached through callers.
+fn is_coverage_gap_candidate(index: &Index, def: &Definition) -> bool {
     !def.test
         && !is_review_test_file(&def.location.file)
-        && !is_schema_file(&def.location.file)
+        && !is_schema_file(index, &def.location.file)
         && is_callable(def)
         && !is_entrypoint_main(def)
 }
@@ -1013,7 +1017,7 @@ pub(crate) fn changed_symbol_coverage(
     let (sym_tests, sym_files, _) = tests_for_symbol(index, id, TEST_WALK);
     let def = &index.definitions[id];
     let has_tests = !sym_tests.is_empty() || !sym_files.is_empty();
-    let is_gap = !has_tests && is_coverage_gap_candidate(def);
+    let is_gap = !has_tests && is_coverage_gap_candidate(index, def);
     (sym_tests, is_gap)
 }
 
@@ -2795,7 +2799,7 @@ fn detect_deleted_symbols(
             continue;
         }
         let is_rust = diff.path.ends_with(".rs");
-        let idl_lang = IdlLanguage::for_file(&diff.path);
+        let idl_lang = index.idl_language(&diff.path);
         if !is_rust
             && idl_lang.is_none()
             && index.grammar(&diff.path).is_none()
@@ -2844,7 +2848,7 @@ fn detect_deleted_symbols(
                 old_syms.push((sym.path.join("::"), sym.kind.clone(), sym.start, sym.end));
                 parsed_removed.push((sym.start, sym.end, Removed::Rust(sym)));
             }
-        } else if let Some(idl_lang) = idl_lang {
+        } else if let Some(idl_lang) = IdlLanguage::detect(&diff.path, &text).or(idl_lang) {
             let facts = idl_graph::parse(idl_lang, &text);
             for def in facts.definitions {
                 old_syms.push((def.path.clone(), def.kind.clone(), def.start, def.end));
@@ -3800,7 +3804,7 @@ fn render_review_with_files(
         .iter()
         .filter(|info| {
             let def = &index.definitions[info.id];
-            info.reachable_tests == 0 && is_coverage_gap_candidate(def)
+            info.reachable_tests == 0 && is_coverage_gap_candidate(index, def)
         })
         .collect();
 
@@ -6839,5 +6843,222 @@ mod tests {
                 "schema symbol {sym} must not be reported as a coverage gap"
             );
         }
+    }
+
+    #[test]
+    fn review_traces_openapi_bridge_blast_radius_zero_coverage_gaps_and_deleted_symbols() {
+        if !Grammar::Python.is_available() || !Grammar::TypeScript.is_available() {
+            return;
+        }
+        let (_dir, root) = init_git_repo(&[
+            (
+                "spec/common.yaml",
+                concat!(
+                    "openapi: 3.0.3\n",
+                    "components:\n",
+                    "  schemas:\n",
+                    "    Money:\n",
+                    "      type: object\n",
+                    "      properties:\n",
+                    "        amount:\n",
+                    "          type: integer\n",
+                ),
+            ),
+            (
+                "spec/openapi.yaml",
+                concat!(
+                    "openapi: 3.0.3\n",
+                    "servers:\n",
+                    "  - url: /api/v1\n",
+                    "paths:\n",
+                    "  /orders/{id}:\n",
+                    "    get:\n",
+                    "      operationId: getOrder\n",
+                    "      responses:\n",
+                    "        '200':\n",
+                    "          content:\n",
+                    "            application/json:\n",
+                    "              schema:\n",
+                    "                $ref: '#/components/schemas/Order'\n",
+                    "  /legacy:\n",
+                    "    delete:\n",
+                    "      operationId: deleteLegacyOrder\n",
+                    "      responses:\n",
+                    "        '204':\n",
+                    "          description: removed\n",
+                    "components:\n",
+                    "  schemas:\n",
+                    "    Order:\n",
+                    "      type: object\n",
+                    "      properties:\n",
+                    "        total:\n",
+                    "          $ref: './common.yaml#/components/schemas/Money'\n",
+                    "    UnusedSpecSchema:\n",
+                    "      type: object\n",
+                    "      properties:\n",
+                    "        note:\n",
+                    "          type: string\n",
+                ),
+            ),
+            (
+                "backend/orders.py",
+                concat!(
+                    "from fastapi import APIRouter\n",
+                    "router = APIRouter(prefix=\"/api/v1\")\n\n",
+                    "@router.get(\"/orders/{order_id}\")\n",
+                    "def get_order_handler(order_id: str):\n",
+                    "    return {\"id\": order_id}\n",
+                ),
+            ),
+            (
+                "backend/test_orders.py",
+                concat!(
+                    "from backend.orders import get_order_handler\n\n",
+                    "def test_get_order_handler():\n",
+                    "    assert get_order_handler(\"1\")\n",
+                ),
+            ),
+            (
+                "web/orders.ts",
+                concat!(
+                    "export async function fetchOrder(id: string) {\n",
+                    "  return fetch(`/api/v1/orders/${id}`);\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "web/orders.test.ts",
+                concat!(
+                    "import { fetchOrder } from './orders';\n",
+                    "it('fetches order', () => {\n",
+                    "  return fetchOrder('1');\n",
+                    "});\n",
+                ),
+            ),
+        ]);
+
+        // 1. Edit `getOrder` + `UnusedSpecSchema` in `spec/openapi.yaml`:
+        //    - Classified as Source (even under `spec/`!)
+        //    - Surfaces `[bridge:OpenAPI↔Python/TypeScript]`
+        //    - Blast radius includes Python handler, TS caller, and reachable tests
+        //    - ZERO false coverage gaps on declarative OpenAPI endpoints/schemas!
+        fs::write(
+            root.join("spec/openapi.yaml"),
+            concat!(
+                "openapi: 3.0.3\n",
+                "servers:\n",
+                "  - url: /api/v1\n",
+                "paths:\n",
+                "  /orders/{id}:\n",
+                "    get:\n",
+                "      operationId: getOrder\n",
+                "      summary: Fetch one order\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          content:\n",
+                "            application/json:\n",
+                "              schema:\n",
+                "                $ref: '#/components/schemas/Order'\n",
+                "  /legacy:\n",
+                "    delete:\n",
+                "      operationId: deleteLegacyOrder\n",
+                "      responses:\n",
+                "        '204':\n",
+                "          description: removed\n",
+                "components:\n",
+                "  schemas:\n",
+                "    Order:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        total:\n",
+                "          $ref: './common.yaml#/components/schemas/Money'\n",
+                "    UnusedSpecSchema:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        note:\n",
+                "          type: string\n",
+                "        extra:\n",
+                "          type: string\n",
+            ),
+        )
+        .unwrap();
+
+        let (rev_json, rev_text) = review_json_and_text(&root, 2);
+        assert_eq!(rev_json["files"]["source"], json!(1), "{rev_text}");
+        assert!(
+            rev_text.contains("[bridge:OpenAPI↔Python/TypeScript]"),
+            "expected [bridge:OpenAPI↔Python/TypeScript] in review output:\n{rev_text}"
+        );
+        assert!(
+            rev_json["untested_symbols"].as_array().unwrap().is_empty(),
+            "declarative OpenAPI endpoint/schema must emit ZERO coverage gaps:\n{rev_text}\n{rev_json:#}"
+        );
+        assert!(
+            !rev_text.contains("Coverage gap"),
+            "review text must not contain Coverage gap:\n{rev_text}"
+        );
+        let blast = rev_json["blast_radius"].as_array().unwrap();
+        assert!(
+            blast
+                .iter()
+                .any(|b| b["dependent"]["name"] == "get_order_handler"),
+            "blast radius missed Python handler:\n{rev_text}\n{blast:#?}"
+        );
+        assert!(
+            blast.iter().any(|b| b["dependent"]["name"] == "fetchOrder"),
+            "blast radius missed TS caller:\n{rev_text}\n{blast:#?}"
+        );
+        let tests_arr = rev_json["tests"].as_array().unwrap();
+        assert!(
+            tests_arr
+                .iter()
+                .any(|t| t["name"] == "test_get_order_handler"),
+            "review tests missed Python test:\n{rev_text}\n{tests_arr:#?}"
+        );
+
+        // 2. Delete `deleteLegacyOrder` endpoint and `UnusedSpecSchema` schema from `spec/openapi.yaml`.
+        fs::write(
+            root.join("spec/openapi.yaml"),
+            concat!(
+                "openapi: 3.0.3\n",
+                "servers:\n",
+                "  - url: /api/v1\n",
+                "paths:\n",
+                "  /orders/{id}:\n",
+                "    get:\n",
+                "      operationId: getOrder\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          content:\n",
+                "            application/json:\n",
+                "              schema:\n",
+                "                $ref: '#/components/schemas/Order'\n",
+                "components:\n",
+                "  schemas:\n",
+                "    Order:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        total:\n",
+                "          $ref: './common.yaml#/components/schemas/Money'\n",
+            ),
+        )
+        .unwrap();
+
+        let (del_json, del_text) = review_json_and_text(&root, 2);
+        let deleted = del_json["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c.get("status").and_then(Value::as_str) == Some("deleted"))
+            .filter_map(|c| Some((c.get("name")?.as_str()?, c.get("kind")?.as_str()?)))
+            .collect::<Vec<_>>();
+        assert!(
+            deleted.contains(&("deleteLegacyOrder", "endpoint")),
+            "deleted OpenAPI endpoint must be detected:\n{del_text}\n{del_json:#}"
+        );
+        assert!(
+            deleted.contains(&("UnusedSpecSchema", "schema")),
+            "deleted OpenAPI schema must be detected:\n{del_text}\n{del_json:#}"
+        );
     }
 }
