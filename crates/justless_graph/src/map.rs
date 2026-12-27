@@ -8041,7 +8041,10 @@ fn build_html_with_workspace(
             && let Some(from_id) = edge.from
             && from_id != edge.to
         {
-            route_clients.insert(from_id);
+            let to_is_spec = index.definitions[edge.to].kind == "endpoint";
+            if !(to_is_spec && routes_by_def.contains_key(&from_id)) {
+                route_clients.insert(from_id);
+            }
             route_pairs.push((from_id, edge.to));
         }
     }
@@ -13206,6 +13209,164 @@ def list_orders():
             assert!(
                 !unused_names.contains(used),
                 "bridged C/C++ symbol {used} must not be flagged as unused: {unused_names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_and_map_html_surface_nextjs_sveltekit_routes_openapi_overlay_and_orm_sql() {
+        if !Grammar::TypeScript.is_available() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        write(
+            "spec/openapi.yaml",
+            concat!(
+                "openapi: 3.0.3\n",
+                "paths:\n",
+                "  /api/orders/{id}:\n",
+                "    get:\n",
+                "      operationId: getOrder\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+                "  /api/items/{id}:\n",
+                "    post:\n",
+                "      operationId: saveItem\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+            ),
+        );
+        if Grammar::Sql.is_available() {
+            write(
+                "db/schema.sql",
+                "CREATE TABLE purchase_orders (id INT PRIMARY KEY);\n",
+            );
+        }
+        write(
+            "src/app/api/orders/[id]/route.ts",
+            concat!(
+                "export async function GET() {\n",
+                "  return db.selectFrom(\"purchase_orders\").selectAll();\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/routes/api/items/[id]/+server.ts",
+            "export async function POST() { return Response.json({}); }\n",
+        );
+        write(
+            "src/web/client.ts",
+            concat!(
+                "export function fetchOrder() { return fetch('/api/orders/42'); }\n",
+                "export function submitItem() { return ky.post('/api/items/9', { json: {} }); }\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        // 1. `map --unused` emits ZERO false positives on Next.js/SvelteKit handlers.
+        let unused = build_unused(&ws, &index);
+        let unused_names: BTreeSet<&str> = unused
+            .private
+            .iter()
+            .chain(&unused.exported)
+            .map(|i| i.name.as_str())
+            .collect();
+        assert!(
+            !unused_names.contains("GET") && !unused_names.contains("POST"),
+            "Next.js/SvelteKit route handlers must never be flagged unused: {unused_names:?}"
+        );
+
+        // 2. `map --explain` surfaces entry point + HTTP route template on Next.js handler.
+        let get_id = index
+            .select("src/app/api/orders/[id]/route.ts::GET")
+            .unwrap();
+        let (explain_hdr, _, _, _) = build_explain(&index, get_id, 4096);
+        let explain_text = explain_hdr.join("\n");
+        assert!(
+            explain_text.contains("HTTP route /api/orders/:param"),
+            "explain missed HTTP route template:\n{explain_text}"
+        );
+
+        // 3. `map --html` API overlay surfaces OpenAPI + Next.js + SvelteKit routes,
+        //    keeps route handlers labeled `handler` (not `handler+client`), and tags route edges.
+        let rendered =
+            build_html_with_workspace(Some(&ws), &index, "next-sk-demo", "justless", None, None);
+        let html = &rendered.html;
+        assert!(!html.contains("http://") && !html.contains("https://"));
+        let payload = extract_embedded_json(html);
+
+        let routes = payload["routes"].as_array().unwrap();
+        assert!(
+            routes
+                .iter()
+                .any(|r| r["path"] == "/api/orders/:param" && r["handler_lang"] == "TypeScript"),
+            "HTML routes catalog missed Next.js /api/orders/:param: {routes:?}"
+        );
+        assert!(
+            routes
+                .iter()
+                .any(|r| r["path"] == "/api/items/:param" && r["handler_lang"] == "TypeScript"),
+            "HTML routes catalog missed SvelteKit /api/items/:param: {routes:?}"
+        );
+
+        let nodes = payload["nodes"].as_array().unwrap();
+        let next_node = nodes
+            .iter()
+            .find(|n| n["file"] == "src/app/api/orders/[id]/route.ts" && n["name"] == "GET")
+            .unwrap();
+        assert_eq!(
+            next_node["route_role"], "handler",
+            "Next.js handler linked to OpenAPI endpoint must stay route_role=handler: {next_node}"
+        );
+        let sk_node = nodes
+            .iter()
+            .find(|n| n["file"] == "src/routes/api/items/[id]/+server.ts" && n["name"] == "POST")
+            .unwrap();
+        assert_eq!(
+            sk_node["route_role"], "handler",
+            "SvelteKit handler linked to OpenAPI endpoint must stay route_role=handler: {sk_node}"
+        );
+        let oa_node = nodes.iter().find(|n| n["name"] == "getOrder").unwrap();
+        assert_eq!(oa_node["lang"], "OpenAPI");
+        assert_eq!(oa_node["layer"], "api");
+
+        let edges = payload["edges"].as_array().unwrap();
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["route"] == true && e["route_path"] == "/api/orders/:param"),
+            "HTML edges missed tagged Next.js HTTP route edge: {edges:?}"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["route"] == true && e["route_path"] == "/api/items/:param"),
+            "HTML edges missed tagged SvelteKit HTTP route edge: {edges:?}"
+        );
+
+        let schema_layers = payload["summary"]["schema_layers"].as_array().unwrap();
+        assert!(
+            schema_layers
+                .iter()
+                .any(|l| l["lang"] == "OpenAPI" && l["layer"] == "api"),
+            "HTML schema_layers missed OpenAPI api layer: {schema_layers:?}"
+        );
+        if Grammar::Sql.is_available() {
+            assert!(
+                schema_layers
+                    .iter()
+                    .any(|l| l["lang"] == "SQL" && l["layer"] == "schema"),
+                "HTML schema_layers missed SQL schema layer: {schema_layers:?}"
             );
         }
     }

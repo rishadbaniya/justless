@@ -710,7 +710,7 @@ impl Index {
                     ),
                 }
             } else if let Some(grammar) = grammar {
-                match parsers.parse(grammar, text) {
+                match parsers.parse_file(grammar, &file, text) {
                     Ok(facts) => {
                         let cpp_ns = if matches!(grammar, Grammar::C | Grammar::Cpp) {
                             extract_cpp_namespaces(text, &facts.definitions, is_c_cpp_impl(&file))
@@ -846,7 +846,28 @@ impl Index {
                 (Removed::Rust(symbol), None, None, None) if is_rust(file) => {
                     parsed.syntax.symbols.push(symbol.clone())
                 }
-                (Removed::Foreign(tag), Some(facts), _, _) => facts.definitions.push(tag.clone()),
+                (Removed::Foreign(tag), Some(facts), _, _) => {
+                    let handler = facts.definitions.len();
+                    facts.definitions.push(tag.clone());
+                    if facts.grammar.family() == Grammar::JavaScript
+                        && tag.name == tag.path
+                        && matches!(
+                            tag.name.as_str(),
+                            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+                        )
+                        && let Some(route_path) = polyglot::nextjs_route_path(file)
+                        && let Some(method) = HttpMethod::parse(&tag.name)
+                    {
+                        let route = polyglot::Route {
+                            method: Some(method),
+                            path: route_path,
+                            handler,
+                        };
+                        if !facts.routes.contains(&route) {
+                            facts.routes.push(route);
+                        }
+                    }
+                }
                 (Removed::Foreign(tag), None, Some(facts), _) => {
                     facts.definitions.push(tag.clone())
                 }
@@ -1235,6 +1256,7 @@ impl Index {
                 }
             }
         }
+        let mut rust_data_refs: Vec<(Option<usize>, &str, usize, String)> = Vec::new();
         for (unit, origin) in units.iter().zip(&origins) {
             unit_module.clear();
             unit_module.extend(unit.module.iter().map(String::as_str));
@@ -1251,6 +1273,17 @@ impl Index {
                     .get(receiver_cursor)
                     .filter(|chain| chain.reference == ref_idx);
                 let from = reference.from.map(|id| origin + id);
+                if reference.kind == Kind::Data {
+                    if !reference.path.is_empty() {
+                        let table = if reference.path.len() == 1 {
+                            reference.path[0].to_ascii_lowercase()
+                        } else {
+                            reference.path.join(".").to_ascii_lowercase()
+                        };
+                        rust_data_refs.push((from, unit.file.as_str(), reference.line, table));
+                    }
+                    continue;
+                }
                 resolver.resolve(
                     unit,
                     &unit_module,
@@ -1579,6 +1612,7 @@ impl Index {
             overlay,
             configs,
             &rust_routes,
+            &rust_data_refs,
             &idl_symbols,
             &mut restored,
         );
@@ -1594,12 +1628,14 @@ impl Index {
         (index, restored)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_foreign(
         &mut self,
         cache: &Cache,
         overlay: &Overlay,
         configs: &ProjectConfigs,
         rust_routes: &[(Option<HttpMethod>, String, usize)],
+        rust_data_refs: &[(Option<usize>, &str, usize, String)],
         idl_symbols: &IdlSymbols<'_>,
         restored: &mut Vec<(usize, usize)>,
     ) {
@@ -1608,6 +1644,8 @@ impl Index {
         let mut routes_by_path = BTreeMap::<String, Vec<usize>>::new();
         let mut tables_exact = BTreeMap::<&str, Vec<usize>>::new();
         let mut tables = BTreeMap::<&str, Vec<usize>>::new();
+        let mut tables_lower = BTreeMap::<String, Vec<usize>>::new();
+        let mut sql_tables_compact = BTreeMap::<String, Vec<usize>>::new();
         let mut sql_callables_exact = BTreeMap::<&str, Vec<usize>>::new();
         let mut sql_callables = BTreeMap::<&str, Vec<usize>>::new();
         let mut sql_types_exact = BTreeMap::<&str, Vec<usize>>::new();
@@ -1616,6 +1654,7 @@ impl Index {
         let mut hcl_by_dir = BTreeMap::<(Cow<'_, str>, &str), Vec<usize>>::new();
         let mut go_by_dir = BTreeMap::<(String, &str), Vec<usize>>::new();
         let mut go_methods_by_dir = BTreeMap::<(String, String), Vec<usize>>::new();
+        let mut go_methods_by_name_in_dir = BTreeMap::<(String, &str), Vec<usize>>::new();
         let mut go_pkg_files = BTreeMap::<String, Vec<&str>>::new();
         let mut units_by_family = BTreeMap::<Grammar, Vec<&str>>::new();
         // Definitions by file and path, for a member a reference qualifies by
@@ -1680,9 +1719,6 @@ impl Index {
             }
             units.insert(file.as_str(), (module, origin, facts));
             units_by_family.entry(family).or_default().push(file);
-            let nextjs_route = (family == Grammar::JavaScript)
-                .then(|| polyglot::nextjs_route_path(file))
-                .flatten();
             let signature_owners: HashSet<&str> = if family == Grammar::JavaScript {
                 facts
                     .definitions
@@ -1733,31 +1769,10 @@ impl Index {
                             .entry((dir.clone(), tag.path.clone()))
                             .or_default()
                             .push(id);
-                    }
-                }
-                if let Some(ref route_path) = nextjs_route
-                    && tag.name == tag.path
-                    && matches!(
-                        tag.name.as_str(),
-                        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
-                    )
-                    && let Some(method) = HttpMethod::parse(&tag.name)
-                {
-                    register_route(
-                        &mut self.by_name,
-                        &mut routes_by_method,
-                        &mut routes_by_path,
-                        Some(method),
-                        route_path.clone(),
-                        id,
-                    );
-                    if has_openapi {
-                        foreign_route_handlers.push((
-                            file.as_str(),
-                            Some(method),
-                            route_path.clone(),
-                            id,
-                        ));
+                        go_methods_by_name_in_dir
+                            .entry((dir.clone(), tag.name.as_str()))
+                            .or_default()
+                            .push(id);
                     }
                 }
                 if (has_openapi || has_asyncapi)
@@ -1798,14 +1813,34 @@ impl Index {
                     }
                 }
                 if matches!(tag.kind.as_str(), "table" | "view") {
+                    let push_unique =
+                        |map: &mut BTreeMap<String, Vec<usize>>, key: String, id: usize| {
+                            let entry = map.entry(key).or_default();
+                            if !entry.contains(&id) {
+                                entry.push(id);
+                            }
+                        };
                     tables_exact.entry(&tag.name).or_default().push(id);
                     tables.entry(&tag.name).or_default().push(id);
+                    push_unique(&mut tables_lower, tag.name.to_ascii_lowercase(), id);
                     if facts.grammar == Grammar::Sql {
                         sql_types_exact.entry(&tag.name).or_default().push(id);
                         sql_types.entry(&tag.name).or_default().push(id);
+                        let short = tag
+                            .name
+                            .rsplit_once('.')
+                            .map_or(tag.name.as_str(), |(_, s)| s);
+                        let compact = compact_ident_ascii(short);
+                        if !compact.is_empty() {
+                            push_unique(&mut sql_tables_compact, compact.clone(), id);
+                            for singular in singular_compact_variants(&compact) {
+                                push_unique(&mut sql_tables_compact, singular, id);
+                            }
+                        }
                     }
                     if let Some((_, short)) = tag.name.rsplit_once('.') {
                         tables.entry(short).or_default().push(id);
+                        push_unique(&mut tables_lower, short.to_ascii_lowercase(), id);
                         if facts.grammar == Grammar::Sql {
                             sql_types.entry(short).or_default().push(id);
                         }
@@ -1854,6 +1889,80 @@ impl Index {
                         route.path.clone(),
                         id,
                     ));
+                }
+            }
+        }
+
+        let resolve_non_sql_data = |name: &str| -> Option<(usize, bool)> {
+            let lower = name.to_ascii_lowercase();
+            let short_lower = lower.rsplit_once('.').map_or(lower.as_str(), |(_, s)| s);
+            only(tables_exact.get(name))
+                .or_else(|| only(tables.get(name)))
+                .or_else(|| {
+                    name.rsplit_once('.')
+                        .and_then(|(_, short)| only(tables.get(short)))
+                })
+                .or_else(|| only(tables_lower.get(&lower)))
+                .or_else(|| only(tables_lower.get(short_lower)))
+                .map(|id| (id, true))
+                .or_else(|| idl_symbols.resolve_prisma_table(name))
+        };
+
+        if !rust_data_refs.is_empty() {
+            let mut rust_data_seen = HashSet::<(Option<usize>, usize, &str, usize)>::new();
+            for &(from, file, line, ref table) in rust_data_refs {
+                if let Some((to, inferred)) = resolve_non_sql_data(table)
+                    && from != Some(to)
+                    && rust_data_seen.insert((from, to, file, line))
+                {
+                    self.edges.push(Edge {
+                        from,
+                        to,
+                        kind: Kind::Data,
+                        inferred,
+                        location: Location {
+                            file: file.to_owned(),
+                            start: line,
+                            end: line,
+                        },
+                    });
+                }
+            }
+        }
+
+        if !sql_tables_compact.is_empty() && !idl_symbols.prisma_models.is_empty() {
+            let mut prisma_sql_seen = HashSet::<(usize, usize, u8, usize)>::new();
+            for &prisma_id in &idl_symbols.prisma_models {
+                let def = &self.definitions[prisma_id];
+                let short = def.qualified.rsplit("::").next().unwrap_or(&def.qualified);
+                let lower = short.to_ascii_lowercase();
+                let compact = compact_ident_ascii(short);
+                let sql_target = only(tables_exact.get(lower.as_str()))
+                    .or_else(|| only(tables.get(lower.as_str())))
+                    .or_else(|| only(tables_lower.get(&lower)))
+                    .or_else(|| only(sql_tables_compact.get(&compact)))
+                    .or_else(|| {
+                        let mut hits = Vec::new();
+                        for variant in singular_compact_variants(&compact) {
+                            if let Some(ids) = sql_tables_compact.get(&variant) {
+                                hits.extend(ids.iter().copied());
+                            }
+                        }
+                        unique(hits.into_iter())
+                    });
+                if let Some(sql_id) = sql_target {
+                    let file = def.location.file.clone();
+                    let line = def.declaration;
+                    Self::push_unique_edge(
+                        &mut self.edges,
+                        &mut prisma_sql_seen,
+                        &file,
+                        prisma_id,
+                        sql_id,
+                        Kind::Data,
+                        line,
+                        true,
+                    );
                 }
             }
         }
@@ -2046,17 +2155,11 @@ impl Index {
                             attach(from, ep_id, Kind::Route, reference.line, true);
                             oa_route_linked.insert((from, ep_id));
                         }
-                        let matched = if req_method.is_some() {
-                            only(routes_by_method.get(&(req_method, name.to_owned())))
-                                .or_else(|| only(routes_by_method.get(&(None, name.to_owned()))))
-                        } else {
-                            only(routes_by_method.get(&(None, name.to_owned())))
-                                .or_else(|| only(routes_by_path.get(name)))
-                        };
-                        matched.map(|id| (id, true))
+                        resolve_route_target(&routes_by_method, &routes_by_path, req_method, name)
+                            .map(|id| (id, true))
                     }
                     Kind::Data => {
-                        let resolved = if family == Grammar::Sql {
+                        if family == Grammar::Sql {
                             only(tables_exact.get(name))
                                 .map(|id| (id, false))
                                 .or_else(|| only(tables.get(name)).map(|id| (id, true)))
@@ -2065,16 +2168,10 @@ impl Index {
                                         .and_then(|(_, short)| only(tables.get(short)))
                                         .map(|id| (id, true))
                                 })
+                                .or_else(|| idl_symbols.resolve_prisma_table(name))
                         } else {
-                            only(tables_exact.get(name))
-                                .or_else(|| only(tables.get(name)))
-                                .or_else(|| {
-                                    name.rsplit_once('.')
-                                        .and_then(|(_, short)| only(tables.get(short)))
-                                })
-                                .map(|id| (id, true))
-                        };
-                        resolved.or_else(|| idl_symbols.resolve_prisma_table(name))
+                            resolve_non_sql_data(name)
+                        }
                     }
                     Kind::Call if family == Grammar::Sql => only(sql_callables_exact.get(name))
                         .map(|id| (id, false))
@@ -2118,7 +2215,62 @@ impl Index {
                                     &mut found,
                                 );
                             }
-                            unique(found.into_iter())
+                            if let Some(id) = unique(found.iter().copied()) {
+                                return Some(id);
+                            }
+                            if matches!(facts.grammar, Grammar::C | Grammar::Cpp)
+                                && found.len() > 1
+                                && let Some(from_pos) = reference.from
+                                && let Some(from_tag) = facts.definitions.get(from_pos)
+                            {
+                                let env_ns = overlay
+                                    .parsed(cache, file)
+                                    .cpp_namespaces
+                                    .get(&from_pos)
+                                    .map(|ns| cpp_ns_exact(ns))
+                                    .filter(|ns| !ns.is_empty() && !ns.starts_with("::<"));
+                                let full_scope = match env_ns {
+                                    Some(prefix) => format!("{prefix}::{}", from_tag.path),
+                                    None => from_tag.path.clone(),
+                                };
+                                let mut scope = full_scope.as_str();
+                                while let Some((prefix, _)) = scope.rsplit_once("::") {
+                                    let narrowed: Vec<usize> = found
+                                        .iter()
+                                        .copied()
+                                        .filter(|&cand| {
+                                            let cand_file =
+                                                self.definitions[cand].location.file.as_str();
+                                            let Some(&(_, cand_origin, _)) = units.get(cand_file)
+                                            else {
+                                                return false;
+                                            };
+                                            let Some(cand_pos) = cand.checked_sub(cand_origin)
+                                            else {
+                                                return false;
+                                            };
+                                            let Some(raw_ns) = overlay
+                                                .parsed(cache, cand_file)
+                                                .cpp_namespaces
+                                                .get(&cand_pos)
+                                            else {
+                                                return false;
+                                            };
+                                            if raw_ns.starts_with("::<") {
+                                                return false;
+                                            }
+                                            cpp_ns_exact(raw_ns) == prefix
+                                                || cpp_ns_elided_inline(raw_ns)
+                                                    .is_some_and(|elided| elided == prefix)
+                                        })
+                                        .collect();
+                                    if let Some(id) = unique(narrowed.into_iter()) {
+                                        return Some(id);
+                                    }
+                                    scope = prefix;
+                                }
+                            }
+                            None
                         };
                         let resolve = |sym: &str| {
                             locals
@@ -2295,15 +2447,28 @@ impl Index {
                                                         .filter(|(id, _)| !signatures.contains(id))
                                                 } else {
                                                     // Never link a qualified method call to a top-level
-                                                    // local/alias function as certain; allow only an
+                                                    // local/alias function as certain; allow an
+                                                    // unambiguous same-package Go method or an
                                                     // inferred unique-method fallback (e.g. inheritance).
-                                                    only(families.get(&(family, name)))
-                                                        .filter(|id| {
-                                                            !signatures.contains(id)
-                                                                && self.definitions[*id].kind
-                                                                    == "method"
+                                                    go_dir
+                                                        .as_ref()
+                                                        .and_then(|dir| {
+                                                            only(
+                                                                go_methods_by_name_in_dir
+                                                                    .get(&(dir.clone(), name)),
+                                                            )
+                                                            .map(|id| (id, true))
                                                         })
-                                                        .map(|id| (id, true))
+                                                        .or_else(|| {
+                                                            only(families.get(&(family, name)))
+                                                                .filter(|id| {
+                                                                    !signatures.contains(id)
+                                                                        && self.definitions[*id]
+                                                                            .kind
+                                                                            == "method"
+                                                                })
+                                                                .map(|id| (id, true))
+                                                        })
                                                 }
                                             })
                                             .or_else(|| {
@@ -2343,12 +2508,15 @@ impl Index {
         if !c_cpp_includes.is_empty() {
             let mut hdr_callables =
                 HashMap::<&str, HashMap<String, Vec<(usize, &str, bool)>>>::new();
+            let mut hdr_callables_inline =
+                HashMap::<&str, HashMap<String, Vec<(usize, &str, bool)>>>::new();
             for (&file, &(_, origin, facts)) in &units {
                 if !matches!(facts.grammar, Grammar::C | Grammar::Cpp) || !is_c_cpp_header(file) {
                     continue;
                 }
                 let parsed = overlay.parsed(cache, file);
                 let map = hdr_callables.entry(file).or_default();
+                let inline_map = hdr_callables_inline.entry(file).or_default();
                 for (pos, tag) in facts.definitions.iter().enumerate() {
                     if !matches!(tag.kind.as_str(), "function" | "method") {
                         continue;
@@ -2357,17 +2525,32 @@ impl Index {
                     if matches!(ns, Some("::<anon>" | "::<static>")) {
                         continue;
                     }
-                    let (canonical, has_ns) = match ns {
+                    let (canonical, has_ns, elided_canonical) = match ns {
                         Some(prefix) if !prefix.is_empty() => {
-                            (format!("{prefix}::{}", tag.path), true)
+                            let exact = cpp_ns_exact(prefix);
+                            let elided = cpp_ns_elided_inline(prefix).map(|e| {
+                                if e.is_empty() {
+                                    tag.path.clone()
+                                } else {
+                                    format!("{e}::{}", tag.path)
+                                }
+                            });
+                            (format!("{exact}::{}", tag.path), true, elided)
                         }
-                        _ => (tag.path.clone(), false),
+                        _ => (tag.path.clone(), false, None),
                     };
                     map.entry(canonical).or_default().push((
                         origin + pos,
                         tag.kind.as_str(),
                         has_ns,
                     ));
+                    if let Some(elided_key) = elided_canonical {
+                        inline_map.entry(elided_key).or_default().push((
+                            origin + pos,
+                            tag.kind.as_str(),
+                            has_ns,
+                        ));
+                    }
                 }
             }
 
@@ -2402,7 +2585,8 @@ impl Index {
                 }
 
                 let parsed = overlay.parsed(cache, impl_file);
-                let mut impl_callables = HashMap::<String, Vec<(usize, &str, bool)>>::new();
+                let mut impl_callables =
+                    HashMap::<String, Vec<(usize, &str, bool, Option<String>)>>::new();
                 for (pos, tag) in facts.definitions.iter().enumerate() {
                     if !matches!(tag.kind.as_str(), "function" | "method") {
                         continue;
@@ -2411,27 +2595,37 @@ impl Index {
                     if matches!(ns, Some("::<anon>" | "::<static>")) {
                         continue;
                     }
-                    let canonical = match ns {
-                        Some(prefix) if !prefix.is_empty() => format!("{prefix}::{}", tag.path),
-                        _ => tag.path.clone(),
+                    let (canonical, elided_canonical) = match ns {
+                        Some(prefix) if !prefix.is_empty() => {
+                            let exact = cpp_ns_exact(prefix);
+                            let elided = cpp_ns_elided_inline(prefix).map(|e| {
+                                if e.is_empty() {
+                                    tag.path.clone()
+                                } else {
+                                    format!("{e}::{}", tag.path)
+                                }
+                            });
+                            (format!("{exact}::{}", tag.path), elided)
+                        }
+                        _ => (tag.path.clone(), None),
                     };
                     impl_callables.entry(canonical).or_default().push((
                         origin + pos,
                         tag.kind.as_str(),
                         tag.path.contains("::"),
+                        elided_canonical,
                     ));
                 }
 
-                for (canonical, impl_entries) in impl_callables {
-                    if impl_entries.len() != 1 {
-                        continue;
-                    }
-                    let (impl_id, impl_kind, impl_has_scope) = impl_entries[0];
+                let match_in_table = |table: &HeaderCallables<'_>,
+                                      key: &str,
+                                      impl_kind: &str,
+                                      impl_has_scope: bool|
+                 -> (bool, Vec<usize>) {
                     let mut matching_decls = Vec::<usize>::new();
                     let mut ambiguous_hdr = false;
                     for &hdr in &included {
-                        let Some(entries) = hdr_callables.get(hdr).and_then(|m| m.get(&canonical))
-                        else {
+                        let Some(entries) = table.get(hdr).and_then(|m| m.get(key)) else {
                             continue;
                         };
                         if entries.len() != 1 {
@@ -2448,11 +2642,36 @@ impl Index {
                             matching_decls.push(decl_id);
                         }
                     }
+                    (ambiguous_hdr, matching_decls)
+                };
+
+                for (canonical, impl_entries) in impl_callables {
+                    if impl_entries.len() != 1 {
+                        continue;
+                    }
+                    let (impl_id, impl_kind, impl_has_scope, impl_elided) = &impl_entries[0];
+                    let (mut ambiguous_hdr, mut matching_decls) =
+                        match_in_table(&hdr_callables, &canonical, impl_kind, *impl_has_scope);
+                    if !ambiguous_hdr && matching_decls.is_empty() {
+                        (ambiguous_hdr, matching_decls) = match_in_table(
+                            &hdr_callables_inline,
+                            &canonical,
+                            impl_kind,
+                            *impl_has_scope,
+                        );
+                    }
+                    if !ambiguous_hdr
+                        && matching_decls.is_empty()
+                        && let Some(elided_key) = impl_elided.as_deref()
+                    {
+                        (ambiguous_hdr, matching_decls) =
+                            match_in_table(&hdr_callables, elided_key, impl_kind, *impl_has_scope);
+                    }
                     if !ambiguous_hdr && matching_decls.len() == 1 {
                         candidates_by_decl
                             .entry(matching_decls[0])
                             .or_default()
-                            .push(impl_id);
+                            .push(*impl_id);
                     }
                 }
             }
@@ -2774,6 +2993,7 @@ impl Index {
                     if facts.language == IdlLanguage::Prisma
                         && matches!(tag.kind.as_str(), "model" | "view")
                     {
+                        symbols.prisma_models.push(id);
                         symbols
                             .prisma_tables
                             .entry(tag.name.to_ascii_lowercase())
@@ -3368,7 +3588,7 @@ impl Index {
     }
 
     /// Whether `file` is an indexed IDL/OpenAPI schema or SQL schema file.
-    fn is_schema_file(&self, file: &str) -> bool {
+    pub(crate) fn is_schema_file(&self, file: &str) -> bool {
         self.idl_language(file).is_some() || Grammar::for_file(file) == Some(Grammar::Sql)
     }
 
@@ -3712,7 +3932,7 @@ impl Index {
     /// Direct members scoped under `type_id` in the same file (e.g. inherent
     /// methods `StickyCache::commit`, trait methods `Describe::describe`, or
     /// class constructors/methods `OrderService::create`).
-    fn owned_type_members(&self, type_id: usize) -> Vec<usize> {
+    pub(crate) fn owned_type_members(&self, type_id: usize) -> Vec<usize> {
         let def = &self.definitions[type_id];
         let prefix = format!("{}::", def.qualified);
         let Some(file_defs) = self.by_file.get(&def.location.file) else {
@@ -3839,8 +4059,8 @@ impl Index {
             let in_schema = self.is_schema_file(&node_def.location.file) && node_def.kind != "file";
             for edge in self.incoming(node) {
                 let edge_ok = is_call(edge.kind)
-                    || (in_schema
-                        && matches!(edge.kind, Kind::Data | Kind::Reference | Kind::Route))
+                    || edge.kind == Kind::Route
+                    || (in_schema && matches!(edge.kind, Kind::Data | Kind::Reference))
                     || (allow_type_ref && edge.kind == Kind::Reference);
                 if !edge_ok {
                     continue;
@@ -3871,6 +4091,23 @@ impl Index {
                     }
                     if schema_to_code_type {
                         type_seeds.insert(from);
+                        if is_type_like(&from_def.kind) {
+                            for member in self.owned_type_members(from) {
+                                let mdef = &self.definitions[member];
+                                if !keep(&mdef.location.file) {
+                                    continue;
+                                }
+                                if mdef.test || is_callable_kind(&mdef.kind) {
+                                    push(
+                                        &mut best,
+                                        &mut heap,
+                                        member,
+                                        hops + 1,
+                                        inferred || edge.inferred,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 push(
@@ -3903,7 +4140,7 @@ const MAX_RELATED_TEST_VISITED: usize = 4_096;
 
 /// Whether a definition kind represents a type or trait whose tests may
 /// reference it directly or call its owned methods/constructors.
-fn is_type_like(kind: &str) -> bool {
+pub(crate) fn is_type_like(kind: &str) -> bool {
     matches!(
         kind,
         "struct"
@@ -4205,11 +4442,117 @@ fn is_prisma_delegate_method(method: &str) -> bool {
     )
 }
 
+fn singular_compact_variants(compact: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(stem) = compact.strip_suffix("ies")
+        && stem.len() >= 2
+    {
+        out.push(format!("{stem}y"));
+    } else if compact.ends_with("sses")
+        || compact.ends_with("shes")
+        || compact.ends_with("ches")
+        || compact.ends_with("xes")
+        || compact.ends_with("zes")
+    {
+        if compact.len() >= 5 {
+            out.push(compact[..compact.len() - 2].to_owned());
+        }
+    } else if let Some(stem) = compact.strip_suffix('s')
+        && !stem.ends_with('s')
+        && stem.len() >= 3
+    {
+        out.push(stem.to_owned());
+        if let Some(es_stem) = compact.strip_suffix("ses")
+            && es_stem.len() >= 3
+        {
+            out.push(format!("{es_stem}s"));
+        }
+    }
+    out
+}
+
+fn resolve_route_target(
+    by_method: &BTreeMap<(Option<HttpMethod>, String), Vec<usize>>,
+    by_path: &BTreeMap<String, Vec<usize>>,
+    method: Option<HttpMethod>,
+    path: &str,
+) -> Option<usize> {
+    if method.is_some() {
+        if let Some(ids) = by_method.get(&(method, path.to_owned())) {
+            return only(Some(ids));
+        }
+        if let Some(ids) = by_method.get(&(None, path.to_owned())) {
+            return only(Some(ids));
+        }
+    } else {
+        if let Some(ids) = by_method.get(&(None, path.to_owned())) {
+            return only(Some(ids));
+        }
+        if let Some(ids) = by_path.get(path) {
+            return only(Some(ids));
+        }
+    }
+
+    let req_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if req_segs.is_empty() {
+        return None;
+    }
+    let match_templates = |want_method: Option<Option<HttpMethod>>| -> Option<usize> {
+        let mut best_literals = 0usize;
+        let mut matched = Vec::<usize>::new();
+        for ((cand_method, template), ids) in by_method {
+            if let Some(wm) = want_method
+                && *cand_method != wm
+            {
+                continue;
+            }
+            if !template.contains(":param") {
+                continue;
+            }
+            let mut tpl_count = 0usize;
+            let mut literals = 0usize;
+            let mut ok = true;
+            for seg in template.split('/').filter(|s| !s.is_empty()) {
+                let Some(&req) = req_segs.get(tpl_count) else {
+                    ok = false;
+                    break;
+                };
+                if seg == ":param" {
+                    // Matches any non-empty concrete segment.
+                } else if seg == req {
+                    literals += 1;
+                } else {
+                    ok = false;
+                    break;
+                }
+                tpl_count += 1;
+            }
+            if !ok || tpl_count != req_segs.len() || literals == 0 {
+                continue;
+            }
+            if literals > best_literals {
+                best_literals = literals;
+                matched.clear();
+                matched.extend(ids.iter().copied());
+            } else if literals == best_literals {
+                matched.extend(ids.iter().copied());
+            }
+        }
+        unique(matched.into_iter())
+    };
+    if method.is_some() {
+        match_templates(Some(method)).or_else(|| match_templates(Some(None)))
+    } else {
+        match_templates(Some(None)).or_else(|| match_templates(None))
+    }
+}
+
 #[derive(Default)]
 struct IdlSymbols<'a> {
     top_by_name: BTreeMap<&'a str, Vec<usize>>,
     member_by_owner: BTreeMap<(&'a str, &'a str), Vec<usize>>,
     member_by_owner_ci: BTreeMap<(&'a str, String), Vec<usize>>,
+    prisma_models: Vec<usize>,
     prisma_tables: BTreeMap<String, Vec<usize>>,
     prisma_tables_compact: BTreeMap<String, Vec<usize>>,
     openapi_schemas: BTreeMap<&'a str, Vec<usize>>,
@@ -4249,16 +4592,12 @@ impl<'a> IdlSymbols<'a> {
     }
 
     fn resolve_openapi_route(&self, method: Option<HttpMethod>, path: &str) -> Option<usize> {
-        if method.is_some() {
-            only(
-                self.openapi_routes_by_method
-                    .get(&(method, path.to_owned())),
-            )
-            .or_else(|| only(self.openapi_routes_by_method.get(&(None, path.to_owned()))))
-        } else {
-            only(self.openapi_routes_by_method.get(&(None, path.to_owned())))
-                .or_else(|| only(self.openapi_routes_by_path.get(path)))
-        }
+        resolve_route_target(
+            &self.openapi_routes_by_method,
+            &self.openapi_routes_by_path,
+            method,
+            path,
+        )
     }
 
     fn resolve_operation(&self, name: &str) -> Option<(usize, bool)> {
@@ -4356,9 +4695,20 @@ impl<'a> IdlSymbols<'a> {
     }
 
     fn resolve_prisma_table(&self, name: &str) -> Option<(usize, bool)> {
-        let lower = name.to_ascii_lowercase();
+        let short = name.rsplit_once('.').map_or(name, |(_, s)| s);
+        let lower = short.to_ascii_lowercase();
+        let compact = compact_ident_ascii(short);
         only(self.prisma_tables.get(&lower))
-            .or_else(|| only(self.prisma_tables_compact.get(&compact_ident_ascii(name))))
+            .or_else(|| only(self.prisma_tables_compact.get(&compact)))
+            .or_else(|| {
+                let mut hits = Vec::new();
+                for variant in singular_compact_variants(&compact) {
+                    if let Some(ids) = self.prisma_tables_compact.get(&variant) {
+                        hits.extend(ids.iter().copied());
+                    }
+                }
+                unique(hits.into_iter())
+            })
             .map(|id| (id, true))
     }
 }
@@ -4955,10 +5305,32 @@ fn has_static_storage_class(sig: &str) -> bool {
     false
 }
 
+fn cpp_ns_exact(ns: &str) -> String {
+    ns.split("::")
+        .map(|seg| seg.strip_prefix("inline ").unwrap_or(seg))
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn cpp_ns_elided_inline(ns: &str) -> Option<String> {
+    if !ns.contains("inline ") {
+        return None;
+    }
+    let kept: Vec<&str> = ns
+        .split("::")
+        .filter(|seg| !seg.starts_with("inline "))
+        .collect();
+    Some(kept.join("::"))
+}
+
+/// Header callables by file, then by canonical scoped name: `(definition id,
+/// kind, declared inside a namespace)`.
+type HeaderCallables<'a> = HashMap<&'a str, HashMap<String, Vec<(usize, &'a str, bool)>>>;
+
 /// Scans a C/C++ source file for enclosing `namespace` scopes and internal-linkage
 /// `static` free functions in implementation files, returning a sparse map from
-/// `defs` index to namespace prefix (`"ns"`, `"a::b"`) or internal-linkage
-/// sentinel (`"::<anon>"`, `"::<static>"`).
+/// `defs` index to namespace prefix (`"ns"`, `"a::b"`, `"a::inline v1"`) or
+/// internal-linkage sentinel (`"::<anon>"`, `"::<static>"`).
 fn extract_cpp_namespaces(
     text: &str,
     defs: &[polyglot::Definition],
@@ -4988,7 +5360,7 @@ fn extract_cpp_namespaces(
     }
 
     enum CppScope {
-        Namespace(String),
+        Namespace(Vec<(bool, String)>),
         AnonNamespace,
         Other,
     }
@@ -5013,11 +5385,16 @@ fn extract_cpp_namespaces(
                 } else {
                     let mut ns = String::new();
                     for scope in stack {
-                        if let CppScope::Namespace(part) = scope {
-                            if !ns.is_empty() {
-                                ns.push_str("::");
+                        if let CppScope::Namespace(parts) = scope {
+                            for (is_inline, part) in parts {
+                                if !ns.is_empty() {
+                                    ns.push_str("::");
+                                }
+                                if *is_inline {
+                                    ns.push_str("inline ");
+                                }
+                                ns.push_str(part);
                             }
-                            ns.push_str(part);
                         }
                     }
                     if !ns.is_empty() {
@@ -5033,7 +5410,8 @@ fn extract_cpp_namespaces(
     let mut cursor = 0usize;
     let mut at_line_start = true;
     let mut prev_using = false;
-    let mut pending_ns: Option<Vec<String>> = None;
+    let mut prev_inline = false;
+    let mut pending_ns: Option<(bool, Vec<(bool, String)>)> = None;
     let mut stack = Vec::<CppScope>::new();
 
     while i < len {
@@ -5111,6 +5489,7 @@ fn extract_cpp_namespaces(
             }
             pending_ns = None;
             prev_using = false;
+            prev_inline = false;
             at_line_start = false;
             continue;
         }
@@ -5131,6 +5510,7 @@ fn extract_cpp_namespaces(
             }
             pending_ns = None;
             prev_using = false;
+            prev_inline = false;
             at_line_start = false;
             continue;
         }
@@ -5167,18 +5547,23 @@ fn extract_cpp_namespaces(
                     }
                     pending_ns = None;
                     prev_using = false;
+                    prev_inline = false;
                     at_line_start = false;
                     continue;
                 }
             }
-            if let Some(ref mut segs) = pending_ns {
-                if ident != "inline" {
-                    segs.push(ident.to_owned());
+            if let Some((ref mut next_inline, ref mut segs)) = pending_ns {
+                if ident == "inline" {
+                    *next_inline = true;
+                } else {
+                    segs.push((*next_inline, ident.to_owned()));
+                    *next_inline = false;
                 }
             } else if ident == "namespace" && !prev_using {
-                pending_ns = Some(Vec::new());
+                pending_ns = Some((prev_inline, Vec::new()));
             }
             prev_using = ident == "using";
+            prev_inline = ident == "inline";
             at_line_start = false;
             continue;
         }
@@ -5187,6 +5572,7 @@ fn extract_cpp_namespaces(
         if b == b':' && bytes.get(i + 1) == Some(&b':') {
             i += 2;
             prev_using = false;
+            prev_inline = false;
             at_line_start = false;
             continue;
         }
@@ -5220,19 +5606,21 @@ fn extract_cpp_namespaces(
                 i += 1;
             }
             prev_using = false;
+            prev_inline = false;
             at_line_start = false;
             continue;
         }
 
         if b == b'{' {
             let scope = match pending_ns.take() {
-                Some(segs) if segs.is_empty() => CppScope::AnonNamespace,
-                Some(segs) => CppScope::Namespace(segs.join("::")),
+                Some((_, segs)) if segs.is_empty() => CppScope::AnonNamespace,
+                Some((_, segs)) => CppScope::Namespace(segs),
                 None => CppScope::Other,
             };
             stack.push(scope);
             i += 1;
             prev_using = false;
+            prev_inline = false;
             at_line_start = false;
             continue;
         }
@@ -5242,12 +5630,14 @@ fn extract_cpp_namespaces(
             stack.pop();
             i += 1;
             prev_using = false;
+            prev_inline = false;
             at_line_start = false;
             continue;
         }
 
         pending_ns = None;
         prev_using = false;
+        prev_inline = false;
         at_line_start = false;
         i += 1;
     }
@@ -6118,6 +6508,9 @@ impl<'a> Resolver<'a> {
         resolved: &mut Vec<(usize, Kind, bool)>,
     ) {
         resolved.clear();
+        if reference.kind == Kind::Data {
+            return;
+        }
         let path = &reference.path;
         if reference.inferred_receiver {
             let Some(name) = path.first() else { return };
@@ -17747,5 +18140,843 @@ mod tests {
 
         let multi_decl = index.select("multi/m.hpp::multi_fn").unwrap();
         assert_eq!(index.c_cpp_impl_of(multi_decl), None);
+    }
+
+    #[test]
+    fn nextjs_sveltekit_routes_openapi_concrete_urls_and_export_soundness() {
+        if !Grammar::TypeScript.is_available() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        write(
+            "spec/openapi.yaml",
+            concat!(
+                "openapi: 3.0.3\n",
+                "paths:\n",
+                "  /api/orders/{id}:\n",
+                "    get:\n",
+                "      operationId: getOrder\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+                "    post:\n",
+                "      operationId: updateOrder\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+                "  /api/items/{id}:\n",
+                "    get:\n",
+                "      operationId: getItem\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+                "    post:\n",
+                "      operationId: updateItem\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+            ),
+        );
+        // Next.js App Router with route group `(shop)`, HOF wrapper, and non-exported helper `DELETE`.
+        write(
+            "src/app/(shop)/api/orders/[id]/route.ts",
+            concat!(
+                "function DELETE() { return null; }\n",
+                "export async function GET(req: Request) { return Response.json({}); }\n",
+                "export const POST = withAuth(async (req: Request) => Response.json({}));\n",
+            ),
+        );
+        // SvelteKit `+server.ts` with route group and non-exported helper `PATCH`.
+        write(
+            "src/routes/(shop)/api/items/[id]/+server.ts",
+            concat!(
+                "function PATCH() { return null; }\n",
+                "export const GET = async () => Response.json({});\n",
+                "export async function POST() { return Response.json({}); }\n",
+            ),
+        );
+        // Frontend client using concrete URLs (`/api/orders/42`), template URLs, axios, ky, and negatives.
+        write(
+            "src/web/client.ts",
+            concat!(
+                "export async function loadRoutes(id: string, opts: any) {\n",
+                "  await fetch('/api/orders/42');\n",
+                "  await fetch(`/api/orders/${id}`, { method: 'POST' });\n",
+                "  await axios.get('/api/items/99');\n",
+                "  await ky.post('/api/items/99', { json: {} });\n",
+                "  await fetch('/api/orders/42', { method: 'DELETE' });\n",
+                "  await fetch('/api/items/99', { method: 'PATCH' });\n",
+                "  await fetch('/api/orders/42', opts);\n",
+                "}\n",
+            ),
+        );
+        write(
+            "tests/routes.test.ts",
+            concat!(
+                "it('fetches nextjs order', async () => {\n",
+                "  await fetch('/api/orders/42');\n",
+                "});\n",
+                "it('posts sveltekit item', async () => {\n",
+                "  await ky.post('/api/items/99', { json: {} });\n",
+                "});\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let cold = Index::open(&ws).unwrap();
+        let warm = Index::open(&ws).unwrap();
+        assert_eq!(warm.refresh.parsed, 0);
+
+        for (label, index) in [("cold", &cold), ("warm", &warm)] {
+            let next_get = index
+                .select("src/app/(shop)/api/orders/[id]/route.ts::GET")
+                .unwrap();
+            let next_post = index
+                .select("src/app/(shop)/api/orders/[id]/route.ts::POST")
+                .unwrap();
+            let next_priv_del = index
+                .select("src/app/(shop)/api/orders/[id]/route.ts::DELETE")
+                .unwrap();
+            let sk_get = index
+                .select("src/routes/(shop)/api/items/[id]/+server.ts::GET")
+                .unwrap();
+            let sk_post = index
+                .select("src/routes/(shop)/api/items/[id]/+server.ts::POST")
+                .unwrap();
+            let sk_priv_patch = index
+                .select("src/routes/(shop)/api/items/[id]/+server.ts::PATCH")
+                .unwrap();
+            let oa_get_order = index.select("spec/openapi.yaml::getOrder").unwrap();
+            let oa_post_order = index.select("spec/openapi.yaml::updateOrder").unwrap();
+            let oa_get_item = index.select("spec/openapi.yaml::getItem").unwrap();
+            let oa_post_item = index.select("spec/openapi.yaml::updateItem").unwrap();
+            let client = index.select("src/web/client.ts::loadRoutes").unwrap();
+
+            // Handlers link cleanly to their OpenAPI endpoints.
+            assert!(
+                index
+                    .outgoing(next_get)
+                    .any(|e| e.to == oa_get_order && e.kind == Kind::Route),
+                "{label}: Next.js GET -> OpenAPI getOrder"
+            );
+            assert!(
+                index
+                    .outgoing(next_post)
+                    .any(|e| e.to == oa_post_order && e.kind == Kind::Route),
+                "{label}: Next.js POST -> OpenAPI updateOrder"
+            );
+            assert!(
+                index
+                    .outgoing(sk_get)
+                    .any(|e| e.to == oa_get_item && e.kind == Kind::Route),
+                "{label}: SvelteKit GET -> OpenAPI getItem"
+            );
+            assert!(
+                index
+                    .outgoing(sk_post)
+                    .any(|e| e.to == oa_post_item && e.kind == Kind::Route),
+                "{label}: SvelteKit POST -> OpenAPI updateItem"
+            );
+
+            // Non-exported helpers are never registered as HTTP routes.
+            let registered: HashSet<usize> = index.routes().map(|(_, id)| id).collect();
+            assert!(!registered.contains(&next_priv_del), "{label}");
+            assert!(!registered.contains(&sk_priv_patch), "{label}");
+
+            // Concrete client URLs resolve cleanly to Next.js, SvelteKit, and OpenAPI!
+            let edges: Vec<(usize, usize)> = index
+                .outgoing(client)
+                .filter(|e| e.kind == Kind::Route)
+                .map(|e| (e.to, e.location.start))
+                .collect();
+            for expected in [
+                (next_get, 2),
+                (oa_get_order, 2),
+                (next_post, 3),
+                (oa_post_order, 3),
+                (sk_get, 4),
+                (oa_get_item, 4),
+                (sk_post, 5),
+                (oa_post_item, 5),
+            ] {
+                assert!(
+                    edges.contains(&expected),
+                    "{label}: missing route edge {expected:?} in {edges:?}"
+                );
+            }
+            // Soundness: private DELETE/PATCH and ambiguous unknown-method `opts` must not link.
+            assert!(
+                !edges.iter().any(|&(_, line)| matches!(line, 6..=8)),
+                "{label}: private or ambiguous HTTP call must not link: {edges:?}"
+            );
+
+            // `related_tests` traverses `Kind::Route` incoming edges on Next.js & SvelteKit handlers.
+            let next_tests: Vec<&str> = index
+                .related_tests(next_get, 10)
+                .into_iter()
+                .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                .collect();
+            assert!(
+                next_tests
+                    .iter()
+                    .any(|t| t.contains("\"fetches nextjs order\"")),
+                "{label}: Next.js GET missed direct fetch test: {next_tests:?}"
+            );
+            let sk_tests: Vec<&str> = index
+                .related_tests(sk_post, 10)
+                .into_iter()
+                .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                .collect();
+            assert!(
+                sk_tests
+                    .iter()
+                    .any(|t| t.contains("\"posts sveltekit item\"")),
+                "{label}: SvelteKit POST missed direct ky.post test: {sk_tests:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn orm_to_sql_prisma_and_rust_data_refs_resolve_cleanly() {
+        if !Grammar::Sql.is_available() || !Grammar::TypeScript.is_available() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        write(
+            "db/schema.sql",
+            concat!(
+                "CREATE TABLE purchase_orders (id INT PRIMARY KEY, total INT);\n",
+                "CREATE TABLE app.order_items (id INT PRIMARY KEY, order_id INT REFERENCES purchase_orders(id));\n",
+                "CREATE VIEW active_orders AS SELECT id FROM purchase_orders;\n",
+            ),
+        );
+        write(
+            "prisma/schema.prisma",
+            concat!("model PurchaseOrder {\n", "  id Int @id\n", "}\n",),
+        );
+        write(
+            "src/db/schema.ts",
+            "export const purchaseOrders = pgTable(\"purchase_orders\", { id: serial(\"id\") });\n",
+        );
+        write(
+            "src/repo/kysely.ts",
+            concat!(
+                "export function queryKysely(db: any) {\n",
+                "  return db.selectFrom(\"purchase_orders\").selectAll();\n",
+                "}\n",
+                "export function queryKnex(knex: any) {\n",
+                "  return knex(\"purchase_orders\").select();\n",
+                "}\n",
+                "@Entity(\"purchase_orders\")\n",
+                "export class OrderEntity {\n",
+                "  static recent() { return []; }\n",
+                "}\n",
+            ),
+        );
+        write(
+            "tests/orm.test.ts",
+            concat!(
+                "import { OrderEntity } from '../src/repo/kysely';\n",
+                "it('lists recent orders', () => {\n",
+                "  OrderEntity.recent();\n",
+                "});\n",
+            ),
+        );
+        if Grammar::Python.is_available() {
+            write(
+                "py/models.py",
+                concat!(
+                    "class SaOrder(Base):\n",
+                    "    __tablename__ = \"purchase_orders\"\n",
+                    "    @classmethod\n",
+                    "    def load_all(cls): return []\n",
+                    "class DjangoOrder(models.Model):\n",
+                    "    class Meta:\n",
+                    "        db_table = \"purchase_orders\"\n",
+                ),
+            );
+            write(
+                "py/test_models.py",
+                concat!(
+                    "from py.models import SaOrder\n",
+                    "def test_sa_load():\n",
+                    "    SaOrder.load_all()\n",
+                ),
+            );
+        }
+        if Grammar::Java.is_available() {
+            write(
+                "java/OrderJpa.java",
+                "@Table(name = \"purchase_orders\")\npublic class OrderJpa {}\n",
+            );
+        }
+        if Grammar::Ruby.is_available() {
+            write(
+                "rb/order.rb",
+                "class OrderRecord < ApplicationRecord\n  self.table_name = \"purchase_orders\"\nend\n",
+            );
+        }
+        if Grammar::Php.is_available() {
+            write(
+                "php/Order.php",
+                "<?php\nclass OrderModel extends Model {\n  protected $table = 'purchase_orders';\n}\n",
+            );
+        }
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        let sql_orders = index.select("db/schema.sql::purchase_orders").unwrap();
+        let prisma_order = index.select("prisma/schema.prisma::PurchaseOrder").unwrap();
+        let has_data = |from_id: usize, to_id: usize| {
+            index
+                .outgoing(from_id)
+                .any(|e| e.to == to_id && e.kind == Kind::Data && e.inferred)
+        };
+
+        // Prisma model bridges to SQL table.
+        assert!(
+            has_data(prisma_order, sql_orders),
+            "Prisma PurchaseOrder must bridge to SQL purchase_orders"
+        );
+        // TS Drizzle (file-scope), Kysely, Knex, TypeORM all resolve to SQL purchase_orders.
+        for sym in [
+            "src/db/schema.ts",
+            "src/repo/kysely.ts::queryKysely",
+            "src/repo/kysely.ts::queryKnex",
+            "src/repo/kysely.ts::OrderEntity",
+        ] {
+            let id = index.select(sym).unwrap();
+            assert!(has_data(id, sql_orders), "{sym} -> SQL purchase_orders");
+        }
+        if Grammar::Python.is_available() {
+            for sym in ["py/models.py::SaOrder", "py/models.py::DjangoOrder"] {
+                let id = index.select(sym).unwrap();
+                assert!(has_data(id, sql_orders), "{sym} -> SQL purchase_orders");
+            }
+        }
+        if Grammar::Java.is_available() {
+            let id = index.select("java/OrderJpa.java::OrderJpa").unwrap();
+            assert!(has_data(id, sql_orders), "Java JPA -> SQL purchase_orders");
+        }
+        if Grammar::Ruby.is_available() {
+            let id = index.select("rb/order.rb::OrderRecord").unwrap();
+            assert!(
+                has_data(id, sql_orders),
+                "Ruby ActiveRecord -> SQL purchase_orders"
+            );
+        }
+        if Grammar::Php.is_available() {
+            let id = index.select("php/Order.php::OrderModel").unwrap();
+            assert!(
+                has_data(id, sql_orders),
+                "PHP Eloquent -> SQL purchase_orders"
+            );
+        }
+
+        // `related_tests` from SQL table walks through ORM model owned methods to TS & Python tests.
+        let sql_tests: Vec<&str> = index
+            .related_tests(sql_orders, 20)
+            .into_iter()
+            .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+            .collect();
+        assert!(
+            sql_tests
+                .iter()
+                .any(|t| t.contains("\"lists recent orders\"")),
+            "SQL table missed TypeORM owned-method test: {sql_tests:?}"
+        );
+        if Grammar::Python.is_available() {
+            assert!(
+                sql_tests.iter().any(|t| t.ends_with("test_sa_load")),
+                "SQL table missed SQLAlchemy owned-method test: {sql_tests:?}"
+            );
+        }
+
+        // W32-5 Rust `Kind::Data` refs (`sqlx::query!`, `#[sea_orm]`, file-scope `diesel::table!`)
+        // resolve cleanly to SQL tables and never falsely match same-named Rust symbols!
+        let mut cache = Cache {
+            version: VERSION,
+            files: BTreeMap::new(),
+            skipped_binaries: BTreeMap::new(),
+        };
+        let mut parsers = Parsers::default();
+        let sql_facts = parsers
+            .parse(
+                Grammar::Sql,
+                "CREATE TABLE purchase_orders (id INT);\nCREATE TABLE app.order_items (id INT);\n",
+            )
+            .unwrap();
+        cache.files.insert(
+            "db/schema.sql".into(),
+            Parsed {
+                digest: "sql".into(),
+                syntax: Syntax::default(),
+                error: None,
+                foreign: Some(sql_facts),
+                helm: None,
+                idl: None,
+                cpp_namespaces: BTreeMap::new(),
+                fingerprint: Fingerprint::default(),
+                stamp: None,
+            },
+        );
+        let rust_syntax = Syntax {
+            symbols: vec![
+                rust_syntax::Symbol {
+                    bytes: 0..10,
+                    name: "purchase_orders".into(),
+                    path: vec!["purchase_orders".into()],
+                    kind: "function".into(),
+                    start: 1,
+                    end: 1,
+                    declaration: 1,
+                    test: false,
+                },
+                rust_syntax::Symbol {
+                    bytes: 11..30,
+                    name: "load_orders".into(),
+                    path: vec!["load_orders".into()],
+                    kind: "function".into(),
+                    start: 2,
+                    end: 4,
+                    declaration: 2,
+                    test: false,
+                },
+            ],
+            references: vec![
+                Reference {
+                    path: vec!["purchase_orders".into()],
+                    module: Vec::new(),
+                    from: Some(1),
+                    kind: Kind::Data,
+                    line: 3,
+                    inferred_receiver: false,
+                },
+                Reference {
+                    path: vec!["app".into(), "order_items".into()],
+                    module: Vec::new(),
+                    from: None,
+                    kind: Kind::Data,
+                    line: 6,
+                    inferred_receiver: false,
+                },
+            ],
+            ..Syntax::default()
+        };
+        cache.files.insert(
+            "src/lib.rs".into(),
+            Parsed {
+                digest: "rs".into(),
+                syntax: rust_syntax,
+                error: None,
+                foreign: None,
+                helm: None,
+                idl: None,
+                cpp_namespaces: BTreeMap::new(),
+                fingerprint: Fingerprint::default(),
+                stamp: None,
+            },
+        );
+        let mut manifests = BTreeMap::new();
+        manifests.insert(
+            "Cargo.toml".into(),
+            "[package]\nname = \"rustsql\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                .parse()
+                .unwrap(),
+        );
+        let (rust_idx, _) = Index::assemble(
+            &cache,
+            &manifests,
+            &ProjectConfigs::default(),
+            Refresh::default(),
+            &Overlay::default(),
+        );
+        let rs_fn = rust_idx.select("rustsql::load_orders").unwrap();
+        let rs_shadow = rust_idx.select("rustsql::purchase_orders").unwrap();
+        let sql_po = rust_idx.select("db/schema.sql::purchase_orders").unwrap();
+        let sql_items = rust_idx.select("db/schema.sql::app.order_items").unwrap();
+        assert!(
+            rust_idx
+                .outgoing(rs_fn)
+                .any(|e| e.to == sql_po && e.kind == Kind::Data && e.inferred),
+            "Rust Kind::Data must link load_orders -> db/schema.sql::purchase_orders"
+        );
+        assert!(
+            !rust_idx.outgoing(rs_fn).any(|e| e.to == rs_shadow),
+            "Rust Kind::Data must never falsely resolve to same-named Rust fn purchase_orders"
+        );
+        assert!(
+            rust_idx.incoming(sql_items).any(|e| e.from.is_none()
+                && e.kind == Kind::Data
+                && e.location.file == "src/lib.rs"
+                && e.location.start == 6),
+            "file-scope Rust Kind::Data (`diesel::table!`) must link to app.order_items"
+        );
+
+        // Prisma-only fallback (no `.sql` file): ORM `"app.purchase_orders"` resolves to `model PurchaseOrder`.
+        let dir2 = TempDir::new().unwrap();
+        fs::create_dir_all(dir2.path().join("prisma")).unwrap();
+        fs::create_dir_all(dir2.path().join("src")).unwrap();
+        fs::write(
+            dir2.path().join("prisma/schema.prisma"),
+            "model PurchaseOrder {\n  id Int @id\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir2.path().join("src/repo.ts"),
+            "export function findOrders(db: any) {\n  return db.selectFrom(\"app.purchase_orders\").selectAll();\n}\n",
+        )
+        .unwrap();
+        let ws2 = Workspace::discover(Some(&dir2.path().canonicalize().unwrap())).unwrap();
+        let idx2 = Index::open(&ws2).unwrap();
+        let repo2 = idx2.select("src/repo.ts::findOrders").unwrap();
+        let po2 = idx2.select("prisma/schema.prisma::PurchaseOrder").unwrap();
+        assert!(
+            idx2.outgoing(repo2)
+                .any(|e| e.to == po2 && e.kind == Kind::Data && e.inferred),
+            "ORM app.purchase_orders must fall back cleanly to Prisma model PurchaseOrder"
+        );
+    }
+
+    #[test]
+    fn go_generics_defer_python_async_fixture_and_cpp_template_nested_ns_index() {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+
+        // 1. Go generic receiver methods (`Repo[T]`), embedded generic struct (`OrderRepo`), `defer`/`go`.
+        if Grammar::Go.is_available() {
+            write("go.mod", "module example.com/demo\n\ngo 1.22\n");
+            write(
+                "app/repo.go",
+                concat!(
+                    "package app\n",
+                    "type Order struct{}\n",
+                    "func (o *Order) Total() int { return 1 }\n",
+                    "type Repo[T any] struct { latest *T }\n",
+                    "func NewRepo[T any]() *Repo[T] { return &Repo[T]{} }\n",
+                    "func (r *Repo[T]) Save(v *T) { r.latest = v }\n",
+                    "func (r *Repo[T]) Close() {}\n",
+                    "func (r *Repo[T]) Flush() {}\n",
+                    "func (r *Repo[T]) First() *T { return r.latest }\n",
+                    "type OrderRepo struct { *Repo[Order] }\n",
+                ),
+            );
+            write(
+                "app/service.go",
+                concat!(
+                    "package app\n",
+                    "func ProcessOrder(o *Order) int {\n",
+                    "\trepo := &Repo[Order]{}\n",
+                    "\tdefer repo.Close()\n",
+                    "\tgo repo.Flush()\n",
+                    "\trepo.Save(o)\n",
+                    "\treturn repo.First().Total()\n",
+                    "}\n",
+                    "func UseEmbedded(o *Order) {\n",
+                    "\tor := &OrderRepo{}\n",
+                    "\tor.Save(o)\n",
+                    "}\n",
+                ),
+            );
+            write(
+                "app/service_test.go",
+                concat!(
+                    "package app\n",
+                    "import \"testing\"\n",
+                    "func TestProcessOrder(t *testing.T) {\n",
+                    "\tProcessOrder(&Order{})\n",
+                    "}\n",
+                    "func TestEmbeddedOrder(t *testing.T) {\n",
+                    "\tUseEmbedded(&Order{})\n",
+                    "}\n",
+                ),
+            );
+            // Another package with its own `Save` method to prove same-package disambiguation.
+            write(
+                "billing/inv.go",
+                "package billing\ntype Invoice struct{}\nfunc (i *Invoice) Save() {}\n",
+            );
+        }
+
+        // 2. Python `@pytest.fixture` + `@pytest_asyncio.fixture`.
+        if Grammar::Python.is_available() {
+            write(
+                "pyapp/service.py",
+                concat!(
+                    "class OrderService:\n",
+                    "    def create(self): return 1\n",
+                    "class ApiClient:\n",
+                    "    async def fetch(self): return 2\n",
+                ),
+            );
+            write(
+                "pyapp/test_service.py",
+                concat!(
+                    "import pytest\n",
+                    "from typing import AsyncIterator\n",
+                    "from pyapp.service import OrderService, ApiClient\n",
+                    "@pytest.fixture\n",
+                    "def order_service() -> OrderService:\n",
+                    "    return OrderService()\n",
+                    "@pytest_asyncio.fixture\n",
+                    "async def api_client() -> AsyncIterator[ApiClient]:\n",
+                    "    yield ApiClient()\n",
+                    "def test_fixture_create(order_service):\n",
+                    "    assert order_service.create() == 1\n",
+                    "async def test_async_fixture_fetch(api_client):\n",
+                    "    assert await api_client.fetch() == 2\n",
+                ),
+            );
+        }
+
+        // 3. C++ templated member definitions + nested namespaces + inline namespace + overload/ambiguity guards.
+        if Grammar::Cpp.is_available() {
+            write(
+                "cpp/orders_repo.hpp",
+                concat!(
+                    "#pragma once\n",
+                    "namespace a::b {\n",
+                    "template <typename T>\n",
+                    "class Repo {\n",
+                    "public:\n",
+                    "  void save(const T& item);\n",
+                    "  void validate(const T& item);\n",
+                    "  void overloaded(int x);\n",
+                    "  void overloaded(double x);\n",
+                    "};\n",
+                    "void audit();\n",
+                    "}\n",
+                ),
+            );
+            write(
+                "cpp/billing_repo.hpp",
+                concat!(
+                    "#pragma once\n",
+                    "namespace c::d {\n",
+                    "template <typename T>\n",
+                    "class Repo {\n",
+                    "public:\n",
+                    "  void save(const T& item);\n",
+                    "  void validate(const T& item);\n",
+                    "};\n",
+                    "void audit();\n",
+                    "}\n",
+                ),
+            );
+            write(
+                "cpp/orders_repo.cpp",
+                concat!(
+                    "#include \"orders_repo.hpp\"\n",
+                    "#include \"billing_repo.hpp\"\n",
+                    "template <typename T>\n",
+                    "void a::b::Repo<T>::validate(const T& item) {\n",
+                    "  a::b::audit();\n",
+                    "}\n",
+                    "template <typename T>\n",
+                    "void a::b::Repo<T>::save(const T& item) {\n",
+                    "  this->validate(item);\n",
+                    "}\n",
+                    "template <typename T>\n",
+                    "void a::b::Repo<T>::overloaded(int x) {}\n",
+                    "void a::b::audit() {}\n",
+                ),
+            );
+            write(
+                "cpp/inline_repo.hpp",
+                concat!(
+                    "#pragma once\n",
+                    "namespace core {\n",
+                    "inline namespace v1 {\n",
+                    "template <typename T>\n",
+                    "class Store {\n",
+                    "public:\n",
+                    "  void put(const T& v);\n",
+                    "};\n",
+                    "}\n",
+                    "}\n",
+                ),
+            );
+            write(
+                "cpp/inline_repo.cpp",
+                concat!(
+                    "#include \"inline_repo.hpp\"\n",
+                    "template <typename T>\n",
+                    "void core::Store<T>::put(const T& v) {}\n",
+                ),
+            );
+            // Ambiguous dual inline namespaces must never merge.
+            write(
+                "cpp/ambig_inline.hpp",
+                concat!(
+                    "#pragma once\n",
+                    "namespace ambig {\n",
+                    "inline namespace v1 { void ping(); }\n",
+                    "inline namespace v2 { void ping(); }\n",
+                    "}\n",
+                ),
+            );
+            write(
+                "cpp/ambig_inline.cpp",
+                "#include \"ambig_inline.hpp\"\nvoid ambig::ping() {}\n",
+            );
+        }
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let cold = Index::open(&ws).unwrap();
+        let warm = Index::open(&ws).unwrap();
+        assert_eq!(warm.refresh.parsed, 0);
+
+        for (label, index) in [("cold", &cold), ("warm", &warm)] {
+            if Grammar::Go.is_available() {
+                for sym in [
+                    "app/repo.go::Repo::Save",
+                    "app/repo.go::Repo::Close",
+                    "app/repo.go::Repo::Flush",
+                    "app/repo.go::Order::Total",
+                ] {
+                    let id = index.select(sym).unwrap();
+                    let tests: Vec<&str> = index
+                        .related_tests(id, 10)
+                        .into_iter()
+                        .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                        .collect();
+                    assert!(
+                        tests.iter().any(|t| t.ends_with("TestProcessOrder")),
+                        "{label}: Go {sym} missed TestProcessOrder in {tests:?}"
+                    );
+                }
+                let save_id = index.select("app/repo.go::Repo::Save").unwrap();
+                let save_tests: Vec<&str> = index
+                    .related_tests(save_id, 10)
+                    .into_iter()
+                    .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                    .collect();
+                assert!(
+                    save_tests.iter().any(|t| t.ends_with("TestEmbeddedOrder")),
+                    "{label}: Go Repo::Save missed embedded OrderRepo TestEmbeddedOrder: {save_tests:?}"
+                );
+            }
+
+            if Grammar::Python.is_available() {
+                let create_id = index
+                    .select("pyapp/service.py::OrderService::create")
+                    .unwrap();
+                let create_tests: Vec<&str> = index
+                    .related_tests(create_id, 10)
+                    .into_iter()
+                    .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                    .collect();
+                assert!(
+                    create_tests
+                        .iter()
+                        .any(|t| t.ends_with("test_fixture_create")),
+                    "{label}: Python OrderService::create missed @pytest.fixture test: {create_tests:?}"
+                );
+
+                let fetch_id = index.select("pyapp/service.py::ApiClient::fetch").unwrap();
+                let fetch_tests: Vec<&str> = index
+                    .related_tests(fetch_id, 10)
+                    .into_iter()
+                    .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                    .collect();
+                assert!(
+                    fetch_tests
+                        .iter()
+                        .any(|t| t.ends_with("test_async_fixture_fetch")),
+                    "{label}: Python ApiClient::fetch missed @pytest_asyncio.fixture test: {fetch_tests:?}"
+                );
+            }
+
+            if Grammar::Cpp.is_available() {
+                let a_save_decl = index.select("cpp/orders_repo.hpp::Repo::save").unwrap();
+                let a_save_impl = index
+                    .select("cpp/orders_repo.cpp::a::b::Repo::save")
+                    .unwrap();
+                let a_val_decl = index.select("cpp/orders_repo.hpp::Repo::validate").unwrap();
+                let a_val_impl = index
+                    .select("cpp/orders_repo.cpp::a::b::Repo::validate")
+                    .unwrap();
+                let a_audit_decl = index.select("cpp/orders_repo.hpp::audit").unwrap();
+                let a_audit_impl = index.select("cpp/orders_repo.cpp::a::b::audit").unwrap();
+                let c_save_decl = index.select("cpp/billing_repo.hpp::Repo::save").unwrap();
+
+                // Templated nested-namespace `.hpp` <-> `.cpp` bridging.
+                assert_eq!(
+                    index.c_cpp_impl_of(a_save_decl),
+                    Some(a_save_impl),
+                    "{label}"
+                );
+                assert_eq!(index.c_cpp_impl_of(a_val_decl), Some(a_val_impl), "{label}");
+                assert_eq!(
+                    index.c_cpp_impl_of(a_audit_decl),
+                    Some(a_audit_impl),
+                    "{label}"
+                );
+                // Distinct namespace `c::d::Repo::save` must never cross-link!
+                assert_eq!(index.c_cpp_impl_of(c_save_decl), None, "{label}");
+
+                // Namespace-aware `this->validate(item)` and `a::b::audit()` resolve cleanly
+                // even when BOTH `orders_repo.hpp` (`a::b`) and `billing_repo.hpp` (`c::d`) are included!
+                assert!(
+                    index
+                        .outgoing(a_save_impl)
+                        .any(|e| e.to == a_val_decl && !e.inferred),
+                    "{label}: a::b::Repo<T>::save -> this->validate() must disambiguate to a::b"
+                );
+                assert!(
+                    index
+                        .outgoing(a_val_impl)
+                        .any(|e| e.to == a_audit_decl && !e.inferred),
+                    "{label}: a::b::Repo<T>::validate -> a::b::audit() must disambiguate to a::b"
+                );
+
+                // Distinct overloads `overloaded(int)` / `overloaded(double)` must NEVER falsely merge!
+                let overload_impl = index
+                    .select("cpp/orders_repo.cpp::a::b::Repo::overloaded")
+                    .unwrap();
+                assert_eq!(
+                    index.c_cpp_decl_of(overload_impl),
+                    None,
+                    "{label}: overloaded C++ methods must never falsely bridge"
+                );
+
+                // Inline namespace elision `core::inline v1::Store<T>::put` <-> `core::Store<T>::put`.
+                let put_decl = index.select("cpp/inline_repo.hpp::Store::put").unwrap();
+                let put_impl = index
+                    .select("cpp/inline_repo.cpp::core::Store::put")
+                    .unwrap();
+                assert_eq!(
+                    index.c_cpp_impl_of(put_decl),
+                    Some(put_impl),
+                    "{label}: inline namespace templated member bridge"
+                );
+
+                // Ambiguous dual inline namespaces (`v1` + `v2`) must NOT merge.
+                let ambig_impl = index.select("cpp/ambig_inline.cpp::ambig::ping").unwrap();
+                assert_eq!(
+                    index.c_cpp_decl_of(ambig_impl),
+                    None,
+                    "{label}: ambiguous inline namespaces must not bridge"
+                );
+            }
+        }
     }
 }

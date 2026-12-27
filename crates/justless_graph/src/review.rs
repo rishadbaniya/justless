@@ -915,17 +915,19 @@ impl<'a> ReviewGraph<'a> {
         let self_comm = self.community_of[id];
 
         let mut other_langs = BTreeSet::<&'static str>::new();
+        let mut has_route_bridge = false;
         let mut in_comms = BTreeSet::<usize>::new();
         let mut out_comms = BTreeSet::<usize>::new();
         let mut in_areas = BTreeSet::<usize>::new();
         let mut out_areas = BTreeSet::<usize>::new();
 
-        let mut inspect = |other: usize, incoming: bool| {
+        let mut inspect = |other: usize, incoming: bool, edge_kind: Kind| {
             if other == id {
                 return;
             }
             let other_def = &index.definitions[other];
-            if !central(other_def) {
+            let data_file_bridge = edge_kind == Kind::Data && other_def.kind == "file";
+            if !central(other_def) && !data_file_bridge {
                 return;
             }
             let other_fid = self.files.def_file[other];
@@ -936,6 +938,12 @@ impl<'a> ReviewGraph<'a> {
                 .unwrap_or("text");
             if other_lang != self_lang {
                 other_langs.insert(other_lang);
+            }
+            if data_file_bridge {
+                return;
+            }
+            if edge_kind == Kind::Route {
+                has_route_bridge = true;
             }
             if let (Some(c1), Some(c2)) = (self_comm, self.community_of[other])
                 && c1 != c2
@@ -964,22 +972,37 @@ impl<'a> ReviewGraph<'a> {
                 || self_is_idl
                     != is_idl_file(index, self.files.files[self.files.def_file[other]].path)
         };
+        let mut file_data_langs = Vec::<&'static str>::new();
         for edge in index.incoming(id) {
-            if let Some(from) = edge.from
-                && structural(edge, from)
-            {
-                inspect(from, true);
+            if let Some(from) = edge.from {
+                if structural(edge, from) {
+                    inspect(from, true, edge.kind);
+                }
+            } else if edge.kind == Kind::Data {
+                let other_fid = self.files.id_of(&edge.location.file);
+                let other_meta = &self.files.files[other_fid];
+                let other_lang = other_meta
+                    .indexed_lang
+                    .or(other_meta.lang)
+                    .unwrap_or("text");
+                if other_lang != self_lang {
+                    file_data_langs.push(other_lang);
+                }
             }
         }
         for edge in index.outgoing(id) {
             if structural(edge, edge.to) {
-                inspect(edge.to, false);
+                inspect(edge.to, false, edge.kind);
             }
         }
+        other_langs.extend(file_data_langs);
 
         if !other_langs.is_empty() {
             let langs: Vec<&str> = other_langs.into_iter().collect();
             return (true, true, Some(format!("{self_lang}↔{}", langs.join("/"))));
+        }
+        if has_route_bridge {
+            return (true, false, Some("HTTP".to_owned()));
         }
         let cross_comm = (!in_comms.is_empty() && !out_comms.is_empty()) || in_comms.len() >= 2;
         if cross_comm {
@@ -1120,6 +1143,7 @@ fn tests_for_symbol<'a>(index: &'a Index, id: usize, walk_depth: usize) -> Symbo
     let mut seen_symbols = HashSet::<usize>::with_capacity(32);
     let mut seen_scopes = HashSet::<&'a str>::new();
     let mut bridged_types = HashSet::<usize>::new();
+    let mut data_orm_types = HashSet::<usize>::new();
     seen_symbols.insert(id);
     let mut frontier: Vec<(usize, bool, bool)> =
         vec![(id, false, parent_rust_trait(index, id).is_some())];
@@ -1161,9 +1185,19 @@ fn tests_for_symbol<'a>(index: &'a Index, id: usize, walk_depth: usize) -> Symbo
                     *link = (edge, edge_possible);
                 }
             };
+            let curr_in_schema =
+                index.is_schema_file(curr_file) && definitions[curr].kind != "file";
             for edge in index.incoming(curr) {
                 let key = match edge.from {
-                    Some(from) if from != curr => Dependent::Symbol(from),
+                    Some(from) if from != curr => {
+                        if curr_in_schema
+                            && edge.kind == Kind::Data
+                            && crate::index::is_type_like(&definitions[from].kind)
+                        {
+                            data_orm_types.insert(from);
+                        }
+                        Dependent::Symbol(from)
+                    }
                     Some(_) => continue,
                     None if edge.location.file != *curr_file => {
                         Dependent::Scope(edge.location.file.as_str())
@@ -1171,6 +1205,27 @@ fn tests_for_symbol<'a>(index: &'a Index, id: usize, walk_depth: usize) -> Symbo
                     None => continue,
                 };
                 consider(key, edge, curr_possible || edge.inferred);
+            }
+            if data_orm_types.contains(&curr) {
+                for member in index.owned_type_members(curr) {
+                    let mdef = &definitions[member];
+                    if mdef.test {
+                        record_test(&mut found, member, hop, curr_possible);
+                    }
+                    for edge in index.incoming(member) {
+                        let key = match edge.from {
+                            Some(from) if from != curr && from != member => Dependent::Symbol(from),
+                            Some(_) => continue,
+                            None if edge.location.file != *curr_file
+                                && edge.location.file != mdef.location.file =>
+                            {
+                                Dependent::Scope(edge.location.file.as_str())
+                            }
+                            None => continue,
+                        };
+                        consider(key, edge, curr_possible || edge.inferred);
+                    }
+                }
             }
             if expand_trait_dispatch {
                 for edge in index.outgoing(curr) {
@@ -8151,5 +8206,371 @@ mod tests {
                 .any(|b| b["dependent"]["name"] == "on_legacy_order"),
             "blast radius must surface Python consumer of deleted AsyncAPI channel:\n{del_text}\n{del_json:#}"
         );
+    }
+
+    #[test]
+    fn review_nextjs_sveltekit_http_and_openapi_bridges_zero_coverage_gaps() {
+        if !Grammar::TypeScript.is_available() {
+            return;
+        }
+        let (_dir, root) = init_git_repo(&[
+            (
+                "package.json",
+                "{\"name\":\"web\",\"devDependencies\":{\"vitest\":\"^1.0.0\"}}\n",
+            ),
+            (
+                "spec/openapi.yaml",
+                concat!(
+                    "openapi: 3.0.3\n",
+                    "paths:\n",
+                    "  /api/items/{id}:\n",
+                    "    post:\n",
+                    "      operationId: updateItem\n",
+                    "      responses:\n",
+                    "        '200':\n",
+                    "          description: ok\n",
+                ),
+            ),
+            (
+                "src/app/api/orders/[id]/route.ts",
+                concat!(
+                    "export async function GET(req: Request) {\n",
+                    "  return Response.json({ ok: true });\n",
+                    "}\n",
+                    "export async function DELETE(req: Request) {\n",
+                    "  return Response.json({ deleted: true });\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/routes/api/items/[id]/+server.ts",
+                concat!(
+                    "export async function POST() {\n",
+                    "  return Response.json({ saved: true });\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/web/orders.ts",
+                concat!(
+                    "export function fetchOrder() {\n",
+                    "  return fetch('/api/orders/42');\n",
+                    "}\n",
+                    "export function removeOrder() {\n",
+                    "  return fetch('/api/orders/42', { method: 'DELETE' });\n",
+                    "}\n",
+                    "export function saveItem() {\n",
+                    "  return ky.post('/api/items/7', { json: {} });\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/web/orders.test.ts",
+                concat!(
+                    "import { fetchOrder, saveItem } from './orders';\n",
+                    "it('fetches order and saves item', () => {\n",
+                    "  fetchOrder();\n",
+                    "  saveItem();\n",
+                    "});\n",
+                ),
+            ),
+        ]);
+
+        // 1. Edit same-language Next.js route handler `GET` (no OpenAPI spec for `/api/orders`):
+        //    surfaces `[bridge:HTTP]`, frontend caller in blast radius, Vitest test, and ZERO coverage gaps.
+        fs::write(
+            root.join("src/app/api/orders/[id]/route.ts"),
+            concat!(
+                "export async function GET(req: Request) {\n",
+                "  return Response.json({ ok: true, v: 2 });\n",
+                "}\n",
+                "export async function DELETE(req: Request) {\n",
+                "  return Response.json({ deleted: true });\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let (next_json, next_text) = review_json_and_text(&root, 2);
+        assert!(
+            next_text.contains("[bridge:HTTP]"),
+            "Next.js same-language HTTP route must emit [bridge:HTTP]:\n{next_text}"
+        );
+        assert!(
+            next_json["untested_symbols"].as_array().unwrap().is_empty(),
+            "covered Next.js GET handler must emit zero coverage gaps:\n{next_text}\n{next_json:#}"
+        );
+        assert!(
+            next_json["blast_radius"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["dependent"]["name"] == "fetchOrder"),
+            "Next.js blast radius missed frontend caller:\n{next_text}"
+        );
+
+        // 2. Edit OpenAPI `/api/items/{id}` bound to SvelteKit `+server.ts::POST`:
+        //    surfaces `[bridge:OpenAPI↔TypeScript]`, SvelteKit handler + client, and ZERO coverage gaps.
+        git(
+            &root,
+            &["checkout", "--", "src/app/api/orders/[id]/route.ts"],
+        );
+        fs::write(
+            root.join("spec/openapi.yaml"),
+            concat!(
+                "openapi: 3.0.3\n",
+                "paths:\n",
+                "  /api/items/{id}:\n",
+                "    post:\n",
+                "      operationId: updateItem\n",
+                "      summary: Update item\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+            ),
+        )
+        .unwrap();
+        let (oa_json, oa_text) = review_json_and_text(&root, 2);
+        assert!(
+            oa_text.contains("[bridge:OpenAPI↔TypeScript]"),
+            "OpenAPI -> SvelteKit must emit [bridge:OpenAPI↔TypeScript]:\n{oa_text}"
+        );
+        assert!(
+            oa_json["untested_symbols"].as_array().unwrap().is_empty(),
+            "OpenAPI edit must emit zero coverage gaps:\n{oa_text}"
+        );
+        let oa_blast = oa_json["blast_radius"].as_array().unwrap();
+        assert!(
+            oa_blast.iter().any(|b| b["dependent"]["name"] == "POST"
+                && b["dependent"]["file"] == "src/routes/api/items/[id]/+server.ts"),
+            "OpenAPI blast radius missed SvelteKit POST handler:\n{oa_text}\n{oa_blast:#?}"
+        );
+
+        // 3. Delete Next.js `DELETE` route handler: surfaces external caller `removeOrder`.
+        git(&root, &["checkout", "--", "spec/openapi.yaml"]);
+        fs::write(
+            root.join("src/app/api/orders/[id]/route.ts"),
+            "export async function GET(req: Request) {\n  return Response.json({ ok: true });\n}\n",
+        )
+        .unwrap();
+        let (del_json, del_text) = review_json_and_text(&root, 2);
+        assert!(
+            del_json["blast_radius"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["dependent"]["name"] == "removeOrder"),
+            "deleting Next.js DELETE handler must surface removeOrder caller:\n{del_text}\n{del_json:#}"
+        );
+    }
+
+    #[test]
+    fn review_sql_table_edit_traces_all_orm_languages_prisma_and_cpp_templates() {
+        if !Grammar::Sql.is_available() || !Grammar::TypeScript.is_available() {
+            return;
+        }
+        let mut files: Vec<(&str, &str)> = vec![
+            (
+                "package.json",
+                "{\"name\":\"orm\",\"devDependencies\":{\"vitest\":\"^1.0.0\"}}\n",
+            ),
+            (
+                "db/schema.sql",
+                "CREATE TABLE purchase_orders (\n  id INT PRIMARY KEY,\n  total INT\n);\n",
+            ),
+            (
+                "prisma/schema.prisma",
+                "model PurchaseOrder {\n  id Int @id\n}\n",
+            ),
+            (
+                "src/db/schema.ts",
+                "export const purchaseOrders = pgTable(\"purchase_orders\", { id: serial(\"id\") });\n",
+            ),
+            (
+                "src/repo/orders.ts",
+                concat!(
+                    "export function listOrders(db: any) {\n",
+                    "  return db.selectFrom(\"purchase_orders\").selectAll();\n",
+                    "}\n",
+                    "@Entity(\"purchase_orders\")\n",
+                    "export class OrderEntity {\n",
+                    "  static findActive() { return []; }\n",
+                    "}\n",
+                    "export function activeTotals() {\n",
+                    "  return OrderEntity.findActive();\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/repo/orders.test.ts",
+                concat!(
+                    "import { activeTotals } from './orders';\n",
+                    "it('loads active orders', () => {\n",
+                    "  activeTotals();\n",
+                    "});\n",
+                ),
+            ),
+        ];
+        if Grammar::Python.is_available() {
+            files.push((
+                "py/models.py",
+                concat!(
+                    "class SaOrder(Base):\n",
+                    "    __tablename__ = \"purchase_orders\"\n",
+                    "    @classmethod\n",
+                    "    def recent(cls): return []\n",
+                ),
+            ));
+            files.push((
+                "py/test_models.py",
+                "from py.models import SaOrder\ndef test_recent():\n    SaOrder.recent()\n",
+            ));
+        }
+        if Grammar::Java.is_available() {
+            files.push((
+                "java/OrderJpa.java",
+                "@Table(name = \"purchase_orders\")\npublic class OrderJpa {}\n",
+            ));
+        }
+        if Grammar::Ruby.is_available() {
+            files.push((
+                "rb/order.rb",
+                "class OrderRecord < ApplicationRecord\n  self.table_name = \"purchase_orders\"\nend\n",
+            ));
+        }
+        if Grammar::Php.is_available() {
+            files.push((
+                "php/Order.php",
+                "<?php\nclass OrderModel extends Model {\n  protected $table = 'purchase_orders';\n}\n",
+            ));
+        }
+        if Grammar::Cpp.is_available() {
+            files.push((
+                "cpp/repo.hpp",
+                concat!(
+                    "#pragma once\n",
+                    "namespace a::b {\n",
+                    "template <typename T>\n",
+                    "class Repo {\n",
+                    "public:\n",
+                    "  void save(const T& item);\n",
+                    "};\n",
+                    "}\n",
+                ),
+            ));
+            files.push((
+                "cpp/repo.cpp",
+                concat!(
+                    "#include \"repo.hpp\"\n",
+                    "template <typename T>\n",
+                    "void a::b::Repo<T>::save(const T& item) {\n",
+                    "  int x = 1;\n",
+                    "}\n",
+                ),
+            ));
+            files.push((
+                "tests/repo_test.cpp",
+                concat!(
+                    "#include \"../cpp/repo.hpp\"\n",
+                    "struct Order {};\n",
+                    "void test_repo_save() {\n",
+                    "  a::b::Repo<Order> repo;\n",
+                    "  Order o;\n",
+                    "  repo.save(o);\n",
+                    "}\n",
+                ),
+            ));
+        }
+
+        let (_dir, root) = init_git_repo(&files);
+
+        // 1. Edit `db/schema.sql::purchase_orders`: verify `[bridge:SQL↔...]` provenance,
+        //    all downstream ORM models/repos/owned-method callers, Prisma, and tests!
+        fs::write(
+            root.join("db/schema.sql"),
+            "CREATE TABLE purchase_orders (\n  id INT PRIMARY KEY,\n  total INT,\n  currency TEXT\n);\n",
+        )
+        .unwrap();
+        let (sql_json, sql_text) = review_json_and_text(&root, 3);
+        assert!(
+            sql_text.contains("[bridge:SQL↔")
+                && sql_text.contains("Prisma")
+                && sql_text.contains("TypeScript"),
+            "expected [bridge:SQL↔...] provenance in review:\n{sql_text}"
+        );
+        assert!(
+            sql_json["untested_symbols"].as_array().unwrap().is_empty(),
+            "SQL DDL edit must emit zero coverage gaps:\n{sql_text}"
+        );
+        let blast = sql_json["blast_radius"].as_array().unwrap();
+        for expected in ["PurchaseOrder", "listOrders", "OrderEntity", "activeTotals"] {
+            assert!(
+                blast.iter().any(|b| b["dependent"]["name"] == expected),
+                "SQL blast radius missed {expected}:\n{sql_text}\n{blast:#?}"
+            );
+        }
+        if Grammar::Python.is_available() {
+            assert!(
+                blast.iter().any(|b| b["dependent"]["name"] == "SaOrder"),
+                "SQL blast radius missed Python SaOrder:\n{sql_text}"
+            );
+            assert!(
+                sql_json["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.as_str() == Some("pytest py/test_models.py::test_recent")),
+                "SQL edit missed pytest command:\n{sql_text}"
+            );
+        }
+        if Grammar::Java.is_available() {
+            assert!(
+                blast.iter().any(|b| b["dependent"]["name"] == "OrderJpa"),
+                "SQL blast radius missed Java JPA OrderJpa:\n{sql_text}"
+            );
+        }
+        if Grammar::Ruby.is_available() {
+            assert!(
+                blast
+                    .iter()
+                    .any(|b| b["dependent"]["name"] == "OrderRecord"),
+                "SQL blast radius missed Ruby ActiveRecord OrderRecord:\n{sql_text}"
+            );
+        }
+        if Grammar::Php.is_available() {
+            assert!(
+                blast.iter().any(|b| b["dependent"]["name"] == "OrderModel"),
+                "SQL blast radius missed PHP Eloquent OrderModel:\n{sql_text}"
+            );
+        }
+
+        // 2. Edit C++ templated nested-namespace `.cpp` impl: bridges through `.hpp` to test with zero gaps!
+        if Grammar::Cpp.is_available() {
+            git(&root, &["checkout", "--", "db/schema.sql"]);
+            fs::write(
+                root.join("cpp/repo.cpp"),
+                concat!(
+                    "#include \"repo.hpp\"\n",
+                    "template <typename T>\n",
+                    "void a::b::Repo<T>::save(const T& item) {\n",
+                    "  int x = 2;\n",
+                    "}\n",
+                ),
+            )
+            .unwrap();
+            let (cpp_json, cpp_text) = review_json_and_text(&root, 3);
+            assert!(
+                cpp_json["untested_symbols"].as_array().unwrap().is_empty(),
+                "covered C++ templated nested-ns impl must emit zero coverage gaps:\n{cpp_text}\n{cpp_json:#}"
+            );
+            assert!(
+                cpp_json["blast_radius"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b["dependent"]["name"] == "Repo::save"
+                        && b["dependent"]["file"] == "cpp/repo.hpp"),
+                "C++ templated blast radius missed header decl:\n{cpp_text}"
+            );
+        }
     }
 }

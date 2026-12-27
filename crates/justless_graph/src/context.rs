@@ -838,10 +838,10 @@ fn query_report_with_files(
             });
             groups[slot].1.insert((loc.start, loc.end));
         }
-        for edge in index
-            .incoming(id)
-            .filter(|edge| (view != "callers" || is_call(edge.kind)) && keep(&edge.location.file))
-        {
+        for edge in index.incoming(id).filter(|edge| {
+            (view != "callers" || is_call(edge.kind) || edge.kind == Kind::Route)
+                && keep(&edge.location.file)
+        }) {
             // When `implements <Trait::method>` is already emitted for a concrete
             // trait-impl method, omit the redundant raw `possible dispatch from
             // Trait::method` line and surface its trait callers below instead.
@@ -912,7 +912,9 @@ fn query_report_with_files(
         {
             let via = index.definitions[peer_id].qualified.as_str();
             for caller_edge in index.incoming(peer_id) {
-                if (view == "callers" && !is_call(caller_edge.kind))
+                if (view == "callers"
+                    && !is_call(caller_edge.kind)
+                    && caller_edge.kind != Kind::Route)
                     || index.is_c_cpp_header_impl_edge(caller_edge)
                     || caller_edge.from == Some(id)
                     || !keep(&caller_edge.location.file)
@@ -1349,7 +1351,7 @@ fn query_module_report_with_files(
                             *external_ref_counts.entry(owner_id).or_default() += 1;
                         }
                     }
-                    if view == "callers" && !is_call(edge.kind) {
+                    if view == "callers" && !is_call(edge.kind) && edge.kind != Kind::Route {
                         continue;
                     }
                     let key = (
@@ -6536,6 +6538,205 @@ mod tests {
                     && q_tax.contains("call from c/main.c::run_billing")
                     && q_tax.contains("c/api.c::round_half"),
                 "{label}: unexpected C query compute_tax:\n{q_tax}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_and_path_nextjs_sveltekit_orm_sql_and_cpp_template_nested_ns() {
+        use justless_syntax::polyglot::Grammar;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+
+        if Grammar::TypeScript.is_available() && Grammar::Sql.is_available() {
+            write(
+                "db/schema.sql",
+                "CREATE TABLE purchase_orders (id INT PRIMARY KEY, total INT);\n",
+            );
+            write(
+                "spec/openapi.yaml",
+                concat!(
+                    "openapi: 3.0.3\n",
+                    "paths:\n",
+                    "  /api/orders/{id}:\n",
+                    "    get:\n",
+                    "      operationId: getOrder\n",
+                    "      responses:\n",
+                    "        '200':\n",
+                    "          description: ok\n",
+                ),
+            );
+            write(
+                "src/repo/orders.ts",
+                concat!(
+                    "export function selectOrder(db: any, id: string) {\n",
+                    "  return db.selectFrom(\"purchase_orders\").selectAll();\n",
+                    "}\n",
+                ),
+            );
+            write(
+                "src/app/api/orders/[id]/route.ts",
+                concat!(
+                    "import { selectOrder } from '../../../../repo/orders';\n",
+                    "export async function GET(req: Request) {\n",
+                    "  return Response.json(selectOrder(null, '1'));\n",
+                    "}\n",
+                ),
+            );
+            write(
+                "src/routes/api/items/[id]/+server.ts",
+                concat!(
+                    "export async function POST() {\n",
+                    "  return Response.json({});\n",
+                    "}\n",
+                ),
+            );
+            write(
+                "src/web/orders.ts",
+                concat!(
+                    "export function fetchOrder() {\n",
+                    "  return fetch('/api/orders/42');\n",
+                    "}\n",
+                    "export function saveItem() {\n",
+                    "  return ky.post('/api/items/7', { json: {} });\n",
+                    "}\n",
+                ),
+            );
+            write(
+                "tests/orders.test.ts",
+                concat!(
+                    "import { fetchOrder } from '../src/web/orders';\n",
+                    "it('loads order via nextjs route', () => {\n",
+                    "  return fetchOrder();\n",
+                    "});\n",
+                ),
+            );
+        }
+        if Grammar::Cpp.is_available() {
+            write(
+                "cpp/repo.hpp",
+                concat!(
+                    "#pragma once\n",
+                    "namespace a::b {\n",
+                    "template <typename T>\n",
+                    "class Repo {\n",
+                    "public:\n",
+                    "  void save(const T& item);\n",
+                    "  void validate(const T& item);\n",
+                    "};\n",
+                    "}\n",
+                ),
+            );
+            write(
+                "cpp/repo.cpp",
+                concat!(
+                    "#include \"repo.hpp\"\n",
+                    "template <typename T>\n",
+                    "void a::b::Repo<T>::validate(const T& item) {}\n",
+                    "template <typename T>\n",
+                    "void a::b::Repo<T>::save(const T& item) {\n",
+                    "  this->validate(item);\n",
+                    "}\n",
+                ),
+            );
+            write(
+                "cpp/main.cpp",
+                concat!(
+                    "#include \"repo.hpp\"\n",
+                    "struct Order {};\n",
+                    "int main() {\n",
+                    "  a::b::Repo<Order> repo;\n",
+                    "  Order o;\n",
+                    "  repo.save(o);\n",
+                    "  return 0;\n",
+                    "}\n",
+                ),
+            );
+        }
+
+        let ws = Workspace::discover(Some(&dir.path().canonicalize().unwrap())).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        if Grammar::TypeScript.is_available() && Grammar::Sql.is_available() {
+            // `query --view callers` on Next.js GET surfaces HTTP route caller `fetchOrder`.
+            let q_callers = query_report(
+                &index,
+                "src/app/api/orders/[id]/route.ts::GET",
+                "callers",
+                4096,
+            )
+            .unwrap()
+            .into_string();
+            assert!(
+                q_callers.contains("HTTP route from src/web/orders.ts::fetchOrder"),
+                "query --view callers missed HTTP caller:\n{q_callers}"
+            );
+
+            // `query` on Next.js GET surfaces OpenAPI endpoint + related test.
+            let q_all = query_report(&index, "src/app/api/orders/[id]/route.ts::GET", "all", 4096)
+                .unwrap()
+                .into_string();
+            assert!(
+                q_all.contains("spec/openapi.yaml::getOrder")
+                    && q_all.contains("\"loads order via nextjs route\""),
+                "query Next.js GET missed OpenAPI link or related test:\n{q_all}"
+            );
+
+            // `path` spans frontend -> Next.js GET -> Kysely repo -> SQL table.
+            let web_to_sql = path_report(&index, "fetchOrder", "purchase_orders", 4096)
+                .unwrap()
+                .into_string();
+            assert!(
+                web_to_sql.contains("src/web/orders.ts::fetchOrder")
+                    && web_to_sql.contains("src/app/api/orders/[id]/route.ts::GET")
+                    && web_to_sql.contains("src/repo/orders.ts::selectOrder")
+                    && web_to_sql.contains("SQL relation")
+                    && web_to_sql.contains("db/schema.sql::purchase_orders"),
+                "unexpected frontend -> Next.js -> ORM -> SQL path:\n{web_to_sql}"
+            );
+
+            // `query` on SvelteKit POST surfaces `ky.post` caller.
+            let q_sk = query_report(
+                &index,
+                "src/routes/api/items/[id]/+server.ts::POST",
+                "callers",
+                4096,
+            )
+            .unwrap()
+            .into_string();
+            assert!(
+                q_sk.contains("HTTP route from src/web/orders.ts::saveItem"),
+                "SvelteKit POST callers missed ky.post caller:\n{q_sk}"
+            );
+        }
+
+        if Grammar::Cpp.is_available() {
+            let cpp_path = path_report(&index, "main", "a::b::Repo::validate", 4096)
+                .unwrap()
+                .into_string();
+            assert!(
+                cpp_path.contains("cpp/main.cpp::main")
+                    && cpp_path.contains("cpp/repo.hpp::Repo::save")
+                    && cpp_path.contains("→ implementation at cpp/repo.cpp:")
+                    && cpp_path.contains("cpp/repo.cpp::a::b::Repo::save")
+                    && cpp_path.contains("cpp/repo.hpp::Repo::validate")
+                    && cpp_path.contains("cpp/repo.cpp::a::b::Repo::validate")
+                    && !cpp_path.contains("possible "),
+                "unexpected C++ templated nested-ns path:\n{cpp_path}"
+            );
+            let q_save = query_report(&index, "a::b::Repo::save", "all", 4096)
+                .unwrap()
+                .into_string();
+            assert!(
+                q_save.contains("implementation from cpp/repo.hpp::Repo::save")
+                    && q_save.contains("call from cpp/main.cpp::main"),
+                "query C++ templated impl missed header callers:\n{q_save}"
             );
         }
     }

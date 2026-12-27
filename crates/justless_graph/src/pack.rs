@@ -1953,12 +1953,7 @@ fn apply_cone_boost(
                     || pure_name_scores.get(&other).copied().unwrap_or(0) > 0)
             {
                 let other_parts = &names[other].parts;
-                let route_cross = edge.kind == Kind::Route
-                    && is_cross_language(
-                        index,
-                        &index.definitions[cand_id].location.file,
-                        &index.definitions[other].location.file,
-                    );
+                let route_cross = edge.kind == Kind::Route;
                 let other_has_new = names[other].is_code
                     || diagnosed.contains(&other)
                     || other_promoted
@@ -4218,6 +4213,97 @@ mod tests {
         assert!(
             impl_pack.contains("traitpack::callers::run_all"),
             "{impl_pack}"
+        );
+    }
+
+    #[test]
+    fn pack_nextjs_sveltekit_routes_and_orm_repositories_surface_sql_and_openapi() {
+        use tempfile::TempDir;
+
+        if !Grammar::TypeScript.is_available() || !Grammar::Sql.is_available() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        write(
+            "db/schema.sql",
+            "CREATE TABLE purchase_orders (\n  id INT PRIMARY KEY,\n  total INT NOT NULL\n);\n",
+        );
+        write(
+            "spec/openapi.yaml",
+            concat!(
+                "openapi: 3.0.3\n",
+                "paths:\n",
+                "  /api/orders/{id}:\n",
+                "    get:\n",
+                "      operationId: getPurchaseOrder\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+            ),
+        );
+        write(
+            "src/repo/orders.ts",
+            concat!(
+                "export function fetchPurchaseOrderRow(db: any, id: string) {\n",
+                "  return db.selectFrom(\"purchase_orders\").selectAll();\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/app/api/orders/[id]/route.ts",
+            concat!(
+                "import { fetchPurchaseOrderRow } from '../../../../repo/orders';\n",
+                "export async function GET(req: Request) {\n",
+                "  return Response.json(fetchPurchaseOrderRow(null, '1'));\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/web/orders.ts",
+            concat!(
+                "export function loadPurchaseOrder() {\n",
+                "  return fetch('/api/orders/42');\n",
+                "}\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&workspace).unwrap();
+
+        // 1. Packing the ORM repository surfaces the underlying SQL table schema & excerpt.
+        let orm_pack = pack_report(&workspace, &index, "fetchPurchaseOrderRow", 4096, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            orm_pack.starts_with("src/repo/orders.ts::fetchPurchaseOrderRow [function]"),
+            "{orm_pack}"
+        );
+        assert!(
+            orm_pack.contains("possible SQL relation to db/schema.sql::purchase_orders [table]")
+                && orm_pack.contains("CREATE TABLE purchase_orders"),
+            "packing ORM repository must surface SQL table schema:\n{orm_pack}"
+        );
+        assert!(
+            orm_pack.contains("src/app/api/orders/[id]/route.ts::GET [function]"),
+            "packing ORM repository must surface Next.js route caller:\n{orm_pack}"
+        );
+
+        // 2. Packing the OpenAPI endpoint surfaces Next.js GET + frontend caller + ORM/SQL!
+        let oa_pack = pack_report(&workspace, &index, "getPurchaseOrder", 4096, None)
+            .unwrap()
+            .0
+            .into_string();
+        assert!(
+            oa_pack.contains("src/app/api/orders/[id]/route.ts::GET [function]")
+                && oa_pack.contains("src/web/orders.ts::loadPurchaseOrder [function]"),
+            "packing OpenAPI endpoint must surface Next.js handler and frontend caller:\n{oa_pack}"
         );
     }
 }

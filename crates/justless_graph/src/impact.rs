@@ -1523,6 +1523,7 @@ fn walk_from_excluding<'a>(
     }
     let seed_count = seen_symbols.len();
     let mut bridged_types = HashSet::<usize>::new();
+    let mut data_orm_types = HashSet::<usize>::new();
     let mut levels = Vec::new();
     let mut fanned = Vec::new();
     let mut full = false;
@@ -1550,8 +1551,27 @@ fn walk_from_excluding<'a>(
                     *link = (edge, via, poss);
                 }
             };
+            let id_in_schema = index.is_schema_file(&definitions[id].location.file)
+                && definitions[id].kind != "file";
             for edge in links_into(index, id) {
+                if id_in_schema
+                    && edge.kind == Kind::Data
+                    && let Some(from) = edge.from
+                    && crate::index::is_type_like(&definitions[from].kind)
+                {
+                    data_orm_types.insert(from);
+                }
                 consider(dependent(edge), edge, id, possible || edge.inferred);
+            }
+            if data_orm_types.contains(&id) {
+                for member in index.owned_type_members(id) {
+                    for edge in links_into(index, member) {
+                        if edge.from == Some(id) || edge.from == Some(member) {
+                            continue;
+                        }
+                        consider(dependent(edge), edge, member, possible || edge.inferred);
+                    }
+                }
             }
             if expand_trait_dispatch {
                 for edge in index.outgoing(id) {
@@ -1664,6 +1684,16 @@ fn walk_from_excluding<'a>(
             };
             for edge in links_into(index, id) {
                 note(dependent(edge));
+            }
+            if data_orm_types.contains(&id) {
+                for member in index.owned_type_members(id) {
+                    for edge in links_into(index, member) {
+                        if edge.from == Some(id) || edge.from == Some(member) {
+                            continue;
+                        }
+                        note(dependent(edge));
+                    }
+                }
             }
             if expand_trait_dispatch {
                 for edge in index.outgoing(id) {
@@ -6669,6 +6699,280 @@ mod tests {
                 del_test_names.contains(&"test_on_order_created"),
                 "affected --changes after AsyncAPI channel deletion missed Python test: {del_test_names:?}\n{del_text}"
             );
+        }
+    }
+
+    #[test]
+    fn affected_nextjs_sveltekit_orm_sql_go_generics_python_fixtures_and_cpp_templates() {
+        let mut files: Vec<(&str, &str)> = vec![(
+            "package.json",
+            "{\"name\":\"parity\",\"devDependencies\":{\"vitest\":\"^1.0.0\"}}\n",
+        )];
+        if Grammar::Sql.is_available() && Grammar::TypeScript.is_available() {
+            files.extend([
+                (
+                    "db/schema.sql",
+                    "CREATE TABLE purchase_orders (id INT PRIMARY KEY);\n",
+                ),
+                (
+                    "prisma/schema.prisma",
+                    "model PurchaseOrder { id Int @id }\n",
+                ),
+                (
+                    "src/repo/orders.ts",
+                    concat!(
+                        "@Entity(\"purchase_orders\")\n",
+                        "export class OrderEntity {\n",
+                        "  static fetchAll() { return []; }\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "src/app/api/orders/[id]/route.ts",
+                    concat!(
+                        "import { OrderEntity } from '../../../../repo/orders';\n",
+                        "export async function GET() {\n",
+                        "  return Response.json(OrderEntity.fetchAll());\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "src/routes/api/items/[id]/+server.ts",
+                    "export async function POST() { return Response.json({}); }\n",
+                ),
+                (
+                    "src/web/client.ts",
+                    concat!(
+                        "export function loadOrder() { return fetch('/api/orders/42'); }\n",
+                        "export function postItem() { return ky.post('/api/items/9', { json: {} }); }\n",
+                    ),
+                ),
+                (
+                    "src/web/client.test.ts",
+                    concat!(
+                        "import { loadOrder, postItem } from './client';\n",
+                        "it('calls routes', () => { loadOrder(); postItem(); });\n",
+                    ),
+                ),
+            ]);
+        }
+        if Grammar::Go.is_available() {
+            files.extend([
+                ("go.mod", "module example.com/affected\n\ngo 1.22\n"),
+                (
+                    "goapp/repo.go",
+                    concat!(
+                        "package goapp\n",
+                        "type Order struct{}\n",
+                        "func (o *Order) Total() int { return 1 }\n",
+                        "type Repo[T any] struct { latest *T }\n",
+                        "func (r *Repo[T]) Close() {}\n",
+                        "func (r *Repo[T]) Flush() {}\n",
+                        "func (r *Repo[T]) First() *T { return r.latest }\n",
+                        "func RunOrder() int {\n",
+                        "\trepo := &Repo[Order]{}\n",
+                        "\tdefer repo.Close()\n",
+                        "\tgo repo.Flush()\n",
+                        "\treturn repo.First().Total()\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "goapp/repo_test.go",
+                    "package goapp\nimport \"testing\"\nfunc TestRunOrder(t *testing.T) { RunOrder() }\n",
+                ),
+            ]);
+        }
+        if Grammar::Python.is_available() {
+            files.extend([
+                (
+                    "pyapp/svc.py",
+                    concat!(
+                        "class ApiClient:\n",
+                        "    async def fetch(self): return 1\n",
+                        "class OrderService:\n",
+                        "    def create(self): return 2\n",
+                    ),
+                ),
+                (
+                    "pyapp/test_svc.py",
+                    concat!(
+                        "import pytest\n",
+                        "from typing import AsyncIterator\n",
+                        "from pyapp.svc import ApiClient, OrderService\n",
+                        "@pytest.fixture\n",
+                        "def order_service() -> OrderService: return OrderService()\n",
+                        "@pytest_asyncio.fixture\n",
+                        "async def api_client() -> AsyncIterator[ApiClient]: yield ApiClient()\n",
+                        "def test_create(order_service): order_service.create()\n",
+                        "async def test_fetch(api_client): await api_client.fetch()\n",
+                    ),
+                ),
+            ]);
+        }
+        if Grammar::Cpp.is_available() {
+            files.extend([
+                (
+                    "cpp/repo.hpp",
+                    concat!(
+                        "#pragma once\n",
+                        "namespace a::b {\n",
+                        "template <typename T>\n",
+                        "class Repo {\n",
+                        "public:\n",
+                        "  void save(const T& item);\n",
+                        "  void validate(const T& item);\n",
+                        "};\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "cpp/repo.cpp",
+                    concat!(
+                        "#include \"repo.hpp\"\n",
+                        "template <typename T>\n",
+                        "void a::b::Repo<T>::validate(const T& item) {}\n",
+                        "template <typename T>\n",
+                        "void a::b::Repo<T>::save(const T& item) { this->validate(item); }\n",
+                    ),
+                ),
+                (
+                    "tests/repo_test.cpp",
+                    concat!(
+                        "#include \"../cpp/repo.hpp\"\n",
+                        "struct Order {};\n",
+                        "void test_save_order() {\n",
+                        "  a::b::Repo<Order> repo;\n",
+                        "  Order o;\n",
+                        "  repo.save(o);\n",
+                        "}\n",
+                    ),
+                ),
+            ]);
+        }
+
+        let (_dir, workspace, index) = write_repo(&files);
+
+        // 1. SQL -> TypeORM owned method -> Next.js GET -> frontend client -> Vitest!
+        if Grammar::Sql.is_available() && Grammar::TypeScript.is_available() {
+            let sql_seeds = resolve(&index, "db/schema.sql::purchase_orders")
+                .unwrap()
+                .into_seeds();
+            let sql_walk = walk(&index, &sql_seeds, 4);
+            let sql_reached: Vec<&str> = sql_walk
+                .levels
+                .iter()
+                .flatten()
+                .filter_map(|r| match r.dependent {
+                    Dependent::Symbol(id) => Some(index.definitions[id].qualified.as_str()),
+                    Dependent::Scope(_) => None,
+                })
+                .collect();
+            for expected in [
+                "prisma/schema.prisma::PurchaseOrder",
+                "src/repo/orders.ts::OrderEntity",
+                "src/app/api/orders/[id]/route.ts::GET",
+                "src/web/client.ts::loadOrder",
+            ] {
+                assert!(
+                    sql_reached.contains(&expected),
+                    "affected SQL table missed {expected} in {sql_reached:?}"
+                );
+            }
+            let (sql_tests, sql_files, _) =
+                tests(&workspace, &index, &sql_seeds, &BTreeSet::new(), &sql_walk);
+            let (sql_cmds, _) = commands(&workspace, &index, &sql_tests, &sql_files);
+            assert!(
+                sql_cmds
+                    .iter()
+                    .any(|c| c.contains("vitest") && c.contains("src/web/client.test.ts")),
+                "affected SQL table missed Vitest command: {sql_cmds:?}"
+            );
+
+            // SvelteKit POST -> ky.post client -> Vitest!
+            let sk_seeds = resolve(&index, "src/routes/api/items/[id]/+server.ts::POST")
+                .unwrap()
+                .into_seeds();
+            let sk_walk = walk(&index, &sk_seeds, 2);
+            let (sk_tests, sk_files, _) =
+                tests(&workspace, &index, &sk_seeds, &BTreeSet::new(), &sk_walk);
+            let (sk_cmds, _) = commands(&workspace, &index, &sk_tests, &sk_files);
+            assert!(
+                sk_cmds
+                    .iter()
+                    .any(|c| c.contains("vitest") && c.contains("src/web/client.test.ts")),
+                "affected SvelteKit POST missed Vitest command: {sk_cmds:?}"
+            );
+        }
+
+        // 2. Go generic `defer`/`go`/return-type methods -> `go test`.
+        if Grammar::Go.is_available() {
+            for sym in [
+                "goapp/repo.go::Repo::Close",
+                "goapp/repo.go::Repo::Flush",
+                "goapp/repo.go::Order::Total",
+            ] {
+                let seeds = resolve(&index, sym).unwrap().into_seeds();
+                let w = walk(&index, &seeds, 3);
+                let (t, tf, _) = tests(&workspace, &index, &seeds, &BTreeSet::new(), &w);
+                let (cmds, _) = commands(&workspace, &index, &t, &tf);
+                assert!(
+                    cmds.iter()
+                        .any(|c| c.contains("go test") && c.contains("TestRunOrder")),
+                    "affected Go {sym} missed go test command: {cmds:?}"
+                );
+            }
+        }
+
+        // 3. Python `@pytest.fixture` + `@pytest_asyncio.fixture` -> `pytest`.
+        if Grammar::Python.is_available() {
+            for (sym, expected_cmd) in [
+                (
+                    "pyapp/svc.py::OrderService::create",
+                    "pytest pyapp/test_svc.py::test_create",
+                ),
+                (
+                    "pyapp/svc.py::ApiClient::fetch",
+                    "pytest pyapp/test_svc.py::test_fetch",
+                ),
+            ] {
+                let seeds = resolve(&index, sym).unwrap().into_seeds();
+                let w = walk(&index, &seeds, 2);
+                let (t, tf, _) = tests(&workspace, &index, &seeds, &BTreeSet::new(), &w);
+                let (cmds, _) = commands(&workspace, &index, &t, &tf);
+                assert!(
+                    cmds.iter().any(|c| c == expected_cmd),
+                    "affected Python {sym} missed {expected_cmd}: {cmds:?}"
+                );
+            }
+        }
+
+        // 4. C++ templated nested-namespace `.cpp` -> `.hpp` -> `tests/repo_test.cpp`.
+        if Grammar::Cpp.is_available() {
+            let cpp_seeds = resolve(&index, "cpp/repo.cpp::a::b::Repo::validate")
+                .unwrap()
+                .into_seeds();
+            let cpp_walk = walk(&index, &cpp_seeds, 5);
+            let cpp_reached: Vec<&str> = cpp_walk
+                .levels
+                .iter()
+                .flatten()
+                .filter_map(|r| match r.dependent {
+                    Dependent::Symbol(id) => Some(index.definitions[id].qualified.as_str()),
+                    Dependent::Scope(_) => None,
+                })
+                .collect();
+            for expected in [
+                "cpp/repo.hpp::Repo::validate",
+                "cpp/repo.cpp::a::b::Repo::save",
+                "cpp/repo.hpp::Repo::save",
+                "tests/repo_test.cpp::test_save_order",
+            ] {
+                assert!(
+                    cpp_reached.contains(&expected),
+                    "affected C++ templated validate missed {expected} in {cpp_reached:?}"
+                );
+            }
         }
     }
 }
