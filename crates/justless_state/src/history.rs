@@ -1793,8 +1793,7 @@ fn activity_text(workspace: &Workspace, cap: usize) -> Result<String> {
             } else {
                 ""
             },
-            run.summary
-                .headline()
+            run_headline(&run)
                 .map(|h| {
                     match *redactor
                         .get_or_insert_with(|| justless_core::redact::for_workspace(workspace))
@@ -1845,16 +1844,20 @@ fn activity_text(workspace: &Workspace, cap: usize) -> Result<String> {
     let reserve = pack_bytes.min(room / 2);
     let mut dropped = pack.len() < activity.last_pack.len();
     // Activity keeps the 32 most recent ranges and outlines, newest first.
-    // Multiple non-outline `Read` ranges on the same file with the same
-    // staleness coalesce onto one compact line (`Read file:10-40, 120-160`),
-    // keeping each file's position at its most recent read and preserving
-    // `[source changed]` accurately per range.
+    // Same-file `Read` ranges with matching staleness coalesce onto one compact
+    // line (`Read file:10-40, 120-160`), redundant whole-file outlines are
+    // subsumed, unchanged reads come before stale ones, and long tails of
+    // `[source changed]` rows collapse to a single count line.
     if report.left() <= reserve {
         dropped |= !activity.reads.is_empty();
     } else {
         let items = coalesce_reads(workspace, &activity.reads, &mut digests);
-        for item in items {
+        let (fresh, stale): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| !item.stale());
+        let stale_cap = stale.len().min(MAX_STALE_READS);
+        let mut reads_clipped = false;
+        for item in fresh.iter().chain(stale.iter().take(stale_cap)) {
             if report.clipped {
+                reads_clipped = true;
                 break;
             }
             let avail = report.left().saturating_sub(reserve);
@@ -1865,13 +1868,14 @@ fn activity_text(workspace: &Workspace, cap: usize) -> Result<String> {
                     to,
                     stale,
                 } => {
-                    let suffix = if stale { " [source changed]" } else { "" };
-                    let line = if from > 0 {
+                    let suffix = if *stale { " [source changed]" } else { "" };
+                    let line = if *from > 0 {
                         format!("Outline {file}:{from}-{to}{suffix}")
                     } else {
                         format!("Outline {file}{suffix}")
                     };
                     if line.len() + 1 > avail {
+                        reads_clipped = true;
                         dropped = true;
                         break;
                     }
@@ -1882,7 +1886,7 @@ fn activity_text(workspace: &Workspace, cap: usize) -> Result<String> {
                     stale,
                     ranges,
                 } => {
-                    let full = format_read_ranges(file, &ranges, stale);
+                    let full = format_read_ranges(file, ranges, *stale);
                     if full.len() < avail {
                         report.line(full);
                         continue;
@@ -1890,15 +1894,25 @@ fn activity_text(workspace: &Workspace, cap: usize) -> Result<String> {
                     // When the budget is too tight for every range on this file,
                     // keep as many newest ranges as fit and mark the rest clipped.
                     let fit = (1..ranges.len()).rev().find_map(|keep| {
-                        let line = format_read_ranges(file, &ranges[..keep], stale);
+                        let line = format_read_ranges(file, &ranges[..keep], *stale);
                         (line.len() < avail).then_some(line)
                     });
                     if let Some(line) = fit {
                         report.line(line);
                     }
+                    reads_clipped = true;
                     dropped = true;
                     break;
                 }
+            }
+        }
+        if !reads_clipped && !report.clipped && stale_cap < stale.len() {
+            let avail = report.left().saturating_sub(reserve);
+            let summary = format_stale_overflow(&stale[..stale_cap], &stale[stale_cap..]);
+            if summary.len() < avail {
+                report.line(summary);
+            } else {
+                dropped = true;
             }
         }
     }
@@ -1916,6 +1930,10 @@ fn activity_text(workspace: &Workspace, cap: usize) -> Result<String> {
     Ok(report.into_string())
 }
 
+/// Maximum `[source changed]` read/outline rows shown in `resume` and
+/// compaction handoffs before collapsing older changed files to one summary line.
+const MAX_STALE_READS: usize = 6;
+
 enum ResumeRead<'a> {
     Outline {
         file: &'a str,
@@ -1931,6 +1949,20 @@ enum ResumeRead<'a> {
     },
 }
 
+impl<'a> ResumeRead<'a> {
+    fn file(&self) -> &'a str {
+        match self {
+            Self::Outline { file, .. } | Self::Ranges { file, .. } => file,
+        }
+    }
+
+    fn stale(&self) -> bool {
+        match self {
+            Self::Outline { stale, .. } | Self::Ranges { stale, .. } => *stale,
+        }
+    }
+}
+
 fn coalesce_reads<'a>(
     workspace: &Workspace,
     reads: &'a [Read],
@@ -1938,9 +1970,32 @@ fn coalesce_reads<'a>(
 ) -> Vec<ResumeRead<'a>> {
     let mut items: Vec<ResumeRead<'a>> = Vec::new();
     let mut groups: HashMap<(&'a str, bool), usize> = HashMap::new();
+    let mut seen_outlines: HashSet<(&'a str, usize, usize)> = HashSet::new();
+    let mut stale_whole_outline: HashMap<&'a str, usize> = HashMap::new();
     for read in reads.iter().take(32) {
         let stale = !current_cached(workspace, digests, &read.file, &read.digest);
         if read.outline {
+            if !seen_outlines.insert((&read.file, read.from, read.to)) {
+                continue;
+            }
+            if read.from == 0 && read.to == 0 {
+                // Drop an older whole-file outline when newer line reads on the
+                // same file with matching staleness already represent it.
+                if groups.contains_key(&(read.file.as_str(), stale)) {
+                    continue;
+                }
+                let index = items.len();
+                items.push(ResumeRead::Outline {
+                    file: &read.file,
+                    from: 0,
+                    to: 0,
+                    stale,
+                });
+                if stale {
+                    stale_whole_outline.insert(read.file.as_str(), index);
+                }
+                continue;
+            }
             items.push(ResumeRead::Outline {
                 file: &read.file,
                 from: read.from,
@@ -1956,6 +2011,16 @@ fn coalesce_reads<'a>(
             {
                 ranges.push((read.from, read.to));
             }
+        } else if stale && let Some(index) = stale_whole_outline.remove(read.file.as_str()) {
+            // Once a file has changed on disk, a stale whole-file outline and
+            // stale line reads on the same file collapse to the range row at the
+            // newest interaction's position.
+            items[index] = ResumeRead::Ranges {
+                file: &read.file,
+                stale: true,
+                ranges: vec![(read.from, read.to)],
+            };
+            groups.insert(key, index);
         } else {
             groups.insert(key, items.len());
             items.push(ResumeRead::Ranges {
@@ -1966,6 +2031,244 @@ fn coalesce_reads<'a>(
         }
     }
     items
+}
+
+fn format_stale_overflow(shown: &[ResumeRead<'_>], omitted: &[ResumeRead<'_>]) -> String {
+    let shown_files: HashSet<&str> = shown.iter().map(ResumeRead::file).collect();
+    let omitted_files: HashSet<&str> = omitted
+        .iter()
+        .map(ResumeRead::file)
+        .filter(|file| !shown_files.contains(file))
+        .collect();
+    if !omitted_files.is_empty() {
+        let n = omitted_files.len();
+        let noun = if n == 1 { "file" } else { "files" };
+        format!("… +{n} earlier changed {noun}")
+    } else {
+        let n = omitted.len();
+        let noun = if n == 1 { "read" } else { "reads" };
+        format!("… +{n} earlier changed {noun}")
+    }
+}
+
+/// Concise run headline for `resume` and compaction handoffs. Preserves
+/// `Summary::headline()` for failing/lint/diff/search/inventory runs and adds
+/// compact pass counts when a clean, unambiguous `exit 0` run carries structured
+/// summary totals.
+fn run_headline(run: &Run) -> Option<String> {
+    if let Some(headline) = run.summary.headline() {
+        return Some(headline);
+    }
+    if run.unfinished || run.may_have_failed() {
+        return None;
+    }
+    match run.summary.kind.as_str() {
+        "tests" => passing_tests_headline(&run.summary),
+        "plan" => {
+            let plan = run.summary.plan.as_ref()?;
+            if let Some(header) = plan
+                .header
+                .as_deref()
+                .map(collapse_ws)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(header);
+            }
+            if plan.unchanged > 0 {
+                return Some(format!("no changes ({} unchanged)", plan.unchanged));
+            }
+            if plan.refreshed > 0 {
+                return Some(format!("no changes ({} refreshed)", plan.refreshed));
+            }
+            None
+        }
+        "xcodebuild" => {
+            let xb = run.summary.xcodebuild.as_ref()?;
+            if xb.succeeded && !xb.failed {
+                Some(if xb.warnings > 0 {
+                    format!("xcodebuild succeeded ({} warning(s))", xb.warnings)
+                } else {
+                    "xcodebuild succeeded".to_owned()
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn passing_tests_headline(summary: &justless_reports::summary::Summary) -> Option<String> {
+    if let Some(totals) = &summary.cargo {
+        if !totals.binaries.is_empty() {
+            let failed: usize = totals.binaries.iter().map(|b| b.failed).sum();
+            if failed == 0 {
+                let passed: usize = totals.binaries.iter().map(|b| b.passed).sum();
+                let ignored: usize = totals.binaries.iter().map(|b| b.ignored).sum();
+                let measured: usize = totals.binaries.iter().map(|b| b.measured).sum();
+                let filtered: usize = totals.binaries.iter().map(|b| b.filtered).sum();
+                return Some(format_cargo_pass_counts(
+                    passed, ignored, measured, filtered,
+                ));
+            }
+        } else if let Some(nextest) = totals
+            .nextest_summary
+            .as_deref()
+            .map(collapse_ws)
+            .map(|s| s.replace("[ ", "[").replace(" ]", "]"))
+            .filter(|s| !s.is_empty())
+        {
+            return Some(nextest);
+        }
+    }
+    if let Some(js) = &summary.js
+        && js.failures.is_empty()
+    {
+        let lines: Vec<String> = js
+            .totals
+            .iter()
+            .map(|s| collapse_ws(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !lines.is_empty() {
+            let primary: Vec<&str> = lines
+                .iter()
+                .map(String::as_str)
+                .filter(|line| {
+                    !line.starts_with("Start at ")
+                        && !line.starts_with("Duration ")
+                        && !line.starts_with("Time:")
+                        && *line != "Snapshots: 0 total"
+                })
+                .collect();
+            let chosen = if primary.is_empty() {
+                lines.iter().map(String::as_str).collect::<Vec<_>>()
+            } else {
+                primary
+            };
+            return Some(chosen.join("; "));
+        }
+        let passed: usize = js.passed.iter().map(|p| p.count).sum();
+        if passed > 0 {
+            return Some(format!("{passed} passed"));
+        }
+    }
+    if !summary.outcomes.is_empty() {
+        let non_empty: Vec<&str> = summary
+            .outcomes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return None;
+        }
+        let go_ok = non_empty
+            .iter()
+            .filter(|l| l.starts_with("ok\t") || l.starts_with("ok "))
+            .count();
+        let go_no_tests = non_empty.iter().filter(|l| l.starts_with("?\t")).count();
+        if non_empty.len() > 1 && go_ok + go_no_tests == non_empty.len() {
+            let mut out = format!("{go_ok} passed package(s)");
+            if go_no_tests > 0 {
+                let _ = write!(out, ", {go_no_tests} without tests");
+            }
+            return Some(out);
+        }
+        let mut cargo_totals = (0usize, 0usize, 0usize, 0usize);
+        let mut all_cargo_ok = true;
+        for line in &non_empty {
+            if let Some((p, i, m, f)) = parse_passing_cargo_outcome(line) {
+                cargo_totals.0 += p;
+                cargo_totals.1 += i;
+                cargo_totals.2 += m;
+                cargo_totals.3 += f;
+            } else {
+                all_cargo_ok = false;
+                break;
+            }
+        }
+        if all_cargo_ok {
+            return Some(format_cargo_pass_counts(
+                cargo_totals.0,
+                cargo_totals.1,
+                cargo_totals.2,
+                cargo_totals.3,
+            ));
+        }
+        let last = non_empty[non_empty.len() - 1];
+        let cleaned = strip_trailing_stream_tag(last);
+        let cleaned = cleaned.trim_matches(|c: char| c == '=' || c.is_whitespace());
+        let collapsed = collapse_ws(cleaned);
+        if !collapsed.is_empty() {
+            return Some(collapsed);
+        }
+    }
+    None
+}
+
+fn format_cargo_pass_counts(
+    passed: usize,
+    ignored: usize,
+    measured: usize,
+    filtered: usize,
+) -> String {
+    let mut out = format!("{passed} passed");
+    if ignored > 0 {
+        let _ = write!(out, ", {ignored} ignored");
+    }
+    if measured > 0 {
+        let _ = write!(out, ", {measured} measured");
+    }
+    if filtered > 0 {
+        let _ = write!(out, ", {filtered} filtered");
+    }
+    out
+}
+
+fn parse_passing_cargo_outcome(line: &str) -> Option<(usize, usize, usize, usize)> {
+    let rest = line.strip_prefix("test result: ok.")?.trim();
+    let count_before = |word: &str| -> usize {
+        let mut prev: Option<&str> = None;
+        for tok in rest.split_whitespace() {
+            if tok.trim_end_matches([';', ',']) == word {
+                return prev.and_then(|p| p.parse().ok()).unwrap_or(0);
+            }
+            prev = Some(tok);
+        }
+        0
+    };
+    if count_before("failed") > 0 {
+        return None;
+    }
+    Some((
+        count_before("passed"),
+        count_before("ignored"),
+        count_before("measured"),
+        count_before("filtered"),
+    ))
+}
+
+fn strip_trailing_stream_tag(line: &str) -> &str {
+    let trimmed = line.trim_end();
+    if let Some(body) = trimmed.strip_suffix(']')
+        && let Some((head, tag)) = body.rsplit_once(" [")
+        && (tag.starts_with("stdout:") || tag.starts_with("stderr:"))
+    {
+        return head.trim_end();
+    }
+    trimmed
+}
+
+fn collapse_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 fn format_read_ranges(file: &str, ranges: &[(usize, usize)], stale: bool) -> String {
@@ -2205,8 +2508,9 @@ mod tests {
         let agents_digest = capture::source_digest(agents_body.as_bytes());
         let history_digest = capture::source_digest(history_body.as_bytes());
 
-        // Older stale ranges, an outline, another file, and three current ranges
-        // on `src/agents.rs` (interleaved with `src/history.rs`).
+        // Older stale ranges, an older fresh outline (subsumed by newer fresh
+        // ranges on the same file), another file, and three current ranges on
+        // `src/agents.rs` (interleaved with `src/history.rs`).
         saw_source(&ws, "src/agents.rs", 60, 80, "old-digest".into());
         saw_source(&ws, "src/agents.rs", 1, 5, "old-digest".into());
         saw_outline(&ws, "src/agents.rs", agents_digest.clone());
@@ -2222,10 +2526,438 @@ mod tests {
             vec![
                 "Read src/agents.rs:10-40, 120-160, 400-440",
                 "Read src/history.rs:5-20",
-                "Outline src/agents.rs",
                 "Read src/agents.rs:1-5, 60-80 [source changed]",
             ],
             "{text}"
+        );
+    }
+
+    #[test]
+    fn resume_coalesces_same_file_outlines_and_deduplicates_repeated_outlines() {
+        let (_dir, ws) = temp_workspace();
+        fs::create_dir_all(ws.root.join("src")).unwrap();
+        let body = "pub fn f() {}\n".repeat(120);
+        for name in [
+            "fresh_outline_then_read.rs",
+            "fresh_read_then_outline.rs",
+            "stale_read_then_outline.rs",
+            "stale_outline_then_read.rs",
+            "ranged_outline.rs",
+            "dup_outline.rs",
+        ] {
+            fs::write(ws.root.join("src").join(name), &body).unwrap();
+        }
+        let fresh = capture::source_digest(body.as_bytes());
+        let stale = "stale-digest".to_owned();
+
+        // 1. Fresh outline followed by newer fresh read: whole-file outline subsumed.
+        saw_outline(&ws, "src/fresh_outline_then_read.rs", fresh.clone());
+        saw_source(&ws, "src/fresh_outline_then_read.rs", 10, 30, fresh.clone());
+
+        // 2. Fresh read followed by newer fresh outline: both preserved.
+        saw_source(&ws, "src/fresh_read_then_outline.rs", 1, 15, fresh.clone());
+        saw_outline(&ws, "src/fresh_read_then_outline.rs", fresh.clone());
+
+        // 3. Stale read followed by newer stale whole-file outline (dogfooded
+        //    `stacktrace.rs` case): collapses to one `[source changed]` range line
+        //    at the newer interaction's position.
+        saw_source(&ws, "src/stale_read_then_outline.rs", 10, 20, stale.clone());
+        saw_source(&ws, "src/stale_read_then_outline.rs", 52, 60, stale.clone());
+        saw_outline(&ws, "src/stale_read_then_outline.rs", stale.clone());
+
+        // 4. Stale whole-file outline followed by newer stale read: outline dropped.
+        saw_outline(&ws, "src/stale_outline_then_read.rs", stale.clone());
+        saw_source(
+            &ws,
+            "src/stale_outline_then_read.rs",
+            154,
+            236,
+            stale.clone(),
+        );
+
+        // 5. Ranged outline alongside read on same file: both preserved.
+        saw_range(&ws, "src/ranged_outline.rs", 1, 80, fresh.clone(), true);
+        saw_source(&ws, "src/ranged_outline.rs", 2, 10, fresh.clone());
+
+        // 6. Duplicate identical `Outline` entries in activity.json: newest wins.
+        update(&ws.state.join("activity.json"), |a: &mut Activity| {
+            a.reads.insert(
+                0,
+                Read {
+                    file: "src/dup_outline.rs".into(),
+                    digest: stale.clone(),
+                    from: 0,
+                    to: 0,
+                    outline: true,
+                },
+            );
+            a.reads.insert(
+                0,
+                Read {
+                    file: "src/dup_outline.rs".into(),
+                    digest: fresh.clone(),
+                    from: 0,
+                    to: 0,
+                    outline: true,
+                },
+            );
+        })
+        .unwrap();
+
+        let text = resume_text(&ws, 4000).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "Outline src/dup_outline.rs",
+                "Read src/ranged_outline.rs:2-10",
+                "Outline src/ranged_outline.rs:1-80",
+                "Outline src/fresh_read_then_outline.rs",
+                "Read src/fresh_read_then_outline.rs:1-15",
+                "Read src/fresh_outline_then_read.rs:10-30",
+                "Read src/stale_outline_then_read.rs:154-236 [source changed]",
+                "Read src/stale_read_then_outline.rs:10-20, 52-60 [source changed]",
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn resume_prioritizes_fresh_reads_and_caps_stale_rows_gracefully() {
+        let (_dir, ws) = temp_workspace();
+        fs::create_dir_all(ws.root.join("src")).unwrap();
+        let body = "pub fn item() {}\n".repeat(40);
+        let fresh = capture::source_digest(body.as_bytes());
+        for i in 1..=3 {
+            let path = format!("src/fresh_{i:02}.rs");
+            fs::write(ws.root.join(&path), &body).unwrap();
+            saw_source(&ws, &path, 1, 20, fresh.clone());
+        }
+        // Record 10 newer stale files after the older fresh files.
+        for i in 1..=10 {
+            let path = format!("src/stale_{i:02}.rs");
+            fs::write(ws.root.join(&path), &body).unwrap();
+            saw_source(&ws, &path, 1, 20, "outdated".into());
+        }
+
+        let text = resume_text(&ws, 4000).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "Read src/fresh_03.rs:1-20",
+                "Read src/fresh_02.rs:1-20",
+                "Read src/fresh_01.rs:1-20",
+                "Read src/stale_10.rs:1-20 [source changed]",
+                "Read src/stale_09.rs:1-20 [source changed]",
+                "Read src/stale_08.rs:1-20 [source changed]",
+                "Read src/stale_07.rs:1-20 [source changed]",
+                "Read src/stale_06.rs:1-20 [source changed]",
+                "Read src/stale_05.rs:1-20 [source changed]",
+                "… +4 earlier changed files",
+            ],
+            "{text}"
+        );
+        assert!(!text.contains("[context budget reached]"), "{text}");
+
+        // Under a tight compaction budget, all fresh reads survive before stale rows.
+        let tight = resume_text(&ws, 260).unwrap();
+        assert!(tight.len() <= 260, "len={}: {tight}", tight.len());
+        assert!(tight.contains("Read src/fresh_03.rs:1-20"), "{tight}");
+        assert!(tight.contains("Read src/fresh_01.rs:1-20"), "{tight}");
+        assert!(tight.ends_with("[context budget reached]\n"), "{tight}");
+
+        // Exactly 1 omitted stale file uses singular grammar.
+        let (_dir2, ws2) = temp_workspace();
+        fs::create_dir_all(ws2.root.join("src")).unwrap();
+        for i in 1..=7 {
+            let path = format!("src/s{i}.rs");
+            fs::write(ws2.root.join(&path), &body).unwrap();
+            saw_outline(&ws2, &path, "outdated".into());
+        }
+        let one_more = resume_text(&ws2, 4000).unwrap();
+        assert!(
+            one_more.ends_with("… +1 earlier changed file\n"),
+            "{one_more}"
+        );
+
+        // Omitted stale ranged outlines on an already-shown stale file count as reads.
+        let (_dir3, ws3) = temp_workspace();
+        fs::create_dir_all(ws3.root.join("src")).unwrap();
+        fs::write(ws3.root.join("src/big.rs"), &body).unwrap();
+        for i in 0..8 {
+            saw_range(
+                &ws3,
+                "src/big.rs",
+                i * 10 + 1,
+                i * 10 + 9,
+                "outdated".into(),
+                true,
+            );
+        }
+        let same_file = resume_text(&ws3, 4000).unwrap();
+        assert!(
+            same_file.ends_with("… +2 earlier changed reads\n"),
+            "{same_file}"
+        );
+    }
+
+    #[test]
+    fn resume_surfaces_concise_passing_run_headlines_with_redaction_and_guards() {
+        let (_dir, ws) = temp_workspace();
+        ws.prepare_state().unwrap();
+        let runs_dir = ws.state.join("runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+        let now = now_ms();
+
+        let write_run = |id: &str,
+                         completed_ms: u64,
+                         status: i32,
+                         label: &str,
+                         note: &str,
+                         unfinished: bool,
+                         summary: serde_json::Value| {
+            let dir = runs_dir.join(id);
+            fs::create_dir_all(&dir).unwrap();
+            let rec = serde_json::json!({
+                "id": id,
+                "status": status,
+                "raw_bytes": 4096,
+                "preview_bytes": 160,
+                "footer_bytes": 40,
+                "completed_ms": completed_ms,
+                "family": label,
+                "label": label,
+                "note": note,
+                "unfinished": unfinished,
+                "summary": summary,
+                "diagnostics": [],
+                "source_digests": {},
+            });
+            fs::write(dir.join("record.json"), rec.to_string()).unwrap();
+            fs::write(dir.join("stdout"), "").unwrap();
+            fs::write(dir.join("stderr"), "").unwrap();
+        };
+
+        // 1. Passing `cargo test` with structured `cargo.binaries`.
+        write_run(
+            "run-cargo1",
+            now - 100,
+            0,
+            "cargo test",
+            "",
+            false,
+            serde_json::json!({
+                "kind": "tests",
+                "items": [],
+                "outcomes": ["test result: ok. 79 passed; 0 failed; 1 ignored; 0 measured; 259 filtered out; finished in 15.92s"],
+                "cargo": {
+                    "binaries": [
+                        {"name": "tests/cli.rs", "passed": 40, "failed": 0, "ignored": 1, "measured": 0, "filtered": 100, "first": 1, "last": 42},
+                        {"name": "tests/suite.rs", "passed": 39, "failed": 0, "ignored": 0, "measured": 0, "filtered": 159, "first": 43, "last": 83}
+                    ],
+                    "notes": [],
+                    "stderr": true
+                }
+            }),
+        );
+
+        // 2. Passing `cargo nextest`.
+        write_run(
+            "run-nextest",
+            now - 200,
+            0,
+            "cargo nextest",
+            "",
+            false,
+            serde_json::json!({
+                "kind": "tests",
+                "items": [],
+                "outcomes": [],
+                "cargo": {
+                    "binaries": [],
+                    "notes": [],
+                    "stderr": false,
+                    "nextest_summary": "Summary [   1.234s] 42 tests run: 42 passed, 0 skipped"
+                }
+            }),
+        );
+
+        // 3. Passing JS/TS test report filtering out pure timing metadata.
+        write_run(
+            "run-vitest",
+            now - 300,
+            0,
+            "vitest",
+            "",
+            false,
+            serde_json::json!({
+                "kind": "tests",
+                "items": [],
+                "outcomes": [],
+                "js": {
+                    "runner": "vitest",
+                    "failures": [],
+                    "passed": [],
+                    "totals": [
+                        "Test Files  4 passed (4)",
+                        "Tests       42 passed (42)",
+                        "Start at    12:00:00",
+                        "Duration    1.23s"
+                    ],
+                    "notes": [],
+                    "stderr": false
+                }
+            }),
+        );
+
+        // 4. Passing pytest outcome containing a secret that must be redacted.
+        let secret = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        write_run(
+            "run-pytest",
+            now - 400,
+            0,
+            "pytest",
+            "",
+            false,
+            serde_json::json!({
+                "kind": "tests",
+                "items": [],
+                "outcomes": [format!("=== 18 passed in 0.42s ({secret}) ===")]
+            }),
+        );
+
+        // 5. Ambiguous shell-list `exit 0 (last command)` must NOT emit a passing headline.
+        write_run(
+            "run-piped",
+            now - 500,
+            0,
+            "cargo test; …",
+            "recorded from Claude Code Bash output",
+            false,
+            serde_json::json!({
+                "kind": "tests",
+                "items": [],
+                "outcomes": ["test result: ok. 400 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s"]
+            }),
+        );
+
+        let text = resume_text(&ws, 4000).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "run-cargo1 · cargo test · exit 0 · 79 passed, 1 ignored, 259 filtered"
+        );
+        assert_eq!(
+            lines[1],
+            "run-nextest · cargo nextest · exit 0 · Summary [1.234s] 42 tests run: 42 passed, 0 skipped"
+        );
+        assert_eq!(
+            lines[2],
+            "run-vitest · vitest · exit 0 · Test Files 4 passed (4); Tests 42 passed (42)"
+        );
+        assert!(
+            lines[3].starts_with("run-pytest · pytest · exit 0 · 18 passed in 0.42s ([redacted:"),
+            "{}",
+            lines[3]
+        );
+        assert!(!text.contains(&secret), "{text}");
+        assert_eq!(
+            lines[4],
+            "run-piped · cargo test; … · exit 0 (last command)"
+        );
+
+        // Additional structured pass-headline helpers: multi-package Go, multi-binary raw
+        // cargo outcomes, clean plan, clean xcodebuild, and non-zero/unfinished guards.
+        let mut go_run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run-go",
+            "status": 0,
+            "raw_bytes": 200,
+            "preview_bytes": 100,
+            "completed_ms": now,
+            "family": "go test",
+            "label": "go test",
+            "summary": {
+                "kind": "tests",
+                "items": [],
+                "outcomes": [
+                    "ok\tpkg/a\t0.01s",
+                    "ok\tpkg/b\t0.02s",
+                    "?\tpkg/c\t[no test files]"
+                ]
+            },
+            "diagnostics": [],
+            "source_digests": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            run_headline(&go_run).as_deref(),
+            Some("2 passed package(s), 1 without tests")
+        );
+        go_run.summary.outcomes = vec!["go test: 12 passed package(s) [stdout:1-12]".into()];
+        assert_eq!(
+            run_headline(&go_run).as_deref(),
+            Some("go test: 12 passed package(s)")
+        );
+        go_run.summary.outcomes = vec![
+            "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out".into(),
+            "test result: ok. 35 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out".into(),
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out".into(),
+        ];
+        assert_eq!(
+            run_headline(&go_run).as_deref(),
+            Some("47 passed, 1 ignored")
+        );
+        go_run.status = 1;
+        assert_eq!(run_headline(&go_run), None);
+        go_run.status = 0;
+        go_run.unfinished = true;
+        assert_eq!(run_headline(&go_run), None);
+
+        let plan_run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run-plan",
+            "status": 0,
+            "raw_bytes": 200,
+            "preview_bytes": 100,
+            "completed_ms": now,
+            "family": "terraform plan",
+            "label": "terraform plan",
+            "summary": {
+                "kind": "plan",
+                "items": [],
+                "outcomes": [],
+                "plan": { "unchanged": 14 }
+            },
+            "diagnostics": [],
+            "source_digests": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            run_headline(&plan_run).as_deref(),
+            Some("no changes (14 unchanged)")
+        );
+
+        let xb_run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run-xb",
+            "status": 0,
+            "raw_bytes": 200,
+            "preview_bytes": 100,
+            "completed_ms": now,
+            "family": "xcodebuild",
+            "label": "xcodebuild",
+            "summary": {
+                "kind": "xcodebuild",
+                "items": [],
+                "outcomes": [],
+                "xcodebuild": { "succeeded": true, "warnings": 2 }
+            },
+            "diagnostics": [],
+            "source_digests": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            run_headline(&xb_run).as_deref(),
+            Some("xcodebuild succeeded (2 warning(s))")
         );
     }
 
