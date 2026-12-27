@@ -6314,15 +6314,15 @@ Tests: 9, Assertions: 14, Failures: 1.
             "+  <circle r=\"6\"/>\n",
             " </svg>\n",
         ));
-        // `.terraform.lock.hcl` (>25 lines) folds to 1 line.
+        // Generated gRPC stub (`_pb2_grpc.py`, >25 lines) folds to 1 line.
         diff.push_str(concat!(
-            "diff --git a/.terraform.lock.hcl b/.terraform.lock.hcl\n",
-            "index 555..666 100644\n--- a/.terraform.lock.hcl\n+++ b/.terraform.lock.hcl\n",
+            "diff --git a/proto/api_pb2_grpc.py b/proto/api_pb2_grpc.py\n",
+            "index 555..666 100644\n--- a/proto/api_pb2_grpc.py\n+++ b/proto/api_pb2_grpc.py\n",
             "@@ -1,1 +1,31 @@\n",
-            " hashes = [\n",
+            " class ApiServicer(object):\n",
         ));
         for i in 0..30 {
-            diff.push_str(&format!("+  \"h1:providerhash{i:02}=\",\n"));
+            diff.push_str(&format!("+    # generated stub line {i:02}\n"));
         }
         // Real code file stays verbatim in Tier 1!
         diff.push_str(concat!(
@@ -6341,7 +6341,7 @@ Tests: 9, Assertions: 14, Failures: 1.
             "{rendered}"
         );
         assert!(
-            rendered.contains("=== .terraform.lock.hcl (generated, +30 -0) [stdout:136-171]\n"),
+            rendered.contains("=== proto/api_pb2_grpc.py (generated, +30 -0) [stdout:136-171]\n"),
             "{rendered}"
         );
         assert!(

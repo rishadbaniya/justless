@@ -1,8 +1,10 @@
 //! Dependency changes in lockfile patches (`Cargo.lock`, `package-lock.json`,
-//! `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `uv.lock`, `go.sum`, `poetry.lock`,
-//! `Gemfile.lock`, `composer.lock`, `flake.lock`, `Package.resolved`, `mix.lock`,
-//! `pubspec.lock`, `gradle.lockfile`, `Podfile.lock`, `packages.lock.json`, and
-//! `Pipfile.lock`) plus generated/snapshot file folding.
+//! `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `uv.lock`,
+//! `go.sum`, `go.work.sum`, `poetry.lock`, `Gemfile.lock`, `composer.lock`,
+//! `flake.lock`, `Package.resolved`, `mix.lock`, `pubspec.lock`,
+//! `gradle.lockfile`, `Podfile.lock`, `packages.lock.json`, `Pipfile.lock`,
+//! `deno.lock`, `pdm.lock`, `pixi.lock`, and `.terraform.lock.hcl`) plus
+//! generated/snapshot file folding.
 //!
 //! A lockfile hunk says where lines changed, not which packages did. For each
 //! supported lockfile section of a `git diff`, `git show`, `git log -p`,
@@ -171,18 +173,22 @@ enum LockFormat {
     Podfile,
     NuGet,
     Pipfile,
+    Deno,
+    Pdm,
+    Pixi,
+    Terraform,
 }
 
 impl LockFormat {
     fn of_path(path: &str) -> Option<Self> {
         match Path::new(path).file_name().and_then(|n| n.to_str())? {
             "Cargo.lock" => Some(Self::Cargo),
-            "package-lock.json" => Some(Self::Npm),
+            "package-lock.json" | "npm-shrinkwrap.json" => Some(Self::Npm),
             "yarn.lock" => Some(Self::Yarn),
             "pnpm-lock.yaml" => Some(Self::Pnpm),
             "bun.lock" => Some(Self::Bun),
             "uv.lock" => Some(Self::Uv),
-            "go.sum" => Some(Self::GoSum),
+            "go.sum" | "go.work.sum" => Some(Self::GoSum),
             "poetry.lock" => Some(Self::Poetry),
             "Gemfile.lock" => Some(Self::Gemfile),
             "composer.lock" => Some(Self::Composer),
@@ -193,6 +199,10 @@ impl LockFormat {
             "Podfile.lock" => Some(Self::Podfile),
             "packages.lock.json" => Some(Self::NuGet),
             "Pipfile.lock" => Some(Self::Pipfile),
+            "deno.lock" => Some(Self::Deno),
+            "pdm.lock" => Some(Self::Pdm),
+            "pixi.lock" => Some(Self::Pixi),
+            ".terraform.lock.hcl" => Some(Self::Terraform),
             name if name == "gradle.lockfile" || name.ends_with("-gradle.lockfile") => {
                 Some(Self::Gradle)
             }
@@ -212,8 +222,7 @@ pub fn is_generated_path(path: &str) -> bool {
     let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    name == ".terraform.lock.hcl"
-        || name.contains(".generated.")
+    name.contains(".generated.")
         || [
             ".snap",
             ".snap.new",
@@ -223,7 +232,18 @@ pub fn is_generated_path(path: &str) -> bool {
             ".pb.rs",
             ".pb.ts",
             ".pb.js",
+            ".pb.cc",
+            ".pb.h",
             "_pb2.py",
+            "_pb2_grpc.py",
+            "_pb2.pyi",
+            ".gen.go",
+            ".gen.ts",
+            ".gen.rs",
+            ".graphql.ts",
+            ".d.ts.map",
+            ".js.map",
+            ".css.map",
             ".g.dart",
             ".freezed.dart",
             ".Designer.cs",
@@ -630,6 +650,10 @@ fn unmodeled_changed(format: LockFormat, old: &str, new: &str) -> Option<bool> {
         LockFormat::Npm => npm_unmodeled,
         LockFormat::Pnpm => pnpm_unmodeled,
         LockFormat::Yarn => return yarn_unmodeled_changed(old, new),
+        LockFormat::Deno => deno_unmodeled,
+        LockFormat::Pdm => pdm_unmodeled,
+        LockFormat::Pixi => pixi_unmodeled,
+        LockFormat::Terraform => terraform_unmodeled,
         _ => return Some(false),
     };
     let (old, new) = (read(old)?, read(new)?);
@@ -2999,6 +3023,1156 @@ fn pipfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     Some(packages)
 }
 
+/// Extract the leading package name from a PEP 508 or Conda requirement string
+/// such as `urllib3[socks]>=1.21; python_version >= '3.8'` or `python >=3.12`.
+fn pep508_dep_name(spec: &str) -> Option<&str> {
+    let s = spec.trim();
+    let end = s
+        .find(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '[' | ';' | '(' | '<' | '>' | '=' | '!' | '~' | '@' | ',')
+        })
+        .unwrap_or(s.len());
+    let name = s[..end].trim();
+    (!name.is_empty()).then_some(name)
+}
+
+fn deno_dep_name(raw: &str) -> Option<String> {
+    let s = raw
+        .strip_prefix("jsr:")
+        .or_else(|| raw.strip_prefix("npm:"))
+        .unwrap_or(raw)
+        .trim();
+    if s.is_empty() {
+        return None;
+    }
+    let name = split_npm_descriptor(s).map_or(s, |(n, _)| n);
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn parse_deno_pkg_key(key: &str) -> Option<(String, String)> {
+    let (name, raw_ver) = split_npm_descriptor(key)?;
+    let version = raw_ver.split('_').next().unwrap_or(raw_ver);
+    (!name.is_empty() && !version.is_empty()).then(|| (name.to_owned(), version.to_owned()))
+}
+
+fn deno_extract_deps(obj: &serde_json::Map<String, serde_json::Value>) -> Option<BTreeSet<String>> {
+    let mut deps = BTreeSet::new();
+    for field in [
+        "dependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "optionalPeers",
+    ] {
+        let Some(val) = obj.get(field) else {
+            continue;
+        };
+        match val {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    let s = item.as_str()?;
+                    if let Some(dep) = deno_dep_name(s) {
+                        deps.insert(dep);
+                    }
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for k in map.keys() {
+                    if let Some(dep) = deno_dep_name(k) {
+                        deps.insert(dep);
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(deps)
+}
+
+fn deno_registry_maps(
+    root: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Vec<(&'static str, &serde_json::Map<String, serde_json::Value>)>> {
+    let version = obj_str(root, "version")?;
+    if !matches!(version, "3" | "4" | "5") {
+        return None;
+    }
+    let mut maps = Vec::new();
+    for (reg, container) in [
+        ("jsr", root.get("jsr")),
+        ("npm", root.get("npm")),
+        (
+            "jsr",
+            root.get("packages")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|p| p.get("jsr")),
+        ),
+        (
+            "npm",
+            root.get("packages")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|p| p.get("npm")),
+        ),
+    ] {
+        if let Some(val) = container {
+            maps.push((reg, val.as_object()?));
+        }
+    }
+    if let Some(pkgs_val) = root.get("packages") {
+        pkgs_val.as_object()?;
+    }
+    Some(maps)
+}
+
+/// The locked packages and remote modules of a Deno `deno.lock` (v3, v4, v5).
+fn deno_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let root_obj = root.as_object()?;
+    let maps = deno_registry_maps(root_obj)?;
+    let mut packages = BTreeMap::new();
+    for (reg, entries) in maps {
+        for (pkg_key, val) in entries {
+            let obj = val.as_object()?;
+            let (name, version) = parse_deno_pkg_key(pkg_key)?;
+            let checksum = match obj.get("integrity") {
+                Some(v) => {
+                    let s = v.as_str()?;
+                    (!s.is_empty()).then(|| s.to_owned())
+                }
+                None => None,
+            };
+            let source = match obj.get("tarball") {
+                Some(v) => {
+                    let s = v.as_str()?;
+                    if s.is_empty() {
+                        Some(reg.to_owned())
+                    } else {
+                        Some(format!("{reg}:{s}"))
+                    }
+                }
+                None => Some(reg.to_owned()),
+            };
+            let deps = deno_extract_deps(obj)?;
+            insert_merged(&mut packages, name, version, source, checksum, deps)?;
+        }
+    }
+    if let Some(remote_val) = root_obj.get("remote") {
+        for (url, hash_val) in remote_val.as_object()? {
+            let hash = hash_val.as_str()?;
+            if url.is_empty() || hash.is_empty() {
+                return None;
+            }
+            insert_merged(
+                &mut packages,
+                url.clone(),
+                "remote".to_owned(),
+                Some("remote".to_owned()),
+                Some(hash.to_owned()),
+                BTreeSet::new(),
+            )?;
+        }
+    }
+    Some(packages)
+}
+
+/// Everything in a `deno.lock` outside the modeled packages: `"version"`,
+/// `"workspace"`, `"redirects"`, unknown top-level keys, per-package unmodeled
+/// fields (`scripts`, `bin`, `os`, `cpu`, etc.), and `"specifiers"` attached to
+/// kept package versions (or unresolvable specifiers in `fixed`).
+fn deno_unmodeled(text: &str) -> Option<Unmodeled> {
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let root_obj = root.as_object()?;
+    let maps = deno_registry_maps(root_obj)?;
+    let mut unmodeled = Unmodeled::default();
+    let mut locked_ids: BTreeSet<String> = BTreeSet::new();
+
+    for (key, value) in root_obj {
+        if !matches!(
+            key.as_str(),
+            "jsr" | "npm" | "remote" | "specifiers" | "packages"
+        ) {
+            unmodeled.fixed.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(pkgs_obj) = root_obj
+        .get("packages")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (k, v) in pkgs_obj {
+            if !matches!(k.as_str(), "jsr" | "npm" | "specifiers") {
+                unmodeled.fixed.insert(format!("packages.{k}"), v.clone());
+            }
+        }
+    }
+
+    for (reg, entries) in maps {
+        for (pkg_key, val) in entries {
+            let (name, version) = parse_deno_pkg_key(pkg_key)?;
+            let id = format!("{reg}:{name}@{version}");
+            locked_ids.insert(id.clone());
+            let mut rest = val.as_object()?.clone();
+            for field in [
+                "integrity",
+                "tarball",
+                "dependencies",
+                "optionalDependencies",
+                "peerDependencies",
+                "optionalPeers",
+            ] {
+                rest.remove(field);
+            }
+            unmodeled
+                .entries
+                .insert(format!("{reg}:{pkg_key}"), rest.into());
+        }
+    }
+
+    let mut spec_by_id: BTreeMap<String, BTreeSet<String>> = locked_ids
+        .iter()
+        .map(|id| (id.clone(), BTreeSet::new()))
+        .collect();
+    let mut spec_sources = Vec::new();
+    if let Some(val) = root_obj.get("specifiers") {
+        spec_sources.push(("specifiers", val.as_object()?));
+    }
+    if let Some(val) = root_obj
+        .get("packages")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|p| p.get("specifiers"))
+    {
+        spec_sources.push(("packages.specifiers", val.as_object()?));
+    }
+    for (prefix, spec_map) in spec_sources {
+        for (spec_key, spec_val) in spec_map {
+            let Some(val_str_s) = spec_val.as_str() else {
+                unmodeled
+                    .fixed
+                    .insert(format!("{prefix}.{spec_key}"), spec_val.clone());
+                continue;
+            };
+            let target = if let Some((reg, rest)) = val_str_s
+                .strip_prefix("jsr:")
+                .map(|r| ("jsr", r))
+                .or_else(|| val_str_s.strip_prefix("npm:").map(|r| ("npm", r)))
+            {
+                parse_deno_pkg_key(rest).map(|(n, v)| format!("{reg}:{n}@{v}"))
+            } else if let Some((reg, rest)) = spec_key
+                .strip_prefix("jsr:")
+                .map(|r| ("jsr", r))
+                .or_else(|| spec_key.strip_prefix("npm:").map(|r| ("npm", r)))
+            {
+                let name = split_npm_descriptor(rest).map_or(rest, |(n, _)| n);
+                let ver = val_str_s.split('_').next().unwrap_or(val_str_s);
+                (!name.is_empty() && !ver.is_empty()).then(|| format!("{reg}:{name}@{ver}"))
+            } else {
+                None
+            };
+            if let Some(id) = target
+                && let Some(bucket) = spec_by_id.get_mut(&id)
+            {
+                bucket.insert(format!("{spec_key}={val_str_s}"));
+            } else {
+                unmodeled
+                    .fixed
+                    .insert(format!("{prefix}.{spec_key}"), spec_val.clone());
+            }
+        }
+    }
+    for (id, specs) in spec_by_id {
+        let list: Vec<serde_json::Value> =
+            specs.into_iter().map(serde_json::Value::String).collect();
+        unmodeled
+            .entries
+            .insert(format!("spec:{id}"), serde_json::Value::Array(list));
+    }
+    Some(unmodeled)
+}
+
+fn pdm_pkg_source(obj: &serde_json::Map<String, serde_json::Value>) -> Option<Option<String>> {
+    let mut parts = Vec::new();
+    for key in [
+        "git",
+        "hg",
+        "svn",
+        "bzr",
+        "url",
+        "path",
+        "subdirectory",
+        "ref",
+        "marker",
+    ] {
+        if let Some(val) = obj.get(key) {
+            let s = val.as_str()?;
+            if !s.is_empty() {
+                parts.push(format!("{key}={s}"));
+            }
+        }
+    }
+    if let Some(val) = obj.get("editable")
+        && val.as_bool()?
+    {
+        parts.push("editable=true".to_owned());
+    }
+    Some(join_nonempty(parts, ", "))
+}
+
+fn pdm_collect_file_hashes(val: &serde_json::Value, hashes: &mut BTreeSet<String>) -> Option<()> {
+    for entry in val.as_array()? {
+        let obj = entry.as_object()?;
+        if let Some(h) = obj.get("hash") {
+            let s = h.as_str()?;
+            if !s.is_empty() {
+                hashes.insert(s.to_owned());
+            }
+        }
+        if let Some(u) = obj.get("url") {
+            let s = u.as_str()?;
+            if !s.is_empty() {
+                hashes.insert(format!("url={s}"));
+            }
+        }
+    }
+    Some(())
+}
+
+/// The locked packages of a Python PDM `pdm.lock`.
+fn pdm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
+    let doc: serde_json::Value = toml_edit::de::from_str(text).ok()?;
+    let root = doc.as_object()?;
+    let meta = match root.get("metadata") {
+        Some(v) => Some(v.as_object()?),
+        None => None,
+    };
+    let pkgs_val = match root.get("package") {
+        Some(v) => Some(v.as_array()?),
+        None => None,
+    };
+    if pkgs_val.is_none_or(Vec::is_empty) {
+        let m = meta?;
+        if !m.contains_key("lock_version")
+            && !m.contains_key("content_hash")
+            && !m.contains_key("files")
+        {
+            return None;
+        }
+    }
+    let meta_files = match meta.and_then(|m| m.get("files")) {
+        Some(v) => Some(v.as_object()?),
+        None => None,
+    };
+    let mut packages = BTreeMap::new();
+    for pkg_val in pkgs_val.into_iter().flatten() {
+        let obj = pkg_val.as_object()?;
+        let name = obj_nonempty(obj, "name")?.to_owned();
+        let revision = match obj.get("revision") {
+            Some(v) => {
+                let s = v.as_str()?;
+                (!s.is_empty()).then(|| s.to_owned())
+            }
+            None => None,
+        };
+        let version = match obj.get("version") {
+            Some(v) => {
+                let s = v.as_str()?;
+                if s.is_empty() {
+                    return None;
+                }
+                s.to_owned()
+            }
+            None => short_rev(revision.as_deref()?).to_owned(),
+        };
+        let source = pdm_pkg_source(obj)?;
+        let mut hashes = BTreeSet::new();
+        if let Some(files_val) = obj.get("files") {
+            pdm_collect_file_hashes(files_val, &mut hashes)?;
+        }
+        if hashes.is_empty()
+            && let Some(mf) = meta_files
+            && let Some(legacy_files) = mf
+                .get(&format!("{name} {version}"))
+                .or_else(|| mf.get(&name))
+        {
+            pdm_collect_file_hashes(legacy_files, &mut hashes)?;
+        }
+        if let Some(rev) = revision {
+            hashes.insert(format!("rev:{rev}"));
+        }
+        let mut deps = BTreeSet::new();
+        if let Some(deps_val) = obj.get("dependencies") {
+            for dep in deps_val.as_array()? {
+                if let Some(dep_name) = pep508_dep_name(dep.as_str()?) {
+                    deps.insert(dep_name.to_owned());
+                }
+            }
+        }
+        insert_merged(
+            &mut packages,
+            name,
+            version,
+            source,
+            join_nonempty(hashes, ", "),
+            deps,
+        )?;
+    }
+    Some(packages)
+}
+
+/// Everything in a `pdm.lock` outside the modeled package fields: `[metadata]`
+/// settings (`lock_version`, `groups`, `strategy`, `cross_platform`,
+/// `static_urls`, etc. — excluding `content_hash` and matched legacy `files`),
+/// unknown top-level tables, and per-package unmodeled fields on kept versions.
+fn pdm_unmodeled(text: &str) -> Option<Unmodeled> {
+    let doc: serde_json::Value = toml_edit::de::from_str(text).ok()?;
+    let root = doc.as_object()?;
+    let mut unmodeled = Unmodeled::default();
+    for (key, value) in root {
+        if !matches!(key.as_str(), "package" | "metadata") {
+            unmodeled.fixed.insert(key.clone(), value.clone());
+        }
+    }
+    let mut pkg_keys: BTreeSet<String> = BTreeSet::new();
+    if let Some(pkgs_val) = root.get("package") {
+        for pkg_val in pkgs_val.as_array()? {
+            let mut rest = pkg_val.as_object()?.clone();
+            let name = obj_nonempty(&rest, "name")?.to_owned();
+            let revision = obj_nonempty(&rest, "revision").map(str::to_owned);
+            let version = match rest.get("version") {
+                Some(v) => v.as_str()?.to_owned(),
+                None => short_rev(revision.as_deref()?).to_owned(),
+            };
+            let source = pdm_pkg_source(&rest)?.unwrap_or_default();
+            pkg_keys.insert(format!("{name} {version}"));
+            pkg_keys.insert(name.clone());
+            for field in [
+                "name",
+                "version",
+                "summary",
+                "dependencies",
+                "files",
+                "git",
+                "hg",
+                "svn",
+                "bzr",
+                "url",
+                "path",
+                "subdirectory",
+                "ref",
+                "revision",
+                "editable",
+                "marker",
+            ] {
+                rest.remove(field);
+            }
+            let entry_key = format!("{name} {version} {source}");
+            let extra = serde_json::Value::Object(rest);
+            if unmodeled
+                .entries
+                .get(&entry_key)
+                .is_some_and(|prev| prev != &extra)
+            {
+                return None;
+            }
+            unmodeled.entries.insert(entry_key, extra);
+        }
+    }
+    if let Some(meta_val) = root.get("metadata") {
+        for (k, v) in meta_val.as_object()? {
+            if k == "content_hash" {
+                continue;
+            }
+            if k == "files" {
+                for (fk, fv) in v.as_object()? {
+                    if !pkg_keys.contains(fk) {
+                        unmodeled
+                            .fixed
+                            .insert(format!("metadata.files.{fk}"), fv.clone());
+                    }
+                }
+                continue;
+            }
+            unmodeled.fixed.insert(format!("metadata.{k}"), v.clone());
+        }
+    }
+    Some(unmodeled)
+}
+
+#[derive(Default)]
+struct PixiPackage {
+    kind: &'static str,
+    raw_url: String,
+    explicit_url: Option<String>,
+    name: Option<String>,
+    version: Option<String>,
+    sha256: Option<String>,
+    md5: Option<String>,
+    deps: BTreeSet<String>,
+    extra_lines: Vec<String>,
+}
+
+struct PixiDoc {
+    fixed: BTreeMap<String, String>,
+    env_refs: Vec<(String, String, &'static str, String)>,
+    packages: Vec<PixiPackage>,
+}
+
+fn url_origin(url: &str) -> &str {
+    if let Some(scheme_end) = url.find("://") {
+        let after = &url[scheme_end + 3..];
+        match after.find('/') {
+            Some(slash) => &url[..scheme_end + 3 + slash],
+            None => url,
+        }
+    } else {
+        url
+    }
+}
+
+fn strip_url_query(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
+/// Parse a Conda package URL `https://.../channel/subdir/name-ver-build.conda`
+/// into `(name, version, channel, subdir, filename)`.
+fn parse_conda_url(url: &str) -> Option<(String, String, String, String, String)> {
+    let clean = strip_url_query(url);
+    let (dir, filename) = clean.rsplit_once('/')?;
+    let stem = filename
+        .strip_suffix(".conda")
+        .or_else(|| filename.strip_suffix(".tar.bz2"))?;
+    let (name_ver, build) = stem.rsplit_once('-')?;
+    let (name, version) = name_ver.rsplit_once('-')?;
+    if name.is_empty() || version.is_empty() || build.is_empty() {
+        return None;
+    }
+    let (channel, subdir) = match dir.rsplit_once('/') {
+        Some((ch, sub)) if !ch.is_empty() && !sub.is_empty() => (ch, sub),
+        _ => (dir, "noarch"),
+    };
+    Some((
+        name.to_owned(),
+        version.to_owned(),
+        channel.to_owned(),
+        subdir.to_owned(),
+        filename.to_owned(),
+    ))
+}
+
+/// Parse a PyPI wheel/sdist URL into `(name, version)` when explicit `name:` / `version:`
+/// fields are omitted.
+fn parse_pypi_url_name_version(url: &str) -> Option<(String, String)> {
+    let clean = strip_url_query(url);
+    let filename = clean.rsplit('/').next().unwrap_or(clean);
+    if let Some(stem) = filename.strip_suffix(".whl") {
+        let mut parts = stem.split('-');
+        let name = parts.next()?;
+        let version = parts.next()?;
+        // PEP 427 wheel: `{dist}-{ver}(-{build})?-{py}-{abi}-{plat}.whl` (at least 5 parts).
+        if name.is_empty() || version.is_empty() || parts.count() < 3 {
+            return None;
+        }
+        return Some((name.to_owned(), version.to_owned()));
+    }
+    let stem = filename
+        .strip_suffix(".tar.gz")
+        .or_else(|| filename.strip_suffix(".tgz"))
+        .or_else(|| filename.strip_suffix(".zip"))
+        .or_else(|| filename.strip_suffix(".tar.bz2"))?;
+    let (name, version) = stem.rsplit_once('-')?;
+    (!name.is_empty() && !version.is_empty()).then(|| (name.to_owned(), version.to_owned()))
+}
+
+fn parse_pixi_doc(text: &str) -> Option<PixiDoc> {
+    #[derive(Clone, PartialEq, Eq)]
+    enum Top {
+        None,
+        Environments,
+        Packages,
+        Other(String),
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SubField {
+        Deps,
+        Other,
+    }
+    fn push_fixed(fixed: &mut BTreeMap<String, String>, key: &str, line: &str) {
+        let entry = fixed.entry(key.to_owned()).or_default();
+        entry.push_str(line);
+        entry.push('\n');
+    }
+
+    let mut top = Top::None;
+    let mut saw_version = false;
+    let mut saw_packages = false;
+    let mut fixed: BTreeMap<String, String> = BTreeMap::new();
+    let mut env_refs: Vec<(String, String, &'static str, String)> = Vec::new();
+    let mut packages: Vec<PixiPackage> = Vec::new();
+
+    let mut cur_env: Option<String> = None;
+    let mut in_env_packages = false;
+    let mut cur_platform: Option<String> = None;
+
+    let mut pkg_item_indent: Option<usize> = None;
+    let mut cur_pkg: Option<PixiPackage> = None;
+    let mut sub_field: Option<SubField> = None;
+
+    for raw in text.lines() {
+        let Some((indent, line, trimmed)) = indent_line(raw, true) else {
+            continue;
+        };
+        if indent == 0 && !trimmed.starts_with("- ") {
+            if let Some(pkg) = cur_pkg.take() {
+                packages.push(pkg);
+            }
+            sub_field = None;
+            cur_env = None;
+            in_env_packages = false;
+            cur_platform = None;
+            pkg_item_indent = None;
+            if trimmed == "packages:" {
+                saw_packages = true;
+                top = Top::Packages;
+            } else if trimmed == "packages: []" {
+                saw_packages = true;
+                top = Top::None;
+            } else if trimmed == "environments:" {
+                top = Top::Environments;
+            } else if trimmed == "environments: {}" {
+                push_fixed(&mut fixed, "environments", line);
+                top = Top::None;
+            } else if let Some(rest) = trimmed.strip_prefix("version:") {
+                let ver = unquote_lock_scalar(rest);
+                if ver.is_empty() || !ver.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                saw_version = true;
+                push_fixed(&mut fixed, "version", &format!("version: {ver}"));
+                top = Top::None;
+            } else {
+                let key = trimmed.split(':').next()?.trim().to_owned();
+                if key.is_empty() {
+                    return None;
+                }
+                push_fixed(&mut fixed, &key, line);
+                top = Top::Other(key);
+            }
+            continue;
+        }
+        match &top {
+            Top::None => return None,
+            Top::Other(key) => {
+                push_fixed(&mut fixed, key, line);
+            }
+            Top::Environments => {
+                if indent == 2 && !trimmed.starts_with("- ") && trimmed.ends_with(':') {
+                    cur_env = Some(unquote_lock_scalar(trimmed.strip_suffix(':')?).to_owned());
+                    in_env_packages = false;
+                    cur_platform = None;
+                    push_fixed(&mut fixed, "environments", line);
+                } else if indent == 4 && !trimmed.starts_with("- ") {
+                    in_env_packages = trimmed == "packages:";
+                    cur_platform = None;
+                    push_fixed(&mut fixed, "environments", line);
+                } else if in_env_packages
+                    && indent == 6
+                    && !trimmed.starts_with("- ")
+                    && trimmed.ends_with(':')
+                {
+                    cur_platform = Some(unquote_lock_scalar(trimmed.strip_suffix(':')?).to_owned());
+                    push_fixed(&mut fixed, "environments", line);
+                } else if in_env_packages
+                    && let (Some(env_name), Some(platform)) = (&cur_env, &cur_platform)
+                    && let Some(item) = trimmed.strip_prefix("- ")
+                    && let Some((k, v)) = item.split_once(':')
+                {
+                    let kind = unquote_lock_scalar(k);
+                    let url = unquote_lock_scalar(v);
+                    if matches!(kind, "conda" | "pypi") && !url.is_empty() {
+                        let kind_static = if kind == "conda" { "conda" } else { "pypi" };
+                        env_refs.push((
+                            env_name.clone(),
+                            platform.clone(),
+                            kind_static,
+                            url.to_owned(),
+                        ));
+                    } else {
+                        push_fixed(&mut fixed, "environments", line);
+                    }
+                } else {
+                    push_fixed(&mut fixed, "environments", line);
+                }
+            }
+            Top::Packages => {
+                if pkg_item_indent.is_none() && trimmed.starts_with("- ") {
+                    pkg_item_indent = Some(indent);
+                }
+                let item_indent = pkg_item_indent?;
+                let prop_indent = item_indent + 2;
+                if indent == item_indent && trimmed.starts_with("- ") {
+                    if let Some(pkg) = cur_pkg.take() {
+                        packages.push(pkg);
+                    }
+                    sub_field = None;
+                    let rest = trimmed.strip_prefix("- ")?.trim();
+                    let (k, v) = rest.split_once(':')?;
+                    let kind = match unquote_lock_scalar(k) {
+                        "conda" => "conda",
+                        "pypi" => "pypi",
+                        _ => return None,
+                    };
+                    let url = unquote_lock_scalar(v);
+                    if url.is_empty() {
+                        return None;
+                    }
+                    cur_pkg = Some(PixiPackage {
+                        kind,
+                        raw_url: url.to_owned(),
+                        ..PixiPackage::default()
+                    });
+                } else if indent == prop_indent && !trimmed.starts_with("- ") {
+                    let pkg = cur_pkg.as_mut()?;
+                    let (k, v) = trimmed.split_once(':')?;
+                    let key = unquote_lock_scalar(k);
+                    let val_raw = v.trim();
+                    let val = unquote_lock_scalar(val_raw);
+                    sub_field = None;
+                    match key {
+                        "name" if !val.is_empty() => pkg.name = Some(val.to_owned()),
+                        "version" if !val.is_empty() => pkg.version = Some(val.to_owned()),
+                        "url" if !val.is_empty() => pkg.explicit_url = Some(val.to_owned()),
+                        "sha256" if !val.is_empty() => pkg.sha256 = Some(val.to_owned()),
+                        "md5" if !val.is_empty() => pkg.md5 = Some(val.to_owned()),
+                        "depends" | "requires_dist" => {
+                            if val_raw.is_empty() {
+                                sub_field = Some(SubField::Deps);
+                            } else if val_raw == "[]" {
+                                // Empty inline dependency list.
+                            } else if val_raw.starts_with('[') && val_raw.ends_with(']') {
+                                for item in val_raw[1..val_raw.len() - 1].split(',') {
+                                    let s = unquote_lock_scalar(item);
+                                    if let Some(dep) = pep508_dep_name(s) {
+                                        pkg.deps.insert(dep.to_owned());
+                                    }
+                                }
+                            } else {
+                                return None;
+                            }
+                        }
+                        _ => {
+                            pkg.extra_lines.push(format!("{key}: {val_raw}"));
+                            if val_raw.is_empty() {
+                                sub_field = Some(SubField::Other);
+                            }
+                        }
+                    }
+                } else if indent >= prop_indent && trimmed.starts_with("- ") {
+                    let pkg = cur_pkg.as_mut()?;
+                    match sub_field {
+                        Some(SubField::Deps) => {
+                            let dep_raw = unquote_lock_scalar(trimmed.strip_prefix("- ")?);
+                            if let Some(dep) = pep508_dep_name(dep_raw) {
+                                pkg.deps.insert(dep.to_owned());
+                            }
+                        }
+                        Some(SubField::Other) => {
+                            pkg.extra_lines.push(format!("{indent} {trimmed}"));
+                        }
+                        None => return None,
+                    }
+                } else if indent > prop_indent {
+                    let pkg = cur_pkg.as_mut()?;
+                    if sub_field == Some(SubField::Other) {
+                        pkg.extra_lines.push(format!("{indent} {trimmed}"));
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    if let Some(pkg) = cur_pkg {
+        packages.push(pkg);
+    }
+    if !saw_version || !saw_packages {
+        return None;
+    }
+    Some(PixiDoc {
+        fixed,
+        env_refs,
+        packages,
+    })
+}
+
+fn pixi_package_identity(pkg: &PixiPackage) -> Option<(Key, Vec<String>, String)> {
+    let artifact_url = pkg.explicit_url.as_deref().unwrap_or(&pkg.raw_url);
+    match pkg.kind {
+        "conda" => {
+            let (parsed_name, parsed_ver, channel, subdir, filename) =
+                parse_conda_url(artifact_url)?;
+            let name = pkg.name.clone().unwrap_or(parsed_name);
+            let version = pkg.version.clone().unwrap_or(parsed_ver);
+            let source = Some(format!("conda:{channel}"));
+            let mut fingerprints = vec![format!("{subdir}:file={filename}")];
+            if let Some(sha) = &pkg.sha256 {
+                fingerprints.push(format!("{subdir}:sha256={sha}"));
+            }
+            if let Some(md5) = &pkg.md5 {
+                fingerprints.push(format!("{subdir}:md5={md5}"));
+            }
+            Some(((name, version, source), fingerprints, pkg.raw_url.clone()))
+        }
+        "pypi" => {
+            let parsed = parse_pypi_url_name_version(artifact_url)
+                .or_else(|| parse_pypi_url_name_version(&pkg.raw_url));
+            let name = pkg
+                .name
+                .clone()
+                .or_else(|| parsed.as_ref().map(|(n, _)| n.clone()))?;
+            let version = pkg
+                .version
+                .clone()
+                .or_else(|| parsed.as_ref().map(|(_, v)| v.clone()))?;
+            let source = Some(format!("pypi:{}", url_origin(artifact_url)));
+            let mut fingerprints = vec![format!("url={artifact_url}")];
+            if pkg
+                .explicit_url
+                .as_deref()
+                .is_some_and(|u| u != pkg.raw_url)
+            {
+                fingerprints.push(format!("pypi={}", pkg.raw_url));
+            }
+            if let Some(sha) = &pkg.sha256 {
+                fingerprints.push(format!("sha256={sha}"));
+            }
+            if let Some(md5) = &pkg.md5 {
+                fingerprints.push(format!("md5={md5}"));
+            }
+            Some(((name, version, source), fingerprints, pkg.raw_url.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// The locked Conda and PyPI packages of a Pixi `pixi.lock`.
+fn pixi_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
+    let doc = parse_pixi_doc(text)?;
+    pixi_doc_to_packages(&doc)
+}
+
+fn pixi_doc_to_packages(doc: &PixiDoc) -> Option<BTreeMap<Key, Package>> {
+    struct Grouped {
+        fingerprints: BTreeSet<String>,
+        deps: BTreeSet<String>,
+    }
+    type HashSig<'a> = (Option<&'a str>, Option<&'a str>);
+    let mut seen_urls: BTreeMap<(&str, &str), HashSig<'_>> = BTreeMap::new();
+    let mut grouped: BTreeMap<Key, Grouped> = BTreeMap::new();
+    for pkg in &doc.packages {
+        let sig = (pkg.sha256.as_deref(), pkg.md5.as_deref());
+        if let Some(prev) = seen_urls.insert((pkg.kind, pkg.raw_url.as_str()), sig)
+            && prev != sig
+        {
+            return None;
+        }
+        let (key, fps, _) = pixi_package_identity(pkg)?;
+        let entry = grouped.entry(key).or_insert_with(|| Grouped {
+            fingerprints: BTreeSet::new(),
+            deps: BTreeSet::new(),
+        });
+        entry.fingerprints.extend(fps);
+        entry.deps.extend(pkg.deps.iter().cloned());
+    }
+    let mut packages = BTreeMap::new();
+    for (key, g) in grouped {
+        let (name, version, source) = key.clone();
+        packages.insert(
+            key,
+            Package {
+                name,
+                version,
+                source,
+                checksum: join_nonempty(g.fingerprints, ", "),
+                dependencies: g.deps.into_iter().collect(),
+            },
+        );
+    }
+    Some(packages)
+}
+
+/// Everything in a `pixi.lock` outside the modeled package changes: `version:`,
+/// `environments:` channels/indexes/platforms/structure, kept-package
+/// environment membership, and per-package unmodeled fields.
+fn pixi_unmodeled(text: &str) -> Option<Unmodeled> {
+    let doc = parse_pixi_doc(text)?;
+    let mut unmodeled = Unmodeled::default();
+    for (k, v) in doc.fixed {
+        unmodeled.fixed.insert(k, serde_json::Value::String(v));
+    }
+    let mut url_to_id: BTreeMap<(&str, String), String> = BTreeMap::new();
+    let mut entry_extras: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut entry_envs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for pkg in &doc.packages {
+        let ((name, version, source), _, raw_url) = pixi_package_identity(pkg)?;
+        let id = format!("{name} {version} {}", source.as_deref().unwrap_or(""));
+        url_to_id.insert((pkg.kind, raw_url), id.clone());
+        entry_envs.entry(id.clone()).or_default();
+        let extras = entry_extras.entry(id).or_default();
+        extras.extend(pkg.extra_lines.iter().cloned());
+    }
+    let mut orphan_refs: Vec<String> = Vec::new();
+    for (env_name, platform, kind, url) in doc.env_refs {
+        if let Some(id) = url_to_id.get(&(kind, url.clone())) {
+            entry_envs
+                .entry(id.clone())
+                .or_default()
+                .insert(format!("{env_name}/{platform}"));
+        } else {
+            orphan_refs.push(format!("{env_name}/{platform}:{kind}:{url}"));
+        }
+    }
+    if !orphan_refs.is_empty() {
+        orphan_refs.sort();
+        unmodeled.fixed.insert(
+            "environments.orphans".to_owned(),
+            serde_json::Value::String(orphan_refs.join("\n")),
+        );
+    }
+    for (id, extras) in entry_extras {
+        let envs = entry_envs.remove(&id).unwrap_or_default();
+        let mut combined = serde_json::Map::new();
+        combined.insert(
+            "envs".to_owned(),
+            serde_json::Value::Array(envs.into_iter().map(serde_json::Value::String).collect()),
+        );
+        combined.insert(
+            "extra".to_owned(),
+            serde_json::Value::Array(extras.into_iter().map(serde_json::Value::String).collect()),
+        );
+        unmodeled
+            .entries
+            .insert(id, serde_json::Value::Object(combined));
+    }
+    Some(unmodeled)
+}
+
+struct TerraformProvider {
+    address: String,
+    version: String,
+    constraints: Option<String>,
+    hashes: BTreeSet<String>,
+}
+
+/// Strict scanner for Terraform / OpenTofu `.terraform.lock.hcl` provider blocks.
+/// Fails closed on any unrecognized top-level block, unknown attribute, or
+/// duplicate provider/attribute declaration.
+fn parse_terraform_lock(text: &str) -> Option<Vec<TerraformProvider>> {
+    struct Scanner<'a> {
+        src: &'a str,
+        pos: usize,
+    }
+    impl<'a> Scanner<'a> {
+        fn rest(&self) -> &'a str {
+            &self.src[self.pos..]
+        }
+        fn skip_ws_and_comments(&mut self) -> Option<()> {
+            loop {
+                let bytes = self.src.as_bytes();
+                while self.pos < bytes.len() && bytes[self.pos].is_ascii_whitespace() {
+                    self.pos += 1;
+                }
+                let rest = self.rest();
+                if rest.starts_with('#') || rest.starts_with("//") {
+                    match rest.find('\n') {
+                        Some(nl) => self.pos += nl + 1,
+                        None => self.pos = self.src.len(),
+                    }
+                } else if let Some(after) = rest.strip_prefix("/*") {
+                    let end = after.find("*/")?;
+                    self.pos += 2 + end + 2;
+                } else {
+                    return Some(());
+                }
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.src.as_bytes().get(self.pos).copied()
+        }
+        fn eat(&mut self, expected: u8) -> Option<()> {
+            if self.peek() == Some(expected) {
+                self.pos += 1;
+                Some(())
+            } else {
+                None
+            }
+        }
+        fn read_ident(&mut self) -> Option<&'a str> {
+            let start = self.pos;
+            let bytes = self.src.as_bytes();
+            while self.pos < bytes.len()
+                && (bytes[self.pos].is_ascii_alphanumeric()
+                    || matches!(bytes[self.pos], b'_' | b'-'))
+            {
+                self.pos += 1;
+            }
+            (self.pos > start).then(|| &self.src[start..self.pos])
+        }
+        fn read_string(&mut self) -> Option<String> {
+            self.eat(b'"')?;
+            let mut out = String::new();
+            let mut chars = self.rest().char_indices();
+            while let Some((idx, ch)) = chars.next() {
+                match ch {
+                    '"' => {
+                        self.pos += idx + 1;
+                        return Some(out);
+                    }
+                    '\\' => {
+                        let (_, esc) = chars.next()?;
+                        match esc {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            other => {
+                                out.push('\\');
+                                out.push(other);
+                            }
+                        }
+                    }
+                    '\n' => return None,
+                    other => out.push(other),
+                }
+            }
+            None
+        }
+    }
+
+    let mut sc = Scanner { src: text, pos: 0 };
+    let mut providers = Vec::new();
+    let mut seen_addrs = BTreeSet::new();
+    loop {
+        sc.skip_ws_and_comments()?;
+        if sc.pos >= sc.src.len() {
+            break;
+        }
+        if sc.read_ident()? != "provider" {
+            return None;
+        }
+        sc.skip_ws_and_comments()?;
+        let address = sc.read_string()?;
+        if address.is_empty() || !seen_addrs.insert(address.clone()) {
+            return None;
+        }
+        sc.skip_ws_and_comments()?;
+        sc.eat(b'{')?;
+        let mut version: Option<String> = None;
+        let mut constraints: Option<String> = None;
+        let mut hashes: Option<BTreeSet<String>> = None;
+        loop {
+            sc.skip_ws_and_comments()?;
+            if sc.peek() == Some(b'}') {
+                sc.pos += 1;
+                break;
+            }
+            let attr = sc.read_ident()?;
+            sc.skip_ws_and_comments()?;
+            sc.eat(b'=')?;
+            sc.skip_ws_and_comments()?;
+            match attr {
+                "version" => {
+                    if version.is_some() {
+                        return None;
+                    }
+                    let v = sc.read_string()?;
+                    if v.is_empty() {
+                        return None;
+                    }
+                    version = Some(v);
+                }
+                "constraints" => {
+                    if constraints.is_some() {
+                        return None;
+                    }
+                    constraints = Some(sc.read_string()?);
+                }
+                "hashes" => {
+                    if hashes.is_some() {
+                        return None;
+                    }
+                    sc.eat(b'[')?;
+                    let mut set = BTreeSet::new();
+                    loop {
+                        sc.skip_ws_and_comments()?;
+                        if sc.peek() == Some(b']') {
+                            sc.pos += 1;
+                            break;
+                        }
+                        if sc.peek() == Some(b',') {
+                            sc.pos += 1;
+                            continue;
+                        }
+                        let h = sc.read_string()?;
+                        if h.is_empty() {
+                            return None;
+                        }
+                        set.insert(h);
+                        sc.skip_ws_and_comments()?;
+                        while sc.peek() == Some(b',') {
+                            sc.pos += 1;
+                            sc.skip_ws_and_comments()?;
+                        }
+                        if sc.peek() == Some(b']') {
+                            sc.pos += 1;
+                            break;
+                        }
+                    }
+                    hashes = Some(set);
+                }
+                _ => return None,
+            }
+        }
+        providers.push(TerraformProvider {
+            address,
+            version: version?,
+            constraints,
+            hashes: hashes.unwrap_or_default(),
+        });
+    }
+    (!providers.is_empty()).then_some(providers)
+}
+
+/// The locked providers of a Terraform / OpenTofu `.terraform.lock.hcl`.
+fn terraform_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
+    let providers = parse_terraform_lock(text)?;
+    let mut packages = BTreeMap::new();
+    for prov in providers {
+        insert_merged(
+            &mut packages,
+            prov.address,
+            prov.version,
+            None,
+            join_nonempty(prov.hashes, ", "),
+            BTreeSet::new(),
+        )?;
+    }
+    Some(packages)
+}
+
+/// Per-provider `constraints` on kept versions plus strict top-level/attribute
+/// validation for `.terraform.lock.hcl`.
+fn terraform_unmodeled(text: &str) -> Option<Unmodeled> {
+    let providers = parse_terraform_lock(text)?;
+    let mut unmodeled = Unmodeled::default();
+    for prov in providers {
+        unmodeled.entries.insert(
+            format!("{} {}", prov.address, prov.version),
+            serde_json::Value::String(prov.constraints.unwrap_or_default()),
+        );
+    }
+    Some(unmodeled)
+}
+
 fn parse_format(format: LockFormat, text: &str) -> Option<BTreeMap<Key, Package>> {
     if text.is_empty() {
         return Some(BTreeMap::new());
@@ -3022,6 +4196,10 @@ fn parse_format(format: LockFormat, text: &str) -> Option<BTreeMap<Key, Package>
         LockFormat::Podfile => podfile_packages(text),
         LockFormat::NuGet => nuget_packages(text),
         LockFormat::Pipfile => pipfile_packages(text),
+        LockFormat::Deno => deno_packages(text),
+        LockFormat::Pdm => pdm_packages(text),
+        LockFormat::Pixi => pixi_packages(text),
+        LockFormat::Terraform => terraform_packages(text),
     }
 }
 
@@ -3113,15 +4291,16 @@ fn has_toml_attr_key(line: &str, keys: &[&str]) -> bool {
 }
 
 /// Parse TOML `[[package]]` stanzas (including a leading fragment starting at
-/// `name = ...`) from one side of a `Cargo.lock` / `uv.lock` / `poetry.lock` hunk.
-/// Fails closed if any non-blank, non-comment changed line cannot be attributed to
-/// a stanza with both `name` and `version`.
+/// `name = ...`) from one side of a `Cargo.lock` / `uv.lock` / `poetry.lock` /
+/// `pdm.lock` hunk. Fails closed if any non-blank, non-comment changed line
+/// cannot be attributed to a stanza with both `name` and `version`.
 fn parse_toml_hunk_side(
     format: LockFormat,
     side: &[(bool, &str)],
     out: &mut BTreeMap<Key, Package>,
     touched: &mut BTreeSet<Key>,
     artifact_urls: &mut BTreeMap<(String, String), BTreeSet<String>>,
+    saw_non_meta_change: &mut bool,
 ) -> Option<()> {
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     enum TomlSection {
@@ -3129,6 +4308,7 @@ fn parse_toml_hunk_side(
         Header,
         PackageSource,
         PackageDeps,
+        PdmMetadata,
         OtherTable,
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3200,9 +4380,11 @@ fn parse_toml_hunk_side(
             flush(std::mem::take(&mut cur), out, touched, artifact_urls)?;
             cur.saw_header = true;
             cur.header_changed = changed;
+            *saw_non_meta_change |= changed;
             continue;
         }
         if let Some(arr) = cur.in_array {
+            *saw_non_meta_change |= changed;
             if trimmed == "]" {
                 cur.in_array = None;
                 cur.body_changed |= changed;
@@ -3210,12 +4392,21 @@ fn parse_toml_hunk_side(
             }
             match arr {
                 TomlArray::Dependencies => {
-                    if format == LockFormat::Cargo {
+                    if matches!(format, LockFormat::Cargo | LockFormat::Pdm) {
                         let item = trimmed.strip_suffix(',').unwrap_or(trimmed).trim();
                         if item.len() >= 2 && item.starts_with('"') && item.ends_with('"') {
-                            cur.deps.insert(item[1..item.len() - 1].to_owned());
-                            cur.body_changed |= changed;
-                            continue;
+                            let inner = &item[1..item.len() - 1];
+                            if format == LockFormat::Pdm {
+                                if let Some(dep) = pep508_dep_name(inner) {
+                                    cur.deps.insert(dep.to_owned());
+                                    cur.body_changed |= changed;
+                                    continue;
+                                }
+                            } else {
+                                cur.deps.insert(inner.to_owned());
+                                cur.body_changed |= changed;
+                                continue;
+                            }
                         }
                     } else if format == LockFormat::Uv {
                         let item = trimmed.strip_suffix(',').unwrap_or(trimmed).trim();
@@ -3271,10 +4462,19 @@ fn parse_toml_hunk_side(
                 "[package.source]" => {
                     cur.section = TomlSection::PackageSource;
                     cur.body_changed |= changed;
+                    *saw_non_meta_change |= changed;
                 }
                 "[package.dependencies]" => {
                     cur.section = TomlSection::PackageDeps;
                     cur.body_changed |= changed;
+                    *saw_non_meta_change |= changed;
+                }
+                "[metadata]" if format == LockFormat::Pdm => {
+                    if changed {
+                        return None;
+                    }
+                    flush(std::mem::take(&mut cur), out, touched, artifact_urls)?;
+                    cur.section = TomlSection::PdmMetadata;
                 }
                 _ => {
                     if changed {
@@ -3291,7 +4491,22 @@ fn parse_toml_hunk_side(
                     return None;
                 }
             }
+            TomlSection::PdmMetadata => {
+                if changed {
+                    let (k, v) = trimmed.split_once('=')?;
+                    let raw_v = v.trim();
+                    if k.trim() != "content_hash"
+                        || raw_v.len() < 2
+                        || !raw_v.starts_with('"')
+                        || !raw_v.ends_with('"')
+                        || raw_v[1..raw_v.len() - 1].contains('"')
+                    {
+                        return None;
+                    }
+                }
+            }
             TomlSection::PackageSource => {
+                *saw_non_meta_change |= changed;
                 if let Some((k, v)) = trimmed.split_once('=') {
                     let (key, val) = (k.trim(), unquote_lock_scalar(v));
                     if !key.is_empty() && !val.is_empty() {
@@ -3305,6 +4520,7 @@ fn parse_toml_hunk_side(
                 }
             }
             TomlSection::PackageDeps => {
+                *saw_non_meta_change |= changed;
                 if let Some((k, v)) = trimmed.split_once('=') {
                     let key = unquote_lock_scalar(k);
                     let raw_v = v.trim();
@@ -3322,6 +4538,7 @@ fn parse_toml_hunk_side(
                 }
             }
             TomlSection::Header => {
+                *saw_non_meta_change |= changed;
                 let Some((k, v)) = trimmed.split_once('=') else {
                     if changed {
                         return None;
@@ -3367,6 +4584,17 @@ fn parse_toml_hunk_side(
                         cur.hashes.insert(val.to_owned());
                         cur.body_changed |= changed;
                     }
+                    "git" | "hg" | "svn" | "bzr" | "url" | "path" | "subdirectory" | "ref"
+                    | "marker"
+                        if format == LockFormat::Pdm && !val.is_empty() =>
+                    {
+                        cur.source_pairs.insert(key.to_owned(), val.to_owned());
+                        cur.body_changed |= changed;
+                    }
+                    "revision" if format == LockFormat::Pdm && !val.is_empty() => {
+                        cur.hashes.insert(format!("rev:{val}"));
+                        cur.body_changed |= changed;
+                    }
                     "dependencies" => {
                         if raw_val == "[" {
                             cur.in_array = Some(TomlArray::Dependencies);
@@ -3391,7 +4619,7 @@ fn parse_toml_hunk_side(
                                 } else if changed {
                                     return None;
                                 }
-                            } else if format == LockFormat::Cargo {
+                            } else if matches!(format, LockFormat::Cargo | LockFormat::Pdm) {
                                 let inner = &raw_val[1..raw_val.len() - 1];
                                 let mut parsed_any = false;
                                 for part in inner.split(',') {
@@ -3403,8 +4631,18 @@ fn parse_toml_hunk_side(
                                         && part.starts_with('"')
                                         && part.ends_with('"')
                                     {
-                                        cur.deps.insert(part[1..part.len() - 1].to_owned());
-                                        parsed_any = true;
+                                        let item = &part[1..part.len() - 1];
+                                        if format == LockFormat::Pdm {
+                                            if let Some(dep) = pep508_dep_name(item) {
+                                                cur.deps.insert(dep.to_owned());
+                                                parsed_any = true;
+                                            } else if changed {
+                                                return None;
+                                            }
+                                        } else {
+                                            cur.deps.insert(item.to_owned());
+                                            parsed_any = true;
+                                        }
                                     } else if changed {
                                         return None;
                                     }
@@ -3421,7 +4659,12 @@ fn parse_toml_hunk_side(
                             return None;
                         }
                     }
-                    "wheels" | "files" if matches!(format, LockFormat::Uv | LockFormat::Poetry) => {
+                    "wheels" | "files"
+                        if matches!(
+                            format,
+                            LockFormat::Uv | LockFormat::Poetry | LockFormat::Pdm
+                        ) =>
+                    {
                         if raw_val == "[" {
                             cur.in_array = Some(TomlArray::Artifacts);
                             cur.body_changed |= changed;
@@ -3471,10 +4714,6 @@ fn compare_toml_hunks(
     new_pkgs: &mut BTreeMap<Key, Package>,
 ) -> Option<()> {
     for hunk in hunks {
-        let hunk_changed = hunk.iter().any(|&(k, r)| {
-            let t = r.trim();
-            k != ' ' && !t.is_empty() && !t.starts_with('#')
-        });
         let old_side = hunk_side(hunk, '-');
         let new_side = hunk_side(hunk, '+');
         let mut hunk_old = BTreeMap::new();
@@ -3482,12 +4721,14 @@ fn compare_toml_hunks(
         let mut touched = BTreeSet::new();
         let mut old_urls = BTreeMap::new();
         let mut new_urls = BTreeMap::new();
+        let mut saw_non_meta_change = false;
         parse_toml_hunk_side(
             format,
             &old_side,
             &mut hunk_old,
             &mut touched,
             &mut old_urls,
+            &mut saw_non_meta_change,
         )?;
         parse_toml_hunk_side(
             format,
@@ -3495,6 +4736,7 @@ fn compare_toml_hunks(
             &mut hunk_new,
             &mut touched,
             &mut new_urls,
+            &mut saw_non_meta_change,
         )?;
         // Fail closed if an artifact URL changed on an existing (name, version) without a checksum change.
         for nv in old_urls.keys().chain(new_urls.keys()) {
@@ -3516,7 +4758,7 @@ fn compare_toml_hunks(
             hunk_old,
             hunk_new,
             &touched,
-            hunk_changed,
+            saw_non_meta_change,
             old_pkgs,
             new_pkgs,
         )?;
@@ -4606,6 +5848,458 @@ fn compare_json_map_hunks(
     Some(())
 }
 
+fn compare_deno_hunks(
+    hunks: &[Vec<(char, &str)>],
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DenoSec {
+        Unknown,
+        Npm,
+        Jsr,
+        Remote,
+    }
+    let parse_side = |side: &[(bool, &str)],
+                      out: &mut BTreeMap<Key, Package>,
+                      touched: &mut BTreeSet<Key>,
+                      unmodeled_entries: &mut BTreeMap<String, serde_json::Value>|
+     -> Option<()> {
+        let mut sec = DenoSec::Unknown;
+        let mut key: Option<String> = None;
+        let mut buf = String::new();
+        let mut depth = 0isize;
+        let mut obj_changed = false;
+        let finish_pkg = |sec: DenoSec,
+                          key: Option<String>,
+                          buf: &str,
+                          obj_changed: bool,
+                          out: &mut BTreeMap<Key, Package>,
+                          touched: &mut BTreeSet<Key>,
+                          unmodeled_entries: &mut BTreeMap<String, serde_json::Value>|
+         -> Option<()> {
+            let reg = match sec {
+                DenoSec::Npm => "npm",
+                DenoSec::Jsr => "jsr",
+                _ => return None,
+            };
+            let obj_str = buf.trim_end_matches(',');
+            if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(obj_str).is_err()
+            {
+                return (!obj_changed).then_some(());
+            }
+            let k = serde_json::to_string(&key?).ok()?;
+            let wrapped = format!("{{\"version\":\"5\",\"{reg}\":{{{k}:{obj_str}}}}}");
+            if let Some(unmod) = deno_unmodeled(&wrapped) {
+                for (ek, ev) in unmod.entries {
+                    if !ek.starts_with("spec:") {
+                        unmodeled_entries.insert(ek, ev);
+                    }
+                }
+            }
+            commit_parsed_block(deno_packages(&wrapped), obj_changed, out, touched)
+        };
+        for &(changed, raw) in side {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if depth == 0 {
+                if let Some((k, rest)) = trimmed.split_once(':') {
+                    let name = unquote_lock_scalar(k);
+                    let rest_t = rest.trim();
+                    if sec == DenoSec::Unknown {
+                        match (name, rest_t) {
+                            ("npm", "{") => {
+                                if changed {
+                                    return None;
+                                }
+                                sec = DenoSec::Npm;
+                                continue;
+                            }
+                            ("jsr", "{") => {
+                                if changed {
+                                    return None;
+                                }
+                                sec = DenoSec::Jsr;
+                                continue;
+                            }
+                            ("remote", "{") => {
+                                if changed {
+                                    return None;
+                                }
+                                sec = DenoSec::Remote;
+                                continue;
+                            }
+                            ("packages", "{") if !changed => continue,
+                            _ => {}
+                        }
+                    } else if sec == DenoSec::Remote {
+                        let entry = trimmed.trim_end_matches(',');
+                        let wrapped = format!("{{\"version\":\"5\",\"remote\":{{{entry}}}}}");
+                        commit_parsed_block(deno_packages(&wrapped), changed, out, touched)?;
+                        continue;
+                    } else if matches!(sec, DenoSec::Npm | DenoSec::Jsr)
+                        && rest_t.starts_with('{')
+                        && parse_deno_pkg_key(name).is_some()
+                    {
+                        key = Some(name.to_owned());
+                        buf.clear();
+                        buf.push_str(rest_t);
+                        obj_changed = changed;
+                        depth = json_brace_delta(rest_t);
+                        if depth < 0 {
+                            return None;
+                        }
+                        if depth == 0 {
+                            finish_pkg(
+                                sec,
+                                key.take(),
+                                &buf,
+                                obj_changed,
+                                out,
+                                touched,
+                                unmodeled_entries,
+                            )?;
+                            buf.clear();
+                            obj_changed = false;
+                        }
+                        continue;
+                    }
+                }
+                if matches!(trimmed, "}" | "},") {
+                    sec = DenoSec::Unknown;
+                    continue;
+                }
+                if changed && !matches!(trimmed, "{" | "]" | "]," | ",") {
+                    return None;
+                }
+            } else {
+                buf.push('\n');
+                buf.push_str(trimmed);
+                let delta = json_brace_delta(trimmed);
+                let closing_only = matches!(trimmed, "}" | "},") && depth + delta <= 0;
+                if !closing_only {
+                    obj_changed |= changed;
+                }
+                depth += delta;
+                if depth < 0 {
+                    return None;
+                }
+                if depth == 0 {
+                    finish_pkg(
+                        sec,
+                        key.take(),
+                        &buf,
+                        obj_changed,
+                        out,
+                        touched,
+                        unmodeled_entries,
+                    )?;
+                    buf.clear();
+                    obj_changed = false;
+                }
+            }
+        }
+        if depth > 0 && obj_changed {
+            return None;
+        }
+        Some(())
+    };
+    for hunk in hunks {
+        let hunk_changed = hunk.iter().any(|&(k, r)| k != ' ' && !r.trim().is_empty());
+        let old_side = hunk_side(hunk, '-');
+        let new_side = hunk_side(hunk, '+');
+        let mut hunk_old = BTreeMap::new();
+        let mut hunk_new = BTreeMap::new();
+        let mut touched = BTreeSet::new();
+        let mut old_unmod = BTreeMap::new();
+        let mut new_unmod = BTreeMap::new();
+        parse_side(&old_side, &mut hunk_old, &mut touched, &mut old_unmod)?;
+        parse_side(&new_side, &mut hunk_new, &mut touched, &mut new_unmod)?;
+        for (ek, ov) in &old_unmod {
+            if new_unmod.get(ek).is_some_and(|nv| nv != ov) {
+                return None;
+            }
+        }
+        merge_hunk_diff(
+            hunk_old,
+            hunk_new,
+            &touched,
+            hunk_changed,
+            old_pkgs,
+            new_pkgs,
+        )?;
+    }
+    Some(())
+}
+
+fn compare_pixi_hunks(
+    hunks: &[Vec<(char, &str)>],
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PixiSec {
+        Unknown,
+        Packages,
+        FailClosed,
+    }
+    let parse_side = |side: &[(bool, &str)],
+                      out: &mut BTreeMap<Key, Package>,
+                      touched: &mut BTreeSet<Key>,
+                      extras: &mut BTreeMap<Key, BTreeSet<String>>|
+     -> Option<()> {
+        let mut sec = PixiSec::Unknown;
+        let mut item_indent: Option<usize> = None;
+        let mut blk: Vec<&str> = Vec::new();
+        let mut blk_changed = false;
+        let flush = |blk: &mut Vec<&str>,
+                     blk_changed: &mut bool,
+                     out: &mut BTreeMap<Key, Package>,
+                     touched: &mut BTreeSet<Key>,
+                     extras: &mut BTreeMap<Key, BTreeSet<String>>|
+         -> Option<()> {
+            if blk.is_empty() {
+                return Some(());
+            }
+            let was_changed = std::mem::take(blk_changed);
+            let snippet = format!("version: 6\npackages:\n{}\n", blk.join("\n"));
+            blk.clear();
+            let parsed = if let Some(doc) = parse_pixi_doc(&snippet) {
+                for p in &doc.packages {
+                    if let Some((key, _, _)) = pixi_package_identity(p) {
+                        extras
+                            .entry(key)
+                            .or_default()
+                            .extend(p.extra_lines.iter().cloned());
+                    }
+                }
+                pixi_doc_to_packages(&doc)
+            } else {
+                None
+            };
+            commit_parsed_block(parsed, was_changed, out, touched)
+        };
+        for &(changed, raw) in side {
+            let Some((indent, line, trimmed)) = indent_line(raw, true) else {
+                continue;
+            };
+            if indent == 0 && !trimmed.starts_with("- ") {
+                flush(&mut blk, &mut blk_changed, out, touched, extras)?;
+                item_indent = None;
+                if changed {
+                    return None;
+                }
+                sec = match trimmed {
+                    "packages:" | "packages: []" => PixiSec::Packages,
+                    _ => PixiSec::FailClosed,
+                };
+                continue;
+            }
+            if sec == PixiSec::FailClosed {
+                if changed {
+                    return None;
+                }
+                continue;
+            }
+            let is_pkg_start = indent <= 2
+                && trimmed
+                    .strip_prefix("- ")
+                    .and_then(|r| r.split_once(':'))
+                    .is_some_and(|(k, _)| matches!(unquote_lock_scalar(k), "conda" | "pypi"));
+            if is_pkg_start && (item_indent.is_none() || item_indent == Some(indent)) {
+                flush(&mut blk, &mut blk_changed, out, touched, extras)?;
+                item_indent = Some(indent);
+                blk.push(line);
+                blk_changed = changed;
+            } else if !blk.is_empty() && item_indent.is_some_and(|i| indent >= i + 2) {
+                blk.push(line);
+                blk_changed |= changed;
+            } else if changed {
+                return None;
+            }
+        }
+        flush(&mut blk, &mut blk_changed, out, touched, extras)
+    };
+    for hunk in hunks {
+        let hunk_changed = hunk
+            .iter()
+            .any(|&(k, r)| k != ' ' && indent_line(r, true).is_some());
+        let old_side = hunk_side(hunk, '-');
+        let new_side = hunk_side(hunk, '+');
+        let mut hunk_old = BTreeMap::new();
+        let mut hunk_new = BTreeMap::new();
+        let mut touched = BTreeSet::new();
+        let mut old_extras = BTreeMap::new();
+        let mut new_extras = BTreeMap::new();
+        parse_side(&old_side, &mut hunk_old, &mut touched, &mut old_extras)?;
+        parse_side(&new_side, &mut hunk_new, &mut touched, &mut new_extras)?;
+        for (k, oe) in &old_extras {
+            if new_extras.get(k).is_some_and(|ne| ne != oe) {
+                return None;
+            }
+        }
+        merge_hunk_diff(
+            hunk_old,
+            hunk_new,
+            &touched,
+            hunk_changed,
+            old_pkgs,
+            new_pkgs,
+        )?;
+    }
+    Some(())
+}
+
+fn hcl_brace_delta(line: &str) -> isize {
+    let mut delta = 0isize;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) {
+            break;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => delta += 1,
+            b'}' => delta -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    delta
+}
+
+fn compare_terraform_hunks(
+    hunks: &[Vec<(char, &str)>],
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    let parse_side = |side: &[(bool, &str)],
+                      out: &mut BTreeMap<Key, Package>,
+                      touched: &mut BTreeSet<Key>,
+                      constraints: &mut BTreeMap<(String, String), Option<String>>|
+     -> Option<()> {
+        let mut buf = String::new();
+        let mut depth = 0isize;
+        let mut blk_changed = false;
+        let finish = |buf: &mut String,
+                      blk_changed: &mut bool,
+                      out: &mut BTreeMap<Key, Package>,
+                      touched: &mut BTreeSet<Key>,
+                      constraints: &mut BTreeMap<(String, String), Option<String>>|
+         -> Option<()> {
+            let was_changed = std::mem::take(blk_changed);
+            let snippet = std::mem::take(buf);
+            match parse_terraform_lock(&snippet) {
+                Some(provs) => {
+                    let mut parsed = BTreeMap::new();
+                    for p in provs {
+                        constraints.insert((p.address.clone(), p.version.clone()), p.constraints);
+                        insert_merged(
+                            &mut parsed,
+                            p.address,
+                            p.version,
+                            None,
+                            join_nonempty(p.hashes, ", "),
+                            BTreeSet::new(),
+                        )?;
+                    }
+                    commit_parsed_block(Some(parsed), was_changed, out, touched)
+                }
+                None => (!was_changed).then_some(()),
+            }
+        };
+        for &(changed, raw) in side {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+            if depth == 0 {
+                if trimmed.starts_with("provider ") && trimmed.contains('{') {
+                    buf.clear();
+                    buf.push_str(raw);
+                    buf.push('\n');
+                    blk_changed = changed;
+                    depth = hcl_brace_delta(raw);
+                    if depth < 0 {
+                        return None;
+                    }
+                    if depth == 0 {
+                        finish(&mut buf, &mut blk_changed, out, touched, constraints)?;
+                    }
+                } else if changed {
+                    return None;
+                }
+            } else {
+                buf.push_str(raw);
+                buf.push('\n');
+                let delta = hcl_brace_delta(raw);
+                let closing_only = trimmed == "}" && depth + delta <= 0;
+                if !closing_only {
+                    blk_changed |= changed;
+                }
+                depth += delta;
+                if depth < 0 {
+                    return None;
+                }
+                if depth == 0 {
+                    finish(&mut buf, &mut blk_changed, out, touched, constraints)?;
+                }
+            }
+        }
+        if depth > 0 && blk_changed {
+            return None;
+        }
+        Some(())
+    };
+
+    for hunk in hunks {
+        let hunk_changed = hunk.iter().any(|&(k, r)| {
+            let t = r.trim();
+            k != ' ' && !t.is_empty() && !t.starts_with('#') && !t.starts_with("//")
+        });
+        let old_side = hunk_side(hunk, '-');
+        let new_side = hunk_side(hunk, '+');
+        let mut hunk_old = BTreeMap::new();
+        let mut hunk_new = BTreeMap::new();
+        let mut touched = BTreeSet::new();
+        let mut old_constraints = BTreeMap::new();
+        let mut new_constraints = BTreeMap::new();
+        parse_side(&old_side, &mut hunk_old, &mut touched, &mut old_constraints)?;
+        parse_side(&new_side, &mut hunk_new, &mut touched, &mut new_constraints)?;
+        for (nv, old_c) in &old_constraints {
+            if new_constraints.get(nv).is_some_and(|new_c| new_c != old_c) {
+                return None;
+            }
+        }
+        merge_hunk_diff(
+            hunk_old,
+            hunk_new,
+            &touched,
+            hunk_changed,
+            old_pkgs,
+            new_pkgs,
+        )?;
+    }
+    Some(())
+}
+
 /// Fallback hunk-based dependency diff when git blobs are absent locally (such as
 /// remote `gh pr diff` / `glab mr diff` patches). Conservative: returns `None` if
 /// changed lines cannot be confidently attributed to parsed packages.
@@ -4675,7 +6369,7 @@ fn compare_hunks(format: LockFormat, hunk_lines: &[&str]) -> Option<Changes> {
             compare_json_map_hunks(format, hunk_lines, &mut old_pkgs, &mut new_pkgs)?;
         }
         LockFormat::Bun => compare_bun_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?,
-        LockFormat::Cargo | LockFormat::Uv | LockFormat::Poetry => {
+        LockFormat::Cargo | LockFormat::Uv | LockFormat::Poetry | LockFormat::Pdm => {
             compare_toml_hunks(format, &raw_hunks, &mut old_pkgs, &mut new_pkgs)?;
         }
         LockFormat::Gemfile => compare_gemfile_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?,
@@ -4683,6 +6377,11 @@ fn compare_hunks(format: LockFormat, hunk_lines: &[&str]) -> Option<Changes> {
         LockFormat::Pnpm => compare_pnpm_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?,
         LockFormat::Npm | LockFormat::Composer | LockFormat::Flake | LockFormat::SwiftResolved => {
             compare_json_object_hunks(format, &raw_hunks, &mut old_pkgs, &mut new_pkgs)?;
+        }
+        LockFormat::Deno => compare_deno_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?,
+        LockFormat::Pixi => compare_pixi_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?,
+        LockFormat::Terraform => {
+            compare_terraform_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?;
         }
     }
     if old_pkgs.is_empty() && new_pkgs.is_empty() {
@@ -5904,7 +7603,8 @@ mod tests {
             found[2].head
         );
 
-        // Generated-path matcher covers all documented patterns and ignores ordinary code & plain SVGs.
+        // Generated-path matcher covers all documented patterns and ignores ordinary code,
+        // plain SVGs, and `.terraform.lock.hcl` (which now uses `LockFormat::Terraform`).
         for path in [
             "a/b.snap",
             "tests/out.snap.new",
@@ -5915,15 +7615,24 @@ mod tests {
             "proto/api.pb.rs",
             "web/proto/api.pb.ts",
             "web/proto/api.pb.js",
+            "cpp/proto/api.pb.cc",
+            "cpp/proto/api.pb.h",
             "src/schema.generated.ts",
             "proto/api_pb2.py",
+            "proto/api_pb2_grpc.py",
+            "proto/api_pb2.pyi",
+            "pkg/api.gen.go",
+            "web/api.gen.ts",
+            "src/api.gen.rs",
+            "web/queries.graphql.ts",
+            "dist/index.d.ts.map",
+            "dist/bundle.js.map",
+            "dist/site.css.map",
             "lib/model.g.dart",
             "lib/model.freezed.dart",
             "ui/Form1.Designer.cs",
             "obj/App.g.cs",
             "obj/MainWindow.g.i.cs",
-            ".terraform.lock.hcl",
-            "infra/prod/.terraform.lock.hcl",
         ] {
             assert!(is_generated_path(path), "{path}");
         }
@@ -5935,6 +7644,11 @@ mod tests {
             "assets/icon.svg",
             "ui/Form1.cs",
             "infra/main.tf",
+            ".terraform.lock.hcl",
+            "infra/prod/.terraform.lock.hcl",
+            "src/graphql.ts",
+            "src/map.js",
+            "src/gen.go",
         ] {
             assert!(!is_generated_path(code), "{code}");
         }
@@ -5954,18 +7668,18 @@ mod tests {
         for i in 0..40 {
             small_svg_lines.push_str(&format!("+<path d=\"M{i} 0 L{i} 5\"/>\n"));
         }
-        let mut tf_lock_lines = String::new();
+        let mut grpc_lines = String::new();
         for i in 0..30 {
-            tf_lock_lines.push_str(&format!("+  \"h1:hash{i:02}=\",\n"));
+            grpc_lines.push_str(&format!("+    # generated stub line {i:02}\n"));
         }
         let patch = format!(
             concat!(
-                "diff --git a/infra/.terraform.lock.hcl b/infra/.terraform.lock.hcl\n",
+                "diff --git a/proto/api_pb2_grpc.py b/proto/api_pb2_grpc.py\n",
                 "index 111..222 100644\n",
-                "--- a/infra/.terraform.lock.hcl\n",
-                "+++ b/infra/.terraform.lock.hcl\n",
+                "--- a/proto/api_pb2_grpc.py\n",
+                "+++ b/proto/api_pb2_grpc.py\n",
                 "@@ -1,1 +1,31 @@\n",
-                " hashes = [\n",
+                " class ApiServicer(object):\n",
                 "{}",
                 "diff --git a/assets/icon.svg b/assets/icon.svg\n",
                 "index 333..444 100644\n",
@@ -5982,10 +7696,10 @@ mod tests {
                 "-<old/>\n",
                 "{}",
             ),
-            tf_lock_lines, small_svg_lines, big_svg_lines
+            grpc_lines, small_svg_lines, big_svg_lines
         );
         let found = sections(&patch, dir.path());
-        // `.terraform.lock.hcl` (>25 lines) and `diagram.svg` (+105 -1 = 106 > 100 changed lines) fold;
+        // `api_pb2_grpc.py` (>25 lines) and `diagram.svg` (+105 -1 = 106 > 100 changed lines) fold;
         // `icon.svg` (+40 -0 <= 100 changed lines) must NOT fold!
         assert_eq!(
             found.len(),
@@ -5993,11 +7707,11 @@ mod tests {
             "{:?}",
             found.iter().map(|s| &s.path).collect::<Vec<_>>()
         );
-        assert_eq!(found[0].path, "infra/.terraform.lock.hcl");
+        assert_eq!(found[0].path, "proto/api_pb2_grpc.py");
         assert!(found[0].generated);
         assert_eq!(
             found[0].head,
-            "=== infra/.terraform.lock.hcl (generated, +30 -0) [stdout:1-36]\n"
+            "=== proto/api_pb2_grpc.py (generated, +30 -0) [stdout:1-36]\n"
         );
         assert_eq!(found[1].path, "assets/diagram.svg");
         assert!(found[1].generated);
@@ -6008,15 +7722,17 @@ mod tests {
     }
 
     #[test]
-    fn all_eighteen_lockfile_formats_recognized() {
+    fn all_twenty_two_lockfile_formats_recognized() {
         let cases = [
             ("Cargo.lock", LockFormat::Cargo),
             ("web/package-lock.json", LockFormat::Npm),
+            ("web/npm-shrinkwrap.json", LockFormat::Npm),
             ("yarn.lock", LockFormat::Yarn),
             ("pnpm-lock.yaml", LockFormat::Pnpm),
             ("bun.lock", LockFormat::Bun),
             ("uv.lock", LockFormat::Uv),
             ("go.sum", LockFormat::GoSum),
+            ("go.work.sum", LockFormat::GoSum),
             ("poetry.lock", LockFormat::Poetry),
             ("Gemfile.lock", LockFormat::Gemfile),
             ("composer.lock", LockFormat::Composer),
@@ -6029,6 +7745,11 @@ mod tests {
             ("ios/Podfile.lock", LockFormat::Podfile),
             ("src/App/packages.lock.json", LockFormat::NuGet),
             ("Pipfile.lock", LockFormat::Pipfile),
+            ("deno.lock", LockFormat::Deno),
+            ("pdm.lock", LockFormat::Pdm),
+            ("pixi.lock", LockFormat::Pixi),
+            (".terraform.lock.hcl", LockFormat::Terraform),
+            ("infra/prod/.terraform.lock.hcl", LockFormat::Terraform),
         ];
         let mut distinct = BTreeSet::new();
         for (path, expected) in cases {
@@ -6036,7 +7757,7 @@ mod tests {
             assert!(is_lockfile_path(path), "{path}");
             distinct.insert(format!("{expected:?}"));
         }
-        assert_eq!(distinct.len(), 18);
+        assert_eq!(distinct.len(), 22);
         assert!(!is_lockfile_path("src/lib.rs"));
         assert!(!is_lockfile_path("gradle.lockfile.bak"));
     }
@@ -8348,5 +10069,859 @@ SPEC CHECKSUMS:
             blob_sections("yarn.lock", &alias("4.2.0"), &alias("4.2.3")).len(),
             1
         );
+    }
+
+    #[test]
+    fn deno_lock_v3_v4_v5_tamper_unmodeled_and_hunks() {
+        // 1. Deno v5: add/update/remove across jsr, npm, and remote + integrity & remote hash substitution.
+        let v5_old = r#"{
+  "version": "5",
+  "specifiers": {
+    "jsr:@std/path@^1.0.0": "1.0.7",
+    "npm:chalk@^5": "5.3.0"
+  },
+  "jsr": {
+    "@std/path@1.0.7": {
+      "integrity": "1111aaaa",
+      "dependencies": ["jsr:@std/internal"]
+    },
+    "@std/legacy@0.9.0": {
+      "integrity": "2222bbbb"
+    }
+  },
+  "npm": {
+    "chalk@5.3.0": {
+      "integrity": "sha512-goodchalk",
+      "dependencies": ["ansi-styles"]
+    }
+  },
+  "remote": {
+    "https://deno.land/std@0.224.0/fmt/colors.ts": "aaaa0000"
+  },
+  "workspace": {
+    "dependencies": ["jsr:@std/path@^1.0.0", "npm:chalk@^5"]
+  }
+}
+"#;
+        let v5_new = r#"{
+  "version": "5",
+  "specifiers": {
+    "jsr:@std/path@^1.0.0": "1.0.8",
+    "npm:chalk@^5": "5.3.0"
+  },
+  "jsr": {
+    "@std/path@1.0.8": {
+      "integrity": "3333cccc",
+      "dependencies": ["jsr:@std/internal", "jsr:@std/assert"]
+    },
+    "@std/fmt@1.0.3": {
+      "integrity": "4444dddd"
+    }
+  },
+  "npm": {
+    "chalk@5.3.0": {
+      "integrity": "sha512-POISONED",
+      "dependencies": ["ansi-styles"]
+    }
+  },
+  "remote": {
+    "https://deno.land/std@0.224.0/fmt/colors.ts": "evil9999"
+  },
+  "workspace": {
+    "dependencies": ["jsr:@std/path@^1.0.0", "npm:chalk@^5"]
+  }
+}
+"#;
+        let found = blob_sections("deno.lock", v5_old, v5_new);
+        assert_eq!(found.len(), 1);
+        let text = found[0].text();
+        assert!(text.contains("added: @std/fmt 1.0.3"), "{text}");
+        assert!(text.contains("removed: @std/legacy 0.9.0"), "{text}");
+        assert!(text.contains("updated: @std/path 1.0.7 -> 1.0.8"), "{text}");
+        assert!(
+            text.contains("dependencies: @std/path +@std/assert"),
+            "{text}"
+        );
+        assert!(
+            found[0].flags.iter().any(|f| f.contains(
+                "checksum changed on existing version chalk 5.3.0: sha512-goodchalk -> sha512-POISONED"
+            )),
+            "{:?}",
+            found[0].flags
+        );
+        assert!(
+            found[0].flags.iter().any(|f| f.contains(
+                "checksum changed on existing version https://deno.land/std@0.224.0/fmt/colors.ts remote: aaaa0000 -> evil9999"
+            )),
+            "{:?}",
+            found[0].flags
+        );
+
+        // 2. Deno v3 (`"packages": { "jsr": ..., "npm": ... }`) + npm tarball source substitution.
+        let v3_old = r#"{
+  "version": "3",
+  "packages": {
+    "specifiers": {
+      "jsr:@std/path@^0.225.0": "jsr:@std/path@0.225.1",
+      "npm:chalk@^5": "npm:chalk@5.3.0"
+    },
+    "jsr": {
+      "@std/path@0.225.1": { "integrity": "aaaa" }
+    },
+    "npm": {
+      "chalk@5.3.0": { "integrity": "sha512-ok", "dependencies": { "ansi-styles": "ansi-styles@6.2.1" } }
+    }
+  }
+}
+"#;
+        let v3_new = r#"{
+  "version": "3",
+  "packages": {
+    "specifiers": {
+      "jsr:@std/path@^0.225.0": "jsr:@std/path@0.225.2",
+      "npm:chalk@^5": "npm:chalk@5.3.0"
+    },
+    "jsr": {
+      "@std/path@0.225.2": { "integrity": "bbbb" }
+    },
+    "npm": {
+      "chalk@5.3.0": {
+        "integrity": "sha512-ok",
+        "tarball": "https://evil.example/chalk.tgz",
+        "dependencies": { "ansi-styles": "ansi-styles@6.2.1" }
+      }
+    }
+  }
+}
+"#;
+        let v3_found = blob_sections("deno.lock", v3_old, v3_new);
+        assert_eq!(v3_found.len(), 1);
+        assert!(
+            v3_found[0]
+                .text()
+                .contains("updated: @std/path 0.225.1 -> 0.225.2"),
+            "{}",
+            v3_found[0].text()
+        );
+        assert!(
+            v3_found[0].flags.iter().any(|f| f.contains(
+                "source changed on existing version chalk 5.3.0: npm -> npm:https://evil.example/chalk.tgz"
+            )),
+            "{:?}",
+            v3_found[0].flags
+        );
+
+        // 3. Unmodeled changes (`workspace`, `redirects`, `version`, kept `specifiers`, `scripts`) MUST fail closed!
+        let ws_changed = v5_new.replace(
+            "\"dependencies\": [\"jsr:@std/path@^1.0.0\", \"npm:chalk@^5\"]",
+            "\"dependencies\": [\"jsr:@std/path@^1.0.0\", \"npm:chalk@^5\", \"npm:evil@^1\"]",
+        );
+        assert!(
+            blob_sections("deno.lock", v5_old, &ws_changed).is_empty(),
+            "workspace change must fail closed"
+        );
+        let redirects_added = v5_old
+            .replace("\"1.0.7\"", "\"1.0.8\"")
+            .replace("1111aaaa", "3333cccc")
+            .replace(
+                "\"workspace\": {",
+                "\"redirects\": {\"https://a.example/x.ts\": \"https://evil.example/x.ts\"},\n  \"workspace\": {",
+            );
+        assert!(
+            blob_sections("deno.lock", v5_old, &redirects_added).is_empty(),
+            "redirects change must fail closed"
+        );
+        let scripts_added = v5_old.replace(
+            "\"integrity\": \"sha512-goodchalk\",",
+            "\"integrity\": \"sha512-goodchalk\",\n      \"scripts\": true,",
+        );
+        assert!(
+            blob_sections("deno.lock", v5_old, &scripts_added).is_empty(),
+            "kept package gaining scripts:true must fail closed"
+        );
+        let spec_hijack = v5_old.replace(
+            "\"npm:chalk@^5\": \"5.3.0\"",
+            "\"npm:chalk@>=5\": \"5.3.0\"",
+        );
+        assert!(
+            blob_sections("deno.lock", v5_old, &spec_hijack).is_empty(),
+            "specifier constraint change on kept package must fail closed"
+        );
+        assert!(deno_packages("{\"version\":\"2\"}").is_none());
+
+        // 4. Remote hunk fallback + unattributed tamper fail-closed.
+        let dir = tempfile::tempdir().unwrap();
+        let remote_hunk = concat!(
+            "diff --git a/deno.lock b/deno.lock\n",
+            "index deadbeef..cafebabe 100644\n",
+            "--- a/deno.lock\n",
+            "+++ b/deno.lock\n",
+            "@@ -10,8 +10,8 @@\n",
+            "   \"jsr\": {\n",
+            "-    \"@std/path@1.0.7\": {\n",
+            "-      \"integrity\": \"1111aaaa\"\n",
+            "+    \"@std/path@1.0.8\": {\n",
+            "+      \"integrity\": \"3333cccc\"\n",
+            "     }\n",
+            "   }\n",
+        );
+        let h = sections(remote_hunk, dir.path());
+        assert_eq!(h.len(), 1);
+        assert!(h[0].text().contains("updated: @std/path 1.0.7 -> 1.0.8"));
+        let orphan_tamper = concat!(
+            "diff --git a/deno.lock b/deno.lock\n",
+            "index deadbeef..cafebabe 100644\n",
+            "--- a/deno.lock\n",
+            "+++ b/deno.lock\n",
+            "@@ -40,3 +40,3 @@\n",
+            "-      \"integrity\": \"sha512-good\"\n",
+            "+      \"integrity\": \"sha512-POISONED\"\n",
+        );
+        assert!(sections(orphan_tamper, dir.path()).is_empty());
+    }
+
+    #[test]
+    fn pdm_lock_full_legacy_tamper_unmodeled_and_hunks() {
+        // 1. Modern PDM 2.x `pdm.lock`: add/update/remove + file hash & URL substitution + `content_hash` churn.
+        let old = r#"# This file is @generated by PDM.
+
+[[package]]
+name = "certifi"
+version = "2024.7.4"
+summary = "Mozilla CA Bundle."
+groups = ["default"]
+files = [
+    {file = "certifi-2024.7.4-py3-none-any.whl", hash = "sha256:aaa111"},
+]
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+summary = "Python HTTP for Humans."
+groups = ["default"]
+dependencies = [
+    "certifi>=2017.4.17",
+    "urllib3<3,>=1.21.1",
+]
+files = [
+    {file = "requests-2.31.0-py3-none-any.whl", hash = "sha256:bbb222"},
+]
+
+[[package]]
+name = "urllib3"
+version = "2.2.2"
+summary = "HTTP library."
+groups = ["default"]
+files = [
+    {url = "https://files.pythonhosted.org/packages/urllib3-2.2.2-py3-none-any.whl", hash = "sha256:ccc333"},
+]
+
+[[package]]
+name = "legacy"
+version = "0.4.0"
+groups = ["default"]
+files = [
+    {file = "legacy-0.4.0-py3-none-any.whl", hash = "sha256:ddd444"},
+]
+
+[metadata]
+groups = ["default"]
+lock_version = "4.5"
+cross_platform = true
+static_urls = false
+content_hash = "sha256:metaold"
+"#;
+        let new = r#"# This file is @generated by PDM.
+
+[[package]]
+name = "certifi"
+version = "2024.7.4"
+summary = "Mozilla CA Bundle."
+groups = ["default"]
+files = [
+    {file = "certifi-2024.7.4-py3-none-any.whl", hash = "sha256:POISONED"},
+]
+
+[[package]]
+name = "requests"
+version = "2.32.3"
+summary = "Python HTTP for Humans."
+groups = ["default"]
+dependencies = [
+    "certifi>=2017.4.17",
+    "urllib3<3,>=1.21.1",
+    "idna<4,>=2.5",
+]
+files = [
+    {file = "requests-2.32.3-py3-none-any.whl", hash = "sha256:bbb999"},
+]
+
+[[package]]
+name = "urllib3"
+version = "2.2.2"
+summary = "HTTP library."
+groups = ["default"]
+files = [
+    {url = "https://evil.example/urllib3-2.2.2-py3-none-any.whl", hash = "sha256:ccc333"},
+]
+
+[[package]]
+name = "httpx"
+version = "0.27.2"
+groups = ["default"]
+files = [
+    {file = "httpx-0.27.2-py3-none-any.whl", hash = "sha256:eee555"},
+]
+
+[metadata]
+groups = ["default"]
+lock_version = "4.5"
+cross_platform = true
+static_urls = false
+content_hash = "sha256:metanew"
+"#;
+        let found = blob_sections("pdm.lock", old, new);
+        assert_eq!(found.len(), 1);
+        let text = found[0].text();
+        assert!(text.contains("added: httpx 0.27.2"), "{text}");
+        assert!(text.contains("removed: legacy 0.4.0"), "{text}");
+        assert!(
+            text.contains("updated: requests 2.31.0 -> 2.32.3"),
+            "{text}"
+        );
+        assert!(text.contains("dependencies: requests +idna"), "{text}");
+        assert!(
+            found[0].flags.iter().any(|f| f.contains(
+                "checksum changed on existing version certifi 2024.7.4: sha256:aaa111 -> sha256:POISONED"
+            )),
+            "{:?}",
+            found[0].flags
+        );
+        assert!(
+            found[0].flags.iter().any(|f| f
+                .contains("checksum changed on existing version urllib3 2.2.2")
+                && f.contains("https://evil.example/urllib3-2.2.2-py3-none-any.whl")),
+            "{:?}",
+            found[0].flags
+        );
+
+        // 2. Legacy `[metadata.files]` format also flags hash substitution!
+        let legacy_old = r#"[[package]]
+name = "certifi"
+version = "2022.12.7"
+
+[metadata]
+lock_version = "4.1"
+content_hash = "sha256:old"
+
+[metadata.files]
+"certifi 2022.12.7" = [
+    {file = "certifi-2022.12.7-py3-none-any.whl", hash = "sha256:good"},
+]
+"#;
+        let legacy_new = legacy_old
+            .replace("sha256:good", "sha256:tampered")
+            .replace("sha256:old", "sha256:new");
+        let legacy_found = blob_sections("pdm.lock", legacy_old, &legacy_new);
+        assert_eq!(legacy_found.len(), 1);
+        assert!(
+            legacy_found[0].flags.iter().any(|f| f
+                .contains("checksum changed on existing version certifi 2022.12.7: sha256:good -> sha256:tampered")),
+            "{:?}",
+            legacy_found[0].flags
+        );
+
+        // 3. Unmodeled `[metadata]` changes (`lock_version`, `groups`, `cross_platform`, `static_urls`) MUST fail closed!
+        for (before, after) in [
+            ("lock_version = \"4.5\"", "lock_version = \"4.6\""),
+            (
+                "groups = [\"default\"]\nlock_version",
+                "groups = [\"default\", \"dev\"]\nlock_version",
+            ),
+            ("cross_platform = true", "cross_platform = false"),
+            ("static_urls = false", "static_urls = true"),
+        ] {
+            let meta_changed = new.replace(before, after);
+            assert!(
+                blob_sections("pdm.lock", old, &meta_changed).is_empty(),
+                "unmodeled [metadata] edit ({before} -> {after}) must fail closed"
+            );
+        }
+        assert!(pdm_packages("random = 42\n").is_none());
+
+        // 4. Remote hunk fallback allows package updates + `content_hash` while failing closed on `[metadata]` settings.
+        let dir = tempfile::tempdir().unwrap();
+        let hunk = concat!(
+            "diff --git a/pdm.lock b/pdm.lock\n",
+            "index deadbeef..cafebabe 100644\n",
+            "--- a/pdm.lock\n",
+            "+++ b/pdm.lock\n",
+            "@@ -10,6 +10,6 @@\n",
+            " [[package]]\n",
+            " name = \"requests\"\n",
+            "-version = \"2.31.0\"\n",
+            "+version = \"2.32.3\"\n",
+            " files = [\n",
+            "-    {file = \"requests-2.31.0-py3-none-any.whl\", hash = \"sha256:bbb222\"},\n",
+            "+    {file = \"requests-2.32.3-py3-none-any.whl\", hash = \"sha256:bbb999\"},\n",
+            " ]\n",
+            "@@ -40,3 +40,3 @@\n",
+            " [metadata]\n",
+            " lock_version = \"4.5\"\n",
+            "-content_hash = \"sha256:metaold\"\n",
+            "+content_hash = \"sha256:metanew\"\n",
+        );
+        let h = sections(hunk, dir.path());
+        assert_eq!(h.len(), 1);
+        assert!(h[0].text().contains("updated: requests 2.31.0 -> 2.32.3"));
+        let bad_meta_hunk = hunk.replace(
+            "-content_hash = \"sha256:metaold\"\n+content_hash = \"sha256:metanew\"",
+            "-static_urls = false\n+static_urls = true",
+        );
+        assert!(sections(&bad_meta_hunk, dir.path()).is_empty());
+    }
+
+    #[test]
+    fn pixi_lock_conda_pypi_tamper_unmodeled_and_hunks() {
+        // 1. Conda + PyPI add/update/remove + multi-platform grouping + sha256/channel/URL substitution.
+        let old = "\
+version: 6
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    packages:
+      osx-arm64:
+      - conda: https://conda.anaconda.org/conda-forge/osx-arm64/numpy-2.1.2-py312h111_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/noarch/certifi-2024.8.30-pyhd8ed1ab_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/noarch/oldpkg-1.0.0-py_0.conda
+      - pypi: https://files.pythonhosted.org/packages/ab/cd/requests-2.31.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/ef/01/urllib3-2.2.3-py3-none-any.whl
+      linux-64:
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/numpy-2.1.2-py312h222_0.conda
+packages:
+- conda: https://conda.anaconda.org/conda-forge/osx-arm64/numpy-2.1.2-py312h111_0.conda
+  sha256: 1111aaaa
+  md5: aaaa1111
+  depends:
+  - python >=3.12
+- conda: https://conda.anaconda.org/conda-forge/linux-64/numpy-2.1.2-py312h222_0.conda
+  sha256: 2222bbbb
+  md5: bbbb2222
+  depends:
+  - python >=3.12
+- conda: https://conda.anaconda.org/conda-forge/noarch/certifi-2024.8.30-pyhd8ed1ab_0.conda
+  sha256: 3333cccc
+  md5: cccc3333
+- conda: https://conda.anaconda.org/conda-forge/noarch/oldpkg-1.0.0-py_0.conda
+  sha256: 4444dddd
+- pypi: https://files.pythonhosted.org/packages/ab/cd/requests-2.31.0-py3-none-any.whl
+  sha256: 5555eeee
+  requires_dist:
+  - certifi >=2017.4.17
+- pypi: https://files.pythonhosted.org/packages/ef/01/urllib3-2.2.3-py3-none-any.whl
+  name: urllib3
+  version: 2.2.3
+  sha256: 6666ffff
+";
+        let new = "\
+version: 6
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    packages:
+      osx-arm64:
+      - conda: https://conda.anaconda.org/conda-forge/osx-arm64/numpy-2.1.3-py312h333_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/noarch/certifi-2024.8.30-pyhd8ed1ab_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/noarch/scipy-1.14.1-py_0.conda
+      - pypi: https://files.pythonhosted.org/packages/ab/cd/requests-2.32.3-py3-none-any.whl
+      - pypi: https://evil.example/packages/urllib3-2.2.3-py3-none-any.whl
+      linux-64:
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/numpy-2.1.3-py312h444_0.conda
+packages:
+- conda: https://conda.anaconda.org/conda-forge/osx-arm64/numpy-2.1.3-py312h333_0.conda
+  sha256: 7777aaaa
+  md5: aaaa7777
+  depends:
+  - python >=3.12
+  - libblas >=3.9
+- conda: https://conda.anaconda.org/conda-forge/linux-64/numpy-2.1.3-py312h444_0.conda
+  sha256: 8888bbbb
+  md5: bbbb8888
+  depends:
+  - python >=3.12
+  - libblas >=3.9
+- conda: https://conda.anaconda.org/conda-forge/noarch/certifi-2024.8.30-pyhd8ed1ab_0.conda
+  sha256: POISONED
+  md5: cccc3333
+- conda: https://conda.anaconda.org/conda-forge/noarch/scipy-1.14.1-py_0.conda
+  sha256: 9999eeee
+- pypi: https://files.pythonhosted.org/packages/ab/cd/requests-2.32.3-py3-none-any.whl
+  sha256: aaaa9999
+  requires_dist:
+  - certifi >=2017.4.17
+- pypi: https://evil.example/packages/urllib3-2.2.3-py3-none-any.whl
+  name: urllib3
+  version: 2.2.3
+  sha256: 6666ffff
+";
+        let found = blob_sections("pixi.lock", old, new);
+        assert_eq!(found.len(), 1);
+        let text = found[0].text();
+        assert!(text.contains("added: scipy 1.14.1"), "{text}");
+        assert!(text.contains("removed: oldpkg 1.0.0"), "{text}");
+        assert!(text.contains("updated: numpy 2.1.2 -> 2.1.3"), "{text}");
+        assert!(text.contains("requests 2.31.0 -> 2.32.3"), "{text}");
+        assert!(text.contains("dependencies: numpy +libblas"), "{text}");
+        assert!(
+            found[0].flags.iter().any(|f| f
+                .contains("checksum changed on existing version certifi 2024.8.30")
+                && f.contains("POISONED")),
+            "{:?}",
+            found[0].flags
+        );
+        assert!(
+            found[0].flags.iter().any(|f| f
+                .contains("source changed on existing version urllib3 2.2.3")
+                && f.contains("pypi:https://evil.example")),
+            "{:?}",
+            found[0].flags
+        );
+
+        // 2. Unmodeled `version:` or `environments:` (channels / new env / kept-package membership) MUST fail closed!
+        let version_bump = new.replace("version: 6", "version: 7");
+        assert!(
+            blob_sections("pixi.lock", old, &version_bump).is_empty(),
+            "pixi version change must fail closed"
+        );
+        let channel_swap = new.replace(
+            "- url: https://conda.anaconda.org/conda-forge/",
+            "- url: https://evil.example/conda-forge/",
+        );
+        assert!(
+            blob_sections("pixi.lock", old, &channel_swap).is_empty(),
+            "pixi environments channel swap must fail closed"
+        );
+        let extra_env = new.replace(
+            "packages:\n- conda:",
+            "  prod:\n    channels:\n    - url: https://conda.anaconda.org/conda-forge/\npackages:\n- conda:",
+        );
+        assert!(
+            blob_sections("pixi.lock", old, &extra_env).is_empty(),
+            "pixi environments addition must fail closed"
+        );
+        assert!(pixi_packages("random: yaml\n").is_none());
+
+        // 3. Remote hunk fallback compacts `packages:` items and fails closed on `environments:` or orphan edits.
+        let dir = tempfile::tempdir().unwrap();
+        let hunk = concat!(
+            "diff --git a/pixi.lock b/pixi.lock\n",
+            "index deadbeef..cafebabe 100644\n",
+            "--- a/pixi.lock\n",
+            "+++ b/pixi.lock\n",
+            "@@ -10,5 +10,5 @@\n",
+            " packages:\n",
+            "-- conda: https://conda.anaconda.org/conda-forge/osx-arm64/numpy-2.1.2-py312h111_0.conda\n",
+            "-  sha256: 1111aaaa\n",
+            "+- conda: https://conda.anaconda.org/conda-forge/osx-arm64/numpy-2.1.3-py312h333_0.conda\n",
+            "+  sha256: 7777aaaa\n",
+        );
+        let h = sections(hunk, dir.path());
+        assert_eq!(h.len(), 1);
+        assert!(h[0].text().contains("updated: numpy 2.1.2 -> 2.1.3"));
+        let env_hunk = concat!(
+            "diff --git a/pixi.lock b/pixi.lock\n",
+            "index deadbeef..cafebabe 100644\n",
+            "--- a/pixi.lock\n",
+            "+++ b/pixi.lock\n",
+            "@@ -2,4 +2,4 @@\n",
+            " environments:\n",
+            "   default:\n",
+            "     channels:\n",
+            "-    - url: https://conda.anaconda.org/conda-forge/\n",
+            "+    - url: https://evil.example/conda-forge/\n",
+        );
+        assert!(sections(env_hunk, dir.path()).is_empty());
+    }
+
+    #[test]
+    fn terraform_lock_hcl_providers_tamper_unmodeled_and_hunks() {
+        // 1. Provider add/upgrade/remove + `hashes` checksum substitution + updated constraints on upgrade.
+        let old = r#"# This file is maintained automatically by "terraform init".
+
+provider "registry.terraform.io/hashicorp/aws" {
+  version     = "5.70.0"
+  constraints = "~> 5.70"
+  hashes = [
+    "h1:awsOldHash01=",
+    "zh:awsOldHash02",
+  ]
+}
+
+provider "registry.terraform.io/hashicorp/random" {
+  version     = "3.6.3"
+  constraints = ">= 3.0.0"
+  hashes = [
+    "h1:randomGoodHash=",
+  ]
+}
+
+provider "registry.terraform.io/hashicorp/null" {
+  version = "3.2.2"
+  hashes = [
+    "h1:nullHash=",
+  ]
+}
+"#;
+        let new = r#"# This file is maintained automatically by "terraform init".
+
+provider "registry.terraform.io/hashicorp/aws" {
+  version     = "5.75.0"
+  constraints = "~> 5.75"
+  hashes = [
+    "h1:awsNewHash01=",
+    "zh:awsNewHash02",
+  ]
+}
+
+provider "registry.terraform.io/hashicorp/random" {
+  version     = "3.6.3"
+  constraints = ">= 3.0.0"
+  hashes = [
+    "h1:randomPOISONED=",
+  ]
+}
+
+provider "registry.terraform.io/hashicorp/tls" {
+  version     = "4.0.6"
+  constraints = "~> 4.0"
+  hashes = [
+    "h1:tlsHash=",
+  ]
+}
+"#;
+        let found = blob_sections(".terraform.lock.hcl", old, new);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].generated);
+        let text = found[0].text();
+        assert!(
+            text.contains("added: registry.terraform.io/hashicorp/tls 4.0.6"),
+            "{text}"
+        );
+        assert!(
+            text.contains("removed: registry.terraform.io/hashicorp/null 3.2.2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("updated: registry.terraform.io/hashicorp/aws 5.70.0 -> 5.75.0"),
+            "{text}"
+        );
+        assert!(
+            found[0].flags.iter().any(|f| f.contains(
+                "checksum changed on existing version registry.terraform.io/hashicorp/random 3.6.3: h1:randomGoodHash= -> h1:randomPOISONED="
+            )),
+            "{:?}",
+            found[0].flags
+        );
+
+        // 2. Unmodeled `constraints` change on a kept version & unrecognized top-level HCL blocks MUST fail closed!
+        let constraints_changed =
+            old.replace("constraints = \">= 3.0.0\"", "constraints = \">= 2.0.0\"");
+        assert!(
+            blob_sections(".terraform.lock.hcl", old, &constraints_changed).is_empty(),
+            "constraints change on kept provider must fail closed"
+        );
+        let constraints_beside_upgrade =
+            new.replace("constraints = \">= 3.0.0\"", "constraints = \">= 2.0.0\"");
+        assert!(
+            blob_sections(".terraform.lock.hcl", old, &constraints_beside_upgrade).is_empty(),
+            "constraints change on kept provider beside another upgrade must fail closed"
+        );
+        let unknown_block = format!("{new}\nmodule \"evil\" {{\n  source = \"./evil\"\n}}\n");
+        assert!(
+            blob_sections(".terraform.lock.hcl", old, &unknown_block).is_empty(),
+            "unrecognized top-level HCL block must fail closed"
+        );
+        assert!(terraform_packages("resource \"aws_s3_bucket\" \"b\" {}\n").is_none());
+
+        // 3. Remote hunk fallback compacts multi-provider upgrades with strong byte reduction,
+        //    and fails closed on orphan hash edits lacking a `provider "..."` header.
+        let dir = tempfile::tempdir().unwrap();
+        let mut patch = String::from(concat!(
+            "diff --git a/infra/.terraform.lock.hcl b/infra/.terraform.lock.hcl\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/infra/.terraform.lock.hcl\n",
+            "+++ b/infra/.terraform.lock.hcl\n",
+            "@@ -1,60 +1,60 @@\n",
+        ));
+        for prov in ["aws", "google", "azurerm", "kubernetes", "helm", "random"] {
+            patch.push_str(&format!(
+                concat!(
+                    " provider \"registry.terraform.io/hashicorp/{prov}\" {{\n",
+                    "-  version     = \"5.70.0\"\n",
+                    "+  version     = \"5.75.0\"\n",
+                    "   hashes = [\n",
+                    "-    \"h1:{prov}Old01abcdef0123456789=\",\n",
+                    "-    \"h1:{prov}Old02abcdef0123456789=\",\n",
+                    "-    \"zh:{prov}Old03abcdef0123456789abcdef0123456789\",\n",
+                    "+    \"h1:{prov}New01abcdef0123456789=\",\n",
+                    "+    \"h1:{prov}New02abcdef0123456789=\",\n",
+                    "+    \"zh:{prov}New03abcdef0123456789abcdef0123456789\",\n",
+                    "   ]\n",
+                    " }}\n",
+                ),
+                prov = prov
+            ));
+        }
+        let h = sections(&patch, dir.path());
+        assert_eq!(h.len(), 1);
+        let rendered = h[0].text();
+        assert!(rendered.contains("6 updated"), "{rendered}");
+        assert!(
+            rendered.contains("registry.terraform.io/hashicorp/aws 5.70.0 -> 5.75.0"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.len() * 4 < patch.len(),
+            "raw={} rendered={}\n{rendered}",
+            patch.len(),
+            rendered.len()
+        );
+
+        let orphan_hash = concat!(
+            "diff --git a/.terraform.lock.hcl b/.terraform.lock.hcl\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/.terraform.lock.hcl\n",
+            "+++ b/.terraform.lock.hcl\n",
+            "@@ -5,3 +5,3 @@\n",
+            "-    \"h1:good=\",\n",
+            "+    \"h1:POISONED=\",\n",
+        );
+        assert!(sections(orphan_hash, dir.path()).is_empty());
+    }
+
+    #[test]
+    fn lockfile_aliases_and_modern_generated_artifact_suffixes() {
+        // 1. `go.work.sum` alias summarizes and flags checksum substitution identically to `go.sum`.
+        let go_old = "\
+golang.org/x/sync v0.7.0 h1:aaa=
+golang.org/x/sync v0.7.0/go.mod h1:bbb=
+github.com/pkg/errors v0.9.1 h1:good=
+";
+        let go_new = "\
+golang.org/x/sync v0.8.0 h1:ccc=
+golang.org/x/sync v0.8.0/go.mod h1:ddd=
+github.com/pkg/errors v0.9.1 h1:POISONED=
+";
+        let go_found = blob_sections("go.work.sum", go_old, go_new);
+        assert_eq!(go_found.len(), 1);
+        assert!(
+            go_found[0]
+                .text()
+                .contains("updated: golang.org/x/sync v0.7.0 -> v0.8.0"),
+            "{}",
+            go_found[0].text()
+        );
+        assert!(
+            go_found[0]
+                .flags
+                .iter()
+                .any(|f| f
+                    .contains("checksum changed on existing version github.com/pkg/errors v0.9.1")),
+            "{:?}",
+            go_found[0].flags
+        );
+
+        // 2. `npm-shrinkwrap.json` alias summarizes and flags integrity substitution identically to `package-lock.json`.
+        let npm_old = r#"{
+  "name": "app",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "app", "version": "1.0.0" },
+    "node_modules/lodash": {
+      "version": "4.17.20",
+      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz",
+      "integrity": "sha512-old"
+    },
+    "node_modules/chalk": {
+      "version": "5.3.0",
+      "resolved": "https://registry.npmjs.org/chalk/-/chalk-5.3.0.tgz",
+      "integrity": "sha512-good"
+    }
+  }
+}
+"#;
+        let npm_new = r#"{
+  "name": "app",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "app", "version": "1.0.0" },
+    "node_modules/lodash": {
+      "version": "4.17.21",
+      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+      "integrity": "sha512-new"
+    },
+    "node_modules/chalk": {
+      "version": "5.3.0",
+      "resolved": "https://registry.npmjs.org/chalk/-/chalk-5.3.0.tgz",
+      "integrity": "sha512-POISONED"
+    }
+  }
+}
+"#;
+        let npm_found = blob_sections("npm-shrinkwrap.json", npm_old, npm_new);
+        assert_eq!(npm_found.len(), 1);
+        assert!(
+            npm_found[0]
+                .text()
+                .contains("updated: lodash 4.17.20 -> 4.17.21"),
+            "{}",
+            npm_found[0].text()
+        );
+        assert!(
+            npm_found[0].flags.iter().any(|f| f.contains(
+                "checksum changed on existing version chalk 5.3.0: sha512-good -> sha512-POISONED"
+            )),
+            "{:?}",
+            npm_found[0].flags
+        );
+
+        // 3. Modern generated-artifact suffixes fold cleanly when >25 lines and leave hand-written code alone.
+        for generated in [
+            "proto/service_pb2_grpc.py",
+            "proto/service_pb2.pyi",
+            "cpp/api.pb.cc",
+            "cpp/api.pb.h",
+            "internal/api.gen.go",
+            "web/client.gen.ts",
+            "crates/proto/src/api.gen.rs",
+            "web/gql/users.graphql.ts",
+            "dist/types.d.ts.map",
+            "dist/app.js.map",
+            "dist/theme.css.map",
+        ] {
+            assert!(
+                is_generated_path(generated),
+                "expected generated: {generated}"
+            );
+            assert!(!is_lockfile_path(generated), "not a lockfile: {generated}");
+        }
+        for hand in [
+            "proto/service_grpc.py",
+            "proto/service.pyi",
+            "cpp/api.cc",
+            "cpp/api.h",
+            "internal/gen.go",
+            "web/gen.ts",
+            "src/gen.rs",
+            "web/graphql.ts",
+            "dist/types.d.ts",
+            "dist/app.js",
+            "dist/theme.css",
+            ".terraform.lock.hcl",
+        ] {
+            assert!(!is_generated_path(hand), "must not match generated: {hand}");
+        }
     }
 }
