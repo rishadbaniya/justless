@@ -1,8 +1,8 @@
 //! Structural outlines for config, DevOps, build, stylesheet, IDL, proxy, and markup files:
-//! TOML, YAML (including GitHub Actions workflows, OpenAPI/Swagger specs,
+//! TOML, YAML (including GitHub Actions workflows, OpenAPI/Swagger and AsyncAPI 2/3 specs,
 //! Docker Compose files, and multi-document Kubernetes manifests),
-//! JSON/JSONC/JSON5 (including OpenAPI/Swagger, root arrays, and large minified JSON),
-//! Terraform/OpenTofu/Terragrunt HCL (`*.tf`, `*.tofu`, `*.hcl`, `*.tfvars`),
+//! JSON/JSONC/JSON5 (including OpenAPI/Swagger, AsyncAPI 2/3, root arrays, and large minified JSON),
+//! Terraform/OpenTofu/Terragrunt HCL (`*.tf`, `*.tofu`, `*.hcl`, and secret-safe `*.tfvars`),
 //! Nix (`*.nix`), Makefile/Justfile, Bazel/Buck2 Starlark (`BUILD`, `*.bzl`, etc.),
 //! CMake (`CMakeLists.txt`, `*.cmake`), Dockerfile/Containerfile,
 //! Nginx/Caddy/HAProxy configs, INI/Conf/EditorConfig/Properties,
@@ -50,6 +50,23 @@ pub(crate) fn is_env_file(file: &str) -> bool {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("env"))
+}
+
+/// Whether `file` is a Terraform/OpenTofu variable-values file (`*.tfvars`,
+/// `*.auto.tfvars`, `*.tfvars.json`, or `*.auto.tfvars.json`).
+pub(crate) fn is_tfvars_file(file: &str) -> bool {
+    let path = Path::new(file);
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tfvars"))
+        || is_tfvars_json_file(file)
+}
+
+fn is_tfvars_json_file(file: &str) -> bool {
+    Path::new(file)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".tfvars.json"))
 }
 
 /// Extract structural sections for supported config, build, schema, stylesheet,
@@ -123,8 +140,8 @@ pub fn sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> {
     match ext.as_deref() {
         Some("toml") => toml_sections(text, line_starts),
         Some("yaml" | "yml") => yaml_sections(file, text, line_starts),
-        Some("json" | "jsonc") => json_sections(text, line_starts, false),
-        Some("json5") => json_sections(text, line_starts, true),
+        Some("json" | "jsonc") => json_sections(file, text, line_starts, false),
+        Some("json5") => json_sections(file, text, line_starts, true),
         Some("tf" | "tofu" | "hcl" | "tfvars") => {
             hcl_sections(text, line_starts, ext.as_deref() == Some("tfvars"))
         }
@@ -952,7 +969,9 @@ pub(crate) fn line_may_show_credential(line: &str) -> bool {
 /// Whether the signature `sig` of an assignment to `key` in JSON, HCL or Nix could
 /// show a credential, by the rules that hide YAML mapping values.
 pub(crate) fn assignment_is_sensitive(key: &str, sig: &str) -> bool {
-    yaml_key_names_credential(key) || yaml_value_is_sensitive(sig)
+    yaml_key_names_credential(key)
+        || yaml_value_is_sensitive(sig)
+        || justless_core::redact::finds_secret(sig)
 }
 
 /// Whether an HCL assignment's signature could show a credential: by its own key
@@ -993,10 +1012,16 @@ fn yaml_safe_scalar(raw: &str) -> Option<&str> {
         return None;
     }
     let clean = yaml_clean_scalar(stripped);
-    (!clean.is_empty() && !yaml_value_is_sensitive(clean)).then_some(clean)
+    (!clean.is_empty()
+        && !yaml_value_is_sensitive(clean)
+        && !justless_core::redact::finds_secret(clean))
+    .then_some(clean)
 }
 
 fn yaml_signature_is_sensitive(sig: &str) -> bool {
+    if justless_core::redact::finds_secret(sig) {
+        return true;
+    }
     for raw in sig.lines() {
         let line = yaml_strip_line_prefixes(raw);
         if line.is_empty() || line.starts_with('#') {
@@ -1259,6 +1284,9 @@ fn yaml_structured_sections(
     let (start, end) = docs.first().copied().unwrap_or((0, line_starts.len()));
     if let Some(openapi) = openapi_yaml_sections(text, line_starts, start, end) {
         return openapi;
+    }
+    if let Some(asyncapi) = asyncapi_yaml_sections(text, line_starts, start, end) {
+        return asyncapi;
     }
     if is_github_workflow_path(file)
         && let Some(workflow) = github_actions_yaml_sections(text, line_starts, start, end)
@@ -2965,6 +2993,438 @@ fn openapi_yaml_sections(
 }
 
 // ---------------------------------------------------------------------------
+// AsyncAPI 2.x & 3.x YAML / JSON helpers
+// ---------------------------------------------------------------------------
+
+fn asyncapi_version_matches(value: &str) -> bool {
+    (value.starts_with("2.") || value.starts_with("3."))
+        && value.as_bytes().get(2).is_some_and(u8::is_ascii_digit)
+}
+
+fn asyncapi_v2_verb(key: &str) -> Option<&'static str> {
+    match key.to_ascii_lowercase().as_str() {
+        "publish" => Some("publish"),
+        "subscribe" => Some("subscribe"),
+        _ => None,
+    }
+}
+
+fn asyncapi_v3_action(val: &str) -> Option<&'static str> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "send" => Some("send"),
+        "receive" => Some("receive"),
+        _ => None,
+    }
+}
+
+fn asyncapi_safe_label_token(val: &str) -> Option<&str> {
+    let clean = val.trim();
+    (!clean.is_empty()
+        && !clean.contains('\n')
+        && !justless_core::redact::finds_secret(clean)
+        && !YAML_SECRET_TOKEN.is_match(clean)
+        && !yaml_has_credential_url(clean))
+    .then_some(clean)
+}
+
+fn asyncapi_channel_ref_name(raw_ref: &str) -> Option<String> {
+    let clean = asyncapi_safe_label_token(raw_ref)?;
+    let suffix = clean
+        .strip_prefix("#/channels/")
+        .or_else(|| clean.strip_prefix("#/components/channels/"))?;
+    let segment = suffix.split('/').next()?;
+    if segment.is_empty() {
+        return None;
+    }
+    let decoded = segment.replace("~1", "/").replace("~0", "~");
+    asyncapi_safe_label_token(&decoded).map(str::to_owned)
+}
+
+fn asyncapi_v2_operation_label(verb: &str, channel_key: &str, op_id: Option<&str>) -> String {
+    match op_id.and_then(asyncapi_safe_label_token) {
+        Some(id) => clip_label(&format!("{verb} {channel_key} ({id})"), 120),
+        None => clip_label(&format!("{verb} {channel_key}"), 120),
+    }
+}
+
+fn asyncapi_v3_operation_label(
+    op_key: &str,
+    action: Option<&str>,
+    channel: Option<&str>,
+) -> String {
+    let safe_ch = channel.and_then(asyncapi_safe_label_token);
+    let raw = match (action, safe_ch) {
+        (Some(act), Some(ch)) if ch == op_key => format!("{act} {ch}"),
+        (Some(act), Some(ch)) => format!("{act} {ch} ({op_key})"),
+        (Some(act), None) => format!("{act} {op_key}"),
+        (None, Some(ch)) if ch == op_key => op_key.to_owned(),
+        (None, Some(ch)) => format!("{op_key} ({ch})"),
+        (None, None) => op_key.to_owned(),
+    };
+    clip_label(&raw, 120)
+}
+
+fn asyncapi_yaml_channel_sections(
+    text: &str,
+    line_starts: &[usize],
+    first: usize,
+    next: usize,
+    ckey: &str,
+    emit_v2_ops: bool,
+    out: &mut Vec<Section>,
+) {
+    let offset = |line: usize| line_offset(line_starts, text.len(), line);
+    let child_keys = yaml_first_child_indent(text, line_starts, first + 1, next)
+        .map(|ind| yaml_keys_at_indent(text, line_starts, first + 1, next, ind))
+        .unwrap_or_default();
+
+    let mut verbs = Vec::new();
+    let mut address: Option<String> = None;
+    for &(cline, ref prop) in &child_keys {
+        if let Some(verb) = asyncapi_v2_verb(prop) {
+            if !verbs.contains(&verb) {
+                verbs.push(verb);
+            }
+        } else if prop == "address"
+            && address.is_none()
+            && let Some((_, raw_val)) = yaml_mapping_key(line_text(text, line_starts, cline).trim())
+            && let Some(safe) = yaml_safe_scalar(raw_val)
+            && safe != ckey
+        {
+            address = Some(safe.to_owned());
+        }
+    }
+
+    let label = if !verbs.is_empty() {
+        format!("{ckey} [{}]", verbs.join(", "))
+    } else if let Some(addr) = address {
+        format!("{ckey} [{addr}]")
+    } else {
+        ckey.to_owned()
+    };
+    out.push(Section {
+        name: clip_label(&label, 120),
+        kind: "channel",
+        bytes: offset(first)..offset(next),
+        signature_start: offset(first),
+        header_end: offset(first),
+    });
+
+    if !emit_v2_ops {
+        return;
+    }
+
+    for (mpos, (mfirst, mkey)) in child_keys.iter().enumerate() {
+        let Some(verb) = asyncapi_v2_verb(mkey) else {
+            continue;
+        };
+        let mnext = child_keys.get(mpos + 1).map_or(next, |m| m.0);
+        let mut op_id: Option<String> = None;
+        let mut summary_line: Option<usize> = None;
+        if let Some(op_indent) = yaml_first_child_indent(text, line_starts, *mfirst + 1, mnext) {
+            for (pfirst, pkey) in
+                yaml_keys_at_indent(text, line_starts, *mfirst + 1, mnext, op_indent)
+            {
+                let trimmed = line_text(text, line_starts, pfirst).trim();
+                let Some((_, raw_val)) = yaml_mapping_key(trimmed) else {
+                    continue;
+                };
+                if yaml_is_block_scalar_indicator(raw_val) {
+                    continue;
+                }
+                let clean =
+                    yaml_clean_scalar(yaml_strip_node_props(strip_yaml_comment(raw_val).trim()));
+                if clean.is_empty() || clean.starts_with(['{', '[']) {
+                    continue;
+                }
+                match pkey.as_str() {
+                    "operationId" if op_id.is_none() => {
+                        op_id = Some(clean.to_owned());
+                    }
+                    "summary" if summary_line.is_none() => {
+                        summary_line = Some(pfirst);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let op_bytes = offset(*mfirst)..offset(mnext);
+        let (sig_start, header_end) = match summary_line {
+            Some(sline) => {
+                let ls = offset(sline);
+                let le = offset(sline + 1).min(op_bytes.end);
+                let safe = text.get(op_bytes.start..le).is_some_and(|slice| {
+                    !yaml_signature_is_sensitive(slice)
+                        && !justless_core::redact::finds_secret(slice)
+                });
+                if safe && ls >= op_bytes.start && le >= ls {
+                    (ls, le)
+                } else {
+                    (op_bytes.start, op_bytes.start)
+                }
+            }
+            None => (op_bytes.start, op_bytes.start),
+        };
+        out.push(Section {
+            name: asyncapi_v2_operation_label(verb, ckey, op_id.as_deref()),
+            kind: "operation",
+            bytes: op_bytes,
+            signature_start: sig_start,
+            header_end,
+        });
+    }
+}
+
+fn asyncapi_yaml_v3_operation_section(
+    text: &str,
+    line_starts: &[usize],
+    first: usize,
+    next: usize,
+    op_key: &str,
+) -> Section {
+    let offset = |line: usize| line_offset(line_starts, text.len(), line);
+    let mut action: Option<&'static str> = None;
+    let mut channel_target: Option<String> = None;
+    let mut summary_line: Option<usize> = None;
+
+    if let Some(op_indent) = yaml_first_child_indent(text, line_starts, first + 1, next) {
+        let props = yaml_keys_at_indent(text, line_starts, first + 1, next, op_indent);
+        for (ppos, (pfirst, pkey)) in props.iter().enumerate() {
+            let pnext = props.get(ppos + 1).map_or(next, |p| p.0);
+            let trimmed = line_text(text, line_starts, *pfirst).trim();
+            let raw_val = yaml_mapping_key(trimmed).map_or("", |(_, v)| v);
+            match pkey.as_str() {
+                "action" if action.is_none() => {
+                    if !yaml_is_block_scalar_indicator(raw_val) {
+                        let clean = yaml_clean_scalar(yaml_strip_node_props(
+                            strip_yaml_comment(raw_val).trim(),
+                        ));
+                        action = asyncapi_v3_action(clean);
+                    }
+                }
+                "channel" if channel_target.is_none() => {
+                    if let Some(entries) = yaml_flow_mapping_entries(raw_val) {
+                        if let Some((_, ref_raw)) = entries.iter().find(|(k, _)| *k == "$ref") {
+                            let clean = yaml_clean_scalar(yaml_strip_node_props(ref_raw.trim()));
+                            channel_target = asyncapi_channel_ref_name(clean);
+                        }
+                    } else if let Some(ch_indent) =
+                        yaml_first_child_indent(text, line_starts, *pfirst + 1, pnext)
+                    {
+                        for (rline, rkey) in
+                            yaml_keys_at_indent(text, line_starts, *pfirst + 1, pnext, ch_indent)
+                        {
+                            if rkey == "$ref"
+                                && let Some((_, ref_raw)) =
+                                    yaml_mapping_key(line_text(text, line_starts, rline).trim())
+                            {
+                                let clean = yaml_clean_scalar(yaml_strip_node_props(
+                                    strip_yaml_comment(ref_raw).trim(),
+                                ));
+                                channel_target = asyncapi_channel_ref_name(clean);
+                                break;
+                            }
+                        }
+                    }
+                }
+                "summary" if summary_line.is_none() => {
+                    if !yaml_is_block_scalar_indicator(raw_val) {
+                        let clean = yaml_clean_scalar(yaml_strip_node_props(
+                            strip_yaml_comment(raw_val).trim(),
+                        ));
+                        if !clean.is_empty() && !clean.starts_with(['{', '[']) {
+                            summary_line = Some(*pfirst);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let op_bytes = offset(first)..offset(next);
+    let (sig_start, header_end) = match summary_line {
+        Some(sline) => {
+            let ls = offset(sline);
+            let le = offset(sline + 1).min(op_bytes.end);
+            let safe = text.get(op_bytes.start..le).is_some_and(|slice| {
+                !yaml_signature_is_sensitive(slice) && !justless_core::redact::finds_secret(slice)
+            });
+            if safe && ls >= op_bytes.start && le >= ls {
+                (ls, le)
+            } else {
+                (op_bytes.start, op_bytes.start)
+            }
+        }
+        None => (op_bytes.start, op_bytes.start),
+    };
+
+    Section {
+        name: asyncapi_v3_operation_label(op_key, action, channel_target.as_deref()),
+        kind: "operation",
+        bytes: op_bytes,
+        signature_start: sig_start,
+        header_end,
+    }
+}
+
+fn asyncapi_yaml_sections(
+    text: &str,
+    line_starts: &[usize],
+    start: usize,
+    end: usize,
+) -> Option<Vec<Section>> {
+    if yaml_doc_is_secret(text, line_starts, start, end)
+        || yaml_has_unclosed_quote(text, line_starts, start, end)
+    {
+        return None;
+    }
+    let top_keys = yaml_keys_at_indent(text, line_starts, start, end, 0);
+    let has_spec_version = top_keys.iter().any(|(line, key)| {
+        key == "asyncapi"
+            && yaml_mapping_key(line_text(text, line_starts, *line).trim()).is_some_and(|(_, v)| {
+                let clean = yaml_clean_scalar(yaml_strip_node_props(strip_yaml_comment(v).trim()));
+                asyncapi_version_matches(clean)
+            })
+    });
+    let has_api_body = top_keys
+        .iter()
+        .any(|(_, k)| matches!(k.as_str(), "channels" | "operations" | "components"));
+    if !has_spec_version || !has_api_body {
+        return None;
+    }
+
+    let offset = |line: usize| line_offset(line_starts, text.len(), line);
+    let mut out = Vec::new();
+    for (pos, (first, key)) in top_keys.iter().enumerate() {
+        let next = top_keys.get(pos + 1).map_or(end, |k| k.0);
+        out.push(yaml_key_section(
+            text,
+            line_starts,
+            key.clone(),
+            "key",
+            *first,
+            next,
+        ));
+
+        match key.as_str() {
+            "channels" => {
+                if let Some(child_indent) =
+                    yaml_first_child_indent(text, line_starts, *first + 1, next)
+                {
+                    let channels =
+                        yaml_keys_at_indent(text, line_starts, *first + 1, next, child_indent);
+                    for (cpos, (cfirst, ckey)) in channels.iter().enumerate() {
+                        let cnext = channels.get(cpos + 1).map_or(next, |c| c.0);
+                        asyncapi_yaml_channel_sections(
+                            text,
+                            line_starts,
+                            *cfirst,
+                            cnext,
+                            ckey,
+                            true,
+                            &mut out,
+                        );
+                    }
+                }
+            }
+            "operations" => {
+                if let Some(child_indent) =
+                    yaml_first_child_indent(text, line_starts, *first + 1, next)
+                {
+                    let ops =
+                        yaml_keys_at_indent(text, line_starts, *first + 1, next, child_indent);
+                    for (opos, (ofirst, okey)) in ops.iter().enumerate() {
+                        let onext = ops.get(opos + 1).map_or(next, |o| o.0);
+                        out.push(asyncapi_yaml_v3_operation_section(
+                            text,
+                            line_starts,
+                            *ofirst,
+                            onext,
+                            okey,
+                        ));
+                    }
+                }
+            }
+            "components" => {
+                if let Some(group_indent) =
+                    yaml_first_child_indent(text, line_starts, *first + 1, next)
+                {
+                    let groups =
+                        yaml_keys_at_indent(text, line_starts, *first + 1, next, group_indent);
+                    for (gpos, (gfirst, gkey)) in groups.iter().enumerate() {
+                        let gnext = groups.get(gpos + 1).map_or(next, |g| g.0);
+                        out.push(Section {
+                            name: format!("components.{gkey}"),
+                            kind: "section",
+                            bytes: offset(*gfirst)..offset(gnext),
+                            signature_start: offset(*gfirst),
+                            header_end: offset(*gfirst),
+                        });
+                        if let Some(item_indent) =
+                            yaml_first_child_indent(text, line_starts, *gfirst + 1, gnext)
+                        {
+                            let items = yaml_keys_at_indent(
+                                text,
+                                line_starts,
+                                *gfirst + 1,
+                                gnext,
+                                item_indent,
+                            );
+                            for (ipos, (ifirst, ikey)) in items.iter().enumerate() {
+                                let inext = items.get(ipos + 1).map_or(gnext, |c| c.0);
+                                match gkey.as_str() {
+                                    "messages" => out.push(Section {
+                                        name: clip_label(ikey, 120),
+                                        kind: "message",
+                                        bytes: offset(*ifirst)..offset(inext),
+                                        signature_start: offset(*ifirst),
+                                        header_end: offset(*ifirst),
+                                    }),
+                                    "schemas" => out.push(Section {
+                                        name: clip_label(ikey, 120),
+                                        kind: "schema",
+                                        bytes: offset(*ifirst)..offset(inext),
+                                        signature_start: offset(*ifirst),
+                                        header_end: offset(*ifirst),
+                                    }),
+                                    "channels" => asyncapi_yaml_channel_sections(
+                                        text,
+                                        line_starts,
+                                        *ifirst,
+                                        inext,
+                                        ikey,
+                                        false,
+                                        &mut out,
+                                    ),
+                                    "operations" => out.push(asyncapi_yaml_v3_operation_section(
+                                        text,
+                                        line_starts,
+                                        *ifirst,
+                                        inext,
+                                        ikey,
+                                    )),
+                                    _ => out.push(Section {
+                                        name: clip_label(&format!("{gkey}.{ikey}"), 120),
+                                        kind: "component",
+                                        bytes: offset(*ifirst)..offset(inext),
+                                        signature_start: offset(*ifirst),
+                                        header_end: offset(*ifirst),
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => yaml_child_sections(text, line_starts, key, *first, next, &mut out),
+        }
+    }
+
+    (out.len() >= 2).then_some(out)
+}
+
+// ---------------------------------------------------------------------------
 // Docker Compose & Multi-Document Kubernetes YAML
 // ---------------------------------------------------------------------------
 
@@ -3017,6 +3477,111 @@ struct ComposeService {
     build: Option<String>,
     ports: Vec<String>,
     total_ports: usize,
+    depends_on: Vec<String>,
+    total_depends_on: usize,
+}
+
+fn compose_safe_dep_name(raw: &str) -> Option<&str> {
+    if yaml_is_block_scalar_indicator(raw) {
+        return None;
+    }
+    let stripped = yaml_strip_node_props(strip_yaml_comment(raw).trim());
+    if stripped.starts_with(['{', '[', '*']) {
+        return None;
+    }
+    let clean = yaml_clean_scalar(stripped);
+    (!clean.is_empty()
+        && !clean.contains(['\n', '=', '{', '}', '[', ']'])
+        && !clean.chars().any(char::is_whitespace)
+        && !YAML_SECRET_TOKEN.is_match(clean)
+        && !yaml_has_credential_url(clean)
+        && !justless_core::redact::finds_secret(clean))
+    .then_some(clean)
+}
+
+fn parse_compose_depends_on(
+    text: &str,
+    line_starts: &[usize],
+    first: usize,
+    next: usize,
+    inline_val: &str,
+    prop_indent: usize,
+) -> (Vec<String>, usize) {
+    let mut deps = Vec::new();
+    let mut total = 0usize;
+    let mut seen = BTreeSet::new();
+    let mut push_dep = |val: &str| {
+        if !val.is_empty() && seen.insert(val.to_owned()) {
+            total += 1;
+            if deps.len() < 3 {
+                deps.push(clip_label(val, 24));
+            }
+        }
+    };
+
+    let inline = yaml_strip_node_props(strip_yaml_comment(inline_val).trim());
+    // Inline flow sequence: `depends_on: [db, redis]`
+    if let Some(inner) = inline.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        for item in split_flow_top_level(inner) {
+            if let Some(clean) = compose_safe_dep_name(item) {
+                push_dep(clean);
+            }
+        }
+        return (deps, total);
+    }
+    // Inline flow mapping: `depends_on: { db: { condition: service_healthy } }`
+    if let Some(entries) = yaml_flow_mapping_entries(inline) {
+        for (k, _) in entries {
+            if let Some(clean) = compose_safe_dep_name(k) {
+                push_dep(clean);
+            }
+        }
+        return (deps, total);
+    }
+
+    // Block sequence (`- db`) OR long-syntax block mapping (`db:\n  condition: service_healthy`).
+    let mut child_indent: Option<usize> = None;
+    let mut is_seq: Option<bool> = None;
+    yaml_visit_lines(
+        text,
+        line_starts,
+        first + 1,
+        next,
+        |idx, indent, trimmed| {
+            if indent < prop_indent {
+                return false;
+            }
+            let target_indent = match child_indent {
+                Some(ind) => ind,
+                None => {
+                    let seq = trimmed == "-" || trimmed.starts_with("- ");
+                    if !seq && indent == prop_indent {
+                        return false;
+                    }
+                    child_indent = Some(indent);
+                    is_seq = Some(seq);
+                    indent
+                }
+            };
+            if indent != target_indent {
+                return true;
+            }
+            if is_seq == Some(true) {
+                if let Some(after_dash) = trimmed.strip_prefix("- ").map(str::trim_start)
+                    && let Some(clean) = compose_safe_dep_name(after_dash)
+                {
+                    push_dep(clean);
+                }
+            } else if let Some((k, _)) = yaml_mapping_key(trimmed)
+                && !yaml_key_is_escaped(line_text(text, line_starts, idx), k)
+                && let Some(clean) = compose_safe_dep_name(k)
+            {
+                push_dep(clean);
+            }
+            true
+        },
+    );
+    (deps, total)
 }
 
 fn parse_compose_build(
@@ -3192,6 +3757,8 @@ fn parse_compose_service(
     let mut build = None;
     let mut ports = Vec::new();
     let mut total_ports = 0usize;
+    let mut depends_on = Vec::new();
+    let mut total_depends_on = 0usize;
 
     if let Some(prop_indent) = yaml_first_child_indent(text, line_starts, first + 1, next) {
         let props = yaml_keys_at_indent(text, line_starts, first + 1, next, prop_indent);
@@ -3216,6 +3783,16 @@ fn parse_compose_service(
                         prop_indent,
                     );
                 }
+                "depends_on" if total_depends_on == 0 => {
+                    (depends_on, total_depends_on) = parse_compose_depends_on(
+                        text,
+                        line_starts,
+                        *pfirst,
+                        pnext,
+                        raw_val,
+                        prop_indent,
+                    );
+                }
                 _ => {}
             }
         }
@@ -3229,6 +3806,8 @@ fn parse_compose_service(
         build,
         ports,
         total_ports,
+        depends_on,
+        total_depends_on,
     }
 }
 
@@ -3239,7 +3818,9 @@ fn docker_compose_yaml_sections(
     start: usize,
     end: usize,
 ) -> Option<Vec<Section>> {
-    if yaml_has_unclosed_quote(text, line_starts, start, end) {
+    if yaml_doc_is_secret(text, line_starts, start, end)
+        || yaml_has_unclosed_quote(text, line_starts, start, end)
+    {
         return None;
     }
     let top_keys = yaml_keys_at_indent(text, line_starts, start, end, 0);
@@ -3311,9 +3892,17 @@ fn docker_compose_yaml_sections(
                         }
                         summary.push(format!("ports={p}"));
                     }
+                    if !svc.depends_on.is_empty() {
+                        let extra = svc.total_depends_on.saturating_sub(svc.depends_on.len());
+                        let mut d = svc.depends_on.join(", ");
+                        if extra > 0 {
+                            d.push_str(&format!(", +{extra}"));
+                        }
+                        summary.push(format!("depends_on={d}"));
+                    }
                     let base = format!("service.{}", svc.name);
                     out.push(Section {
-                        name: format_bracketed_label(&base, &summary, 96),
+                        name: format_bracketed_label(&base, &summary, 124),
                         kind: "service",
                         bytes: offset(svc.first)..offset(svc.next),
                         signature_start: offset(svc.first),
@@ -3329,16 +3918,29 @@ fn docker_compose_yaml_sections(
                 {
                     let children =
                         yaml_keys_at_indent(text, line_starts, *first + 1, next, child_indent);
-                    for (_, cname) in children.iter().take(3) {
-                        child_preview.push(clip_label(cname, 24));
+                    let mut shown = 0usize;
+                    let mut total_safe = 0usize;
+                    for (cline, cname) in &children {
+                        if yaml_key_is_escaped(line_text(text, line_starts, *cline), cname)
+                            || YAML_SECRET_TOKEN.is_match(cname)
+                            || yaml_has_credential_url(cname)
+                            || justless_core::redact::finds_secret(cname)
+                        {
+                            continue;
+                        }
+                        total_safe += 1;
+                        if shown < 3 {
+                            child_preview.push(clip_label(cname, 24));
+                            shown += 1;
+                        }
                     }
-                    let extra = children.len().saturating_sub(3);
+                    let extra = total_safe.saturating_sub(shown);
                     if extra > 0 {
                         child_preview.push(format!("+{extra}"));
                     }
                 }
                 out.push(Section {
-                    name: format_bracketed_label(key, &child_preview, 96),
+                    name: format_bracketed_label(key, &child_preview, 124),
                     kind: "section",
                     bytes: offset(*first)..offset(next),
                     signature_start: offset(*first),
@@ -3865,21 +4467,30 @@ enum JsonRoot {
     Array(Vec<JsonElement>),
 }
 
-fn json_sections(text: &str, line_starts: &[usize], json5: bool) -> Vec<Section> {
+fn json_sections(file: &str, text: &str, line_starts: &[usize], json5: bool) -> Vec<Section> {
     let mut parser = JsonScanner::new(text, json5);
     let Some(root) = parser.parse_root() else {
         return Vec::new();
     };
+    let hide_values = is_tfvars_json_file(file);
     let mut sections = match root {
-        JsonRoot::Object(members) => json_object_sections(text, line_starts, &members, json5),
+        JsonRoot::Object(members) => {
+            json_object_sections(text, line_starts, &members, json5, hide_values)
+        }
         JsonRoot::Array(elements) => json_array_sections(text, line_starts, &elements),
     };
     for section in &mut sections {
         let sig = text
             .get(section.signature_start..section.header_end)
             .unwrap_or_default();
-        if assignment_is_sensitive(&section.name, sig) {
-            section.header_end = section.signature_start;
+        if hide_values || assignment_is_sensitive(&section.name, sig) {
+            let safe = if hide_values {
+                section.bytes.start
+            } else {
+                section.signature_start
+            };
+            section.signature_start = safe;
+            section.header_end = safe;
         }
     }
     sections
@@ -3890,6 +4501,7 @@ fn json_object_sections(
     line_starts: &[usize],
     members: &[JsonMember],
     json5: bool,
+    hide_values: bool,
 ) -> Vec<Section> {
     if members.is_empty() {
         return Vec::new();
@@ -3901,11 +4513,13 @@ fn json_object_sections(
         .map(|m| line_of(line_starts, m.key_start))
         .collect();
     let minified = distinct_top_lines.len() < 2 && text.len() > MINIFIED_THRESHOLD;
-    let expand_single_minified =
-        minified && members.len() == 1 && (2..=64).contains(&members[0].children.len());
+    let expand_single_minified = !hide_values
+        && minified
+        && members.len() == 1
+        && (2..=64).contains(&members[0].children.len());
     if !minified
         && distinct_top_lines.len() < 2
-        && !(members.len() == 1 && json_should_expand(&members[0], line_starts))
+        && !(!hide_values && members.len() == 1 && json_should_expand(&members[0], line_starts))
     {
         return Vec::new();
     }
@@ -3913,8 +4527,14 @@ fn json_object_sections(
         return Vec::new();
     }
 
-    if let Some(openapi) = openapi_json_sections(text, line_starts, members, minified, json5) {
-        return openapi;
+    if !hide_values {
+        if let Some(openapi) = openapi_json_sections(text, line_starts, members, minified, json5) {
+            return openapi;
+        }
+        if let Some(asyncapi) = asyncapi_json_sections(text, line_starts, members, minified, json5)
+        {
+            return asyncapi;
+        }
     }
 
     let mut out = Vec::new();
@@ -3932,21 +4552,26 @@ fn json_object_sections(
         } else {
             member.key_start..member.val_end
         };
-        let header_end = if first_line == last_line && member.val_end - member.key_start > 80 {
-            member.val_start.min(bytes.end)
+        let (signature_start, header_end) = if hide_values {
+            (bytes.start, bytes.start)
         } else {
-            offset(first_line + 1).min(bytes.end)
+            let header_end = if first_line == last_line && member.val_end - member.key_start > 80 {
+                member.val_start.min(bytes.end)
+            } else {
+                offset(first_line + 1).min(bytes.end)
+            };
+            (member.key_start, header_end)
         };
         out.push(Section {
             name: member.name.clone(),
-            kind: "key",
+            kind: if hide_values { "var" } else { "key" },
             bytes,
-            signature_start: member.key_start,
+            signature_start,
             header_end,
         });
 
-        let expand_children =
-            json_should_expand(member, line_starts) || (expand_single_minified && idx == 0);
+        let expand_children = !hide_values
+            && (json_should_expand(member, line_starts) || (expand_single_minified && idx == 0));
         if expand_children {
             for child in &member.children {
                 let cfirst = line_of(line_starts, child.key_start);
@@ -4188,6 +4813,301 @@ fn openapi_json_sections(
                         signature_start: child.key_start,
                         header_end: child.key_start,
                     });
+                }
+            }
+            _ if json_should_expand(member, line_starts) => {
+                for (cidx, child) in member.children.iter().enumerate() {
+                    let cfirst = line_of(line_starts, child.key_start);
+                    let clast = line_of(line_starts, child.val_end.saturating_sub(1));
+                    let cbytes =
+                        json_member_bytes(text, line_starts, &member.children, cidx, minified);
+                    let cheader = if cfirst == clast && child.val_end - child.key_start > 80 {
+                        child.val_start.min(cbytes.end)
+                    } else {
+                        offset(cfirst + 1).min(cbytes.end)
+                    };
+                    out.push(Section {
+                        name: format!("{}.{}", member.name, child.name),
+                        kind: "section",
+                        bytes: cbytes,
+                        signature_start: child.key_start,
+                        header_end: cheader,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    (out.len() >= 2).then_some(out)
+}
+
+fn json_object_is_k8s_secret(text: &str, members: &[JsonMember], json5: bool) -> bool {
+    members.iter().any(|m| {
+        m.name.eq_ignore_ascii_case("kind")
+            && text
+                .get(m.val_start..m.val_end)
+                .and_then(|raw| decode_json_string_literal(raw, json5))
+                .is_none_or(|val| yaml_kind_is_secret(&val))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct JsonOutlineCtx<'a> {
+    text: &'a str,
+    line_starts: &'a [usize],
+    minified: bool,
+    json5: bool,
+}
+
+fn asyncapi_json_channel_sections(
+    ctx: JsonOutlineCtx<'_>,
+    siblings: &[JsonMember],
+    cidx: usize,
+    emit_v2_ops: bool,
+    out: &mut Vec<Section>,
+) {
+    let child = &siblings[cidx];
+    let props = parse_json_object_at(ctx.text, child.val_start, child.val_end, ctx.json5)
+        .unwrap_or_default();
+    let mut verbs = Vec::new();
+    let mut address: Option<String> = None;
+    for prop in &props {
+        if let Some(verb) = asyncapi_v2_verb(&prop.name) {
+            if !verbs.contains(&verb) {
+                verbs.push(verb);
+            }
+        } else if prop.name == "address"
+            && address.is_none()
+            && let Some(raw) = ctx.text.get(prop.val_start..prop.val_end)
+            && let Some(decoded) = decode_json_string_literal(raw, ctx.json5)
+            && let Some(safe) = asyncapi_safe_label_token(&decoded)
+            && safe != child.name
+        {
+            address = Some(safe.to_owned());
+        }
+    }
+
+    let label = if !verbs.is_empty() {
+        format!("{} [{}]", child.name, verbs.join(", "))
+    } else if let Some(addr) = address {
+        format!("{} [{addr}]", child.name)
+    } else {
+        child.name.clone()
+    };
+    let cbytes = json_member_bytes(ctx.text, ctx.line_starts, siblings, cidx, ctx.minified);
+    out.push(Section {
+        name: clip_label(&label, 120),
+        kind: "channel",
+        bytes: cbytes,
+        signature_start: child.key_start,
+        header_end: child.key_start,
+    });
+
+    if !emit_v2_ops {
+        return;
+    }
+
+    for (oidx, op) in props.iter().enumerate() {
+        let Some(verb) = asyncapi_v2_verb(&op.name) else {
+            continue;
+        };
+        let op_bytes = json_member_bytes(ctx.text, ctx.line_starts, &props, oidx, ctx.minified);
+        let op_id = op
+            .children
+            .iter()
+            .find(|c| c.name == "operationId")
+            .and_then(|c| ctx.text.get(c.val_start..c.val_end))
+            .and_then(|raw| decode_json_string_literal(raw, ctx.json5));
+        let (sig_start, op_header_end) = if !ctx.minified
+            && let Some(summary) = op.children.iter().find(|c| c.name == "summary")
+            && line_of(ctx.line_starts, summary.key_start)
+                == line_of(ctx.line_starts, summary.val_end.saturating_sub(1))
+            && summary.key_start >= op_bytes.start
+            && summary.val_end <= op_bytes.end
+            && ctx
+                .text
+                .get(op_bytes.start..summary.val_end)
+                .is_some_and(|slice| {
+                    !assignment_is_sensitive("summary", slice)
+                        && !justless_core::redact::finds_secret(slice)
+                }) {
+            (summary.key_start, summary.val_end)
+        } else {
+            (op.key_start, op.key_start)
+        };
+        out.push(Section {
+            name: asyncapi_v2_operation_label(verb, &child.name, op_id.as_deref()),
+            kind: "operation",
+            bytes: op_bytes,
+            signature_start: sig_start,
+            header_end: op_header_end,
+        });
+    }
+}
+
+fn asyncapi_json_v3_operation_section(
+    ctx: JsonOutlineCtx<'_>,
+    siblings: &[JsonMember],
+    oidx: usize,
+) -> Section {
+    let op = &siblings[oidx];
+    let op_bytes = json_member_bytes(ctx.text, ctx.line_starts, siblings, oidx, ctx.minified);
+    let op_props =
+        parse_json_object_at(ctx.text, op.val_start, op.val_end, ctx.json5).unwrap_or_default();
+
+    let action = op_props
+        .iter()
+        .find(|p| p.name == "action")
+        .and_then(|p| ctx.text.get(p.val_start..p.val_end))
+        .and_then(|raw| decode_json_string_literal(raw, ctx.json5))
+        .and_then(|val| asyncapi_v3_action(&val));
+    let channel_target = op_props
+        .iter()
+        .find(|p| p.name == "channel")
+        .and_then(|ch| ch.children.iter().find(|c| c.name == "$ref"))
+        .and_then(|r| ctx.text.get(r.val_start..r.val_end))
+        .and_then(|raw| decode_json_string_literal(raw, ctx.json5))
+        .and_then(|val| asyncapi_channel_ref_name(&val));
+
+    let (sig_start, op_header_end) = if !ctx.minified
+        && let Some(summary) = op_props.iter().find(|c| c.name == "summary")
+        && line_of(ctx.line_starts, summary.key_start)
+            == line_of(ctx.line_starts, summary.val_end.saturating_sub(1))
+        && summary.key_start >= op_bytes.start
+        && summary.val_end <= op_bytes.end
+        && ctx
+            .text
+            .get(op_bytes.start..summary.val_end)
+            .is_some_and(|slice| {
+                !assignment_is_sensitive("summary", slice)
+                    && !justless_core::redact::finds_secret(slice)
+            }) {
+        (summary.key_start, summary.val_end)
+    } else {
+        (op.key_start, op.key_start)
+    };
+
+    Section {
+        name: asyncapi_v3_operation_label(&op.name, action, channel_target.as_deref()),
+        kind: "operation",
+        bytes: op_bytes,
+        signature_start: sig_start,
+        header_end: op_header_end,
+    }
+}
+
+fn asyncapi_json_sections(
+    text: &str,
+    line_starts: &[usize],
+    members: &[JsonMember],
+    minified: bool,
+    json5: bool,
+) -> Option<Vec<Section>> {
+    if json_object_is_k8s_secret(text, members, json5) {
+        return None;
+    }
+    let has_spec_version = members.iter().any(|m| {
+        m.name == "asyncapi"
+            && text
+                .get(m.val_start..m.val_end)
+                .and_then(|raw| decode_json_string_literal(raw, json5))
+                .is_some_and(|ver| asyncapi_version_matches(&ver))
+    });
+    let has_api_body = members
+        .iter()
+        .any(|m| matches!(m.name.as_str(), "channels" | "operations" | "components"));
+    if !has_spec_version || !has_api_body {
+        return None;
+    }
+
+    let ctx = JsonOutlineCtx {
+        text,
+        line_starts,
+        minified,
+        json5,
+    };
+    let offset = |line: usize| line_offset(line_starts, text.len(), line);
+    let mut out = Vec::new();
+    for (idx, member) in members.iter().enumerate() {
+        let first_line = line_of(line_starts, member.key_start);
+        let last_line = line_of(line_starts, member.val_end.saturating_sub(1));
+        let bytes = json_member_bytes(text, line_starts, members, idx, minified);
+        let header_end = if first_line == last_line && member.val_end - member.key_start > 80 {
+            member.val_start.min(bytes.end)
+        } else {
+            offset(first_line + 1).min(bytes.end)
+        };
+        out.push(Section {
+            name: member.name.clone(),
+            kind: "key",
+            bytes,
+            signature_start: member.key_start,
+            header_end,
+        });
+
+        match member.name.as_str() {
+            "channels" => {
+                for cidx in 0..member.children.len() {
+                    asyncapi_json_channel_sections(ctx, &member.children, cidx, true, &mut out);
+                }
+            }
+            "operations" => {
+                for oidx in 0..member.children.len() {
+                    out.push(asyncapi_json_v3_operation_section(
+                        ctx,
+                        &member.children,
+                        oidx,
+                    ));
+                }
+            }
+            "components" => {
+                for (gidx, group) in member.children.iter().enumerate() {
+                    let gbytes =
+                        json_member_bytes(text, line_starts, &member.children, gidx, minified);
+                    out.push(Section {
+                        name: format!("components.{}", group.name),
+                        kind: "section",
+                        bytes: gbytes,
+                        signature_start: group.key_start,
+                        header_end: group.key_start,
+                    });
+                    if let Some(items) =
+                        parse_json_object_at(text, group.val_start, group.val_end, json5)
+                    {
+                        for (iidx, item) in items.iter().enumerate() {
+                            let ibytes =
+                                json_member_bytes(text, line_starts, &items, iidx, minified);
+                            match group.name.as_str() {
+                                "messages" => out.push(Section {
+                                    name: clip_label(&item.name, 120),
+                                    kind: "message",
+                                    bytes: ibytes,
+                                    signature_start: item.key_start,
+                                    header_end: item.key_start,
+                                }),
+                                "schemas" => out.push(Section {
+                                    name: clip_label(&item.name, 120),
+                                    kind: "schema",
+                                    bytes: ibytes,
+                                    signature_start: item.key_start,
+                                    header_end: item.key_start,
+                                }),
+                                "channels" => asyncapi_json_channel_sections(
+                                    ctx, &items, iidx, false, &mut out,
+                                ),
+                                "operations" => {
+                                    out.push(asyncapi_json_v3_operation_section(ctx, &items, iidx))
+                                }
+                                _ => out.push(Section {
+                                    name: clip_label(&format!("{}.{}", group.name, item.name), 120),
+                                    kind: "component",
+                                    bytes: ibytes,
+                                    signature_start: item.key_start,
+                                    header_end: item.key_start,
+                                }),
+                            }
+                        }
+                    }
                 }
             }
             _ if json_should_expand(member, line_starts) => {
@@ -8376,37 +9296,141 @@ fn hcl_single_line_attr_sig(
     }
 }
 
+fn hcl_block_is_sensitive(text: &str, items: &[HclItem<'_>]) -> bool {
+    hcl_find_attr(items, "sensitive").is_some_and(|a| {
+        hcl_single_line_value(text, a)
+            .map(|v| !unquote(v).eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+fn hcl_sig_span_is_safe(
+    text: &str,
+    items: &[HclItem<'_>],
+    bounds: &Range<usize>,
+    sig: (usize, usize),
+    blocked_attrs: &[&str],
+) -> bool {
+    let (sig_start, sig_end) = sig;
+    if sig_start < bounds.start || sig_end > bounds.end || sig_start >= sig_end {
+        return false;
+    }
+    // Reject if any blocked or sensitive attribute starts before `sig_end`, so
+    // neither outline rendering nor `--match` on `bounds.start..sig_end` can leak it.
+    for item in items {
+        if let HclItem::Attr(attr) = item
+            && attr.start < sig_end
+        {
+            if blocked_attrs.contains(&attr.name) {
+                return false;
+            }
+            let attr_slice = text.get(attr.start..attr.val_end).unwrap_or_default();
+            if hcl_assignment_is_sensitive(attr.name, attr_slice) {
+                return false;
+            }
+        }
+    }
+    let prefix = text.get(bounds.start..sig_end).unwrap_or_default();
+    !justless_core::redact::finds_secret(prefix)
+        && !YAML_SECRET_TOKEN.is_match(prefix)
+        && !yaml_has_credential_url(prefix)
+}
+
 fn hcl_first_attr_sig(
     text: &str,
     items: &[HclItem<'_>],
     keys: &[&str],
     max_len: usize,
     bounds: &Range<usize>,
+    blocked_attrs: &[&str],
 ) -> Option<(usize, usize)> {
     keys.iter()
+        .filter(|k| !blocked_attrs.contains(k))
         .find_map(|k| hcl_find_attr(items, k))
         .and_then(|a| hcl_single_line_attr_sig(text, a, max_len, bounds))
+        .filter(|&sig| hcl_sig_span_is_safe(text, items, bounds, sig, blocked_attrs))
 }
 
 fn hcl_variable_sig(
     text: &str,
+    labels: &[&str],
     items: &[HclItem<'_>],
     bounds: &Range<usize>,
 ) -> Option<(usize, usize)> {
+    let hide_default = hcl_block_is_sensitive(text, items)
+        || labels.iter().any(|l| yaml_key_names_credential(l))
+        || hcl_find_attr(items, "default").is_some_and(|a| {
+            let slice = text.get(a.start..a.val_end).unwrap_or_default();
+            hcl_assignment_is_sensitive("default", slice)
+        });
+    if hide_default {
+        return hcl_first_attr_sig(
+            text,
+            items,
+            &["type", "description"],
+            120,
+            bounds,
+            &["default"],
+        );
+    }
     for pair in items.windows(2) {
         if let [HclItem::Attr(a), HclItem::Attr(b)] = pair
             && matches!((a.name, b.name), ("type", "default") | ("default", "type"))
-            && hcl_single_line_attr_sig(text, a, 80, bounds).is_some()
-            && hcl_single_line_attr_sig(text, b, 80, bounds).is_some()
-            && b.val_end - a.start <= 100
+            && hcl_single_line_attr_sig(text, a, 100, bounds).is_some()
+            && hcl_single_line_attr_sig(text, b, 100, bounds).is_some()
+            && b.val_end - a.start <= 120
         {
             let span = &text[a.start..b.val_end];
-            if !span.contains('#') && !span.contains("//") && !span.contains("/*") {
+            if !span.contains('#')
+                && !span.contains("//")
+                && !span.contains("/*")
+                && hcl_sig_span_is_safe(text, items, bounds, (a.start, b.val_end), &[])
+            {
                 return Some((a.start, b.val_end));
             }
         }
     }
-    hcl_first_attr_sig(text, items, &["type", "default", "description"], 90, bounds)
+    hcl_first_attr_sig(
+        text,
+        items,
+        &["type", "default", "description"],
+        120,
+        bounds,
+        &[],
+    )
+}
+
+fn hcl_output_sig(
+    text: &str,
+    labels: &[&str],
+    items: &[HclItem<'_>],
+    bounds: &Range<usize>,
+) -> Option<(usize, usize)> {
+    let hide_value = hcl_block_is_sensitive(text, items)
+        || labels.iter().any(|l| yaml_key_names_credential(l))
+        || hcl_find_attr(items, "value").is_some_and(|a| {
+            let slice = text.get(a.start..a.val_end).unwrap_or_default();
+            hcl_assignment_is_sensitive("value", slice)
+        });
+    if hide_value {
+        hcl_first_attr_sig(
+            text,
+            items,
+            &["description", "sensitive"],
+            120,
+            bounds,
+            &["value"],
+        )
+    } else {
+        hcl_first_attr_sig(
+            text,
+            items,
+            &["value", "description", "sensitive"],
+            120,
+            bounds,
+            &[],
+        )
+    }
 }
 
 fn hcl_simple_quoted_value<'a>(text: &'a str, attr: &HclAttr<'_>) -> Option<&'a str> {
@@ -8455,26 +9479,25 @@ fn emit_hcl_attr(
     attr: &HclAttr<'_>,
     name: String,
     kind: &'static str,
+    hide_value: bool,
     out: &mut Vec<Section>,
 ) {
     let bytes = whole_line_or_exact(text, line_starts, attr.start, attr.end);
-    let (sig_start, header_end) = if attr.val_end > attr.val_start
-        && attr.val_end - attr.val_start <= 80
+    let (sig_start, header_end) = if hide_value {
+        (bytes.start, bytes.start)
+    } else if attr.val_end > attr.val_start
+        && attr.val_end - attr.val_start <= 120
         && !text[attr.val_start..attr.val_end].contains('\n')
         && attr.val_start >= bytes.start
         && attr.val_end <= bytes.end
+        && !hcl_assignment_is_sensitive(attr.name, &text[attr.start..attr.val_end])
     {
         (attr.val_start, attr.val_end)
     } else {
-        (attr.start, attr.start)
-    };
-    let header_end = if assignment_is_sensitive(attr.name, &text[sig_start..header_end]) {
-        sig_start
-    } else {
-        header_end
+        (bytes.start, bytes.start)
     };
     out.push(Section {
-        name: clip_label(&name, 96),
+        name: clip_label(&name, 128),
         kind,
         bytes,
         signature_start: sig_start,
@@ -8506,8 +9529,9 @@ fn emit_hcl_block(
                 text,
                 &inner,
                 &["for_each", "count", "depends_on"],
-                90,
+                120,
                 &bytes,
+                &[],
             );
             ("resource", name, sig)
         }
@@ -8518,8 +9542,9 @@ fn emit_hcl_block(
                 text,
                 &inner,
                 &["for_each", "count", "depends_on"],
-                90,
+                120,
                 &bytes,
+                &[],
             ),
         ),
         "ephemeral" => (
@@ -8529,61 +9554,81 @@ fn emit_hcl_block(
                 text,
                 &inner,
                 &["for_each", "count", "depends_on"],
-                90,
+                120,
                 &bytes,
+                &[],
             ),
         ),
         "module" => (
             "module",
             hcl_join_labels("module", &block.labels),
-            hcl_first_attr_sig(text, &inner, &["source", "for_each", "count"], 100, &bytes),
+            hcl_first_attr_sig(
+                text,
+                &inner,
+                &["source", "for_each", "count"],
+                120,
+                &bytes,
+                &[],
+            ),
         ),
         "variable" => (
             "variable",
             hcl_join_labels("var", &block.labels),
-            hcl_variable_sig(text, &inner, &bytes),
+            hcl_variable_sig(text, &block.labels, &inner, &bytes),
         ),
         "output" => (
             "output",
             hcl_join_labels("output", &block.labels),
-            hcl_first_attr_sig(
-                text,
-                &inner,
-                &["value", "description", "sensitive"],
-                80,
-                &bytes,
-            ),
+            hcl_output_sig(text, &block.labels, &inner, &bytes),
         ),
         "provider" => {
             let alias_attr = hcl_find_attr(&inner, "alias");
             let mut name = hcl_join_labels("provider", &block.labels);
-            if let Some(alias) = alias_attr.and_then(|a| hcl_simple_quoted_value(text, a)) {
+            if let Some(alias) = alias_attr.and_then(|a| hcl_simple_quoted_value(text, a))
+                && !yaml_value_is_sensitive(alias)
+                && !justless_core::redact::finds_secret(alias)
+            {
                 name.push('.');
                 name.push_str(alias);
             }
-            let sig = hcl_first_attr_sig(text, &inner, &["alias", "version", "region"], 90, &bytes);
+            let sig = hcl_first_attr_sig(
+                text,
+                &inner,
+                &["alias", "version", "region"],
+                120,
+                &bytes,
+                &[],
+            );
             ("provider", name, sig)
         }
         "terraform" => {
-            let sig =
-                hcl_first_attr_sig(text, &inner, &["source", "required_version"], 100, &bytes)
-                    .or_else(|| {
-                        inner.iter().find_map(|item| match item {
-                            HclItem::Block(b)
-                                if matches!(b.kind, "backend" | "cloud")
-                                    && b.start >= bytes.start
-                                    && b.open_brace <= bytes.end =>
-                            {
-                                let end = b.start
-                                    + text[b.start..b.open_brace]
-                                        .trim_end_matches([' ', '\t'])
-                                        .len();
-                                (end > b.start && !text[b.start..end].contains('\n'))
-                                    .then_some((b.start, end))
-                            }
-                            _ => None,
-                        })
-                    });
+            let sig = hcl_first_attr_sig(
+                text,
+                &inner,
+                &["source", "required_version"],
+                120,
+                &bytes,
+                &[],
+            )
+            .or_else(|| {
+                inner.iter().find_map(|item| match item {
+                    HclItem::Block(b)
+                        if matches!(b.kind, "backend" | "cloud")
+                            && b.start >= bytes.start
+                            && b.open_brace <= bytes.end =>
+                    {
+                        let end = b.start
+                            + text[b.start..b.open_brace]
+                                .trim_end_matches([' ', '\t'])
+                                .len();
+                        (end > b.start
+                            && !text[b.start..end].contains('\n')
+                            && hcl_sig_span_is_safe(text, &inner, &bytes, (b.start, end), &[]))
+                        .then_some((b.start, end))
+                    }
+                    _ => None,
+                })
+            });
             ("terraform", "terraform".to_owned(), sig)
         }
         "locals" => {
@@ -8596,13 +9641,12 @@ fn emit_hcl_block(
                 .collect();
             // A lone local shows on the block's line unless it could be a credential.
             let sig = if attrs.len() == 1 {
-                hcl_single_line_attr_sig(text, attrs[0], 90, &bytes).filter(|&(start, end)| {
-                    !hcl_assignment_is_sensitive(attrs[0].name, &text[start..end])
-                })
+                hcl_single_line_attr_sig(text, attrs[0], 120, &bytes)
+                    .filter(|&span| hcl_sig_span_is_safe(text, &inner, &bytes, span, &[]))
             } else {
                 None
             };
-            let (sig_start, header_end) = sig.unwrap_or((block.start, block.start));
+            let (sig_start, header_end) = sig.unwrap_or((bytes.start, bytes.start));
             out.push(Section {
                 name: "locals".to_owned(),
                 kind: "locals",
@@ -8618,6 +9662,7 @@ fn emit_hcl_block(
                         attr,
                         format!("local.{}", attr.name),
                         "local",
+                        false,
                         out,
                     );
                 }
@@ -8640,7 +9685,7 @@ fn emit_hcl_block(
                 .and_then(|a| hcl_single_line_value(text, a))
                 .unwrap_or("import")
                 .to_owned();
-            let sig = hcl_first_attr_sig(text, &inner, &["id"], 90, &bytes);
+            let sig = hcl_first_attr_sig(text, &inner, &["id"], 120, &bytes, &[]);
             ("import", name, sig)
         }
         "removed" => {
@@ -8654,34 +9699,34 @@ fn emit_hcl_block(
         "include" => (
             "include",
             hcl_join_labels("include", &block.labels),
-            hcl_first_attr_sig(text, &inner, &["path"], 90, &bytes),
+            hcl_first_attr_sig(text, &inner, &["path"], 120, &bytes, &[]),
         ),
         "dependency" => (
             "dependency",
             hcl_join_labels("dependency", &block.labels),
-            hcl_first_attr_sig(text, &inner, &["config_path"], 90, &bytes),
+            hcl_first_attr_sig(text, &inner, &["config_path"], 120, &bytes, &[]),
         ),
         "dependencies" => (
             "dependencies",
             "dependencies".to_owned(),
-            hcl_first_attr_sig(text, &inner, &["paths"], 90, &bytes),
+            hcl_first_attr_sig(text, &inner, &["paths"], 120, &bytes, &[]),
         ),
         "generate" => (
             "generate",
             hcl_join_labels("generate", &block.labels),
-            hcl_first_attr_sig(text, &inner, &["path"], 90, &bytes),
+            hcl_first_attr_sig(text, &inner, &["path"], 120, &bytes, &[]),
         ),
         "remote_state" => (
             "remote_state",
             "remote_state".to_owned(),
-            hcl_first_attr_sig(text, &inner, &["backend"], 90, &bytes),
+            hcl_first_attr_sig(text, &inner, &["backend"], 120, &bytes, &[]),
         ),
         other => ("block", hcl_join_labels(other, &block.labels), None),
     };
 
-    let (sig_start, header_end) = sig.unwrap_or((block.start, block.start));
+    let (sig_start, header_end) = sig.unwrap_or((bytes.start, bytes.start));
     out.push(Section {
-        name: clip_label(&name, 96),
+        name: clip_label(&name, 128),
         kind,
         bytes,
         signature_start: sig_start,
@@ -8722,6 +9767,7 @@ fn hcl_sections(text: &str, line_starts: &[usize], is_tfvars: bool) -> Vec<Secti
                     attr,
                     attr.name.to_owned(),
                     kind,
+                    is_tfvars,
                     &mut out,
                 );
             }
@@ -11390,17 +12436,26 @@ mod tests {
             &tfvars[var_found[4].bytes.clone()],
             "user_data = <<EOF\n#!/bin/bash\necho \"{not hcl}\"\nEOF\n"
         );
-        // End-to-end Snapshot fallback: `.tfvars` has no Tree-sitter blocks, so
-        // `Snapshot::index` routes straight into `config_outline::hcl_sections`.
+        // End-to-end Snapshot: `.tfvars` routes straight into secret-safe `hcl_sections`
+        // and emits variable keys ONLY (ZERO value bytes ever printed or probed).
+        for sec in &var_found {
+            assert_eq!(
+                sec.signature_start, sec.header_end,
+                "tfvars section {:?} must have empty signature",
+                sec.name
+            );
+            assert_eq!(sec.bytes.start, sec.header_end);
+        }
         let mut var_snap =
             crate::snapshot::Snapshot::from_text("prod.auto.tfvars", tfvars.to_owned());
         var_snap.index("prod.auto.tfvars").unwrap();
         let var_page = var_snap.page("", None, 40, 4096).unwrap().display();
-        assert!(
-            var_page.contains("var region  \"us-east-1\"\n"),
-            "{var_page}"
-        );
+        assert!(var_page.contains("var region\n"), "{var_page}");
+        assert!(var_page.contains("var multi_az\n"), "{var_page}");
         assert!(var_page.contains("var user_data\n"), "{var_page}");
+        assert!(!var_page.contains("us-east-1"), "{var_page}");
+        assert!(!var_page.contains("subnet-1"), "{var_page}");
+        assert!(!var_page.contains("platform"), "{var_page}");
 
         // Fail closed on unbalanced braces, unclosed strings/interpolations/heredocs/comments,
         // or malformed syntax.
@@ -11502,7 +12557,7 @@ mod tests {
                     ("key", "name"),
                     (
                         "service",
-                        "service.api [build=./services/api, ports=8080:8080, 8443:8443]"
+                        "service.api [build=./services/api, ports=8080:8080, 8443:8443, depends_on=db]"
                     ),
                     (
                         "service",
@@ -11541,7 +12596,7 @@ mod tests {
         let page = snap.page("", None, 40, 4096).unwrap().display();
         assert!(
             page.contains(
-                "service service.api [build=./services/api, ports=8080:8080, 8443:8443]\n"
+                "service service.api [build=./services/api, ports=8080:8080, 8443:8443, depends_on=db]\n"
             ),
             "{page}"
         );
@@ -12225,7 +13280,7 @@ mod tests {
             "{{\n  password = \"{pass}\";\n  release = \"{token}\";\n  region = \"us-east-1\";\n}}\n"
         );
         for (file, text, kept) in [
-            ("prod.tfvars", &tfvars, "us-east-1"),
+            ("terragrunt.hcl", &tfvars, "us-east-1"),
             ("terragrunt.hcl", &tf, "\"logs\""),
             // `.tf` takes the Tree-sitter outline, which follows the same rule, also
             // for a key inside an inline object.
@@ -12240,6 +13295,20 @@ mod tests {
             assert!(!page.contains(token), "{file} shows a token:\n{page}");
             assert!(page.contains(kept), "{file} hides a plain value:\n{page}");
         }
+        // `.tfvars` is keys-only (like `.env*`): ZERO value bytes ever printed.
+        let tfvars_page = outline_page("prod.tfvars", &tfvars);
+        assert!(
+            !tfvars_page.contains(pass)
+                && !tfvars_page.contains(token)
+                && !tfvars_page.contains("us-east-1"),
+            "prod.tfvars leaked a value:\n{tfvars_page}"
+        );
+        assert!(
+            tfvars_page.contains("var db_password\n")
+                && tfvars_page.contains("var release\n")
+                && tfvars_page.contains("var region\n"),
+            "{tfvars_page}"
+        );
     }
 
     #[test]
@@ -13454,5 +14523,751 @@ mod tests {
             &nsnap.text[spa_span],
             "        location / {\n            try_files $uri /index.html;\n        }\n"
         );
+    }
+
+    #[test]
+    fn asyncapi_2_yaml_outlines_channels_ops_components_exact_spans_and_secret_safety() {
+        let broker_pass = concat!("Amqp", "SecretPass99");
+        let secret_tok = concat!("sk", "_live_", "AsyncApiLeakGuard987654");
+        let spec = format!(
+            concat!(
+                "asyncapi: 2.6.0\n",
+                "info:\n",
+                "  title: Orders Events\n",
+                "  version: 1.0.0\n",
+                "servers:\n",
+                "  production:\n",
+                "    url: {amqp_scheme}://svc:{broker_pass}@broker.internal:5672\n",
+                "    protocol: amqp\n",
+                "channels:\n",
+                "  orders.created:\n",
+                "    description: Order creation events\n",
+                "    publish:\n",
+                "      operationId: publishOrderCreated\n",
+                "      summary: Emit order created event\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/OrderCreated'\n",
+                "    subscribe:\n",
+                "      summary: Consume order created event\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/OrderCreated'\n",
+                "  user/signedup:\n",
+                "    subscribe:\n",
+                "      x-secret: {secret_tok}\n",
+                "      summary: Should be hidden because prior secret line exists\n",
+                "      message:\n",
+                "        payload:\n",
+                "          type: object\n",
+                "components:\n",
+                "  messages:\n",
+                "    OrderCreated:\n",
+                "      name: OrderCreated\n",
+                "      payload:\n",
+                "        $ref: '#/components/schemas/OrderPayload'\n",
+                "  schemas:\n",
+                "    OrderPayload:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        orderId:\n",
+                "          type: string\n",
+                "  securitySchemes:\n",
+                "    saslAuth:\n",
+                "      type: scramSha256\n",
+            ),
+            amqp_scheme = "amqp",
+            broker_pass = broker_pass,
+            secret_tok = secret_tok,
+        );
+
+        let found = sections("events/asyncapi.yaml", &spec, &line_starts(&spec));
+        assert_section_invariants(&spec, &found);
+        let pairs: Vec<_> = found.iter().map(|s| (s.kind, s.name.as_str())).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("key", "asyncapi"),
+                ("key", "info"),
+                ("key", "servers"),
+                ("key", "channels"),
+                ("channel", "orders.created [publish, subscribe]"),
+                ("operation", "publish orders.created (publishOrderCreated)"),
+                ("operation", "subscribe orders.created"),
+                ("channel", "user/signedup [subscribe]"),
+                ("operation", "subscribe user/signedup"),
+                ("key", "components"),
+                ("section", "components.messages"),
+                ("message", "OrderCreated"),
+                ("section", "components.schemas"),
+                ("schema", "OrderPayload"),
+                ("section", "components.securitySchemes"),
+                ("component", "securitySchemes.saslAuth"),
+            ]
+        );
+
+        let mut snap = crate::snapshot::Snapshot::from_text("events/asyncapi.yaml", spec.clone());
+        snap.index("events/asyncapi.yaml").unwrap();
+        let rev = snap.revision.clone();
+        let page = snap.page("", None, 40, 4096).unwrap().display();
+        assert!(page.contains("key asyncapi  asyncapi: 2.6.0\n"), "{page}");
+        assert!(
+            page.contains("channel orders.created [publish, subscribe]\n"),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "operation publish orders.created (publishOrderCreated)  summary: Emit order created event\n"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "operation subscribe orders.created  summary: Consume order created event\n"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains("operation subscribe user/signedup\n"),
+            "{page}"
+        );
+        assert!(page.contains("message OrderCreated\n"), "{page}");
+        assert!(page.contains("schema OrderPayload\n"), "{page}");
+        assert!(
+            page.contains("component securitySchemes.saslAuth\n"),
+            "{page}"
+        );
+
+        // Neither broker credentials nor operation secret leak into outline or `--match`.
+        for forbidden in [broker_pass, secret_tok] {
+            assert!(!page.contains(forbidden), "leaked {forbidden} in:\n{page}");
+            let probe = snap.page(forbidden, None, 40, 4096).unwrap().display();
+            assert!(
+                !probe.contains("operation ") && !probe.contains("servers"),
+                "--match leaked {forbidden}:\n{probe}"
+            );
+        }
+
+        // Exact byte spans for expand.
+        let pub_idx = snap
+            .entries
+            .iter()
+            .position(|e| e.name == "publish orders.created (publishOrderCreated)")
+            .expect("publish op");
+        let pub_span = snap
+            .resolve(&format!("{rev}#{}", pub_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(
+            &snap.text[pub_span],
+            concat!(
+                "    publish:\n",
+                "      operationId: publishOrderCreated\n",
+                "      summary: Emit order created event\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/OrderCreated'\n",
+            )
+        );
+        let msg_idx = snap
+            .entries
+            .iter()
+            .position(|e| e.kind == "message" && e.name == "OrderCreated")
+            .expect("OrderCreated message");
+        let msg_span = snap
+            .resolve(&format!("{rev}#{}", msg_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(
+            &snap.text[msg_span],
+            concat!(
+                "    OrderCreated:\n",
+                "      name: OrderCreated\n",
+                "      payload:\n",
+                "        $ref: '#/components/schemas/OrderPayload'\n",
+            )
+        );
+        let schema_idx = snap
+            .entries
+            .iter()
+            .position(|e| e.kind == "schema" && e.name == "OrderPayload")
+            .expect("OrderPayload schema");
+        let schema_span = snap
+            .resolve(&format!("{rev}#{}", schema_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(
+            &snap.text[schema_span],
+            concat!(
+                "    OrderPayload:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        orderId:\n",
+                "          type: string\n",
+            )
+        );
+
+        // Kubernetes Secret with `asyncapi:` must fail closed and NEVER leak data.
+        let k8s_sec_val = concat!("c3VwZXItc2VjcmV0", "LWFzeW5jLTAx");
+        let k8s_secret = format!(
+            concat!(
+                "apiVersion: v1\n",
+                "kind: Secret\n",
+                "asyncapi: 2.6.0\n",
+                "channels:\n",
+                "  orders.created:\n",
+                "    publish:\n",
+                "      summary: {k8s_sec_val}\n",
+                "data:\n",
+                "  token: {k8s_sec_val}\n",
+            ),
+            k8s_sec_val = k8s_sec_val,
+        );
+        let sec_page = outline_page("events/secret.yaml", &k8s_secret);
+        assert!(
+            !sec_page.contains(k8s_sec_val),
+            "AsyncAPI k8s Secret leaked:\n{sec_page}"
+        );
+        assert!(
+            !sec_page.contains("channel orders.created"),
+            "k8s Secret must not enter AsyncAPI mode:\n{sec_page}"
+        );
+
+        // Invalid AsyncAPI version (1.2.0 or 4.0.0) does not enter AsyncAPI mode.
+        let bad_ver =
+            "asyncapi: 1.2.0\nchannels:\n  orders.created:\n    publish:\n      summary: nope\n";
+        let bad_found = sections("old.yaml", bad_ver, &line_starts(bad_ver));
+        assert!(
+            !bad_found.iter().any(|s| s.kind == "channel"),
+            "invalid asyncapi version should not enter AsyncAPI mode: {bad_found:?}"
+        );
+    }
+
+    #[test]
+    fn asyncapi_3_json_and_yaml_outlines_channels_operations_components_and_exact_spans() {
+        let secret_tok = concat!("sk", "_live_", "AsyncV3JsonSecret555555");
+        let json = format!(
+            r##"{{
+  "asyncapi": "3.0.0",
+  "info": {{
+    "title": "Billing Events",
+    "version": "1.0.0"
+  }},
+  "channels": {{
+    "orders.created": {{
+      "address": "orders.created",
+      "description": "Order created events"
+    }},
+    "userSignedup": {{
+      "address": "user/signedup"
+    }}
+  }},
+  "operations": {{
+    "publishOrderCreated": {{
+      "action": "send",
+      "channel": {{
+        "$ref": "#/channels/orders.created"
+      }},
+      "summary": "Send order created event"
+    }},
+    "receiveUserSignup": {{
+      "action": "receive",
+      "channel": {{
+        "$ref": "#/channels/userSignedup"
+      }},
+      "x-token": "{secret_tok}",
+      "summary": "Hidden due to prior token"
+    }}
+  }},
+  "components": {{
+    "channels": {{
+      "orderReplies": {{
+        "address": "orders/replies"
+      }}
+    }},
+    "operations": {{
+      "sendReply": {{
+        "action": "send",
+        "channel": {{
+          "$ref": "#/components/channels/orderReplies"
+        }}
+      }}
+    }},
+    "messages": {{
+      "OrderCreated": {{
+        "payload": {{
+          "$ref": "#/components/schemas/OrderPayload"
+        }}
+      }}
+    }},
+    "schemas": {{
+      "OrderPayload": {{
+        "type": "object",
+        "properties": {{
+          "id": {{ "type": "string" }}
+        }}
+      }}
+    }}
+  }}
+}}
+"##,
+            secret_tok = secret_tok,
+        );
+
+        let found = sections("events/asyncapi.json", &json, &line_starts(&json));
+        assert_section_invariants(&json, &found);
+        let pairs: Vec<_> = found.iter().map(|s| (s.kind, s.name.as_str())).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("key", "asyncapi"),
+                ("key", "info"),
+                ("key", "channels"),
+                ("channel", "orders.created"),
+                ("channel", "userSignedup [user/signedup]"),
+                ("key", "operations"),
+                ("operation", "send orders.created (publishOrderCreated)"),
+                ("operation", "receive userSignedup (receiveUserSignup)"),
+                ("key", "components"),
+                ("section", "components.channels"),
+                ("channel", "orderReplies [orders/replies]"),
+                ("section", "components.operations"),
+                ("operation", "send orderReplies (sendReply)"),
+                ("section", "components.messages"),
+                ("message", "OrderCreated"),
+                ("section", "components.schemas"),
+                ("schema", "OrderPayload"),
+            ]
+        );
+
+        let mut snap = crate::snapshot::Snapshot::from_text("events/asyncapi.json", json.clone());
+        snap.index("events/asyncapi.json").unwrap();
+        let rev = snap.revision.clone();
+        let page = snap.page("", None, 40, 4096).unwrap().display();
+        assert!(page.contains("channel orders.created\n"), "{page}");
+        assert!(
+            page.contains("channel userSignedup [user/signedup]\n"),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "operation send orders.created (publishOrderCreated)  \"summary\": \"Send order created event\"\n"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains("operation receive userSignedup (receiveUserSignup)\n"),
+            "{page}"
+        );
+        assert!(page.contains("message OrderCreated\n"), "{page}");
+        assert!(page.contains("schema OrderPayload\n"), "{page}");
+        assert!(!page.contains(secret_tok), "JSON secret leaked:\n{page}");
+        let probe = snap.page(secret_tok, None, 40, 4096).unwrap().display();
+        assert!(
+            !probe.contains("receiveUserSignup"),
+            "--match leaked JSON secret:\n{probe}"
+        );
+
+        // Exact byte spans for expand on JSON channel, operation, message, schema.
+        let op_idx = snap
+            .entries
+            .iter()
+            .position(|e| e.name == "send orders.created (publishOrderCreated)")
+            .expect("v3 op");
+        let op_span = snap
+            .resolve(&format!("{rev}#{}", op_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(
+            &snap.text[op_span],
+            concat!(
+                "    \"publishOrderCreated\": {\n",
+                "      \"action\": \"send\",\n",
+                "      \"channel\": {\n",
+                "        \"$ref\": \"#/channels/orders.created\"\n",
+                "      },\n",
+                "      \"summary\": \"Send order created event\"\n",
+                "    },\n",
+            )
+        );
+        let schema_idx = snap
+            .entries
+            .iter()
+            .position(|e| e.kind == "schema" && e.name == "OrderPayload")
+            .expect("v3 schema");
+        let schema_span = snap
+            .resolve(&format!("{rev}#{}", schema_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(
+            &snap.text[schema_span],
+            concat!(
+                "      \"OrderPayload\": {\n",
+                "        \"type\": \"object\",\n",
+                "        \"properties\": {\n",
+                "          \"id\": { \"type\": \"string\" }\n",
+                "        }\n",
+                "      }\n",
+            )
+        );
+
+        // AsyncAPI 3.0 YAML (including flow channel `$ref` and JSON-Pointer `~1` escape).
+        let v3_yaml = concat!(
+            "asyncapi: 3.0.0\n",
+            "channels:\n",
+            "  orders/created:\n",
+            "    address: orders/created\n",
+            "operations:\n",
+            "  sendOrder:\n",
+            "    action: send\n",
+            "    channel: { $ref: '#/channels/orders~1created' }\n",
+            "    summary: Send order\n",
+            "components:\n",
+            "  messages:\n",
+            "    OrderCreated:\n",
+            "      name: OrderCreated\n",
+            "  schemas:\n",
+            "    OrderPayload:\n",
+            "      type: object\n",
+        );
+        let y3_found = sections("events/v3.yaml", v3_yaml, &line_starts(v3_yaml));
+        assert_section_invariants(v3_yaml, &y3_found);
+        assert!(
+            y3_found
+                .iter()
+                .any(|s| s.kind == "operation" && s.name == "send orders/created (sendOrder)"),
+            "{y3_found:?}"
+        );
+        assert!(
+            y3_found
+                .iter()
+                .any(|s| s.kind == "message" && s.name == "OrderCreated")
+        );
+        assert!(
+            y3_found
+                .iter()
+                .any(|s| s.kind == "schema" && s.name == "OrderPayload")
+        );
+
+        // JSON k8s Secret with `asyncapi` key must not enter AsyncAPI mode or leak values.
+        let secret_json = format!(
+            "{{\n  \"kind\": \"Secret\",\n  \"asyncapi\": \"3.0.0\",\n  \"channels\": {{\n    \"orders.created\": {{}}\n  }},\n  \"api_token\": \"{secret_tok}\"\n}}\n"
+        );
+        let sj_found = sections("secret.json", &secret_json, &line_starts(&secret_json));
+        assert_section_invariants(&secret_json, &sj_found);
+        assert!(
+            !sj_found.iter().any(|s| s.kind == "channel"),
+            "{sj_found:?}"
+        );
+        let sj_page = outline_page("secret.json", &secret_json);
+        assert!(!sj_page.contains(secret_tok), "{sj_page}");
+    }
+
+    #[test]
+    fn docker_compose_depends_on_forms_k8s_secret_guard_and_command_url_redaction() {
+        let cmd_pass = concat!("CmdUrl", "SecretPass77");
+        let env_secret = concat!("EnvMap", "SecretValue88");
+        let list_secret = concat!("EnvList", "SecretValue99");
+        let sec_val = concat!("InlineSecret", "Body42");
+        let compose = format!(
+            concat!(
+                "services:\n",
+                "  api:\n",
+                "    image: ghcr.io/acme/api:2.0\n",
+                "    ports:\n",
+                "      - \"8080:8080\"\n",
+                "    depends_on:\n",
+                "      db:\n",
+                "        condition: service_healthy\n",
+                "      redis:\n",
+                "        condition: service_started\n",
+                "    environment:\n",
+                "      DATABASE_URL: {pg_scheme}://app:{env_secret}@db:5432/app\n",
+                "      JWT_SECRET: {env_secret}\n",
+                "    command: [\"sh\", \"-c\", \"curl {https_scheme}://bot:{cmd_pass}@hooks.internal/ready && exec /app\"]\n",
+                "  worker:\n",
+                "    image: ghcr.io/acme/worker:2.0\n",
+                "    depends_on: [db, redis, kafka, nats]\n",
+                "    environment:\n",
+                "      - API_TOKEN={list_secret}\n",
+                "  db:\n",
+                "    image: postgres:16-alpine\n",
+                "    ports: [\"5432:5432\"]\n",
+                "volumes:\n",
+                "  pgdata:\n",
+                "networks:\n",
+                "  internal:\n",
+                "configs:\n",
+                "  app_cfg:\n",
+                "    file: ./app.toml\n",
+                "secrets:\n",
+                "  signing_key:\n",
+                "    environment: {sec_val}\n",
+            ),
+            pg_scheme = "postgres",
+            https_scheme = "https",
+            env_secret = env_secret,
+            cmd_pass = cmd_pass,
+            list_secret = list_secret,
+            sec_val = sec_val,
+        );
+
+        for path in [
+            "docker-compose.yml",
+            "docker-compose.override.yaml",
+            "compose.yml",
+            "compose.prod.yaml",
+            "compose-dev.yml",
+        ] {
+            let found = sections(path, &compose, &line_starts(&compose));
+            assert_section_invariants(&compose, &found);
+            let pairs: Vec<_> = found.iter().map(|s| (s.kind, s.name.as_str())).collect();
+            assert_eq!(
+                pairs,
+                [
+                    (
+                        "service",
+                        "service.api [image=ghcr.io/acme/api:2.0, ports=8080:8080, depends_on=db, redis]"
+                    ),
+                    (
+                        "service",
+                        "service.worker [image=ghcr.io/acme/worker:2.0, depends_on=db, redis, kafka, +1]"
+                    ),
+                    (
+                        "service",
+                        "service.db [image=postgres:16-alpine, ports=5432:5432]"
+                    ),
+                    ("section", "volumes [pgdata]"),
+                    ("section", "networks [internal]"),
+                    ("section", "configs [app_cfg]"),
+                    ("section", "secrets [signing_key]"),
+                ],
+                "{path}"
+            );
+            let mut snap = crate::snapshot::Snapshot::from_text(path, compose.clone());
+            snap.index(path).unwrap();
+            let page = snap.page("", None, 40, 4096).unwrap().display();
+            for forbidden in [cmd_pass, env_secret, list_secret, sec_val] {
+                assert!(
+                    !page.contains(forbidden),
+                    "{path} leaked {forbidden}:\n{page}"
+                );
+                let probe = snap.page(forbidden, None, 40, 4096).unwrap().display();
+                assert!(
+                    !probe.contains("service.") && !probe.contains("secrets"),
+                    "{path} --match leaked {forbidden}:\n{probe}"
+                );
+            }
+        }
+
+        // Kubernetes Secret even at `docker-compose.yml` path MUST NOT enter Compose mode.
+        let k8s_secret_compose = format!(
+            "kind: Secret\nservices:\n  api:\n    image: nginx\ndata:\n  secret: {sec_val}\n"
+        );
+        let ks_found = sections(
+            "docker-compose.yml",
+            &k8s_secret_compose,
+            &line_starts(&k8s_secret_compose),
+        );
+        assert_section_invariants(&k8s_secret_compose, &ks_found);
+        assert!(
+            !ks_found.iter().any(|s| s.kind == "service"),
+            "{ks_found:?}"
+        );
+        let ks_page = outline_page("docker-compose.yml", &k8s_secret_compose);
+        assert!(!ks_page.contains(sec_val), "{ks_page}");
+    }
+
+    #[test]
+    fn terraform_tf_and_tfvars_secret_safety_sensitive_vars_and_keys_only_tfvars() {
+        let sensitive_flag_val = concat!("SensitiveFlag", "Secret11");
+        let pw_val = concat!("DbPass", "Secret22");
+        let tok_val = concat!("ApiTok", "Secret33");
+        let sec_val = concat!("JwtSec", "Secret44");
+        let api_key_val = concat!("StripeApi", "Secret55");
+        let priv_key_val = concat!("SshPriv", "Secret66");
+        let mod_pass = concat!("GitMod", "Secret77");
+        let prov_key = concat!("AwsKey", "Secret88");
+        let out_val = concat!("OutSec", "Secret99");
+
+        let tf = format!(
+            concat!(
+                "terraform {{\n",
+                "  required_version = \">= 1.8.0\"\n",
+                "}}\n\n",
+                "provider \"aws\" {{\n",
+                "  access_key = \"{prov_key}\"\n",
+                "  region     = \"us-east-1\"\n",
+                "}}\n\n",
+                "variable \"region\" {{\n",
+                "  type    = string\n",
+                "  default = \"us-east-1\"\n",
+                "}}\n\n",
+                "variable \"feature_flag\" {{\n",
+                "  type      = string\n",
+                "  default   = \"{sensitive_flag_val}\"\n",
+                "  sensitive = true\n",
+                "}}\n\n",
+                "variable \"db_password\" {{\n",
+                "  type    = string\n",
+                "  default = \"{pw_val}\"\n",
+                "}}\n\n",
+                "variable \"auth_token\" {{\n",
+                "  default   = \"{tok_val}\"\n",
+                "  type      = string\n",
+                "  sensitive = true\n",
+                "}}\n\n",
+                "variable \"jwt_secret\" {{\n",
+                "  default = \"{sec_val}\"\n",
+                "}}\n\n",
+                "variable \"stripe_api_key\" {{\n",
+                "  type    = string\n",
+                "  default = \"{api_key_val}\"\n",
+                "}}\n\n",
+                "variable \"ssh_private_key\" {{\n",
+                "  default = \"{priv_key_val}\"\n",
+                "}}\n\n",
+                "module \"private_vpc\" {{\n",
+                "  source = \"git::{https_scheme}://bot:{mod_pass}@git.example.com/infra/vpc.git\"\n",
+                "}}\n\n",
+                "output \"db_secret_dsn\" {{\n",
+                "  value     = \"{out_val}\"\n",
+                "  sensitive = true\n",
+                "}}\n\n",
+                "locals {{\n",
+                "  env  = \"prod\"\n",
+                "  conn = {{ host = \"db\", pw = \"{pw_val}\" }}\n",
+                "}}\n",
+            ),
+            https_scheme = "https",
+            prov_key = prov_key,
+            sensitive_flag_val = sensitive_flag_val,
+            pw_val = pw_val,
+            tok_val = tok_val,
+            sec_val = sec_val,
+            api_key_val = api_key_val,
+            priv_key_val = priv_key_val,
+            mod_pass = mod_pass,
+            out_val = out_val,
+        );
+
+        let found = sections("infra/variables.tf", &tf, &line_starts(&tf));
+        assert_section_invariants(&tf, &found);
+
+        // Verify exact signatures on config_outline HCL output directly.
+        let sig_of = |name: &str| -> String {
+            let s = found
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing {name} in {found:?}"));
+            compact_ws(&tf[s.signature_start..s.header_end])
+        };
+        assert_eq!(
+            sig_of("var.region"),
+            "type = string default = \"us-east-1\""
+        );
+        // `sensitive = true` and secret-named variables show `type = string` when safe,
+        // NEVER `default = ...`!
+        assert_eq!(sig_of("var.feature_flag"), "type = string");
+        assert_eq!(sig_of("var.db_password"), "type = string");
+        assert_eq!(sig_of("var.stripe_api_key"), "type = string");
+        // When `default` precedes `type`, or no `type` exists, signature is completely empty!
+        assert_eq!(sig_of("var.auth_token"), "");
+        assert_eq!(sig_of("var.jwt_secret"), "");
+        assert_eq!(sig_of("var.ssh_private_key"), "");
+        // Provider with prior `access_key`, module with credential URL, sensitive output,
+        // and local inline object with `pw` ALL drop signatures!
+        assert_eq!(sig_of("provider.aws"), "");
+        assert_eq!(sig_of("module.private_vpc"), "");
+        assert_eq!(sig_of("output.db_secret_dsn"), "");
+        assert_eq!(sig_of("local.env"), "\"prod\"");
+        assert_eq!(sig_of("local.conn"), "");
+
+        // Zero secret leakage across ALL section headers AND `bytes.start..header_end` slices!
+        let all_headers: String = found
+            .iter()
+            .map(|s| format!("{} | {}\n", s.name, &tf[s.bytes.start..s.header_end]))
+            .collect();
+        for forbidden in [
+            sensitive_flag_val,
+            pw_val,
+            tok_val,
+            sec_val,
+            api_key_val,
+            priv_key_val,
+            mod_pass,
+            prov_key,
+            out_val,
+        ] {
+            assert!(
+                !all_headers.contains(forbidden),
+                "leaked {forbidden} in HCL headers:\n{all_headers}"
+            );
+        }
+
+        // `.tfvars`, `*.auto.tfvars`, and `*.tfvars.json` emit variable KEYS ONLY (ZERO values)!
+        let plain_val = "plain-prod-region-value";
+        let tfvars = format!(
+            concat!(
+                "region      = \"{plain_val}\"\n",
+                "replicas    = 9042\n",
+                "db_password = \"{pw_val}\"\n",
+                "api_token   = \"{tok_val}\"\n",
+            ),
+            plain_val = plain_val,
+            pw_val = pw_val,
+            tok_val = tok_val,
+        );
+        for file in ["terraform.tfvars", "prod.tfvars", "env/prod.auto.tfvars"] {
+            let secs = sections(file, &tfvars, &line_starts(&tfvars));
+            assert_section_invariants(&tfvars, &secs);
+            assert_eq!(
+                secs.iter()
+                    .map(|s| (s.kind, s.name.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("var", "region"),
+                    ("var", "replicas"),
+                    ("var", "db_password"),
+                    ("var", "api_token"),
+                ],
+                "{file}"
+            );
+            for sec in &secs {
+                assert_eq!(sec.signature_start, sec.header_end, "{file} {:?}", sec.name);
+                assert_eq!(sec.bytes.start, sec.header_end, "{file} {:?}", sec.name);
+            }
+            let page = outline_page(file, &tfvars);
+            for forbidden in [plain_val, "9042", pw_val, tok_val] {
+                assert!(
+                    !page.contains(forbidden),
+                    "{file} leaked {forbidden}:\n{page}"
+                );
+            }
+            assert_eq!(
+                &tfvars[secs[2].bytes.clone()],
+                format!("db_password = \"{pw_val}\"\n")
+            );
+        }
+
+        // Single-variable `.tfvars` falling back to text pages ALSO hides its value completely!
+        let one_tfvars = format!("only_secret = \"{pw_val}\"\n");
+        let one_page = outline_page("single.auto.tfvars", &one_tfvars);
+        assert!(!one_page.contains(pw_val), "{one_page}");
+        assert!(one_page.contains("lines-1\n"), "{one_page}");
+
+        // `*.tfvars.json` ALSO emits keys ONLY with ZERO values!
+        let tfvars_json =
+            format!("{{\n  \"region\": \"{plain_val}\",\n  \"db_password\": \"{pw_val}\"\n}}\n");
+        for file in ["terraform.tfvars.json", "prod.auto.tfvars.json"] {
+            let secs = sections(file, &tfvars_json, &line_starts(&tfvars_json));
+            assert_section_invariants(&tfvars_json, &secs);
+            assert_eq!(
+                secs.iter()
+                    .map(|s| (s.kind, s.name.as_str()))
+                    .collect::<Vec<_>>(),
+                [("var", "region"), ("var", "db_password")],
+                "{file}"
+            );
+            let page = outline_page(file, &tfvars_json);
+            for forbidden in [plain_val, pw_val] {
+                assert!(
+                    !page.contains(forbidden),
+                    "{file} leaked {forbidden}:\n{page}"
+                );
+            }
+        }
     }
 }

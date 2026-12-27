@@ -208,6 +208,9 @@ impl Snapshot {
             if grammar == Grammar::Sql {
                 self.enhance_sql_entries();
             }
+            if grammar == Grammar::Hcl {
+                self.sanitize_hcl_entries();
+            }
         }
         if self.entries.is_empty() && !tried_sections {
             self.sections(file);
@@ -237,6 +240,7 @@ impl Snapshot {
                 let in_key = keys.get(page * 80) == Some(&true);
                 let header_end = if in_key
                     || crate::config_outline::is_env_file(file)
+                    || crate::config_outline::is_tfvars_file(file)
                     || crate::config_outline::line_may_show_credential(label)
                 {
                     begin
@@ -627,7 +631,13 @@ impl Snapshot {
                 format!("{cfg} {signature}")
             };
         }
-        let max_name = if self.is_notebook { 160 } else { 100 };
+        let max_name = if self.is_notebook {
+            160
+        } else if self.is_structured_config {
+            128
+        } else {
+            100
+        };
         let name = if entry.kind == "import" && entry.name == "import" {
             String::new()
         } else {
@@ -929,6 +939,28 @@ impl Snapshot {
             }
         }
         self.entries.extend(additions);
+    }
+
+    /// Defense-in-depth secret guard for Tree-sitter HCL entries: ensures block
+    /// headers stop before `{` even on syntax-error recovery and never carry
+    /// redactable credentials or sensitive assignments in `bytes.start..header_end`.
+    fn sanitize_hcl_entries(&mut self) {
+        for entry in &mut self.entries {
+            if entry.kind != "local"
+                && let Some(sig) = self.text.get(entry.signature_start..entry.header_end)
+                && let Some(brace) = sig.find('{')
+            {
+                entry.header_end = entry.signature_start + brace;
+            }
+            if let Some(span) = self.text.get(entry.bytes.start..entry.header_end)
+                && (justless_core::redact::finds_secret(span)
+                    || crate::config_outline::line_may_show_credential(span))
+            {
+                let safe = entry.bytes.start.min(entry.signature_start);
+                entry.signature_start = safe;
+                entry.header_end = safe;
+            }
+        }
     }
 
     fn is_test_module(&self, entry: &Entry) -> bool {
@@ -2915,8 +2947,8 @@ impl Page {
 }
 
 pub fn prefers_hcl_config_outline(file: &str) -> bool {
-    Path::new(file)
-        .file_name()
+    let path = Path::new(file);
+    path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
             matches!(
@@ -2924,6 +2956,10 @@ pub fn prefers_hcl_config_outline(file: &str) -> bool {
                 "terragrunt.hcl" | ".terraform.lock.hcl" | "terraform.lock.hcl"
             )
         })
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tfvars"))
 }
 
 fn is_structured_config_file(file: &str) -> bool {
@@ -4056,13 +4092,24 @@ mod tests {
             "{toml_page}"
         );
 
+        // `.tfvars` is strictly keys-only (ZERO value bytes), while non-secret HCL configs
+        // such as `terragrunt.hcl` keep empty `{}`/`[]` and scalar signatures intact.
         let tfvars = "tags = {}\nports = []\nenv = \"prod\"\n";
-        let mut hcl_snap = Snapshot::from_text("prod.tfvars", tfvars.into());
-        hcl_snap.index("prod.tfvars").unwrap();
+        let mut tfvars_snap = Snapshot::from_text("prod.tfvars", tfvars.into());
+        tfvars_snap.index("prod.tfvars").unwrap();
+        let tfvars_page = tfvars_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(tfvars_page.contains("var tags\n"), "{tfvars_page}");
+        assert!(tfvars_page.contains("var ports\n"), "{tfvars_page}");
+        assert!(tfvars_page.contains("var env\n"), "{tfvars_page}");
+        assert!(!tfvars_page.contains("prod"), "{tfvars_page}");
+
+        let tg = "tags = {}\nports = []\nenv = \"prod\"\n";
+        let mut hcl_snap = Snapshot::from_text("terragrunt.hcl", tg.into());
+        hcl_snap.index("terragrunt.hcl").unwrap();
         let hcl_page = hcl_snap.page("", None, 40, 4096).unwrap().display();
-        assert!(hcl_page.contains("var tags  {}\n"), "{hcl_page}");
-        assert!(hcl_page.contains("var ports  []\n"), "{hcl_page}");
-        assert!(hcl_page.contains("var env  \"prod\"\n"), "{hcl_page}");
+        assert!(hcl_page.contains("attr tags  {}\n"), "{hcl_page}");
+        assert!(hcl_page.contains("attr ports  []\n"), "{hcl_page}");
+        assert!(hcl_page.contains("attr env  \"prod\"\n"), "{hcl_page}");
 
         // Non-config source files (Rust, JS, Python) remain completely untouched.
         let mut rs_snap = Snapshot::from_text(
@@ -4602,5 +4649,278 @@ mod tests {
             .display();
         assert!(tiny.len() <= 128, "len={}:\n{tiny}", tiny.len());
         assert!(tiny.contains("next --after "), "{tiny}");
+    }
+
+    #[test]
+    fn snapshot_asyncapi_compose_and_terraform_exact_spans_and_zero_secret_leakage() {
+        // 1. AsyncAPI 2.6 YAML end-to-end Snapshot expand + `--match` safety.
+        let amqp_pw = concat!("SnapAmqp", "Secret11");
+        let async_v2 = format!(
+            concat!(
+                "asyncapi: 2.6.0\n",
+                "servers:\n",
+                "  prod:\n",
+                "    url: {amqp_scheme}://svc:{amqp_pw}@mq.internal:5672\n",
+                "channels:\n",
+                "  orders.created:\n",
+                "    publish:\n",
+                "      summary: Publish order created\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/OrderCreated'\n",
+                "components:\n",
+                "  messages:\n",
+                "    OrderCreated:\n",
+                "      payload:\n",
+                "        $ref: '#/components/schemas/OrderPayload'\n",
+                "  schemas:\n",
+                "    OrderPayload:\n",
+                "      type: object\n",
+            ),
+            amqp_scheme = "amqp",
+            amqp_pw = amqp_pw,
+        );
+        let mut a2 = Snapshot::from_text("spec/asyncapi.yaml", async_v2);
+        a2.index("spec/asyncapi.yaml").unwrap();
+        let a2_rev = a2.revision.clone();
+        let a2_page = a2.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            a2_page.contains("channel orders.created [publish]\n"),
+            "{a2_page}"
+        );
+        assert!(
+            a2_page.contains("operation publish orders.created  summary: Publish order created\n"),
+            "{a2_page}"
+        );
+        assert!(a2_page.contains("message OrderCreated\n"), "{a2_page}");
+        assert!(a2_page.contains("schema OrderPayload\n"), "{a2_page}");
+        assert!(!a2_page.contains(amqp_pw), "{a2_page}");
+        let op_idx = a2
+            .entries
+            .iter()
+            .position(|e| e.kind == "operation" && e.name == "publish orders.created")
+            .unwrap();
+        let op_span = a2
+            .resolve(&format!("{a2_rev}#{}", op_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(
+            &a2.text[op_span],
+            concat!(
+                "    publish:\n",
+                "      summary: Publish order created\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/OrderCreated'\n",
+            )
+        );
+
+        // 2. AsyncAPI 3.0 JSON end-to-end Snapshot expand.
+        let async_v3 = r##"{
+  "asyncapi": "3.0.0",
+  "channels": {
+    "orders.created": {
+      "address": "orders.created"
+    }
+  },
+  "operations": {
+    "publishOrderCreated": {
+      "action": "send",
+      "channel": { "$ref": "#/channels/orders.created" },
+      "summary": "Send order event"
+    }
+  },
+  "components": {
+    "messages": {
+      "OrderCreated": {
+        "payload": { "$ref": "#/components/schemas/OrderPayload" }
+      }
+    },
+    "schemas": {
+      "OrderPayload": {
+        "type": "object"
+      }
+    }
+  }
+}
+"##;
+        let mut a3 = Snapshot::from_text("spec/asyncapi.json", async_v3.into());
+        a3.index("spec/asyncapi.json").unwrap();
+        let a3_rev = a3.revision.clone();
+        let a3_page = a3.page("", None, 40, 4096).unwrap().display();
+        assert!(a3_page.contains("channel orders.created\n"), "{a3_page}");
+        assert!(
+            a3_page.contains(
+                "operation send orders.created (publishOrderCreated)  \"summary\": \"Send order event\"\n"
+            ),
+            "{a3_page}"
+        );
+        assert!(a3_page.contains("message OrderCreated\n"), "{a3_page}");
+        assert!(a3_page.contains("schema OrderPayload\n"), "{a3_page}");
+        let msg_idx = a3
+            .entries
+            .iter()
+            .position(|e| e.kind == "message" && e.name == "OrderCreated")
+            .unwrap();
+        let msg_span = a3
+            .resolve(&format!("{a3_rev}#{}", msg_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(
+            &a3.text[msg_span],
+            "      \"OrderCreated\": {\n        \"payload\": { \"$ref\": \"#/components/schemas/OrderPayload\" }\n      }\n"
+        );
+
+        // 3. Docker Compose YAML end-to-end Snapshot expand + `--match` safety.
+        let env_pw = concat!("ComposeEnv", "Secret22");
+        let cmd_pw = concat!("ComposeCmd", "Secret33");
+        let compose = format!(
+            concat!(
+                "services:\n",
+                "  api:\n",
+                "    image: ghcr.io/acme/api:1.0\n",
+                "    ports:\n",
+                "      - \"8080:8080\"\n",
+                "    depends_on:\n",
+                "      - db\n",
+                "    environment:\n",
+                "      DB_PASSWORD: {env_pw}\n",
+                "    command: curl {https_scheme}://u:{cmd_pw}@internal/ping\n",
+                "  db:\n",
+                "    image: postgres:16\n",
+                "secrets:\n",
+                "  api_key:\n",
+                "    file: ./secret_file_path.txt\n",
+            ),
+            https_scheme = "https",
+            env_pw = env_pw,
+            cmd_pw = cmd_pw,
+        );
+        let mut cs = Snapshot::from_text("docker-compose.yml", compose);
+        cs.index("docker-compose.yml").unwrap();
+        let cs_rev = cs.revision.clone();
+        let cs_page = cs.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            cs_page.contains(
+                "service service.api [image=ghcr.io/acme/api:1.0, ports=8080:8080, depends_on=db]\n"
+            ),
+            "{cs_page}"
+        );
+        assert!(cs_page.contains("section secrets [api_key]\n"), "{cs_page}");
+        for forbidden in [env_pw, cmd_pw, "secret_file_path.txt"] {
+            assert!(!cs_page.contains(forbidden), "{cs_page}");
+            let probe = cs.page(forbidden, None, 40, 4096).unwrap().display();
+            assert!(
+                !probe.contains("service.") && !probe.contains("secrets"),
+                "{probe}"
+            );
+        }
+        let db_idx = cs
+            .entries
+            .iter()
+            .position(|e| e.name.starts_with("service.db"))
+            .unwrap();
+        let db_span = cs
+            .resolve(&format!("{cs_rev}#{}", db_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(&cs.text[db_span], "  db:\n    image: postgres:16\n");
+
+        // 4. Terraform `.tf` and `.tfvars` end-to-end Snapshot expand + zero secret leakage.
+        let tf_pw = concat!("TfVarPass", "Secret44");
+        let tf_tok = concat!("TfLocalTok", "Secret55");
+        let tf = format!(
+            concat!(
+                "terraform {{\n",
+                "  required_version = \">= 1.6\"\n",
+                "}}\n\n",
+                "provider \"aws\" {{\n",
+                "  region = var.region\n",
+                "}}\n\n",
+                "variable \"db_password\" {{\n",
+                "  type      = string\n",
+                "  default   = \"{tf_pw}\"\n",
+                "  sensitive = true\n",
+                "}}\n\n",
+                "locals {{\n",
+                "  env       = \"prod\"\n",
+                "  api_token = \"{tf_tok}\"\n",
+                "}}\n\n",
+                "data \"aws_caller_identity\" \"current\" {{}}\n\n",
+                "module \"vpc\" {{\n",
+                "  source = \"./modules/vpc\"\n",
+                "}}\n\n",
+                "resource \"aws_s3_bucket\" \"logs\" {{\n",
+                "  bucket = \"acme-${{local.env}}\"\n",
+                "}}\n\n",
+                "output \"bucket_arn\" {{\n",
+                "  value = aws_s3_bucket.logs.arn\n",
+                "}}\n",
+            ),
+            tf_pw = tf_pw,
+            tf_tok = tf_tok,
+        );
+        let mut tfs = Snapshot::from_text("infra/main.tf", tf);
+        tfs.index("infra/main.tf").unwrap();
+        let tf_rev = tfs.revision.clone();
+        let tf_page = tfs.page("", None, 40, 4096).unwrap().display();
+        for expected in [
+            "terraform terraform",
+            "provider provider.aws",
+            "variable var.db_password",
+            "local local.env",
+            "local local.api_token",
+            "data data.aws_caller_identity.current",
+            "module module.vpc",
+            "resource aws_s3_bucket.logs",
+            "output output.bucket_arn",
+        ] {
+            assert!(
+                tf_page.contains(expected),
+                "missing {expected} in:\n{tf_page}"
+            );
+        }
+        for forbidden in [tf_pw, tf_tok] {
+            assert!(!tf_page.contains(forbidden), "{tf_page}");
+            let probe = tfs.page(forbidden, None, 40, 4096).unwrap().display();
+            assert!(
+                !probe.contains("var.db_password") && !probe.contains("local.api_token"),
+                "{probe}"
+            );
+        }
+        let res_span = tfs
+            .resolve("aws_s3_bucket.logs", Some(&tf_rev), true)
+            .unwrap();
+        assert!(
+            tfs.text[res_span.clone()].starts_with("resource \"aws_s3_bucket\" \"logs\" {")
+                && tfs.text[res_span].contains("bucket = \"acme-${local.env}\""),
+            "unexpected resource span"
+        );
+
+        // `.tfvars`: keys-only + `--match` cannot probe values + 1-var fallback hides value.
+        let tfvars_secret = concat!("TfvarsVal", "Secret66");
+        let tfvars = format!("region = \"us-west-2\"\ndb_password = \"{tfvars_secret}\"\n");
+        let mut vs = Snapshot::from_text("prod.auto.tfvars", tfvars);
+        vs.index("prod.auto.tfvars").unwrap();
+        let v_rev = vs.revision.clone();
+        let v_page = vs.page("", None, 40, 4096).unwrap().display();
+        assert!(v_page.contains("var region\n"), "{v_page}");
+        assert!(v_page.contains("var db_password\n"), "{v_page}");
+        assert!(
+            !v_page.contains("us-west-2") && !v_page.contains(tfvars_secret),
+            "{v_page}"
+        );
+        let v_probe = vs.page(tfvars_secret, None, 40, 4096).unwrap().display();
+        assert!(
+            !v_probe.contains("db_password"),
+            "--match leaked tfvars:\n{v_probe}"
+        );
+        let pw_span = vs.resolve(&format!("{v_rev}#2"), None, true).unwrap();
+        assert_eq!(
+            &vs.text[pw_span],
+            format!("db_password = \"{tfvars_secret}\"\n")
+        );
+
+        let mut single_vs =
+            Snapshot::from_text("only.tfvars", format!("api_key = \"{tfvars_secret}\"\n"));
+        single_vs.index("only.tfvars").unwrap();
+        let single_page = single_vs.page("", None, 40, 4096).unwrap().display();
+        assert!(!single_page.contains(tfvars_secret), "{single_page}");
+        assert!(single_page.contains("lines-1\n"), "{single_page}");
     }
 }
