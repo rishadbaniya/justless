@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -1420,17 +1420,373 @@ fn path_report(index: &Index, from: &str, to: &str, cap: usize) -> Result<Report
     path_report_with_files(index, from, to, cap).map(|(report, _)| report)
 }
 
+/// Incoming edge count above which a symbol is treated as an ultra-high-degree
+/// infrastructure hub (e.g. `Workspace`, `Location`, `Stream`) avoided as an
+/// intermediate node whenever a non-mega-hub path exists.
+const PATH_MEGA_HUB_IN_DEGREE: usize = 64;
+/// Incoming edge count above which an intermediate node incurs a soft generic
+/// hub penalty so lower-degree domain bridges win.
+const PATH_SOFT_HUB_IN_DEGREE: usize = 16;
+/// Universal utility / context / error type names discouraged as intermediate
+/// bridge nodes even in smaller repositories.
+const PATH_GENERIC_BRIDGE_NAMES: &[&str] = &[
+    "Workspace",
+    "Error",
+    "Result",
+    "Display",
+    "Context",
+    "Config",
+    "Settings",
+    "Location",
+    "Logger",
+    "Log",
+];
+
+fn is_test_definition(def: &Definition) -> bool {
+    if def.test {
+        return true;
+    }
+    let q = def.qualified.as_str();
+    q == "tests"
+        || q == "test"
+        || q.starts_with("tests::")
+        || q.starts_with("test::")
+        || q.contains("::tests::")
+        || q.contains("::test::")
+        || q.ends_with("::tests")
+        || q.ends_with("::test")
+}
+
+fn path_kind_rank(kind: Kind) -> u16 {
+    match kind {
+        Kind::Route => 0,
+        Kind::Data => 1,
+        Kind::Call | Kind::Method => 2,
+        Kind::Reference => 4,
+        Kind::Import => 6,
+    }
+}
+
+fn path_endpoint_rank(def: &Definition) -> u8 {
+    match def.kind.as_str() {
+        "function" | "method" | "constructor" => 0,
+        "struct" | "enum" | "trait" | "trait alias" | "union" | "type" | "macro" => 1,
+        "constant" | "static" => 2,
+        "module" => 3,
+        _ => 4,
+    }
+}
+
+struct PathEndpoint {
+    /// Qualified name of the Rust module when expanded from a file-backed `pub mod`.
+    expanded_module: Option<String>,
+    /// Candidate `(definition_id, is_test_member)` endpoints.
+    members: Vec<(usize, bool)>,
+}
+
+fn expand_path_endpoint(index: &Index, id: usize) -> PathEndpoint {
+    if let Some(info) = index.rust_module_info(id, |_| true)
+        && !info.members.is_empty()
+    {
+        let qualified = index.definitions[id].qualified.clone();
+        let module_prefix = format!("{qualified}::");
+        let mut ids = info.members;
+        ids.sort_unstable();
+        ids.dedup();
+        let members = ids
+            .into_iter()
+            .map(|mid| {
+                let is_test = is_test_module_member(&index.definitions[mid], &module_prefix);
+                (mid, is_test)
+            })
+            .collect();
+        return PathEndpoint {
+            expanded_module: Some(qualified),
+            members,
+        };
+    }
+    PathEndpoint {
+        expanded_module: None,
+        members: vec![(id, false)],
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct PathCost {
+    mega_hubs: u16,
+    test_nodes: u16,
+    inferred: u16,
+    effective_hops: u16,
+    generic_hubs: u16,
+    file_hops: u16,
+    dir_tier: u8,
+    hops: u16,
+    kind_score: u32,
+    degree_sum: u32,
+    endpoint_rank: u8,
+}
+
+const DIR_START: usize = 0;
+const DIR_FORWARD: usize = 1;
+const DIR_BACKWARD: usize = 2;
+const DIR_MIXED: usize = 3;
+
+struct SemanticPath<'a> {
+    start: usize,
+    hops: Vec<(&'a Edge, bool)>,
+}
+
+/// Finds the highest-signal shortest relationship path between `from_ep` and
+/// `to_ep` (`hops >= 1`). Avoids ultra-high-degree mega-hub intermediates,
+/// test shortcuts, inferred (`possible`) links, and generic hubs whenever a
+/// cleaner semantic path exists, while gracefully falling back when only a
+/// mega-hub or test/inferred path connects the endpoints.
+fn find_semantic_path<'a>(
+    index: &'a Index,
+    from_ep: &PathEndpoint,
+    to_ep: &PathEndpoint,
+) -> Option<SemanticPath<'a>> {
+    let node_count = index.definitions.len();
+    if node_count == 0 || from_ep.members.is_empty() || to_ep.members.is_empty() {
+        return None;
+    }
+
+    let mut in_deg = Vec::with_capacity(node_count);
+    let mut mega_hub = Vec::with_capacity(node_count);
+    let mut generic_hub = Vec::with_capacity(node_count);
+    let mut is_test = Vec::with_capacity(node_count);
+    for (id, def) in index.definitions.iter().enumerate() {
+        let deg = index.incoming(id).count();
+        in_deg.push(deg.min(u32::MAX as usize) as u32);
+        let is_mega = deg > PATH_MEGA_HUB_IN_DEGREE
+            || (node_count >= 40 && deg >= 16 && deg.saturating_mul(5) >= node_count);
+        mega_hub.push(is_mega);
+        let short = crate::map::name(def);
+        let tail = short.rsplit("::").next().unwrap_or(short);
+        let is_generic = is_mega
+            || deg > PATH_SOFT_HUB_IN_DEGREE
+            || (deg >= 4 && PATH_GENERIC_BRIDGE_NAMES.contains(&tail));
+        generic_hub.push(is_generic);
+        is_test.push(is_test_definition(def));
+    }
+
+    let from_expanded = from_ep.expanded_module.is_some();
+    let to_expanded = to_ep.expanded_module.is_some();
+
+    let mut to_target = vec![None::<bool>; node_count];
+    for &(id, test_member) in &to_ep.members {
+        to_target[id] = Some(test_member);
+    }
+
+    let num_states = node_count * 4;
+    let goal_sentinel = num_states;
+    let mut best = vec![None::<PathCost>; num_states];
+    let mut prev = vec![None::<(usize, &'a Edge, bool)>; num_states];
+    let mut heap = BinaryHeap::<Reverse<(PathCost, usize)>>::with_capacity(64);
+    let mut neighbors_buf = Vec::<(usize, &'a Edge, bool)>::with_capacity(32);
+    let mut best_goal: Option<(PathCost, usize)> = None;
+
+    for &(seed_id, test_member) in &from_ep.members {
+        let state = seed_id * 4 + DIR_START;
+        let cost = PathCost {
+            test_nodes: u16::from(from_expanded && test_member),
+            endpoint_rank: if from_expanded {
+                path_endpoint_rank(&index.definitions[seed_id])
+            } else {
+                0
+            },
+            ..PathCost::default()
+        };
+        if best[state].is_none_or(|b| cost < b) {
+            best[state] = Some(cost);
+            heap.push(Reverse((cost, state)));
+        }
+    }
+
+    while let Some(Reverse((cost, state))) = heap.pop() {
+        if state == goal_sentinel {
+            let Some((goal_cost, end_state)) = best_goal else {
+                continue;
+            };
+            if cost > goal_cost {
+                continue;
+            }
+            let mut route = Vec::new();
+            let mut curr_state = end_state;
+            while let Some((parent_state, edge, reverse)) = prev[curr_state] {
+                route.push((edge, reverse));
+                curr_state = parent_state;
+            }
+            route.reverse();
+            return Some(SemanticPath {
+                start: curr_state / 4,
+                hops: route,
+            });
+        }
+
+        if best[state].is_some_and(|b| b < cost) {
+            continue;
+        }
+        if best_goal.is_some_and(|(goal_cost, _)| cost > goal_cost) {
+            continue;
+        }
+
+        let node = state / 4;
+        let dir = state % 4;
+        if dir != DIR_START
+            && let Some(test_target) = to_target[node]
+        {
+            let mut goal_cost = cost;
+            if to_expanded {
+                if test_target {
+                    goal_cost.test_nodes = goal_cost.test_nodes.saturating_add(1);
+                }
+                goal_cost.endpoint_rank = goal_cost
+                    .endpoint_rank
+                    .saturating_add(path_endpoint_rank(&index.definitions[node]));
+            }
+            if best_goal.is_none_or(|(bc, _)| goal_cost < bc) {
+                best_goal = Some((goal_cost, state));
+                heap.push(Reverse((goal_cost, goal_sentinel)));
+            }
+            continue;
+        }
+
+        let (inter_mega, inter_test, inter_generic, inter_file, inter_deg) = if dir == DIR_START {
+            (0u16, 0u16, 0u16, 0u16, 0u32)
+        } else {
+            (
+                u16::from(mega_hub[node]),
+                u16::from(is_test[node]),
+                u16::from(generic_hub[node]),
+                u16::from(index.definitions[node].kind == "file"),
+                in_deg[node].min(255),
+            )
+        };
+
+        neighbors_buf.clear();
+        neighbors_buf.extend(
+            index
+                .outgoing(node)
+                .filter(|edge| edge.to != node)
+                .map(|edge| (edge.to, edge, false))
+                .chain(index.incoming(node).filter_map(|edge| {
+                    let from = edge.from?;
+                    (from != node).then_some((from, edge, true))
+                })),
+        );
+        neighbors_buf.sort_by(|&(target_a, edge_a, rev_a), &(target_b, edge_b, rev_b)| {
+            (
+                edge_a.inferred,
+                path_kind_rank(edge_a.kind),
+                &edge_a.location,
+                rev_a,
+                target_a,
+            )
+                .cmp(&(
+                    edge_b.inferred,
+                    path_kind_rank(edge_b.kind),
+                    &edge_b.location,
+                    rev_b,
+                    target_b,
+                ))
+        });
+
+        for &(target, edge, reverse) in &neighbors_buf {
+            let (next_dir, next_dir_tier, dir_delta) = match (dir, reverse) {
+                (DIR_START, false) => (DIR_FORWARD, 0u8, 0u16),
+                (DIR_START, true) => (DIR_BACKWARD, 1u8, 1u16),
+                (DIR_FORWARD, false) => (DIR_FORWARD, 0u8, 0u16),
+                (DIR_FORWARD, true) => (DIR_MIXED, 2u8, 2u16),
+                (DIR_BACKWARD, true) => (DIR_BACKWARD, 1u8, 0u16),
+                (DIR_BACKWARD, false) => (DIR_MIXED, 2u8, 1u16),
+                (DIR_MIXED, _) => (DIR_MIXED, 2u8, 0u16),
+                _ => unreachable!(),
+            };
+            let next_cost = PathCost {
+                mega_hubs: cost.mega_hubs.saturating_add(inter_mega),
+                test_nodes: cost.test_nodes.saturating_add(inter_test),
+                inferred: cost.inferred.saturating_add(u16::from(edge.inferred)),
+                effective_hops: cost
+                    .effective_hops
+                    .saturating_add(1)
+                    .saturating_add(dir_delta)
+                    .saturating_add(inter_generic.saturating_mul(2))
+                    .saturating_add(inter_file.saturating_mul(2)),
+                generic_hubs: cost.generic_hubs.saturating_add(inter_generic),
+                file_hops: cost.file_hops.saturating_add(inter_file),
+                dir_tier: next_dir_tier,
+                hops: cost.hops.saturating_add(1),
+                kind_score: cost
+                    .kind_score
+                    .saturating_add(u32::from(path_kind_rank(edge.kind))),
+                degree_sum: cost.degree_sum.saturating_add(inter_deg),
+                endpoint_rank: cost.endpoint_rank,
+            };
+            if best_goal.is_some_and(|(goal_cost, _)| next_cost >= goal_cost) {
+                continue;
+            }
+            let next_state = target * 4 + next_dir;
+            if best[next_state].is_none_or(|b| next_cost < b) {
+                best[next_state] = Some(next_cost);
+                prev[next_state] = Some((state, edge, reverse));
+                heap.push(Reverse((next_cost, next_state)));
+            }
+        }
+    }
+
+    None
+}
+
 fn path_report_with_files(
     index: &Index,
     from: &str,
     to: &str,
     cap: usize,
 ) -> Result<(Report, BTreeSet<String>)> {
-    let from = index.select(from)?;
-    let to = index.select(to)?;
-    let hops = index
-        .path(from, to)
+    let from_id = index.select(from)?;
+    let to_id = index.select(to)?;
+    if from_id == to_id {
+        let mut report = Report::new(cap);
+        let mut files = BTreeSet::new();
+        files.insert(index.definitions[from_id].location.file.clone());
+        report.line(describe(&index.definitions[from_id]));
+        return Ok((report, files));
+    }
+
+    let mut from_ep = expand_path_endpoint(index, from_id);
+    let mut to_ep = expand_path_endpoint(index, to_id);
+    let from_ids: HashSet<usize> = from_ep.members.iter().map(|&(id, _)| id).collect();
+    let to_ids: HashSet<usize> = to_ep.members.iter().map(|&(id, _)| id).collect();
+    if from_ep.expanded_module.is_some() {
+        let disjoint: Vec<(usize, bool)> = from_ep
+            .members
+            .iter()
+            .copied()
+            .filter(|(id, _)| !to_ids.contains(id))
+            .collect();
+        if !disjoint.is_empty() {
+            from_ep.members = disjoint;
+        }
+    }
+    if to_ep.expanded_module.is_some() {
+        let disjoint: Vec<(usize, bool)> = to_ep
+            .members
+            .iter()
+            .copied()
+            .filter(|(id, _)| !from_ids.contains(id))
+            .collect();
+        if !disjoint.is_empty() {
+            to_ep.members = disjoint;
+        }
+    }
+
+    let SemanticPath {
+        start: resolved_from,
+        hops,
+    } = find_semantic_path(index, &from_ep, &to_ep)
         .context("no indexed relationship path found")?;
+
     let mut hop_paths = Vec::with_capacity(hops.len() * 2);
     for &(edge, reverse) in &hops {
         let other = if reverse { edge.from.unwrap() } else { edge.to };
@@ -1440,19 +1796,34 @@ fn path_report_with_files(
     let base = hoistable_dir_prefix(&hop_paths, "  base: ");
     let mut report = Report::new(cap);
     let mut files = BTreeSet::new();
-    files.insert(index.definitions[from].location.file.clone());
-    report.line(describe(&index.definitions[from]));
+    files.insert(index.definitions[resolved_from].location.file.clone());
+    let start_line = match &from_ep.expanded_module {
+        Some(module_name) => format!(
+            "{} (in module {module_name})",
+            describe(&index.definitions[resolved_from])
+        ),
+        None => describe(&index.definitions[resolved_from]),
+    };
+    report.line(start_line);
     if let Some(prefix) = &base {
         report.line(format!("  base: {prefix}"));
     }
-    for (edge, reverse) in hops {
+    let hop_count = hops.len();
+    for (idx, (edge, reverse)) in hops.into_iter().enumerate() {
         let direction = if reverse { "←" } else { "→" };
         let other = if reverse { edge.from.unwrap() } else { edge.to };
         let confidence = if edge.inferred { "possible " } else { "" };
+        let end_suffix = if idx + 1 == hop_count
+            && let Some(module_name) = &to_ep.expanded_module
+        {
+            format!(" (in module {module_name})")
+        } else {
+            String::new()
+        };
         files.insert(edge.location.file.clone());
         files.insert(index.definitions[other].location.file.clone());
         report.line(format!(
-            "  {direction} {confidence}{} at {} → {}",
+            "  {direction} {confidence}{} at {} → {}{end_suffix}",
             relationship(edge.kind),
             format_location_with_base(&edge.location, base.as_deref()),
             describe_with_base(&index.definitions[other], base.as_deref())
@@ -4726,5 +5097,347 @@ mod tests {
             .into_string();
         assert!(!inline.contains("  file: "), "{inline}");
         assert!(inline.contains("No matching references found."), "{inline}");
+    }
+
+    #[test]
+    fn path_avoids_mega_hub_and_generic_hub_detours_with_fallback_and_explicit_endpoints() {
+        let manifest = "[package]\nname = \"pathhub\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = concat!(
+            "pub mod workspace;\n",
+            "pub mod err;\n",
+            "pub mod ticket;\n",
+            "pub mod sticky;\n",
+            "pub mod alpha;\n",
+            "pub mod compact;\n",
+            "pub mod isolated;\n",
+            "pub mod callers;\n",
+        );
+        let workspace_mod = "pub struct Workspace;\n";
+        let err_mod = "pub struct Error;\n";
+        let ticket_mod = "pub struct Ticket;\n";
+        let sticky_mod = "pub struct StickyCache;\n";
+        let alpha_mod = concat!(
+            "use crate::workspace::Workspace;\n",
+            "use crate::err::Error;\n",
+            "use crate::sticky::StickyCache;\n",
+            "use crate::ticket::Ticket;\n",
+            "use crate::compact::compact_live_zone;\n\n",
+            "pub struct AlphaShared {\n",
+            "    pub ws: Workspace,\n",
+            "    pub sticky: StickyCache,\n",
+            "}\n\n",
+            "impl AlphaShared {\n",
+            "    pub fn plan(&self) {\n",
+            "        compact_live_zone(&self.ws, &self.sticky);\n",
+            "    }\n",
+            "}\n\n",
+            "pub fn send_job(_e: Error, _t: Ticket) {}\n",
+        );
+        let compact_mod = concat!(
+            "use crate::workspace::Workspace;\n",
+            "use crate::err::Error;\n",
+            "use crate::sticky::StickyCache;\n",
+            "use crate::ticket::Ticket;\n\n",
+            "pub fn compact_live_zone(ws: &Workspace, _sticky: &StickyCache) {\n",
+            "    deep_target(ws);\n",
+            "}\n\n",
+            "pub fn deep_target(_ws: &Workspace) {}\n\n",
+            "pub fn recv_job(_e: Error, _t: Ticket) {}\n\n",
+            "#[cfg(test)]\nmod tests {\n",
+            "    use crate::alpha::AlphaShared;\n",
+            "    use crate::sticky::StickyCache;\n",
+            "    use crate::workspace::Workspace;\n",
+            "    #[test]\n",
+            "    fn test_shortcut() {\n",
+            "        let s = AlphaShared { ws: Workspace, sticky: StickyCache };\n",
+            "        super::deep_target(&s.ws);\n",
+            "    }\n",
+            "}\n",
+        );
+        let isolated_mod = concat!(
+            "use crate::workspace::Workspace;\n\n",
+            "pub fn isolated_stats(_ws: &Workspace) {}\n",
+        );
+        // Give `Workspace` > 64 incoming references (mega-hub) and `Error` >= 4
+        // incoming references (generic utility bridge).
+        let mut callers_mod =
+            String::from("use crate::workspace::Workspace;\nuse crate::err::Error;\n");
+        for i in 0..70 {
+            callers_mod.push_str(&format!("pub fn caller_{i}(_ws: &Workspace) {{}}\n"));
+        }
+        for i in 0..5 {
+            callers_mod.push_str(&format!("pub fn err_caller_{i}(_e: Error) {{}}\n"));
+        }
+
+        let (_dir, workspace) = temp_workspace(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", lib),
+            ("src/workspace.rs", workspace_mod),
+            ("src/err.rs", err_mod),
+            ("src/ticket.rs", ticket_mod),
+            ("src/sticky.rs", sticky_mod),
+            ("src/alpha.rs", alpha_mod),
+            ("src/compact.rs", compact_mod),
+            ("src/isolated.rs", isolated_mod),
+            ("src/callers.rs", &callers_mod),
+        ]);
+        let index = Index::open(&workspace).unwrap();
+
+        // 1. 2-hop domain path via `AlphaShared::plan` (call) beats mega-hub `Workspace`.
+        let direct_domain = path_report(&index, "AlphaShared", "compact_live_zone", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            direct_domain.contains("AlphaShared::plan") || direct_domain.contains("StickyCache"),
+            "expected domain bridge instead of Workspace:\n{direct_domain}"
+        );
+        assert!(
+            !direct_domain.contains("workspace::Workspace"),
+            "mega-hub Workspace must not be used as intermediate bridge:\n{direct_domain}"
+        );
+
+        // 2. 3-hop domain path (`AlphaShared ← AlphaShared::plan → compact_live_zone → deep_target`)
+        //    beats BOTH the 2-hop mega-hub `Workspace` shortcut AND the 2-hop `#[test]` shortcut.
+        let three_hop = path_report(&index, "AlphaShared", "deep_target", 8000)
+            .unwrap()
+            .into_string();
+        assert!(three_hop.contains("AlphaShared::plan"), "{three_hop}");
+        assert!(three_hop.contains("compact_live_zone"), "{three_hop}");
+        assert!(!three_hop.contains("workspace::Workspace"), "{three_hop}");
+        assert!(!three_hop.contains("test_shortcut"), "{three_hop}");
+
+        // 3. Domain bridge `Ticket` beats generic utility bridge `Error` (in >= 4).
+        let ticket_bridge = path_report(&index, "send_job", "recv_job", 8000)
+            .unwrap()
+            .into_string();
+        assert!(ticket_bridge.contains("ticket::Ticket"), "{ticket_bridge}");
+        assert!(!ticket_bridge.contains("err::Error"), "{ticket_bridge}");
+
+        // 4. Graceful fallback to mega-hub `Workspace` when NO non-mega-hub path exists.
+        let fallback = path_report(&index, "AlphaShared", "isolated_stats", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            fallback.contains("workspace::Workspace"),
+            "expected graceful fallback via Workspace:\n{fallback}"
+        );
+        assert!(fallback.contains("isolated_stats"), "{fallback}");
+
+        // 5. Explicit mega-hub endpoint STILL finds direct 1-hop edges cleanly in both directions.
+        let to_hub = path_report(&index, "AlphaShared", "Workspace", 8000)
+            .unwrap()
+            .into_string();
+        assert_eq!(to_hub.lines().count(), 2, "{to_hub}");
+        assert!(to_hub.contains("→ reference at src/alpha.rs:"), "{to_hub}");
+        assert!(to_hub.contains("workspace::Workspace"), "{to_hub}");
+
+        let from_hub = path_report(&index, "Workspace", "AlphaShared", 8000)
+            .unwrap()
+            .into_string();
+        assert_eq!(from_hub.lines().count(), 2, "{from_hub}");
+        assert!(
+            from_hub.contains("← reference at src/alpha.rs:"),
+            "{from_hub}"
+        );
+        assert!(from_hub.contains("alpha::AlphaShared"), "{from_hub}");
+    }
+
+    #[test]
+    fn path_expands_file_backed_rust_modules_and_leaves_inline_modules_untouched() {
+        let manifest = "[package]\nname = \"pathmod\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = concat!(
+            "pub mod entry;\n",
+            "pub mod bridge;\n",
+            "pub mod gate;\n",
+            "pub mod sink;\n",
+            "pub mod parent;\n",
+            "pub mod inline_box {\n",
+            "    pub fn noop() -> u32 { 1 }\n",
+            "}\n",
+        );
+        let entry = concat!(
+            "use crate::bridge::middle;\n",
+            "use crate::gate::{self, Decision};\n",
+            "use crate::inline_box::noop;\n\n",
+            "pub fn run_entry(v: u32) -> bool {\n",
+            "    let _ = noop();\n",
+            "    middle(v)\n",
+            "}\n\n",
+            "pub fn direct_caller(v: u32) -> Decision {\n",
+            "    gate::evaluate(v)\n",
+            "}\n",
+        );
+        let bridge = concat!(
+            "use crate::gate::{self, Decision};\n\n",
+            "pub fn middle(v: u32) -> bool {\n",
+            "    matches!(gate::evaluate(v), Decision::Allow)\n",
+            "}\n",
+        );
+        let gate = concat!(
+            "use crate::sink::persist;\n\n",
+            "pub enum Decision { Allow, Deny }\n\n",
+            "pub fn evaluate(v: u32) -> Decision {\n",
+            "    if persist(v) > 0 { Decision::Allow } else { Decision::Deny }\n",
+            "}\n\n",
+            "#[cfg(test)]\nmod tests {\n",
+            "    #[test]\n",
+            "    fn sneaky_test() {\n",
+            "        assert!(crate::entry::run_entry(1));\n",
+            "    }\n",
+            "}\n",
+        );
+        let sink = "pub fn persist(v: u32) -> u32 { v + 1 }\n";
+        let parent_mod = concat!(
+            "pub mod child;\n\n",
+            "pub fn orchestrate(v: u32) -> u32 {\n",
+            "    child::work(v)\n",
+            "}\n",
+        );
+        let parent_child = "pub fn work(v: u32) -> u32 { v * 2 }\n";
+
+        let (_dir, workspace) = temp_workspace(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", lib),
+            ("src/entry.rs", entry),
+            ("src/bridge.rs", bridge),
+            ("src/gate.rs", gate),
+            ("src/sink.rs", sink),
+            ("src/parent/mod.rs", parent_mod),
+            ("src/parent/child.rs", parent_child),
+        ]);
+        let index = Index::open(&workspace).unwrap();
+
+        // 1. Symbol -> file-backed `pub mod`: finds 2-hop production call chain
+        //    and avoids the 1-hop `gate::tests::sneaky_test` shortcut.
+        let to_mod = path_report(&index, "run_entry", "gate", 8000)
+            .unwrap()
+            .into_string();
+        assert!(to_mod.contains("bridge::middle"), "{to_mod}");
+        assert!(
+            to_mod
+                .contains("gate::evaluate [function] at src/gate.rs:5-7 (in module pathmod::gate)"),
+            "{to_mod}"
+        );
+        assert!(!to_mod.contains("sneaky_test"), "{to_mod}");
+
+        // 2. Equal-hop call + reference into a module prefers the call (`evaluate`) over `Decision`.
+        let call_over_ref = path_report(&index, "direct_caller", "gate", 8000)
+            .unwrap()
+            .into_string();
+        assert_eq!(call_over_ref.lines().count(), 2, "{call_over_ref}");
+        assert!(
+            call_over_ref.contains("→ call at src/entry.rs:11 → pathmod::gate::evaluate"),
+            "{call_over_ref}"
+        );
+        assert!(
+            call_over_ref.contains("(in module pathmod::gate)"),
+            "{call_over_ref}"
+        );
+
+        // 3. File-backed `pub mod` -> symbol.
+        let from_mod = path_report(&index, "gate", "persist", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            from_mod.starts_with(
+                "pathmod::gate::evaluate [function] at src/gate.rs:5-7 (in module pathmod::gate)\n"
+            ),
+            "{from_mod}"
+        );
+        assert!(
+            from_mod.contains("→ call at src/gate.rs:6 → pathmod::sink::persist"),
+            "{from_mod}"
+        );
+
+        // 4. File-backed `pub mod` -> file-backed `pub mod`.
+        let mod_to_mod = path_report(&index, "gate", "sink", 8000)
+            .unwrap()
+            .into_string();
+        assert!(
+            mod_to_mod.contains("(in module pathmod::gate)"),
+            "{mod_to_mod}"
+        );
+        assert!(
+            mod_to_mod.contains("(in module pathmod::sink)"),
+            "{mod_to_mod}"
+        );
+        assert!(mod_to_mod.contains("gate::evaluate"), "{mod_to_mod}");
+        assert!(mod_to_mod.contains("sink::persist"), "{mod_to_mod}");
+
+        // 5. Parent module -> nested submodule excludes trivial 0-hop overlap and
+        //    finds the real cross-module call.
+        let parent_to_child = path_report(&index, "parent", "parent::child", 8000)
+            .unwrap()
+            .into_string();
+        assert_eq!(parent_to_child.lines().count(), 2, "{parent_to_child}");
+        assert!(
+            parent_to_child.contains("parent::orchestrate"),
+            "{parent_to_child}"
+        );
+        assert!(
+            parent_to_child.contains("parent::child::work"),
+            "{parent_to_child}"
+        );
+
+        // 6. Same module (`from == to`) returns 0-hop module header cleanly.
+        let same_mod = path_report(&index, "gate", "gate", 8000)
+            .unwrap()
+            .into_string();
+        assert_eq!(same_mod, "pathmod::gate [module] at src/lib.rs:3\n");
+
+        // 7. Inline `mod inline_box { ... }` is NOT expanded into its inner `noop` member.
+        let inline_err = path_report(&index, "run_entry", "inline_box", 8000)
+            .map(Report::into_string)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            inline_err.contains("no indexed relationship path found"),
+            "{inline_err}"
+        );
+    }
+
+    #[test]
+    fn path_prefers_certain_edges_over_inferred_paths_and_falls_back_to_inferred() {
+        let manifest = "[package]\nname = \"pathinf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let src = concat!(
+            "pub struct Runner;\n",
+            "impl Runner {\n",
+            "    pub fn custom_step(&self) -> usize { 1 }\n",
+            "    pub fn only_dynamic(&self) -> usize { 2 }\n",
+            "}\n\n",
+            "pub fn entry<T>(raw: &[T]) -> usize {\n",
+            "    let _ = raw.iter().map(|c| c.custom_step()).count();\n",
+            "    middle(raw)\n",
+            "}\n\n",
+            "pub fn middle<T>(raw: &[T]) -> usize {\n",
+            "    leaf(raw)\n",
+            "}\n\n",
+            "pub fn leaf<T>(raw: &[T]) -> usize {\n",
+            "    raw.iter().map(|c| c.custom_step()).count()\n",
+            "}\n\n",
+            "pub fn only_inferred_a<T>(raw: &[T]) -> usize {\n",
+            "    raw.iter().map(|c| c.only_dynamic()).count()\n",
+            "}\n\n",
+            "pub fn only_inferred_b<T>(raw: &[T]) -> usize {\n",
+            "    raw.iter().map(|c| c.only_dynamic()).count()\n",
+            "}\n",
+        );
+        let (_dir, workspace) = temp_workspace(&[("Cargo.toml", manifest), ("src/lib.rs", src)]);
+        let index = Index::open(&workspace).unwrap();
+
+        // Certain 2-hop chain (`entry -> middle -> leaf`) beats equal-hop `possible` shortcut via `custom_step`.
+        let certain = path_report(&index, "entry", "leaf", 8000)
+            .unwrap()
+            .into_string();
+        assert!(certain.contains("pathinf::middle"), "{certain}");
+        assert!(!certain.contains("custom_step"), "{certain}");
+        assert!(!certain.contains("possible "), "{certain}");
+
+        // When only `possible` (inferred) links connect two symbols, `path` still finds them.
+        let inferred = path_report(&index, "only_inferred_a", "only_inferred_b", 8000)
+            .unwrap()
+            .into_string();
+        assert!(inferred.contains("possible call"), "{inferred}");
+        assert!(inferred.contains("Runner::only_dynamic"), "{inferred}");
     }
 }
