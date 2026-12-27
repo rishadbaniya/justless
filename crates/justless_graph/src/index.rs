@@ -19,7 +19,7 @@ use justless_syntax::rust_syntax::{
 };
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 36;
+const FACTS_VERSION: u32 = 37;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -1366,6 +1366,11 @@ impl Index {
                         idl_symbols
                             .resolve_type(last)
                             .or_else(|| idl_symbols.resolve_operation(last))
+                            .or_else(|| {
+                                (reference.kind == Kind::Reference)
+                                    .then(|| idl_symbols.resolve_channel(last))
+                                    .flatten()
+                            })
                     })
                 };
                 if let Some((to, inferred)) = target {
@@ -1390,12 +1395,16 @@ impl Index {
                 }
             }
         }
-        if idl_symbols.has_openapi() || idl_symbols.has_asyncapi() {
+        if idl_symbols.has_openapi() || idl_symbols.has_idl_routes() || idl_symbols.has_asyncapi() {
             let mut rust_route_linked = HashSet::<(usize, usize)>::new();
             let mut rust_api_seen = HashSet::<(usize, usize, u8, usize)>::new();
-            if idl_symbols.has_openapi() {
+            if idl_symbols.has_idl_routes() {
                 for &(method, ref path, handler_id) in &rust_routes {
-                    if let Some(ep_id) = idl_symbols.resolve_openapi_route(method, path) {
+                    for ep_id in idl_symbols
+                        .resolve_idl_routes(method, path)
+                        .into_iter()
+                        .flatten()
+                    {
                         let hdef = &index.definitions[handler_id];
                         let file = hdef.location.file.clone();
                         let line = hdef.declaration;
@@ -1669,6 +1678,7 @@ impl Index {
         let mut foreign_oa_callables_compact = BTreeMap::<(Grammar, String), Vec<usize>>::new();
         let mut foreign_api_consts_compact = BTreeMap::<(Grammar, String), Vec<usize>>::new();
         let has_openapi = idl_symbols.has_openapi();
+        let has_idl_routes = idl_symbols.has_idl_routes();
         let has_asyncapi = idl_symbols.has_asyncapi();
 
         let register_route =
@@ -1882,7 +1892,7 @@ impl Index {
                     route.path.clone(),
                     id,
                 );
-                if has_openapi {
+                if has_idl_routes {
                     foreign_route_handlers.push((
                         file.as_str(),
                         route.method,
@@ -1930,48 +1940,93 @@ impl Index {
             }
         }
 
-        if !sql_tables_compact.is_empty() && !idl_symbols.prisma_models.is_empty() {
+        if (!tables.is_empty() || !sql_tables_compact.is_empty())
+            && (!idl_symbols.prisma_mapped_tables.is_empty()
+                || !idl_symbols.prisma_models.is_empty())
+        {
             let mut prisma_sql_seen = HashSet::<(usize, usize, u8, usize)>::new();
-            for &prisma_id in &idl_symbols.prisma_models {
-                let def = &self.definitions[prisma_id];
-                let short = def.qualified.rsplit("::").next().unwrap_or(&def.qualified);
-                let lower = short.to_ascii_lowercase();
+            let mut prisma_mapped_models = HashSet::<usize>::new();
+            for &(prisma_id, table_name, file, line) in &idl_symbols.prisma_mapped_tables {
+                prisma_mapped_models.insert(prisma_id);
+                let lower = table_name.to_ascii_lowercase();
+                let short = table_name.rsplit_once('.').map_or(table_name, |(_, s)| s);
+                let short_lower = short.to_ascii_lowercase();
                 let compact = compact_ident_ascii(short);
-                let sql_target = only(tables_exact.get(lower.as_str()))
-                    .or_else(|| only(tables.get(lower.as_str())))
-                    .or_else(|| only(tables_lower.get(&lower)))
-                    .or_else(|| only(sql_tables_compact.get(&compact)))
+                let sql_target = only(tables_exact.get(table_name))
+                    .map(|id| (id, false))
+                    .or_else(|| only(tables_exact.get(lower.as_str())).map(|id| (id, false)))
+                    .or_else(|| only(tables.get(table_name)).map(|id| (id, true)))
                     .or_else(|| {
-                        let mut hits = Vec::new();
-                        for variant in singular_compact_variants(&compact) {
-                            if let Some(ids) = sql_tables_compact.get(&variant) {
-                                hits.extend(ids.iter().copied());
-                            }
-                        }
-                        unique(hits.into_iter())
-                    });
-                if let Some(sql_id) = sql_target {
-                    let file = def.location.file.clone();
-                    let line = def.declaration;
+                        table_name
+                            .rsplit_once('.')
+                            .and_then(|(_, s)| only(tables.get(s)))
+                            .map(|id| (id, true))
+                    })
+                    .or_else(|| only(tables_lower.get(&lower)).map(|id| (id, true)))
+                    .or_else(|| only(tables_lower.get(&short_lower)).map(|id| (id, true)))
+                    .or_else(|| only(sql_tables_compact.get(&compact)).map(|id| (id, true)));
+                if let Some((sql_id, inferred)) = sql_target {
                     Self::push_unique_edge(
                         &mut self.edges,
                         &mut prisma_sql_seen,
-                        &file,
+                        file,
                         prisma_id,
                         sql_id,
                         Kind::Data,
                         line,
-                        true,
+                        inferred,
                     );
+                }
+            }
+            if !sql_tables_compact.is_empty() {
+                for &prisma_id in &idl_symbols.prisma_models {
+                    if prisma_mapped_models.contains(&prisma_id) {
+                        continue;
+                    }
+                    let def = &self.definitions[prisma_id];
+                    let short = def.qualified.rsplit("::").next().unwrap_or(&def.qualified);
+                    let lower = short.to_ascii_lowercase();
+                    let compact = compact_ident_ascii(short);
+                    let sql_target = only(tables_exact.get(lower.as_str()))
+                        .or_else(|| only(tables.get(lower.as_str())))
+                        .or_else(|| only(tables_lower.get(&lower)))
+                        .or_else(|| only(sql_tables_compact.get(&compact)))
+                        .or_else(|| {
+                            let mut hits = Vec::new();
+                            for variant in singular_compact_variants(&compact) {
+                                if let Some(ids) = sql_tables_compact.get(&variant) {
+                                    hits.extend(ids.iter().copied());
+                                }
+                            }
+                            unique(hits.into_iter())
+                        });
+                    if let Some(sql_id) = sql_target {
+                        let file = def.location.file.clone();
+                        let line = def.declaration;
+                        Self::push_unique_edge(
+                            &mut self.edges,
+                            &mut prisma_sql_seen,
+                            &file,
+                            prisma_id,
+                            sql_id,
+                            Kind::Data,
+                            line,
+                            true,
+                        );
+                    }
                 }
             }
         }
 
         let mut oa_route_linked = HashSet::<(usize, usize)>::new();
-        if has_openapi && !foreign_route_handlers.is_empty() {
+        if has_idl_routes && !foreign_route_handlers.is_empty() {
             let mut oa_seen = HashSet::<(usize, usize, u8, usize)>::new();
             for (file, method, path, handler_id) in &foreign_route_handlers {
-                if let Some(ep_id) = idl_symbols.resolve_openapi_route(*method, path) {
+                for ep_id in idl_symbols
+                    .resolve_idl_routes(*method, path)
+                    .into_iter()
+                    .flatten()
+                {
                     let line = self.definitions[*handler_id].declaration;
                     Self::push_unique_edge(
                         &mut self.edges,
@@ -2149,11 +2204,15 @@ impl Index {
                 let resolution = match reference.kind {
                     Kind::Route => {
                         let req_method = reference.qualifier.as_deref().and_then(HttpMethod::parse);
-                        if has_openapi
-                            && let Some(ep_id) = idl_symbols.resolve_openapi_route(req_method, name)
-                        {
-                            attach(from, ep_id, Kind::Route, reference.line, true);
-                            oa_route_linked.insert((from, ep_id));
+                        if has_idl_routes {
+                            for ep_id in idl_symbols
+                                .resolve_idl_routes(req_method, name)
+                                .into_iter()
+                                .flatten()
+                            {
+                                attach(from, ep_id, Kind::Route, reference.line, true);
+                                oa_route_linked.insert((from, ep_id));
+                            }
                         }
                         resolve_route_target(&routes_by_method, &routes_by_path, req_method, name)
                             .map(|id| (id, true))
@@ -2440,8 +2499,22 @@ impl Index {
                                             }
                                             unique(found.into_iter()).map(|id| (id, false))
                                         });
+                                        let is_gql_root = matches!(
+                                            qualifier,
+                                            "Query" | "Mutation" | "Subscription"
+                                        );
                                         member
                                             .or_else(|| {
+                                                is_gql_root
+                                                    .then(|| {
+                                                        idl_symbols.resolve_member(qualifier, name)
+                                                    })
+                                                    .flatten()
+                                            })
+                                            .or_else(|| {
+                                                if is_gql_root && resolve(qualifier).is_none() {
+                                                    return None;
+                                                }
                                                 if reference.kind == Kind::Reference {
                                                     resolve(name)
                                                         .filter(|(id, _)| !signatures.contains(id))
@@ -2489,6 +2562,11 @@ impl Index {
                                         .filter(|(id, _)| !signatures.contains(id))
                                         .or_else(|| idl_symbols.resolve_type(name))
                                         .or_else(|| idl_symbols.resolve_operation(name))
+                                        .or_else(|| {
+                                            (reference.kind == Kind::Reference)
+                                                .then(|| idl_symbols.resolve_channel(name))
+                                                .flatten()
+                                        })
                                 }
                             }
                         }
@@ -3055,11 +3133,13 @@ impl Index {
                                     .push(id);
                             }
                             "channel" => {
-                                symbols
+                                let ch_entry = symbols
                                     .asyncapi_channels
                                     .entry(tag.name.as_str())
-                                    .or_default()
-                                    .push(id);
+                                    .or_default();
+                                if !ch_entry.contains(&id) {
+                                    ch_entry.push(id);
+                                }
                                 if let Some(compact) = compact_topic_ident(&tag.name) {
                                     let entry = symbols
                                         .asyncapi_channels_compact
@@ -3087,23 +3167,70 @@ impl Index {
                         .push(id);
                 }
             }
-            if facts.language == IdlLanguage::OpenApi {
+            if facts.language == IdlLanguage::Prisma {
+                for reference in &facts.references {
+                    if reference.kind != Kind::Data {
+                        continue;
+                    }
+                    let Some(from_idx) = reference.from.filter(|&i| i < facts.definitions.len())
+                    else {
+                        continue;
+                    };
+                    let id = origin + from_idx;
+                    let full_lower = reference.name.to_ascii_lowercase();
+                    let entry = symbols.prisma_tables.entry(full_lower.clone()).or_default();
+                    if !entry.contains(&id) {
+                        entry.push(id);
+                    }
+                    let short = reference
+                        .name
+                        .rsplit_once('.')
+                        .map_or(reference.name.as_str(), |(_, s)| s);
+                    let short_lower = short.to_ascii_lowercase();
+                    if short_lower != full_lower {
+                        let entry = symbols.prisma_tables.entry(short_lower).or_default();
+                        if !entry.contains(&id) {
+                            entry.push(id);
+                        }
+                    }
+                    let compact = compact_ident_ascii(short);
+                    if !compact.is_empty() {
+                        let entry = symbols.prisma_tables_compact.entry(compact).or_default();
+                        if !entry.contains(&id) {
+                            entry.push(id);
+                        }
+                    }
+                    symbols.prisma_mapped_tables.push((
+                        id,
+                        reference.name.as_str(),
+                        file.as_str(),
+                        reference.line,
+                    ));
+                }
+            } else if matches!(facts.language, IdlLanguage::OpenApi | IdlLanguage::Protobuf) {
+                let (by_method, by_path) = if facts.language == IdlLanguage::OpenApi {
+                    (
+                        &mut symbols.openapi_routes_by_method,
+                        &mut symbols.openapi_routes_by_path,
+                    )
+                } else {
+                    (
+                        &mut symbols.proto_routes_by_method,
+                        &mut symbols.proto_routes_by_path,
+                    )
+                };
                 for route in &facts.routes {
                     if route.handler >= facts.definitions.len() {
                         continue;
                     }
                     let id = origin + route.handler;
-                    let m_entry = symbols
-                        .openapi_routes_by_method
+                    let m_entry = by_method
                         .entry((route.method, route.path.clone()))
                         .or_default();
                     if !m_entry.contains(&id) {
                         m_entry.push(id);
                     }
-                    let p_entry = symbols
-                        .openapi_routes_by_path
-                        .entry(route.path.clone())
-                        .or_default();
+                    let p_entry = by_path.entry(route.path.clone()).or_default();
                     if !p_entry.contains(&id) {
                         p_entry.push(id);
                     }
@@ -3121,6 +3248,10 @@ impl Index {
                     let n_entry = self.by_name.entry(addr.clone()).or_default();
                     if !n_entry.contains(&id) {
                         n_entry.push(id);
+                    }
+                    let ch_entry = symbols.asyncapi_channels.entry(addr.as_str()).or_default();
+                    if !ch_entry.contains(&id) {
+                        ch_entry.push(id);
                     }
                     if let Some(compact) = compact_topic_ident(addr) {
                         let entry = symbols
@@ -3220,6 +3351,22 @@ impl Index {
                 }
             }
 
+            if facts.language == IdlLanguage::Protobuf
+                && !facts.routes.is_empty()
+                && !symbols.openapi_routes_by_path.is_empty()
+            {
+                for route in &facts.routes {
+                    if route.handler >= facts.definitions.len() {
+                        continue;
+                    }
+                    if let Some(ep_id) = symbols.resolve_openapi_route(route.method, &route.path) {
+                        let rpc_id = origin + route.handler;
+                        let line = facts.definitions[route.handler].declaration;
+                        attach(rpc_id, ep_id, Kind::Route, line, true);
+                    }
+                }
+            }
+
             let lookup_in_imported = |path_or_name: &str| -> Option<usize> {
                 let mut matches = Vec::new();
                 for &imp_file in &imported_files {
@@ -3246,129 +3393,135 @@ impl Index {
                     }
                 };
                 let name = reference.name.as_str();
-                let resolution =
-                    match reference
-                        .target
-                        .filter(|&target| target < facts.definitions.len())
-                    {
-                        Some(target) => Some((origin + target, false)),
-                        None => match facts.language {
-                            IdlLanguage::Protobuf => {
-                                let is_wkt = reference.qualifier.as_deref().is_some_and(|q| {
-                                    q == "google.protobuf" || q.starts_with("google.protobuf.")
-                                });
-                                if is_wkt {
-                                    let mut matches = Vec::new();
-                                    for &imp_file in &imported_files {
-                                        let norm = imp_file.replace('\\', "/");
-                                        if (norm.starts_with("google/protobuf/")
-                                            || norm.contains("/google/protobuf/"))
-                                            && let Some(ids) = by_file_path.get(&(imp_file, name))
-                                        {
-                                            matches.extend_from_slice(ids);
-                                        }
+                let resolution = match reference
+                    .target
+                    .filter(|&target| target < facts.definitions.len())
+                {
+                    Some(target) => Some((origin + target, false)),
+                    None => match facts.language {
+                        IdlLanguage::Protobuf => {
+                            let is_wkt = reference.qualifier.as_deref().is_some_and(|q| {
+                                q == "google.protobuf" || q.starts_with("google.protobuf.")
+                            });
+                            if is_wkt {
+                                let mut matches = Vec::new();
+                                for &imp_file in &imported_files {
+                                    let norm = imp_file.replace('\\', "/");
+                                    if (norm.starts_with("google/protobuf/")
+                                        || norm.contains("/google/protobuf/"))
+                                        && let Some(ids) = by_file_path.get(&(imp_file, name))
+                                    {
+                                        matches.extend_from_slice(ids);
                                     }
-                                    unique(matches.into_iter()).map(|id| (id, false))
-                                } else {
-                                    let owner_path = reference
-                                        .from
-                                        .and_then(|id| facts.definitions.get(id))
-                                        .map(|def| def.path.as_str());
-                                    let mut hit: Option<(usize, bool)> = None;
-                                    if let Some(qual) = reference.qualifier.as_deref() {
-                                        // Try progressively stripping leading package segments
-                                        // (e.g. `acme.v1.Outer.Inner` -> `Outer::Inner`).
-                                        let mut tail = Some(qual);
-                                        while let Some(q) = tail {
-                                            let nested_path =
-                                                format!("{}::{name}", q.replace('.', "::"));
-                                            if let Some(id) = only(
-                                                by_file_path.get(&(file, nested_path.as_str())),
-                                            ) {
-                                                hit = Some((id, false));
-                                                break;
-                                            }
-                                            if let Some(id) = lookup_in_imported(&nested_path) {
-                                                hit = Some((id, false));
-                                                break;
-                                            }
-                                            tail = q.split_once('.').map(|(_, rest)| rest);
-                                        }
-                                    } else if let Some(mut scope) = owner_path {
-                                        // Check enclosing nested scopes inside the same file first.
-                                        loop {
-                                            let nested_path = format!("{scope}::{name}");
-                                            if let Some(id) = only(
-                                                by_file_path.get(&(file, nested_path.as_str())),
-                                            ) {
-                                                hit = Some((id, false));
-                                                break;
-                                            }
-                                            match scope.rsplit_once("::") {
-                                                Some((parent, _)) => scope = parent,
-                                                None => break,
-                                            }
-                                        }
-                                    }
-                                    if hit.is_none() && reference.qualifier.is_none() {
-                                        hit = only(by_file_path.get(&(file, name)))
-                                            .map(|id| (id, false));
-                                    }
-                                    if hit.is_none() {
-                                        hit = lookup_in_imported(name).map(|id| (id, false));
-                                    }
-                                    if hit.is_none() {
-                                        hit = only(by_lang_top.get(&(IdlLanguage::Protobuf, name)))
-                                            .map(|id| (id, true));
-                                    }
-                                    hit
                                 }
+                                unique(matches.into_iter()).map(|id| (id, false))
+                            } else {
+                                let owner_path = reference
+                                    .from
+                                    .and_then(|id| facts.definitions.get(id))
+                                    .map(|def| def.path.as_str());
+                                let mut hit: Option<(usize, bool)> = None;
+                                if let Some(qual) = reference.qualifier.as_deref() {
+                                    // Try progressively stripping leading package segments
+                                    // (e.g. `acme.v1.Outer.Inner` -> `Outer::Inner`).
+                                    let mut tail = Some(qual);
+                                    while let Some(q) = tail {
+                                        let nested_path =
+                                            format!("{}::{name}", q.replace('.', "::"));
+                                        if let Some(id) =
+                                            only(by_file_path.get(&(file, nested_path.as_str())))
+                                        {
+                                            hit = Some((id, false));
+                                            break;
+                                        }
+                                        if let Some(id) = lookup_in_imported(&nested_path) {
+                                            hit = Some((id, false));
+                                            break;
+                                        }
+                                        tail = q.split_once('.').map(|(_, rest)| rest);
+                                    }
+                                } else if let Some(mut scope) = owner_path {
+                                    // Check enclosing nested scopes inside the same file first.
+                                    loop {
+                                        let nested_path = format!("{scope}::{name}");
+                                        if let Some(id) =
+                                            only(by_file_path.get(&(file, nested_path.as_str())))
+                                        {
+                                            hit = Some((id, false));
+                                            break;
+                                        }
+                                        match scope.rsplit_once("::") {
+                                            Some((parent, _)) => scope = parent,
+                                            None => break,
+                                        }
+                                    }
+                                }
+                                if hit.is_none() && reference.qualifier.is_none() {
+                                    hit =
+                                        only(by_file_path.get(&(file, name))).map(|id| (id, false));
+                                }
+                                if hit.is_none() {
+                                    hit = lookup_in_imported(name).map(|id| (id, false));
+                                }
+                                if hit.is_none() {
+                                    hit = only(by_lang_top.get(&(IdlLanguage::Protobuf, name)))
+                                        .map(|id| (id, true));
+                                }
+                                hit
                             }
-                            IdlLanguage::GraphQl | IdlLanguage::Prisma => {
+                        }
+                        IdlLanguage::GraphQl | IdlLanguage::Prisma => {
+                            if facts.language == IdlLanguage::Prisma && reference.kind == Kind::Data
+                            {
+                                None
+                            } else {
                                 only(by_file_path.get(&(file, name)))
                                     .or_else(|| only(by_lang_top.get(&(facts.language, name))))
                                     .or_else(|| only(by_lang_all.get(&(facts.language, name))))
                                     .map(|id| (id, false))
                             }
-                            IdlLanguage::OpenApi => {
-                                if let Some(ext_path) = reference.qualifier.as_deref() {
-                                    openapi_import_target(file, ext_path, &units)
-                                        .and_then(|target| only(by_file_path.get(&(target, name))))
-                                        .map(|id| (id, false))
-                                } else {
-                                    only(by_file_path.get(&(file, name))).map(|id| (id, false))
-                                }
+                        }
+                        IdlLanguage::OpenApi => {
+                            if let Some(ext_path) = reference.qualifier.as_deref() {
+                                openapi_import_target(file, ext_path, &units)
+                                    .and_then(|target| only(by_file_path.get(&(target, name))))
+                                    .map(|id| (id, false))
+                            } else {
+                                only(by_file_path.get(&(file, name))).map(|id| (id, false))
                             }
-                            IdlLanguage::AsyncApi => {
-                                if let Some(ext_ref) = reference.qualifier.as_deref() {
-                                    let (ext_path, kind_hint) = match ext_ref.rsplit_once('#') {
-                                        Some((p, k))
-                                            if matches!(
-                                                k,
-                                                "channel" | "operation" | "message" | "schema"
-                                            ) =>
-                                        {
-                                            (p, Some(k))
-                                        }
-                                        _ => (ext_ref, None),
-                                    };
-                                    asyncapi_import_target(file, ext_path, &units)
-                                        .and_then(|target| {
-                                            let ids = by_file_path.get(&(target, name))?;
-                                            only(Some(ids)).or_else(|| {
-                                                let want = kind_hint?;
-                                                unique(ids.iter().copied().filter(|&id| {
+                        }
+                        IdlLanguage::AsyncApi => {
+                            if let Some(ext_ref) = reference.qualifier.as_deref() {
+                                let (ext_path, kind_hint) = match ext_ref.rsplit_once('#') {
+                                    Some((p, k))
+                                        if matches!(
+                                            k,
+                                            "channel" | "operation" | "message" | "schema"
+                                        ) =>
+                                    {
+                                        (p, Some(k))
+                                    }
+                                    _ => (ext_ref, None),
+                                };
+                                asyncapi_import_target(file, ext_path, &units)
+                                    .and_then(|target| {
+                                        let ids = by_file_path.get(&(target, name))?;
+                                        only(Some(ids)).or_else(|| {
+                                            let want = kind_hint?;
+                                            unique(
+                                                ids.iter().copied().filter(|&id| {
                                                     self.definitions[id].kind == want
-                                                }))
-                                            })
+                                                }),
+                                            )
                                         })
-                                        .map(|id| (id, false))
-                                } else {
-                                    only(by_file_path.get(&(file, name))).map(|id| (id, false))
-                                }
+                                    })
+                                    .map(|id| (id, false))
+                            } else {
+                                only(by_file_path.get(&(file, name))).map(|id| (id, false))
                             }
-                        },
-                    };
+                        }
+                    },
+                };
                 if let Some((to, inferred)) = resolution
                     && to != from
                 {
@@ -4555,11 +4708,14 @@ struct IdlSymbols<'a> {
     prisma_models: Vec<usize>,
     prisma_tables: BTreeMap<String, Vec<usize>>,
     prisma_tables_compact: BTreeMap<String, Vec<usize>>,
+    prisma_mapped_tables: Vec<(usize, &'a str, &'a str, usize)>,
     openapi_schemas: BTreeMap<&'a str, Vec<usize>>,
     openapi_ops: BTreeMap<&'a str, Vec<usize>>,
     openapi_ops_compact: BTreeMap<String, Vec<usize>>,
     openapi_routes_by_method: BTreeMap<(Option<HttpMethod>, String), Vec<usize>>,
     openapi_routes_by_path: BTreeMap<String, Vec<usize>>,
+    proto_routes_by_method: BTreeMap<(Option<HttpMethod>, String), Vec<usize>>,
+    proto_routes_by_path: BTreeMap<String, Vec<usize>>,
     asyncapi_schemas: BTreeMap<&'a str, Vec<usize>>,
     asyncapi_messages: BTreeMap<&'a str, Vec<usize>>,
     asyncapi_ops: BTreeMap<&'a str, Vec<usize>>,
@@ -4572,8 +4728,10 @@ impl<'a> IdlSymbols<'a> {
     fn is_empty(&self) -> bool {
         self.top_by_name.is_empty()
             && self.member_by_owner.is_empty()
+            && self.prisma_mapped_tables.is_empty()
             && self.openapi_ops.is_empty()
             && self.openapi_routes_by_path.is_empty()
+            && self.proto_routes_by_path.is_empty()
             && self.asyncapi_ops.is_empty()
             && self.asyncapi_channels.is_empty()
     }
@@ -4582,6 +4740,10 @@ impl<'a> IdlSymbols<'a> {
         !self.openapi_routes_by_path.is_empty()
             || !self.openapi_schemas.is_empty()
             || !self.openapi_ops.is_empty()
+    }
+
+    fn has_idl_routes(&self) -> bool {
+        !self.openapi_routes_by_path.is_empty() || !self.proto_routes_by_path.is_empty()
     }
 
     fn has_asyncapi(&self) -> bool {
@@ -4598,6 +4760,39 @@ impl<'a> IdlSymbols<'a> {
             method,
             path,
         )
+    }
+
+    fn resolve_proto_route(&self, method: Option<HttpMethod>, path: &str) -> Option<usize> {
+        resolve_route_target(
+            &self.proto_routes_by_method,
+            &self.proto_routes_by_path,
+            method,
+            path,
+        )
+    }
+
+    fn resolve_idl_routes(&self, method: Option<HttpMethod>, path: &str) -> [Option<usize>; 2] {
+        [
+            self.resolve_openapi_route(method, path),
+            self.resolve_proto_route(method, path),
+        ]
+    }
+
+    fn resolve_channel(&self, name: &str) -> Option<(usize, bool)> {
+        if self.asyncapi_channels.is_empty() && self.asyncapi_channels_compact.is_empty() {
+            return None;
+        }
+        let is_topic_like =
+            name.contains(['.', '/', '-', ':']) || compact_topic_ident(name).is_some();
+        if !is_topic_like {
+            return None;
+        }
+        only(self.asyncapi_channels.get(name))
+            .or_else(|| {
+                let compact = compact_topic_ident(name)?;
+                only(self.asyncapi_channels_compact.get(&compact))
+            })
+            .map(|id| (id, true))
     }
 
     fn resolve_operation(&self, name: &str) -> Option<(usize, bool)> {
@@ -4662,6 +4857,8 @@ impl<'a> IdlSymbols<'a> {
         const SUFFIXES: &[&str] = &[
             "BlockingStub",
             "FutureStub",
+            "PromiseClient",
+            "GrpcClient",
             "Resolvers",
             "Resolver",
             "Client",
@@ -4695,10 +4892,12 @@ impl<'a> IdlSymbols<'a> {
     }
 
     fn resolve_prisma_table(&self, name: &str) -> Option<(usize, bool)> {
+        let full_lower = name.to_ascii_lowercase();
         let short = name.rsplit_once('.').map_or(name, |(_, s)| s);
         let lower = short.to_ascii_lowercase();
         let compact = compact_ident_ascii(short);
-        only(self.prisma_tables.get(&lower))
+        only(self.prisma_tables.get(&full_lower))
+            .or_else(|| only(self.prisma_tables.get(&lower)))
             .or_else(|| only(self.prisma_tables_compact.get(&compact)))
             .or_else(|| {
                 let mut hits = Vec::new();
@@ -18977,6 +19176,264 @@ mod tests {
                     "{label}: ambiguous inline namespaces must not bridge"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn p0g_wires_asyncapi_topics_prisma_map_proto_http_graphql_and_grpc_clients() {
+        assert_eq!(FACTS_VERSION, 37);
+
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+
+        // 1. AsyncAPI 3.x channel with address `orders.created` + AsyncAPI 2.x `orders/shipped`.
+        write(
+            "spec/asyncapi.yaml",
+            concat!(
+                "asyncapi: 3.0.0\n",
+                "info:\n",
+                "  title: Orders Events\n",
+                "  version: 1.0.0\n",
+                "channels:\n",
+                "  ordersCreated:\n",
+                "    address: orders.created\n",
+                "  ordersShipped:\n",
+                "    address: orders/shipped\n",
+                "operations:\n",
+                "  publishOrderCreated:\n",
+                "    action: send\n",
+                "    channel:\n",
+                "      $ref: '#/channels/ordersCreated'\n",
+            ),
+        );
+
+        // 2. Prisma `@@map("purchase_orders")` and `@@schema("billing") + @@map("customer_invoices")` <-> SQL.
+        write(
+            "prisma/schema.prisma",
+            concat!(
+                "model Order {\n",
+                "  id Int @id\n",
+                "  @@map(\"purchase_orders\")\n",
+                "}\n",
+                "model Invoice {\n",
+                "  id Int @id\n",
+                "  @@schema(\"billing\")\n",
+                "  @@map(\"customer_invoices\")\n",
+                "}\n",
+                "model AuditLog {\n",
+                "  id Int @id\n",
+                "  @@map(\"audit_entries\")\n",
+                "}\n",
+            ),
+        );
+        write(
+            "db/schema.sql",
+            concat!(
+                "CREATE TABLE purchase_orders (id INT PRIMARY KEY);\n",
+                "CREATE TABLE billing.customer_invoices (id INT PRIMARY KEY);\n",
+            ),
+        );
+
+        // 3. Protobuf with `option (google.api.http)` AND OpenAPI sharing `POST /v1/orders`.
+        write(
+            "proto/orders.proto",
+            concat!(
+                "syntax = \"proto3\";\n",
+                "package acme.v1;\n",
+                "message CreateOrderRequest { string sku = 1; }\n",
+                "message OrderReply { string id = 1; }\n",
+                "service OrderService {\n",
+                "  rpc CreateOrder(CreateOrderRequest) returns (OrderReply) {\n",
+                "    option (google.api.http) = {\n",
+                "      post: \"/v1/orders\"\n",
+                "      body: \"*\"\n",
+                "    };\n",
+                "  }\n",
+                "}\n",
+            ),
+        );
+        write(
+            "spec/openapi.yaml",
+            concat!(
+                "openapi: 3.0.3\n",
+                "info:\n",
+                "  title: Orders API\n",
+                "  version: 1.0.0\n",
+                "paths:\n",
+                "  /v1/orders:\n",
+                "    post:\n",
+                "      operationId: createOrderHttp\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+            ),
+        );
+
+        // 4. GraphQL schema + competing unrelated TS `OrderRepo::getOrder` / `OrderRepo::cancelOrder`.
+        write(
+            "schema/orders.graphql",
+            concat!(
+                "type OrderView { id: ID! }\n",
+                "type Query { getOrder(id: ID!): OrderView }\n",
+                "type Mutation { cancelOrder(id: ID!): OrderView }\n",
+            ),
+        );
+        write(
+            "web/repo.ts",
+            concat!(
+                "export class OrderRepo {\n",
+                "  getOrder(id: string) { return id; }\n",
+                "  cancelOrder(id: string) { return id; }\n",
+                "}\n",
+            ),
+        );
+        write(
+            "web/client.ts",
+            concat!(
+                "import { gql } from '@apollo/client';\n",
+                "import { OrderServicePromiseClient, OrderServiceGrpcClient } from './orders_grpc_web_pb';\n",
+                "export async function emitOrderCreated(producer: any) {\n",
+                "  return producer.send({ topic: 'orders.created', messages: [] });\n",
+                "}\n",
+                "export async function emitOrderShipped(producer: any) {\n",
+                "  return producer.send({ topic: 'orders.shipped', messages: [] });\n",
+                "}\n",
+                "export async function postOrderRest() {\n",
+                "  return fetch('/v1/orders', { method: 'POST' });\n",
+                "}\n",
+                "export function fetchOrderGql() {\n",
+                "  return gql`query { getOrder(id: \"1\") { id } }`;\n",
+                "}\n",
+                "export function cancelOrderGql() {\n",
+                "  return gql`mutation { cancelOrder(id: \"1\") { id } }`;\n",
+                "}\n",
+                "export function callPromiseClient(client: OrderServicePromiseClient, req: CreateOrderRequest) {\n",
+                "  return client.createOrder(req);\n",
+                "}\n",
+                "export function callGrpcClient(client: OrderServiceGrpcClient, req: CreateOrderRequest) {\n",
+                "  return client.createOrder(req);\n",
+                "}\n",
+                "export function loadAuditEntries(db: any) {\n",
+                "  return db.selectFrom('audit_entries').selectAll();\n",
+                "}\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        let ch_created = index.select("spec/asyncapi.yaml::ordersCreated").unwrap();
+        let ch_shipped = index.select("spec/asyncapi.yaml::ordersShipped").unwrap();
+        let prisma_order = index.select("prisma/schema.prisma::Order").unwrap();
+        let prisma_invoice = index.select("prisma/schema.prisma::Invoice").unwrap();
+        let prisma_audit = index.select("prisma/schema.prisma::AuditLog").unwrap();
+        let proto_rpc = index.select("OrderService::CreateOrder").unwrap();
+        let oa_post = index.select("createOrderHttp").unwrap();
+        let gql_query = index.select("Query::getOrder").unwrap();
+        let gql_mut = index.select("Mutation::cancelOrder").unwrap();
+
+        // Protobuf `option (google.api.http)` links directly to OpenAPI route too!
+        assert!(
+            index
+                .outgoing(proto_rpc)
+                .any(|e| e.to == oa_post && e.kind == Kind::Route),
+            "Protobuf google.api.http rpc should link to OpenAPI endpoint"
+        );
+
+        if Grammar::Sql.is_available() {
+            let sql_po = index.select("db/schema.sql::purchase_orders").unwrap();
+            let sql_inv = index
+                .select("db/schema.sql::billing.customer_invoices")
+                .unwrap();
+            assert!(
+                index
+                    .outgoing(prisma_order)
+                    .any(|e| e.to == sql_po && e.kind == Kind::Data),
+                "Prisma @@map(\"purchase_orders\") must emit Kind::Data edge to SQL table"
+            );
+            assert!(
+                index
+                    .outgoing(prisma_invoice)
+                    .any(|e| e.to == sql_inv && e.kind == Kind::Data),
+                "Prisma @@schema(\"billing\") + @@map(\"customer_invoices\") must emit Kind::Data edge to SQL table"
+            );
+        }
+
+        if Grammar::TypeScript.is_available() {
+            let emit_created = index.select("emitOrderCreated").unwrap();
+            let emit_shipped = index.select("emitOrderShipped").unwrap();
+            assert!(
+                index
+                    .outgoing(emit_created)
+                    .any(|e| e.to == ch_created && e.kind == Kind::Reference),
+                "producer.send({{ topic: 'orders.created' }}) must link to AsyncAPI channel"
+            );
+            assert!(
+                index
+                    .outgoing(emit_shipped)
+                    .any(|e| e.to == ch_shipped && e.kind == Kind::Reference),
+                "producer.send({{ topic: 'orders.shipped' }}) must link via compact topic to orders/shipped"
+            );
+
+            let post_rest = index.select("postOrderRest").unwrap();
+            assert!(
+                index
+                    .outgoing(post_rest)
+                    .any(|e| e.to == proto_rpc && e.kind == Kind::Route),
+                "fetch('/v1/orders', POST) must link to Protobuf google.api.http rpc even alongside OpenAPI"
+            );
+            assert!(
+                index
+                    .outgoing(post_rest)
+                    .any(|e| e.to == oa_post && e.kind == Kind::Route),
+                "fetch('/v1/orders', POST) must still link to OpenAPI endpoint too"
+            );
+
+            let repo_get = index.select("OrderRepo::getOrder").unwrap();
+            let repo_cancel = index.select("OrderRepo::cancelOrder").unwrap();
+            let gql_q_fn = index.select("fetchOrderGql").unwrap();
+            let gql_m_fn = index.select("cancelOrderGql").unwrap();
+            assert!(
+                index.outgoing(gql_q_fn).any(|e| e.to == gql_query),
+                "TS gql`query {{ getOrder }}` must resolve to GraphQL Query::getOrder"
+            );
+            assert!(
+                !index.outgoing(gql_q_fn).any(|e| e.to == repo_get),
+                "TS OrderRepo::getOrder must NOT hijack gql`query {{ getOrder }}`"
+            );
+            assert!(
+                index.outgoing(gql_m_fn).any(|e| e.to == gql_mut),
+                "TS gql`mutation {{ cancelOrder }}` must resolve to GraphQL Mutation::cancelOrder"
+            );
+            assert!(
+                !index.outgoing(gql_m_fn).any(|e| e.to == repo_cancel),
+                "TS OrderRepo::cancelOrder must NOT hijack gql`mutation {{ cancelOrder }}`"
+            );
+
+            let promise_fn = index.select("callPromiseClient").unwrap();
+            let grpc_fn = index.select("callGrpcClient").unwrap();
+            assert!(
+                index.outgoing(promise_fn).any(|e| e.to == proto_rpc),
+                "OrderServicePromiseClient.createOrder must link to OrderService::CreateOrder"
+            );
+            assert!(
+                index.outgoing(grpc_fn).any(|e| e.to == proto_rpc),
+                "OrderServiceGrpcClient.createOrder must link to OrderService::CreateOrder"
+            );
+
+            // ORM query for Prisma @@map("audit_entries") resolves to Prisma AuditLog even without SQL table!
+            let audit_fn = index.select("loadAuditEntries").unwrap();
+            assert!(
+                index
+                    .outgoing(audit_fn)
+                    .any(|e| e.to == prisma_audit && e.kind == Kind::Data),
+                "ORM query for 'audit_entries' must resolve to Prisma @@map model AuditLog"
+            );
         }
     }
 }

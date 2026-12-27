@@ -262,8 +262,9 @@ fn resolve(workspace: &Workspace, given: &str, root_given: bool) -> Result<Targe
             .strip_prefix(&workspace.root)
             .ok()
             .is_some_and(|rel| {
-                rel.components()
-                    .any(|part| matches!(part, Component::Normal(seg) if seg == ".justless"))
+                rel.components().any(|part| {
+                    matches!(part, Component::Normal(seg) if seg.eq_ignore_ascii_case(".justless"))
+                })
             })
         {
             bail!("--path {given} is outside the workspace");
@@ -286,10 +287,9 @@ fn resolve(workspace: &Workspace, given: &str, root_given: bool) -> Result<Targe
             outside = true;
             continue;
         };
-        if relative
-            .components()
-            .any(|part| matches!(part, Component::Normal(seg) if seg == ".justless"))
-        {
+        if relative.components().any(
+            |part| matches!(part, Component::Normal(seg) if seg.eq_ignore_ascii_case(".justless")),
+        ) {
             bail!("--path {given} is outside the workspace");
         }
         let relative = relative
@@ -767,7 +767,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches, root_given: bool) -> Res
     let in_scope: Vec<&String> = index
         .files
         .keys()
-        .filter(|file| scope.contains(file) && !justless_core::text::secret_path(Path::new(file)))
+        .filter(|file| scope.contains(file) && !crate::lookup::chunks::is_secret_file(file))
         .collect();
     let after = match matches.value_of("after") {
         None => None,
@@ -966,6 +966,7 @@ fn scan(
         let mut cursor = 0usize;
         let mut line_no = 1usize;
         let mut counted_to = 0usize;
+        let mut secret_mask: Option<Vec<bool>> = None;
 
         while cursor < bytes.len() {
             let rel = if insensitive {
@@ -999,6 +1000,19 @@ fn scan(
                 cursor = next_cursor;
                 continue;
             }
+            line_no += bytes[counted_to..line_start]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            counted_to = line_start;
+            let mask = secret_mask.get_or_insert_with(|| {
+                let all_lines: Vec<&str> = text.lines().collect();
+                crate::lookup::chunks::secret_content_lines(file, &all_lines)
+            });
+            if mask.get(line_no - 1) == Some(&true) {
+                cursor = next_cursor;
+                continue;
+            }
             any = true;
             found.total += 1;
             if file_before {
@@ -1006,23 +1020,16 @@ fn scan(
                 cursor = next_cursor;
                 continue;
             }
-            if file_is_stop || found.page.len() < limit {
-                line_no += bytes[counted_to..line_start]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count();
-                counted_to = line_start;
-                if file_is_stop && line_no <= stop_line {
-                    found.before += 1;
-                } else if found.page.len() < limit {
-                    found.page.push(Hit::from_line(
-                        (*file).clone(),
-                        line_no,
-                        &text[line_start..line_end],
-                        abs_pos - line_start,
-                        term.len(),
-                    ));
-                }
+            if file_is_stop && line_no <= stop_line {
+                found.before += 1;
+            } else if found.page.len() < limit {
+                found.page.push(Hit::from_line(
+                    (*file).clone(),
+                    line_no,
+                    &text[line_start..line_end],
+                    abs_pos - line_start,
+                    term.len(),
+                ));
             }
             cursor = next_cursor;
         }
@@ -2408,5 +2415,101 @@ fn a() {
             "{err_missing}"
         );
         assert_eq!(resolve(&ws, "lib.rs", true).unwrap().relative, "lib.rs");
+    }
+
+    #[test]
+    fn find_refuses_tfvars_k8s_secret_and_case_insensitive_justless() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("infra")).unwrap();
+        fs::create_dir_all(root.join("k8s")).unwrap();
+        fs::create_dir_all(root.join(".justless/runs/r1")).unwrap();
+
+        let tfvars_val = ["FindTfvars", "Canary91x"].concat();
+        let k8s_val = ["FindK8s", "Canary92x"].concat();
+        let kube_val = ["FindKube", "Canary93x"].concat();
+
+        fs::write(
+            root.join("infra/prod.tfvars"),
+            format!("db_pass{} = \"{tfvars_val}\"\n", "word"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("terraform.tfstate"),
+            format!("{{\"val\": \"{tfvars_val}\"}}\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("kubeconfig"),
+            format!("tok{}en: {kube_val}\n", ""),
+        )
+        .unwrap();
+        fs::write(
+            root.join("k8s/db-secret.yaml"),
+            format!(
+                "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\ndata:\n  DB_PASS: {k8s_val}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("k8s/manifest.yaml"),
+            format!(
+                concat!(
+                    "apiVersion: v1\n",
+                    "kind: Secret\n",
+                    "metadata:\n",
+                    "  name: manifest-creds\n",
+                    "data:\n",
+                    "  DB_PASS: {val}\n",
+                ),
+                val = k8s_val
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("notes.txt"), "safe marker line\n").unwrap();
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        // Case-insensitive `.justless` paths must be rejected identically.
+        for bad in [".JUSTLESS", ".Justless/runs/r1", "sub/../.JUSTLESS/foo"] {
+            let err = resolve(&ws, bad, true)
+                .err()
+                .unwrap_or_else(|| panic!("expected `{bad}` to be rejected"))
+                .to_string();
+            assert!(
+                err.ends_with("is outside the workspace"),
+                "`{bad}` unexpected error: {err}"
+            );
+        }
+
+        let scope = Scope::new(&ws, &index, &[], &[], true).unwrap();
+        let in_scope: Vec<&String> = index
+            .files
+            .keys()
+            .filter(|file| scope.contains(file) && !crate::lookup::chunks::is_secret_file(file))
+            .collect();
+        for forbidden_file in [
+            "infra/prod.tfvars",
+            "terraform.tfstate",
+            "kubeconfig",
+            "k8s/db-secret.yaml",
+        ] {
+            assert!(
+                !in_scope.iter().any(|f| f.as_str() == forbidden_file),
+                "{forbidden_file} must be excluded from find scope: {in_scope:?}"
+            );
+        }
+
+        // K8s Secret value inside non-secret-named manifest.yaml is also refused by scan()!
+        let found_secret = scan(&ws, &index, &in_scope, &k8s_val, false, None, 10);
+        assert_eq!(
+            found_secret.total, 0,
+            "K8s Secret value inside k8s/manifest.yaml must yield zero find hits"
+        );
+        // Safe metadata line (`manifest-creds`) still matches normally!
+        let found_meta = scan(&ws, &index, &in_scope, "manifest-creds", false, None, 10);
+        assert_eq!(found_meta.total, 1);
+        assert_eq!(found_meta.page[0].file, "k8s/manifest.yaml");
     }
 }

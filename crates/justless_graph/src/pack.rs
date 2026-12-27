@@ -230,20 +230,23 @@ fn excerpt(
     memory: Option<&mut Memory>,
 ) {
     shown_files.insert(file.to_owned());
-    if justless_core::text::secret_path(Path::new(file)) {
+    if crate::lookup::chunks::is_secret_file(file) {
         return;
     }
     let Some(source) = cache.get_or_try_read(workspace, file) else {
         return;
     };
+    let all_lines: Vec<&str> = source.text.lines().collect();
+    let masked = crate::lookup::chunks::secret_content_lines(file, &all_lines);
     let first = from.max(1);
     let max_end = to.max(first).min(first.saturating_add(2));
     let mut lines: Vec<String> = Vec::with_capacity(3);
     for line_no in first..=max_end {
-        // The excerpt stops before a line the redactor would hide.
+        // The excerpt stops before a line the redactor, PEM scanner, or K8s
+        // Secret guard would hide.
         let Some(line) = source
             .line(line_no)
-            .filter(|line| !justless_core::redact::finds_secret(line))
+            .filter(|_| masked.get(line_no - 1) != Some(&true))
         else {
             break;
         };
@@ -662,12 +665,16 @@ fn has_file_dot(fragment: &str) -> bool {
     })
 }
 
-fn fallback_preview_lines(text: &str, is_doc: bool) -> Vec<(usize, String)> {
+fn fallback_preview_lines(
+    all_lines: &[&str],
+    masked: &[bool],
+    is_doc: bool,
+) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     if is_doc {
-        for (i, line) in text.lines().enumerate() {
+        for (i, &line) in all_lines.iter().enumerate() {
             let trimmed = line.trim();
-            if trimmed.starts_with('#') && !justless_core::redact::finds_secret(line) {
+            if trimmed.starts_with('#') && masked.get(i) != Some(&true) {
                 out.push((i + 1, short(trimmed, 160)));
                 if out.len() >= 3 {
                     return out;
@@ -676,9 +683,9 @@ fn fallback_preview_lines(text: &str, is_doc: bool) -> Vec<(usize, String)> {
         }
     }
     if out.is_empty() {
-        for (i, line) in text.lines().enumerate() {
+        for (i, &line) in all_lines.iter().enumerate() {
             let trimmed = line.trim();
-            if !trimmed.is_empty() && !justless_core::redact::finds_secret(line) {
+            if !trimmed.is_empty() && masked.get(i) != Some(&true) {
                 out.push((i + 1, short(trimmed, 160)));
                 if out.len() >= 3 {
                     break;
@@ -785,13 +792,15 @@ fn passages(
     let mut covered: Vec<usize> = Vec::with_capacity(needles.len());
     for (_, _, file) in files.into_iter().take(96) {
         // A pack can run without approval, so credentials never reach it.
-        if justless_core::text::secret_path(Path::new(file)) {
+        if crate::lookup::chunks::is_secret_file(file) {
             continue;
         }
         let Some(cached) = cache.get_or_try_read(workspace, file) else {
             continue;
         };
         let text = cached.text.as_str();
+        let all_lines: Vec<&str> = text.lines().collect();
+        let masked = crate::lookup::chunks::secret_content_lines(file, &all_lines);
         // Definitions carry the names in source files, including a file entry
         // for most languages, so only a file without any is ranked by its name.
         let bare = !query.defined_files.contains(file.as_str());
@@ -805,8 +814,11 @@ fn passages(
         let mut counts = vec![0; needles.len()];
         let mut lines = Vec::new();
         let mut length = 0usize;
-        for (i, line) in text.lines().enumerate() {
+        for (i, &line) in all_lines.iter().enumerate() {
             length += 1;
+            if masked.get(i) == Some(&true) {
+                continue;
+            }
             fold_lowercase_into(line, &mut folded);
             covered.clear();
             for (n, needle) in needles.iter().enumerate() {
@@ -815,7 +827,7 @@ fn passages(
                     counts[n] += 1;
                 }
             }
-            if !covered.is_empty() && !justless_core::redact::finds_secret(line) {
+            if !covered.is_empty() {
                 lines.push((i + 1, covered.clone(), line.trim().to_owned()));
             }
         }
@@ -856,7 +868,7 @@ fn passages(
         };
         let file_is_doc = is_doc_file(file);
         let fallback = if lines.is_empty() && bare && !named.is_empty() {
-            fallback_preview_lines(text, file_is_doc)
+            fallback_preview_lines(&all_lines, &masked, file_is_doc)
         } else {
             Vec::new()
         };
@@ -1373,11 +1385,19 @@ fn expand_rust_modules(
                     .push(m);
             }
             for (file, members_in_file) in by_file {
+                if crate::lookup::chunks::is_secret_file(file) {
+                    continue;
+                }
                 let Some(cached) = cache.get_or_try_read(workspace, file) else {
                     continue;
                 };
+                let all_lines: Vec<&str> = cached.text.lines().collect();
+                let masked = crate::lookup::chunks::secret_content_lines(file, &all_lines);
                 let mut line_hits: Vec<(usize, Vec<usize>)> = Vec::new();
-                for (i, line) in cached.text.lines().enumerate() {
+                for (i, &line) in all_lines.iter().enumerate() {
+                    if masked.get(i) == Some(&true) {
+                        continue;
+                    }
                     fold_lowercase_into(line, &mut folded);
                     let mut matched = Vec::new();
                     for (idx, (needle, _)) in other_needles.iter().enumerate() {
@@ -1707,9 +1727,17 @@ fn expand_schema_files(
 
         let mut body_scores: HashMap<usize, usize> = HashMap::new();
         let mut body_rarest: HashMap<usize, usize> = HashMap::new();
-        if has_other_terms && let Some(cached) = cache.get_or_try_read(workspace, file) {
+        if has_other_terms
+            && !crate::lookup::chunks::is_secret_file(file)
+            && let Some(cached) = cache.get_or_try_read(workspace, file)
+        {
+            let all_lines: Vec<&str> = cached.text.lines().collect();
+            let masked = crate::lookup::chunks::secret_content_lines(file, &all_lines);
             let mut line_hits: Vec<(usize, Vec<usize>)> = Vec::new();
-            for (i, line) in cached.text.lines().enumerate() {
+            for (i, &line) in all_lines.iter().enumerate() {
+                if masked.get(i) == Some(&true) {
+                    continue;
+                }
                 fold_lowercase_into(line, &mut folded);
                 let mut matched = Vec::new();
                 for (idx, (needle, _)) in other_needles.iter().enumerate() {
@@ -2064,6 +2092,9 @@ fn pack_report_with_cache(
     let mut name_scores: HashMap<usize, usize> = HashMap::new();
     let mut pure_name_scores: HashMap<usize, usize> = HashMap::new();
     for (id, (def, meta)) in index.definitions.iter().zip(&names).enumerate() {
+        if crate::lookup::chunks::is_secret_file(&def.location.file) {
+            continue;
+        }
         let container = matches!(def.kind.as_str(), "module" | "file");
         let name_stem = stem(&meta.lower);
         let exact = if meta.is_code {
@@ -2531,6 +2562,9 @@ fn pack_report_with_cache(
                 continue;
             }
             let other_def = &index.definitions[other];
+            if crate::lookup::chunks::is_secret_file(&other_def.location.file) {
+                continue;
+            }
             let support_tier = if wants_support || failure_task {
                 !other_def.test
             } else {
@@ -4305,5 +4339,91 @@ mod tests {
                 && oa_pack.contains("src/web/orders.ts::loadPurchaseOrder [function]"),
             "packing OpenAPI endpoint must surface Next.js handler and frontend caller:\n{oa_pack}"
         );
+    }
+
+    #[test]
+    fn pack_refuses_tfvars_kubeconfig_k8s_secret_and_pem_key_lines() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+
+        let tfvars_val = ["TfvarsPack", "Canary91x"].concat();
+        let k8s_val = ["K8sPack", "Canary92x"].concat();
+        let kube_val = ["KubePack", "Canary93x"].concat();
+        let pem_hdr = ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat();
+        let pem_ftr = ["-----END ", "RSA PRIVATE KEY-----"].concat();
+        let pem_body = [
+            "MIIEowIBAA",
+            "KCAQEA7V5k9p3m2n8q4r6s1t0u2v3w4x5y6z7a8b9c0d1e2f3g4h5i",
+        ]
+        .concat();
+
+        write(
+            "infra/prod.tfvars",
+            &format!("db_pass{} = \"{tfvars_val}\"\n", "word"),
+        );
+        write("kubeconfig", &format!("tok{}en: {kube_val}\n", ""));
+        write(
+            "k8s/db-secret.yaml",
+            &format!(
+                "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\ndata:\n  DB_PASS: {k8s_val}\n"
+            ),
+        );
+        // Non-secret filename containing a K8s Secret document.
+        write(
+            "k8s/manifest.yaml",
+            &format!(
+                concat!(
+                    "apiVersion: v1\n",
+                    "kind: Secret\n",
+                    "metadata:\n",
+                    "  name: manifest-creds\n",
+                    "data:\n",
+                    "  DB_PASS: {val}\n",
+                ),
+                val = k8s_val
+            ),
+        );
+        write(
+            "notes.txt",
+            &format!(
+                "Deployment notes for db_password rotation.\n{pem_hdr}\n{pem_body}\n{pem_ftr}\n"
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&workspace).unwrap();
+
+        for query in [
+            "prod.tfvars db_password",
+            tfvars_val.as_str(),
+            "kubeconfig token",
+            "db-secret manifest-creds DB_PASS",
+            k8s_val.as_str(),
+            "Deployment notes db_password rotation",
+        ] {
+            let out = pack_report(&workspace, &index, query, 4096, None)
+                .unwrap()
+                .0
+                .into_string();
+            for forbidden in [
+                "prod.tfvars",
+                "kubeconfig",
+                "db-secret.yaml",
+                tfvars_val.as_str(),
+                k8s_val.as_str(),
+                kube_val.as_str(),
+                pem_body.as_str(),
+            ] {
+                assert!(
+                    !out.contains(forbidden),
+                    "pack for `{query}` leaked `{forbidden}`:\n{out}"
+                );
+            }
+        }
     }
 }

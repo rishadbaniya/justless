@@ -6,7 +6,7 @@
 //! field-weighted relevance score over identifier-aware words, where a match
 //! in a name counts more than one in a signature, doc comment or body.
 
-mod chunks;
+pub(crate) mod chunks;
 mod graph;
 mod logs;
 mod score;
@@ -945,15 +945,15 @@ fn build_route_hit(
     }
     let start = def.location.start.clamp(1, all_lines.len());
     let end = def.location.end.clamp(start, all_lines.len());
-    let keys = justless_core::redact::private_key_lines(all_lines.iter().copied());
+    let masked = chunks::sensitive_lines(file, &all_lines);
     let lines: Vec<(usize, &str)> = (start..=end)
         .filter_map(|number| Some((number, *all_lines.get(number - 1)?)))
-        .filter(|&(number, line)| {
-            !(keys.get(number - 1) == Some(&true) || justless_core::redact::finds_secret(line))
-        })
+        .filter(|&(number, _)| masked.get(number - 1) != Some(&true))
         .collect();
     let raw_name = map::name(def);
-    let name = if justless_core::redact::finds_secret(raw_name) {
+    let name = if justless_core::redact::finds_secret(raw_name)
+        || chunks::line_may_show_credential(raw_name)
+    {
         file.rsplit('/').next().unwrap_or(file).to_owned()
     } else {
         raw_name.to_owned()
@@ -2594,7 +2594,10 @@ fn hit<'s>(
         kind,
         // A heading or section title that holds a secret gives way to the file name.
         name: match segment.name(&row) {
-            name if class != Class::Log && justless_core::redact::finds_secret(name) => {
+            name if class != Class::Log
+                && (justless_core::redact::finds_secret(name)
+                    || chunks::line_may_show_credential(name)) =>
+            {
                 file.rsplit('/').next().unwrap_or(file).to_owned()
             }
             name => name.to_owned(),
@@ -2707,28 +2710,19 @@ fn hit<'s>(
         );
         (text.lines().collect(), indexed)
     };
-    // A workspace line the redactor would hide — or a K8s Secret value line —
-    // is never quoted, as in `pack`. Log lines have already passed through the
+    // A workspace line the redactor would hide — a K8s Secret value line, PEM
+    // private key, or config/build/HCL credential assignment — is never quoted,
+    // matching the chunker's own mask. Log lines have already passed through the
     // project's own redactor.
-    let keys = if class == Class::Log {
+    let masked = if class == Class::Log {
         Vec::new()
     } else {
-        justless_core::redact::private_key_lines(all_lines.iter().copied())
-    };
-    let k8s_secrets = if class == Class::Log {
-        Vec::new()
-    } else {
-        chunks::k8s_secret_value_lines(file, &all_lines)
+        chunks::sensitive_lines(file, &all_lines)
     };
     let lines = candidates
         .iter()
         .filter_map(|&number| Some((number, *all_lines.get(number.checked_sub(1)?)?)))
-        .filter(|&(number, line)| {
-            class == Class::Log
-                || !(keys.get(number - 1) == Some(&true)
-                    || k8s_secrets.get(number - 1) == Some(&true)
-                    || justless_core::redact::finds_secret(line))
-        })
+        .filter(|&(number, _)| class == Class::Log || masked.get(number - 1) != Some(&true))
         .collect::<Vec<_>>();
     // Words the header already shows count as shown.
     let header = format!("{} {} {}", hit.location.file, hit.kind, hit.name);
@@ -5417,7 +5411,7 @@ export class OrderService {
 
     #[test]
     fn wave35_lookup_k8s_makefile_package_json_and_secret_safety_warm_cold() {
-        assert_eq!(LOOKUP_VERSION, 8);
+        assert_eq!(LOOKUP_VERSION, 9);
 
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -5928,6 +5922,191 @@ export class OrderService {
                 sk_rendered.contains("fetchItemSvelte") && sk_rendered.contains("+server.ts"),
                 "expected SvelteKit fetch <-> +server.ts GET path:\n{sk_rendered}"
             );
+        }
+    }
+
+    #[test]
+    fn lookup_blocks_compact_k8s_json_flow_yaml_makefile_and_hcl_secret_leaks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        };
+
+        let s_json_small = "xk91_alpha_val";
+        let s_json_big = "xk92_bravo_val";
+        let s_json_name = "xk93_charlie_val";
+        let s_json_type = "xk99_delta_val";
+        let s_flow_yaml = "xk94_echo_val";
+        let s_mk_qeq = ["Prod", "Secret99!x"].concat();
+        let s_mk_qeq_uniq = "xk95_foxtrot_val";
+        let s_mk_multi = "hunter2";
+        let s_tf_var = "xk96_golf_val";
+        let s_tf_local = "xk97_hotel_val";
+        let s_tf_res = "xk98_india_val";
+
+        write(
+            "k8s/compact.json",
+            &format!(
+                "{{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"metadata\":{{\"name\":\"compact-creds\",\"namespace\":\"prod\"}},\"data\":{{\"DB_PASS\":\"{s_json_small}\"}}}}\n"
+            ),
+        );
+        write(
+            "k8s/big-compact.json",
+            &format!(
+                "{{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"metadata\":{{\"name\":\"big-creds\",\"namespace\":\"prod\"}},\"data\":{{\"BIG_KEY\":\"{s_json_big}_{}\"}}}}\n",
+                "Q".repeat(260)
+            ),
+        );
+        write(
+            "k8s/pretty.json",
+            &format!(
+                concat!(
+                    "{{\n",
+                    "  \"apiVersion\": \"v1\",\n",
+                    "  \"kind\": \"Secret\",\n",
+                    "  \"metadata\": {{\n",
+                    "    \"name\": \"pretty-creds\",\n",
+                    "    \"namespace\": \"prod\"\n",
+                    "  }},\n",
+                    "  \"data\": {{\n",
+                    "    \"name\": \"{val}\",\n",
+                    "    \"type\": \"{ty}\"\n",
+                    "  }}\n",
+                    "}}\n",
+                ),
+                val = s_json_name,
+                ty = s_json_type,
+            ),
+        );
+        write(
+            "k8s/flow.yaml",
+            &format!(
+                "{{ apiVersion: v1, kind: Secret, metadata: {{ name: flow-creds, namespace: prod }}, data: {{ FLOW_TOKEN: {s_flow_yaml} }} }}\n"
+            ),
+        );
+        write(
+            "Makefile",
+            &format!(
+                concat!(
+                    "REGISTRY ?= ghcr.io/acme\n",
+                    "API_TOKEN ?= {qeq}\n",
+                    "SECOND_TOKEN ?= {qeq_uniq}\n",
+                    "DB_PASSWORD := \\\n",
+                    "\t{multi}\n",
+                    "build:\n",
+                    "\tcargo build\n",
+                ),
+                qeq = s_mk_qeq,
+                qeq_uniq = s_mk_qeq_uniq,
+                multi = s_mk_multi,
+            ),
+        );
+        write(
+            "infra/main.tf",
+            &format!(
+                concat!(
+                    "variable \"db_password\" {{\n",
+                    "  type    = string\n",
+                    "  default = \"{tf_var}\"\n",
+                    "}}\n",
+                    "locals {{\n",
+                    "  api_token = \"{tf_local}\"\n",
+                    "  region    = \"us-east-1\"\n",
+                    "}}\n",
+                    "resource \"aws_db_instance\" \"orders\" {{\n",
+                    "  engine   = \"postgres\"\n",
+                    "  password = \"{tf_res}\"\n",
+                    "}}\n",
+                ),
+                tf_var = s_tf_var,
+                tf_local = s_tf_local,
+                tf_res = s_tf_res,
+            ),
+        );
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let opts = Options {
+            limit: 10,
+            logs: false,
+        };
+
+        let unique_secrets = [
+            s_json_small,
+            s_json_big,
+            s_json_name,
+            s_json_type,
+            s_flow_yaml,
+            s_mk_qeq_uniq,
+            s_mk_multi,
+            s_tf_var,
+            s_tf_local,
+            s_tf_res,
+        ];
+        let all_secrets = [
+            s_json_small,
+            s_json_big,
+            s_json_name,
+            s_json_type,
+            s_flow_yaml,
+            s_mk_qeq.as_str(),
+            s_mk_qeq_uniq,
+            s_mk_multi,
+            s_tf_var,
+            s_tf_local,
+            s_tf_res,
+        ];
+
+        // 1. Direct search for any unique secret value returns ZERO hits.
+        for secret in unique_secrets {
+            let r = rank(&workspace, secret, &opts).unwrap();
+            assert!(
+                r.hits.is_empty(),
+                "secret value `{secret}` must return zero lookup hits, got: {:?}",
+                r.hits.iter().map(|h| &h.location.file).collect::<Vec<_>>()
+            );
+        }
+        // Conditional Makefile token value must never hit `Makefile` or leak into output.
+        let mk_qeq_rank = rank(&workspace, &s_mk_qeq, &opts).unwrap();
+        assert!(
+            !mk_qeq_rank
+                .hits
+                .iter()
+                .any(|h| h.location.file == "Makefile"),
+            "Makefile `?=` credential var must not match `{s_mk_qeq}`: {:?}",
+            mk_qeq_rank
+                .hits
+                .iter()
+                .map(|h| &h.location.file)
+                .collect::<Vec<_>>()
+        );
+        assert!(!render_text(&mk_qeq_rank, 8192).contains(&s_mk_qeq));
+
+        // 2. Searching by metadata / variable / key name finds the right places WITHOUT leaking values in stdout!
+        for query in [
+            "compact-creds DB_PASS",
+            "big-creds BIG_KEY",
+            "pretty-creds",
+            "flow-creds FLOW_TOKEN",
+            "Makefile API_TOKEN DB_PASSWORD",
+            "db_password api_token aws_db_instance",
+        ] {
+            let r = rank(&workspace, query, &opts).unwrap();
+            assert!(!r.hits.is_empty(), "expected hits for `{query}`");
+            let rendered = render_text(&r, 8192);
+            for secret in all_secrets {
+                assert!(
+                    !rendered.contains(secret),
+                    "secret `{secret}` leaked into lookup output for `{query}`:\n{rendered}"
+                );
+            }
         }
     }
 }
