@@ -963,6 +963,64 @@ impl Grammar {
         }
         if self.family() == Self::JavaScript {
             tags.push_str(JS_TEST_TAGS);
+            // Exported Next.js App Router / SvelteKit route handler bindings
+            // whose RHS wraps a function (e.g. `export const POST = withAuth(...)`,
+            // `export const DELETE = handleDelete`, or `satisfies`/`as` assertions).
+            if self == Self::JavaScript {
+                tags.push_str(
+                    "\n(export_statement
+                      declaration: [
+                        (lexical_declaration
+                          (variable_declarator
+                            name: (identifier) @name
+                            value: [
+                              (call_expression)
+                              (identifier)
+                              (member_expression)
+                              (parenthesized_expression)
+                            ]) @definition.function)
+                        (variable_declaration
+                          (variable_declarator
+                            name: (identifier) @name
+                            value: [
+                              (call_expression)
+                              (identifier)
+                              (member_expression)
+                              (parenthesized_expression)
+                            ]) @definition.function)
+                      ]
+                      (#any-of? @name \"GET\" \"POST\" \"PUT\" \"PATCH\" \"DELETE\" \"HEAD\" \"OPTIONS\"))\n",
+                );
+            } else {
+                tags.push_str(
+                    "\n(export_statement
+                      declaration: [
+                        (lexical_declaration
+                          (variable_declarator
+                            name: (identifier) @name
+                            value: [
+                              (call_expression)
+                              (identifier)
+                              (member_expression)
+                              (parenthesized_expression)
+                              (satisfies_expression)
+                              (as_expression)
+                            ]) @definition.function)
+                        (variable_declaration
+                          (variable_declarator
+                            name: (identifier) @name
+                            value: [
+                              (call_expression)
+                              (identifier)
+                              (member_expression)
+                              (parenthesized_expression)
+                              (satisfies_expression)
+                              (as_expression)
+                            ]) @definition.function)
+                      ]
+                      (#any-of? @name \"GET\" \"POST\" \"PUT\" \"PATCH\" \"DELETE\" \"HEAD\" \"OPTIONS\"))\n",
+                );
+            }
         }
         if self == Self::Ruby {
             tags.push_str(RUBY_TEST_TAGS);
@@ -1147,24 +1205,38 @@ pub struct Facts {
     pub routes: Vec<Route>,
 }
 
-/// Converts a Next.js App Router route handler file path (e.g.
-/// `app/api/orders/[id]/route.ts` or `src/app/(admin)/api/orders/route.tsx`)
-/// into its normalized HTTP route template (`/api/orders/:param`).
+/// Converts a Next.js App Router (`app/**/route.{ts,tsx,js,jsx,mts,mjs,cts,cjs}`)
+/// or SvelteKit (`src/routes/**/+server.{ts,tsx,js,jsx,mts,mjs,cts,cjs}`)
+/// file-based route handler path into its normalized HTTP route template
+/// (e.g. `/api/orders/:param`).
+///
+/// Handles dynamic segments (`[id]`, `[...slug]`, `[[...slug]]`, `[id=int]`),
+/// skips route groups (`(marketing)`, `(shop)`) and Next.js parallel route
+/// slots (`@modal`).
 pub fn nextjs_route_path(file: &str) -> Option<String> {
     let norm = normalized_rel_path(file);
-    let parts: Vec<&str> = norm.split('/').collect();
+    let trimmed = norm.trim_start_matches("./");
+    let parts: Vec<&str> = trimmed.split('/').collect();
     let (&last, prefix_parts) = parts.split_last()?;
-    if !matches!(
-        last,
+    let (anchor, skip_parallel) = match last {
         "route.ts" | "route.tsx" | "route.js" | "route.jsx" | "route.mts" | "route.mjs"
-    ) {
-        return None;
-    }
-    let app_idx = prefix_parts.iter().rposition(|&seg| seg == "app")?;
+        | "route.cts" | "route.cjs" => ("app", true),
+        "+server.ts" | "+server.tsx" | "+server.js" | "+server.jsx" | "+server.mts"
+        | "+server.mjs" | "+server.cts" | "+server.cjs" => ("routes", false),
+        _ => return None,
+    };
+    let anchor_idx = prefix_parts
+        .windows(2)
+        .rposition(|w| w[0] == "src" && w[1] == anchor)
+        .map(|i| i + 1)
+        .or_else(|| (prefix_parts.first() == Some(&anchor)).then_some(0))
+        .or_else(|| prefix_parts.iter().rposition(|&seg| seg == anchor))?;
     let mut route_segments = Vec::new();
-    for &seg in &prefix_parts[app_idx + 1..] {
-        // Skip Next.js route groups `(group)` and parallel slots `@slot`.
-        if (seg.starts_with('(') && seg.ends_with(')')) || seg.starts_with('@') {
+    for &seg in &prefix_parts[anchor_idx + 1..] {
+        // Skip route groups `(group)` and (for Next.js) parallel slots `@slot`.
+        if (seg.len() >= 2 && seg.starts_with('(') && seg.ends_with(')'))
+            || (skip_parallel && seg.starts_with('@'))
+        {
             continue;
         }
         route_segments.push(seg);
@@ -1174,6 +1246,34 @@ pub fn nextjs_route_path(file: &str) -> Option<String> {
     }
     let raw = format!("/{}", route_segments.join("/"));
     normalize_route_template(&raw)
+}
+
+/// Derives file-based HTTP `Route` facts for Next.js App Router `route.*` and
+/// SvelteKit `+server.*` handler files from already-parsed `Facts`.
+pub fn file_based_routes(file: &str, facts: &Facts) -> Vec<Route> {
+    if facts.grammar.family() != Grammar::JavaScript {
+        return Vec::new();
+    }
+    let Some(route_path) = nextjs_route_path(file) else {
+        return Vec::new();
+    };
+    let mut routes = Vec::new();
+    for (id, def) in facts.definitions.iter().enumerate() {
+        if def.name == def.path
+            && matches!(
+                def.name.as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+            )
+            && let Some(method) = HttpMethod::parse(&def.name)
+        {
+            routes.push(Route {
+                method: Some(method),
+                path: route_path.clone(),
+                handler: id,
+            });
+        }
+    }
+    routes
 }
 
 struct RawDef<'a> {
@@ -1271,6 +1371,44 @@ impl Parsers {
         };
         let mut facts = self.parse_text(syntax, &text)?;
         facts.grammar = grammar;
+        Ok(facts)
+    }
+
+    /// Parses `source` with `grammar` and attaches file-based HTTP `Route` facts
+    /// (Next.js App Router `route.*` and SvelteKit `+server.*` exported HTTP
+    /// method handlers) derived from `file`.
+    pub fn parse_file(
+        &mut self,
+        grammar: Grammar,
+        file: &str,
+        source: &str,
+    ) -> anyhow::Result<Facts> {
+        let mut facts = self.parse(grammar, source)?;
+        if grammar.family() == Grammar::JavaScript
+            && let Some(route_path) = nextjs_route_path(file)
+        {
+            for (id, def) in facts.definitions.iter().enumerate() {
+                if def.name == def.path
+                    && matches!(
+                        def.name.as_str(),
+                        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+                    )
+                    && source
+                        .get(def.signature_start..)
+                        .is_some_and(|s| s.starts_with("export"))
+                    && let Some(method) = HttpMethod::parse(&def.name)
+                {
+                    let route = Route {
+                        method: Some(method),
+                        path: route_path.clone(),
+                        handler: id,
+                    };
+                    if !facts.routes.contains(&route) {
+                        facts.routes.push(route);
+                    }
+                }
+            }
+        }
         Ok(facts)
     }
 
@@ -1607,6 +1745,7 @@ impl Parsers {
         let mut route_prefixes = RoutePrefixes::default();
         let mut route_nodes = Vec::new();
         let mut embedded_queries = Vec::new();
+        let mut orm_table_refs = Vec::new();
         let is_hcl = grammar == Grammar::Hcl;
         let is_elixir = grammar == Grammar::Elixir;
         let is_kotlin = grammar == Grammar::Kotlin;
@@ -1617,6 +1756,20 @@ impl Parsers {
                 | Grammar::Go
                 | Grammar::Java
                 | Grammar::CSharp
+                | Grammar::Ruby
+                | Grammar::Php
+        );
+        let has_orm_tables = matches!(
+            grammar,
+            Grammar::JavaScript
+                | Grammar::TypeScript
+                | Grammar::Tsx
+                | Grammar::Vue
+                | Grammar::Svelte
+                | Grammar::Astro
+                | Grammar::Python
+                | Grammar::Java
+                | Grammar::Kotlin
                 | Grammar::Ruby
                 | Grammar::Php
         );
@@ -1648,6 +1801,9 @@ impl Parsers {
                 if is_route_candidate(grammar, kind) {
                     route_nodes.push(node);
                 }
+            }
+            if has_orm_tables {
+                collect_orm_table_refs(grammar, kind, node, source, &mut orm_table_refs);
             }
             if !is_sql && let Some(sql) = embedded_sql(kind, node, source) {
                 embedded_queries.push((
@@ -1844,6 +2000,22 @@ impl Parsers {
                     from,
                     line,
                     kind: Kind::Reference,
+                });
+            }
+        }
+        for (table, line, range) in orm_table_refs {
+            let from = parent_symbol(&def_spans, range);
+            let key = (Kind::Data as u8, line, from, Cow::Owned(table), None, None);
+            if !seen.contains(&key) {
+                let owned = key.3.as_ref().to_owned();
+                seen.insert(key);
+                facts.references.push(Reference {
+                    qualifier: None,
+                    target: None,
+                    name: owned,
+                    from,
+                    line,
+                    kind: Kind::Data,
                 });
             }
         }
@@ -4143,12 +4315,10 @@ impl PyType {
         }
     }
 
-    fn with_target_type(&self) -> Option<Self> {
+    fn fixture_value_type(self) -> Self {
         match self {
-            Self::Named(ty) | Self::ContextManager(ty) | Self::Yielding(ty) => {
-                Some(Self::Named(ty.clone()))
-            }
-            _ => None,
+            Self::Yielding(ty) => Self::Named(ty),
+            other => other,
         }
     }
 }
@@ -4158,6 +4328,9 @@ struct PyFileEnv {
     fn_returns: HashMap<String, Option<PyType>>,
     method_returns: HashMap<(String, String), Option<PyType>>,
     class_fields: HashMap<(String, String), Option<PyType>>,
+    /// Top-level `@pytest.fixture` / `@fixture` / `@pytest_asyncio.fixture`
+    /// return types keyed by fixture name (or explicit `name="..."` override).
+    fixtures: HashMap<String, Option<PyType>>,
 }
 
 #[derive(Clone, Copy)]
@@ -4167,10 +4340,53 @@ struct PyCtx<'a> {
     env: &'a PyFileEnv,
 }
 
+fn py_pytest_fixture_name<'a>(
+    decorated: Node<'_>,
+    func_name: &'a str,
+    source: &'a str,
+) -> Option<&'a str> {
+    if decorated.kind() != "decorated_definition" {
+        return None;
+    }
+    let mut dcur = decorated.walk();
+    for dec in decorated.named_children(&mut dcur) {
+        if dec.kind() != "decorator" {
+            continue;
+        }
+        let Some(expr) = dec.named_child(0) else {
+            continue;
+        };
+        let (callee, args) = if expr.kind() == "call" {
+            (
+                expr.child_by_field_name("function")?,
+                expr.child_by_field_name("arguments"),
+            )
+        } else {
+            (expr, None)
+        };
+        let raw = text(callee, source).trim();
+        let is_fixture = matches!(raw, "fixture" | "pytest.fixture" | "pytest_asyncio.fixture")
+            || raw.ends_with(".pytest.fixture");
+        if !is_fixture {
+            continue;
+        }
+        if let Some(args) = args
+            && let Some(name_arg) = py_kwarg_value(args, &["name"], source)
+            && let Some(lit) = orm_static_string_literal(Grammar::Python, name_arg, source)
+            && !lit.is_empty()
+        {
+            return Some(lit);
+        }
+        return Some(func_name);
+    }
+    None
+}
+
 impl PyFileEnv {
     fn build(root: Node<'_>, source: &str) -> Self {
         let mut env = Self::default();
-        // Pass 1: top-level function return types (including decorated defs).
+        // Pass 1: top-level function return types (including decorated defs and
+        // `@pytest.fixture` declarations).
         let mut cursor = root.walk();
         for stmt in root.named_children(&mut cursor) {
             let func = match stmt.kind() {
@@ -4189,6 +4405,13 @@ impl PyFileEnv {
                     .child_by_field_name("return_type")
                     .and_then(|r| py_type_from_node(r, source, None, MAX_TYPE_UNWRAP_DEPTH))
             {
+                if let Some(fixture_name) = py_pytest_fixture_name(stmt, name, source) {
+                    insert_unique(
+                        &mut env.fixtures,
+                        fixture_name.to_owned(),
+                        ret.clone().fixture_value_type(),
+                    );
+                }
                 insert_unique(&mut env.fn_returns, name.to_owned(), ret);
             }
         }
@@ -5000,6 +5223,24 @@ fn py_as_pattern_parts(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
     (expr != alias).then_some((expr, target))
 }
 
+fn py_with_target_type(ty: PyType, is_async: bool, env: &PyFileEnv) -> Option<PyType> {
+    match ty {
+        PyType::ContextManager(inner) | PyType::Yielding(inner) => Some(PyType::Named(inner)),
+        PyType::Named(owner) => {
+            let short = owner.rsplit('.').next().unwrap_or(&owner);
+            let enter = if is_async { "__aenter__" } else { "__enter__" };
+            if let Some(Some(ret)) = env
+                .method_returns
+                .get(&(short.to_owned(), enter.to_owned()))
+            {
+                return Some(ret.clone());
+            }
+            Some(PyType::Named(owner))
+        }
+        _ => None,
+    }
+}
+
 fn py_with_statement_binding(
     with_stmt: Node<'_>,
     stop_before_byte: Option<usize>,
@@ -5008,6 +5249,7 @@ fn py_with_statement_binding(
     depth: u8,
 ) -> Option<BindingLookup<PyType>> {
     let source = ctx.source;
+    let is_async = with_stmt.child(0).is_some_and(|c| c.kind() == "async");
     let mut wcur = with_stmt.walk();
     let clause = with_stmt
         .named_children(&mut wcur)
@@ -5032,13 +5274,12 @@ fn py_with_statement_binding(
         if (target.kind() == "identifier" || target.kind() == "as_pattern_target")
             && text(target, source) == name
         {
-            let ty = if depth > 0 {
+            let raw_ty = if depth > 0 {
                 py_expr_type(ctx_expr, ctx_expr, ctx, depth - 1)
-                    .and_then(|ty| ty.with_target_type())
             } else {
                 py_simple_rhs_type(ctx_expr, source, &ctx.env.fn_returns)
-                    .and_then(|ty| ty.with_target_type())
             };
+            let ty = raw_ty.and_then(|ty| py_with_target_type(ty, is_async, ctx.env));
             matched = Some(match ty {
                 Some(ty) => BindingLookup::Typed(ty),
                 None => BindingLookup::UntypedLocal,
@@ -5365,6 +5606,19 @@ fn py_binding_type(from: Node<'_>, name: &str, ctx: PyCtx<'_>, depth: u8) -> Bin
                                 }
                             }
                             "identifier" if text(param, source) == name => {
+                                let func_name = scope
+                                    .child_by_field_name("name")
+                                    .map(|n| text(n, source))
+                                    .unwrap_or("");
+                                let accepts_fixture = func_name.starts_with("test_")
+                                    || scope.parent().is_some_and(|p| {
+                                        py_pytest_fixture_name(p, func_name, source).is_some()
+                                    });
+                                if accepts_fixture
+                                    && let Some(Some(ty)) = ctx.env.fixtures.get(name)
+                                {
+                                    return BindingLookup::Typed(ty.clone());
+                                }
                                 return BindingLookup::UntypedLocal;
                             }
                             "default_parameter"
@@ -5461,6 +5715,10 @@ fn py_self_field_type(from: Node<'_>, field: &str, ctx: PyCtx<'_>, depth: u8) ->
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum GoType {
     Named(String),
+    Generic {
+        name: String,
+        args: Vec<Option<GoType>>,
+    },
     Slice(Box<GoType>),
     Map {
         key: Option<Box<GoType>>,
@@ -5471,8 +5729,15 @@ enum GoType {
 impl GoType {
     fn as_named(&self) -> Option<&str> {
         match self {
-            Self::Named(name) => Some(name),
+            Self::Named(name) | Self::Generic { name, .. } => Some(name),
             _ => None,
+        }
+    }
+
+    fn type_args(&self) -> &[Option<GoType>] {
+        match self {
+            Self::Generic { args, .. } => args,
+            _ => &[],
         }
     }
 }
@@ -5480,10 +5745,13 @@ impl GoType {
 #[derive(Default)]
 struct GoFileEnv {
     fn_returns: HashMap<String, Option<Vec<Option<GoType>>>>,
+    fn_type_params: HashMap<String, Vec<String>>,
     method_returns: HashMap<(String, String), Option<Vec<Option<GoType>>>>,
+    method_type_params: HashMap<(String, String), Vec<String>>,
     methods_by_type: HashMap<String, HashSet<String>>,
     struct_fields: HashMap<(String, String), Option<GoType>>,
     struct_embeds: HashMap<String, Vec<String>>,
+    struct_type_params: HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -5491,6 +5759,152 @@ struct GoCtx<'a> {
     source: &'a str,
     imported_qualifiers: &'a HashSet<String>,
     env: &'a GoFileEnv,
+}
+
+fn go_type_param_list_names(node: Node<'_>, source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = node.walk();
+    for decl in node.named_children(&mut cur) {
+        if decl.kind() != "type_parameter_declaration" {
+            continue;
+        }
+        let mut ncur = decl.walk();
+        for name in decl.children_by_field_name("name", &mut ncur) {
+            let s = text(name, source);
+            if !s.is_empty() {
+                out.push(s.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn go_method_receiver_type_params(node: Node<'_>, source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(receiver) = node.child_by_field_name("receiver") else {
+        return out;
+    };
+    let mut rcur = receiver.walk();
+    let Some(param) = receiver
+        .named_children(&mut rcur)
+        .find(|c| c.kind() == "parameter_declaration")
+    else {
+        return out;
+    };
+    let Some(mut ty_node) = param.child_by_field_name("type") else {
+        return out;
+    };
+    while matches!(ty_node.kind(), "pointer_type" | "parenthesized_type") {
+        let Some(inner) = ty_node.named_child(0) else {
+            return out;
+        };
+        ty_node = inner;
+    }
+    if ty_node.kind() != "generic_type" {
+        return out;
+    }
+    let Some(ta) = ty_node.child_by_field_name("type_arguments") else {
+        return out;
+    };
+    let mut tcur = ta.walk();
+    for arg in ta.named_children(&mut tcur) {
+        let inner = if arg.kind() == "type_elem" {
+            arg.named_child(0).unwrap_or(arg)
+        } else {
+            arg
+        };
+        if inner.kind() == "type_identifier" {
+            let s = text(inner, source);
+            if !s.is_empty() {
+                out.push(s.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn go_enclosing_has_type_param(from: Node<'_>, target: &str, source: &str) -> bool {
+    let mut cur = Some(from);
+    while let Some(node) = cur {
+        match node.kind() {
+            "function_declaration" => {
+                if let Some(tp) = node.child_by_field_name("type_parameters")
+                    && go_type_param_list_names(tp, source)
+                        .iter()
+                        .any(|p| p == target)
+                {
+                    return true;
+                }
+            }
+            "method_declaration" => {
+                if go_method_receiver_type_params(node, source)
+                    .iter()
+                    .any(|p| p == target)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        cur = node.parent();
+    }
+    false
+}
+
+fn go_substitute_type(
+    ty: &GoType,
+    params: &[String],
+    args: &[Option<GoType>],
+    depth: u8,
+) -> Option<GoType> {
+    if params.is_empty() {
+        return Some(ty.clone());
+    }
+    if depth == 0 {
+        return None;
+    }
+    match ty {
+        GoType::Named(name) => {
+            if let Some(idx) = params.iter().position(|p| p == name) {
+                args.get(idx).and_then(|a| a.clone())
+            } else {
+                Some(GoType::Named(name.clone()))
+            }
+        }
+        GoType::Generic {
+            name,
+            args: inner_args,
+        } => {
+            if params.iter().any(|p| p == name) {
+                return None;
+            }
+            let mapped = inner_args
+                .iter()
+                .map(|a| {
+                    a.as_ref()
+                        .and_then(|t| go_substitute_type(t, params, args, depth - 1))
+                })
+                .collect();
+            Some(GoType::Generic {
+                name: name.clone(),
+                args: mapped,
+            })
+        }
+        GoType::Slice(elem) => {
+            go_substitute_type(elem, params, args, depth - 1).map(|e| GoType::Slice(Box::new(e)))
+        }
+        GoType::Map { key, value } => {
+            let k = key
+                .as_deref()
+                .and_then(|t| go_substitute_type(t, params, args, depth - 1))
+                .map(Box::new);
+            let v = value
+                .as_deref()
+                .and_then(|t| go_substitute_type(t, params, args, depth - 1))
+                .map(Box::new);
+            (k.is_some() || v.is_some()).then_some(GoType::Map { key: k, value: v })
+        }
+    }
 }
 
 impl GoFileEnv {
@@ -5505,6 +5919,12 @@ impl GoFileEnv {
                         .map(|n| text(n, source))
                         .filter(|n| !n.is_empty())
                     {
+                        if let Some(tp) = item.child_by_field_name("type_parameters") {
+                            let names = go_type_param_list_names(tp, source);
+                            if !names.is_empty() {
+                                env.fn_type_params.insert(name.to_owned(), names);
+                            }
+                        }
                         let rets = go_result_types(item.child_by_field_name("result"), source);
                         if !rets.is_empty() {
                             insert_unique(&mut env.fn_returns, name.to_owned(), rets);
@@ -5522,6 +5942,11 @@ impl GoFileEnv {
                             .entry(recv_ty.clone())
                             .or_default()
                             .insert(mname.to_owned());
+                        let recv_tparams = go_method_receiver_type_params(item, source);
+                        if !recv_tparams.is_empty() {
+                            env.method_type_params
+                                .insert((recv_ty.clone(), mname.to_owned()), recv_tparams);
+                        }
                         let rets = go_result_types(item.child_by_field_name("result"), source);
                         if !rets.is_empty() {
                             insert_unique(
@@ -5547,6 +5972,12 @@ impl GoFileEnv {
             else {
                 return;
             };
+            if let Some(tp) = node.child_by_field_name("type_parameters") {
+                let names = go_type_param_list_names(tp, source);
+                if !names.is_empty() {
+                    env.struct_type_params.insert(struct_name.to_owned(), names);
+                }
+            }
             let Some(ty) = node.child_by_field_name("type") else {
                 return;
             };
@@ -5575,21 +6006,25 @@ impl GoFileEnv {
                     .filter(|n| !n.is_empty())
                     .collect();
                 if names.is_empty() {
-                    // Anonymous embedded field (`Store`, `*Store`, `*pkg.Store`).
-                    if let Some(GoType::Named(embed_ty)) =
-                        go_type_from_node(fty, source, MAX_TYPE_UNWRAP_DEPTH)
+                    // Anonymous embedded field (`Store`, `*Store`, `*Repo[Order]`, `*pkg.Store`).
+                    if let Some(embed_go_ty) = go_type_from_node(fty, source, MAX_TYPE_UNWRAP_DEPTH)
+                        && let Some(embed_name) = embed_go_ty.as_named().map(str::to_owned)
                     {
-                        let implicit_field = embed_ty.rsplit('.').next().unwrap_or(&embed_ty);
+                        let implicit_field = embed_name
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(&embed_name)
+                            .to_owned();
                         insert_unique(
                             &mut env.struct_fields,
-                            (struct_name.to_owned(), implicit_field.to_owned()),
-                            GoType::Named(embed_ty.clone()),
+                            (struct_name.to_owned(), implicit_field),
+                            embed_go_ty,
                         );
-                        if !embed_ty.contains('.') {
+                        if !embed_name.contains('.') {
                             env.struct_embeds
                                 .entry(struct_name.to_owned())
                                 .or_default()
-                                .push(embed_ty);
+                                .push(embed_name);
                         }
                     }
                 } else if let Some(parsed) = go_type_from_node(fty, source, MAX_TYPE_UNWRAP_DEPTH) {
@@ -5650,11 +6085,49 @@ fn go_type_from_node(node: Node<'_>, source: &str, depth: u8) -> Option<GoType> 
         "pointer_type" | "parenthesized_type" => {
             go_type_from_node(node.named_child(0)?, source, depth - 1)
         }
+        "type_elem" => (node.named_child_count() == 1)
+            .then(|| go_type_from_node(node.named_child(0)?, source, depth - 1))
+            .flatten(),
         "generic_type" => {
             let inner = node
                 .child_by_field_name("type")
                 .or_else(|| node.named_child(0))?;
-            go_type_from_node(inner, source, depth - 1)
+            let base = go_type_from_node(inner, source, depth - 1)?;
+            if let GoType::Named(ref name) = base
+                && let Some(ta) = node.child_by_field_name("type_arguments")
+            {
+                let mut tcur = ta.walk();
+                let args: Vec<Option<GoType>> = ta
+                    .named_children(&mut tcur)
+                    .map(|arg| go_type_from_node(arg, source, depth - 1))
+                    .collect();
+                if !args.is_empty() {
+                    return Some(GoType::Generic {
+                        name: name.clone(),
+                        args,
+                    });
+                }
+            }
+            Some(base)
+        }
+        "type_instantiation_expression" => {
+            let inner = node
+                .child_by_field_name("type")
+                .or_else(|| node.named_child(0))?;
+            let base = go_type_from_node(inner, source, depth - 1)?;
+            if let GoType::Named(name) = base {
+                let mut tcur = node.walk();
+                let args: Vec<Option<GoType>> = node
+                    .named_children(&mut tcur)
+                    .filter(|c| *c != inner)
+                    .map(|arg| go_type_from_node(arg, source, depth - 1))
+                    .collect();
+                if !args.is_empty() {
+                    return Some(GoType::Generic { name, args });
+                }
+                return Some(GoType::Named(name));
+            }
+            Some(base)
         }
         "type_identifier" => {
             let name = text(node, source);
@@ -5862,11 +6335,50 @@ fn go_receiver_type(name_node: Node<'_>, ctx: GoCtx<'_>) -> Option<String> {
         return None;
     }
     let operand = selector.child_by_field_name("operand")?;
-    let GoType::Named(owner) = go_expr_type(operand, call_parent, ctx, MAX_RECEIVER_DEPTH)? else {
+    let owner_ty = go_expr_type(operand, call_parent, ctx, MAX_RECEIVER_DEPTH)?;
+    let owner = owner_ty.as_named()?;
+    if go_enclosing_has_type_param(call_parent, owner, ctx.source) {
         return None;
-    };
+    }
     let method_name = text(name_node, ctx.source);
-    Some(go_resolve_method_owner(ctx.env, &owner, method_name).to_owned())
+    Some(go_resolve_method_owner(ctx.env, owner, method_name).to_owned())
+}
+
+fn go_type_from_index_expr(node: Node<'_>, source: &str, depth: u8) -> Option<GoType> {
+    if depth == 0 {
+        return None;
+    }
+    match node.kind() {
+        "parenthesized_expression" => {
+            go_type_from_index_expr(node.named_child(0)?, source, depth - 1)
+        }
+        "unary_expression" if text(node, source).starts_with('*') => {
+            go_type_from_index_expr(node.child_by_field_name("operand")?, source, depth - 1)
+        }
+        "identifier" => {
+            let name = text(node, source);
+            (!name.is_empty() && !go_is_builtin_type(name)).then(|| GoType::Named(name.to_owned()))
+        }
+        "selector_expression" => {
+            let pkg = text(node.child_by_field_name("operand")?, source);
+            let name = text(node.child_by_field_name("field")?, source);
+            (!pkg.is_empty() && !name.is_empty()).then(|| GoType::Named(format!("{pkg}.{name}")))
+        }
+        "index_expression" => {
+            let base =
+                go_type_from_index_expr(node.child_by_field_name("operand")?, source, depth - 1)?;
+            let arg =
+                go_type_from_index_expr(node.child_by_field_name("index")?, source, depth - 1);
+            match base {
+                GoType::Named(name) => Some(GoType::Generic {
+                    name,
+                    args: vec![arg],
+                }),
+                other => Some(other),
+            }
+        }
+        _ => go_type_from_node(node, source, depth),
+    }
 }
 
 fn go_call_return_types(
@@ -5879,11 +6391,42 @@ fn go_call_return_types(
         return None;
     }
     let source = ctx.source;
+    let mut call_type_args: Vec<Option<GoType>> = Vec::new();
+    if let Some(ta) = call.child_by_field_name("type_arguments") {
+        let mut tcur = ta.walk();
+        for arg in ta.named_children(&mut tcur) {
+            call_type_args.push(go_type_from_node(arg, source, MAX_TYPE_UNWRAP_DEPTH));
+        }
+    }
     let mut func = go_unwrap_parens(call.child_by_field_name("function")?);
     if func.kind() == "type_instantiation_expression" {
-        func = func
+        let base = func
             .child_by_field_name("type")
             .or_else(|| func.named_child(0))?;
+        if call_type_args.is_empty() {
+            let mut tcur = func.walk();
+            for arg in func.named_children(&mut tcur) {
+                if arg != base {
+                    call_type_args.push(go_type_from_node(arg, source, MAX_TYPE_UNWRAP_DEPTH));
+                }
+            }
+        }
+        func = base;
+    } else if func.kind() == "index_expression"
+        && call_type_args.is_empty()
+        && let Some(operand) = func.child_by_field_name("operand")
+        && operand.kind() == "identifier"
+        && let fn_name = text(operand, source)
+        && !go_is_locally_bound(context, fn_name, source)
+        && ctx.env.fn_type_params.contains_key(fn_name)
+    {
+        // tree-sitter-go parses single-argument generic calls such as
+        // `NewRepo[Order]()` as `call_expression(function: index_expression)`.
+        let arg = func
+            .child_by_field_name("index")
+            .and_then(|idx| go_type_from_index_expr(idx, source, MAX_TYPE_UNWRAP_DEPTH));
+        call_type_args.push(arg);
+        func = operand;
     }
     match func.kind() {
         "identifier" => {
@@ -5902,7 +6445,24 @@ fn go_call_return_types(
             if go_is_locally_bound(context, fn_name, source) {
                 return None;
             }
-            ctx.env.fn_returns.get(fn_name).and_then(|o| o.clone())
+            let rets = ctx.env.fn_returns.get(fn_name).and_then(|o| o.clone())?;
+            if let Some(tparams) = ctx.env.fn_type_params.get(fn_name) {
+                return Some(
+                    rets.into_iter()
+                        .map(|r| {
+                            r.and_then(|ty| {
+                                go_substitute_type(
+                                    &ty,
+                                    tparams,
+                                    &call_type_args,
+                                    MAX_TYPE_UNWRAP_DEPTH,
+                                )
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            Some(rets)
         }
         "selector_expression" => {
             let operand = func.child_by_field_name("operand")?;
@@ -5913,13 +6473,88 @@ fn go_call_return_types(
                 return None;
             }
             let resolved_owner = go_resolve_method_owner(ctx.env, owner, method_name);
-            ctx.env
+            let rets = ctx
+                .env
                 .method_returns
                 .get(&(resolved_owner.to_owned(), method_name.to_owned()))
-                .and_then(|o| o.clone())
+                .and_then(|o| o.clone())?;
+            if let Some(tparams) = ctx
+                .env
+                .method_type_params
+                .get(&(resolved_owner.to_owned(), method_name.to_owned()))
+            {
+                let type_args: &[Option<GoType>] = if resolved_owner == owner {
+                    owner_ty.type_args()
+                } else if let Some(embed_field) = go_resolve_field_type(
+                    ctx.env,
+                    owner,
+                    resolved_owner.rsplit('.').next().unwrap_or(resolved_owner),
+                ) {
+                    embed_field.type_args()
+                } else {
+                    &[]
+                };
+                return Some(
+                    rets.into_iter()
+                        .map(|r| {
+                            r.and_then(|ty| {
+                                go_substitute_type(&ty, tparams, type_args, MAX_TYPE_UNWRAP_DEPTH)
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            Some(rets)
         }
         _ => None,
     }
+}
+
+/// Handles 1-argument generic Go calls such as `Unwrap[Order](repo)` or
+/// `OpenRepo[Order](db)`, which tree-sitter-go parses as
+/// `type_conversion_expression(type: generic_type(...), operand: ...)`.
+/// Resolves only when the callee is a known same-file function in `fn_returns`,
+/// failing closed on unknown functions so they are never mistaken for types.
+fn go_type_conv_call_return_types(
+    expr: Node<'_>,
+    context: Node<'_>,
+    ctx: GoCtx<'_>,
+) -> Option<Vec<Option<GoType>>> {
+    let source = ctx.source;
+    let ty_node = expr.child_by_field_name("type")?;
+    if ty_node.kind() != "generic_type" {
+        return None;
+    }
+    let inner = ty_node
+        .child_by_field_name("type")
+        .or_else(|| ty_node.named_child(0))?;
+    if inner.kind() != "type_identifier" {
+        return None;
+    }
+    let fn_name = text(inner, source);
+    if go_is_locally_bound(context, fn_name, source) {
+        return None;
+    }
+    let rets = ctx.env.fn_returns.get(fn_name).and_then(|o| o.clone())?;
+    let mut call_type_args = Vec::new();
+    if let Some(ta) = ty_node.child_by_field_name("type_arguments") {
+        let mut tcur = ta.walk();
+        for arg in ta.named_children(&mut tcur) {
+            call_type_args.push(go_type_from_node(arg, source, MAX_TYPE_UNWRAP_DEPTH));
+        }
+    }
+    if let Some(tparams) = ctx.env.fn_type_params.get(fn_name) {
+        return Some(
+            rets.into_iter()
+                .map(|r| {
+                    r.and_then(|ty| {
+                        go_substitute_type(&ty, tparams, &call_type_args, MAX_TYPE_UNWRAP_DEPTH)
+                    })
+                })
+                .collect(),
+        );
+    }
+    Some(rets)
 }
 
 fn go_expr_type(expr: Node<'_>, context: Node<'_>, ctx: GoCtx<'_>, depth: u8) -> Option<GoType> {
@@ -5936,6 +6571,14 @@ fn go_expr_type(expr: Node<'_>, context: Node<'_>, ctx: GoCtx<'_>, depth: u8) ->
             source,
             MAX_TYPE_UNWRAP_DEPTH,
         ),
+        "type_conversion_expression" => {
+            let rets = go_type_conv_call_return_types(expr, context, ctx)?;
+            if rets.len() == 1 {
+                rets.into_iter().next().flatten()
+            } else {
+                None
+            }
+        }
         "identifier" => {
             let name = text(expr, source);
             match go_binding_type(context, name, ctx, depth) {
@@ -5955,7 +6598,17 @@ fn go_expr_type(expr: Node<'_>, context: Node<'_>, ctx: GoCtx<'_>, depth: u8) ->
             let field = text(expr.child_by_field_name("field")?, source);
             let owner_ty = go_expr_type(operand, context, ctx, depth - 1)?;
             let owner = owner_ty.as_named()?;
-            go_resolve_field_type(ctx.env, owner, field).cloned()
+            let field_ty = go_resolve_field_type(ctx.env, owner, field)?.clone();
+            if let Some(tparams) = ctx.env.struct_type_params.get(owner) {
+                go_substitute_type(
+                    &field_ty,
+                    tparams,
+                    owner_ty.type_args(),
+                    MAX_TYPE_UNWRAP_DEPTH,
+                )
+            } else {
+                Some(field_ty)
+            }
         }
         "call_expression" => {
             let rets = go_call_return_types(expr, context, ctx, depth)?;
@@ -6007,6 +6660,10 @@ fn go_rhs_type_at(
         match rhs.kind() {
             "call_expression" => {
                 let rets = go_call_return_types(rhs, context, ctx, depth)?;
+                return rets.get(idx).cloned().flatten();
+            }
+            "type_conversion_expression" => {
+                let rets = go_type_conv_call_return_types(rhs, context, ctx)?;
                 return rets.get(idx).cloned().flatten();
             }
             "index_expression" if idx == 0 && lhs_len == 2 => {
@@ -14674,6 +15331,675 @@ fn embedded_sql<'a>(kind: &str, node: Node<'_>, source: &'a str) -> Option<&'a s
         || first.eq_ignore_ascii_case("UPDATE")
         || first.eq_ignore_ascii_case("DELETE"))
     .then_some(body)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-layer ORM-to-SQL table reference extraction
+// ---------------------------------------------------------------------------
+
+/// Extracts the unquoted body of a strictly static (non-interpolated) string
+/// literal across ORM host languages, returning `None` for dynamic templates,
+/// f-strings, interpolated strings, or non-literal expressions.
+fn orm_static_string_literal<'a>(
+    grammar: Grammar,
+    node: Node<'_>,
+    source: &'a str,
+) -> Option<&'a str> {
+    if node.has_error() {
+        return None;
+    }
+    match grammar.family() {
+        Grammar::JavaScript => match node.kind() {
+            "string" => literal(text(node, source)),
+            "template_string" => {
+                let raw = text(node, source);
+                (node.named_child_count() == 0 && !raw.contains("${"))
+                    .then(|| literal(raw))
+                    .flatten()
+            }
+            _ => None,
+        },
+        Grammar::Python => {
+            if node.kind() != "string" {
+                return None;
+            }
+            let raw = text(node, source);
+            let prefix_end = raw.find(['\'', '"']).unwrap_or(0);
+            if raw[..prefix_end].bytes().any(|b| b == b'f' || b == b'F') {
+                return None;
+            }
+            let mut cur = node.walk();
+            if node
+                .named_children(&mut cur)
+                .any(|c| c.kind() == "interpolation")
+            {
+                return None;
+            }
+            literal(raw)
+        }
+        Grammar::Java => {
+            if node.kind() != "string_literal" {
+                return None;
+            }
+            if grammar == Grammar::Kotlin {
+                let mut cur = node.walk();
+                if node
+                    .named_children(&mut cur)
+                    .any(|c| c.kind() == "interpolation")
+                {
+                    return None;
+                }
+            }
+            literal(text(node, source))
+        }
+        Grammar::Ruby => {
+            if node.kind() != "string" {
+                return None;
+            }
+            let mut cur = node.walk();
+            if node
+                .named_children(&mut cur)
+                .any(|c| c.kind() == "interpolation")
+            {
+                return None;
+            }
+            literal(text(node, source))
+        }
+        Grammar::Php => match node.kind() {
+            "string" => literal(text(node, source)),
+            "encapsed_string" => {
+                let mut cur = node.walk();
+                if node
+                    .named_children(&mut cur)
+                    .any(|c| c.kind() != "string_content")
+                {
+                    return None;
+                }
+                literal(text(node, source))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Validates and normalizes an explicit ORM SQL table name (`orders` or
+/// `schema.orders`), rejecting empty strings, whitespace, dynamic templates,
+/// punctuation, and single-character noise.
+fn valid_orm_table_name(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 128 || raw != raw.trim() {
+        return None;
+    }
+    let mut parts = raw.split('.');
+    let first = parts.next()?;
+    let second = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_valid_part = |part: &str, min_len: usize| -> bool {
+        if part.len() < min_len {
+            return false;
+        }
+        let mut bytes = part.bytes();
+        let Some(first_byte) = bytes.next() else {
+            return false;
+        };
+        if !(first_byte.is_ascii_alphabetic() || first_byte == b'_') {
+            return false;
+        }
+        let mut has_alpha = first_byte.is_ascii_alphabetic();
+        for b in bytes {
+            if b.is_ascii_alphabetic() {
+                has_alpha = true;
+            } else if !(b.is_ascii_digit() || b == b'_') {
+                return false;
+            }
+        }
+        has_alpha
+    };
+    match second {
+        None => is_valid_part(first, 2).then(|| first.to_ascii_lowercase()),
+        Some(table) => (is_valid_part(first, 1) && is_valid_part(table, 2)).then(|| {
+            format!(
+                "{}.{}",
+                first.to_ascii_lowercase(),
+                table.to_ascii_lowercase()
+            )
+        }),
+    }
+}
+
+fn orm_qualify_table(schema: Option<&str>, table: &str) -> Option<String> {
+    if let Some(schema) = schema
+        && !table.contains('.')
+    {
+        return valid_orm_table_name(&format!("{schema}.{table}"));
+    }
+    valid_orm_table_name(table)
+}
+
+fn js_orm_object_static_prop<'a>(
+    obj: Node<'a>,
+    key: &str,
+    grammar: Grammar,
+    source: &'a str,
+) -> Option<(Node<'a>, &'a str)> {
+    if obj.kind() != "object" {
+        return None;
+    }
+    let mut cur = obj.walk();
+    for entry in obj.named_children(&mut cur) {
+        if entry.kind() == "pair"
+            && let Some(k) = entry.child_by_field_name("key")
+            && let kstr = text(k, source)
+            && literal(kstr).unwrap_or(kstr) == key
+            && let Some(val) = entry.child_by_field_name("value")
+            && let Some(lit) = orm_static_string_literal(grammar, val, source)
+        {
+            return Some((val, lit));
+        }
+    }
+    None
+}
+
+fn collect_orm_table_refs(
+    grammar: Grammar,
+    kind: &str,
+    node: Node<'_>,
+    source: &str,
+    out: &mut Vec<(String, usize, std::ops::Range<usize>)>,
+) {
+    match grammar.family() {
+        Grammar::JavaScript if kind == "call_expression" => {
+            let Some(func) = node.child_by_field_name("function") else {
+                return;
+            };
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return;
+            };
+            let mut acur = args.walk();
+            let arg_nodes: Vec<Node<'_>> = args.named_children(&mut acur).collect();
+            if arg_nodes.is_empty() {
+                return;
+            }
+            match func.kind() {
+                "identifier" => {
+                    let callee = text(func, source);
+                    // Drizzle: `pgTable("orders", {...})`, `mysqlTable(...)`, `sqliteTable(...)`.
+                    if matches!(
+                        callee,
+                        "pgTable" | "mysqlTable" | "sqliteTable" | "singlestoreTable"
+                    ) && arg_nodes.len() >= 2
+                        && let Some(lit) = orm_static_string_literal(grammar, arg_nodes[0], source)
+                        && let Some(table) = valid_orm_table_name(lit)
+                    {
+                        out.push((
+                            table,
+                            arg_nodes[0].start_position().row + 1,
+                            node.byte_range(),
+                        ));
+                    }
+                    // Knex: `knex("orders")` / `knex<Order>("orders")`.
+                    else if callee == "knex"
+                        && arg_nodes.len() <= 2
+                        && let Some(lit) = orm_static_string_literal(grammar, arg_nodes[0], source)
+                        && let Some(table) = valid_orm_table_name(lit)
+                    {
+                        out.push((
+                            table,
+                            arg_nodes[0].start_position().row + 1,
+                            node.byte_range(),
+                        ));
+                    }
+                }
+                "member_expression" => {
+                    let Some(prop) = func
+                        .child_by_field_name("property")
+                        .map(|p| text(p, source))
+                    else {
+                        return;
+                    };
+                    // Namespace-qualified Drizzle: `pgCore.pgTable("orders", {...})`.
+                    if matches!(
+                        prop,
+                        "pgTable" | "mysqlTable" | "sqliteTable" | "singlestoreTable"
+                    ) && arg_nodes.len() >= 2
+                    {
+                        if let Some(lit) = orm_static_string_literal(grammar, arg_nodes[0], source)
+                            && let Some(table) = valid_orm_table_name(lit)
+                        {
+                            out.push((
+                                table,
+                                arg_nodes[0].start_position().row + 1,
+                                node.byte_range(),
+                            ));
+                        }
+                        return;
+                    }
+                    // Kysely: `db.selectFrom("orders")`, `.insertInto(...)`, `.updateTable(...)`, `.deleteFrom(...)`.
+                    if matches!(
+                        prop,
+                        "selectFrom" | "insertInto" | "updateTable" | "deleteFrom"
+                    ) {
+                        if let Some(lit) = orm_static_string_literal(grammar, arg_nodes[0], source)
+                            && let Some(table) = valid_orm_table_name(lit)
+                        {
+                            out.push((
+                                table,
+                                arg_nodes[0].start_position().row + 1,
+                                node.byte_range(),
+                            ));
+                        } else if prop == "selectFrom" && arg_nodes[0].kind() == "array" {
+                            let mut ecur = arg_nodes[0].walk();
+                            for elem in arg_nodes[0].named_children(&mut ecur) {
+                                if let Some(lit) = orm_static_string_literal(grammar, elem, source)
+                                    && let Some(table) = valid_orm_table_name(lit)
+                                {
+                                    out.push((
+                                        table,
+                                        elem.start_position().row + 1,
+                                        node.byte_range(),
+                                    ));
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    // Knex: `knex.table("orders")`, `knex.from("orders")`, `knex.into("orders")`,
+                    // and `this.knex.table("orders")`.
+                    if matches!(prop, "table" | "from" | "into")
+                        && let Some(obj) = func.child_by_field_name("object")
+                    {
+                        let is_knex = match obj.kind() {
+                            "identifier" => text(obj, source) == "knex",
+                            "member_expression" => obj
+                                .child_by_field_name("property")
+                                .is_some_and(|p| text(p, source) == "knex"),
+                            _ => false,
+                        };
+                        if is_knex
+                            && let Some(lit) =
+                                orm_static_string_literal(grammar, arg_nodes[0], source)
+                            && let Some(table) = valid_orm_table_name(lit)
+                        {
+                            out.push((
+                                table,
+                                arg_nodes[0].start_position().row + 1,
+                                node.byte_range(),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Grammar::JavaScript if kind == "decorator" => {
+            // TypeORM: `@Entity("orders")`, `@Entity({ name: "orders", schema: "app" })`,
+            // `@Entity("orders", { schema: "app" })`.
+            let Some(call) = node
+                .named_child(0)
+                .filter(|n| n.kind() == "call_expression")
+            else {
+                return;
+            };
+            let Some(func) = call.child_by_field_name("function") else {
+                return;
+            };
+            let is_entity = match func.kind() {
+                "identifier" => text(func, source) == "Entity",
+                "member_expression" => func
+                    .child_by_field_name("property")
+                    .is_some_and(|p| text(p, source) == "Entity"),
+                _ => false,
+            };
+            if !is_entity {
+                return;
+            }
+            let Some(args) = call.child_by_field_name("arguments") else {
+                return;
+            };
+            let mut acur = args.walk();
+            let arg_nodes: Vec<Node<'_>> = args.named_children(&mut acur).collect();
+            let Some(&first) = arg_nodes.first() else {
+                return;
+            };
+            let (name_node, table_raw, schema_raw) = if let Some(lit) =
+                orm_static_string_literal(grammar, first, source)
+            {
+                let schema = arg_nodes
+                    .get(1)
+                    .and_then(|opts| js_orm_object_static_prop(*opts, "schema", grammar, source))
+                    .map(|(_, s)| s);
+                (first, lit, schema)
+            } else if first.kind() == "object" {
+                let Some((nnode, lit)) = js_orm_object_static_prop(first, "name", grammar, source)
+                else {
+                    return;
+                };
+                let schema =
+                    js_orm_object_static_prop(first, "schema", grammar, source).map(|(_, s)| s);
+                (nnode, lit, schema)
+            } else {
+                return;
+            };
+            let Some(table) = orm_qualify_table(schema_raw, table_raw) else {
+                return;
+            };
+            let owner_range = match node.parent() {
+                Some(p)
+                    if matches!(p.kind(), "class_declaration" | "abstract_class_declaration") =>
+                {
+                    p.byte_range()
+                }
+                Some(p) if p.kind() == "export_statement" => p
+                    .child_by_field_name("declaration")
+                    .filter(|d| {
+                        matches!(d.kind(), "class_declaration" | "abstract_class_declaration")
+                    })
+                    .map_or_else(|| node.byte_range(), |d| d.byte_range()),
+                _ => {
+                    let mut sib = node.next_named_sibling();
+                    let mut found = None;
+                    while let Some(next) = sib {
+                        match next.kind() {
+                            "decorator" | "comment" => sib = next.next_named_sibling(),
+                            "class_declaration" | "abstract_class_declaration" => {
+                                found = Some(next.byte_range());
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    found.unwrap_or_else(|| node.byte_range())
+                }
+            };
+            out.push((table, name_node.start_position().row + 1, owner_range));
+        }
+        Grammar::Python if kind == "assignment" => {
+            let Some(left) = node
+                .child_by_field_name("left")
+                .filter(|l| l.kind() == "identifier")
+            else {
+                return;
+            };
+            let Some(right) = node.child_by_field_name("right") else {
+                return;
+            };
+            let lhs = text(left, source);
+            if !matches!(lhs, "__tablename__" | "db_table") {
+                return;
+            }
+            // Walk up to the direct enclosing class (never match inside a function).
+            let mut cur = node;
+            let enclosing_class = loop {
+                let Some(p) = cur.parent() else {
+                    return;
+                };
+                match p.kind() {
+                    "class_definition" => break p,
+                    "function_definition" | "lambda" => return,
+                    _ => cur = p,
+                }
+            };
+            let owner_range = if lhs == "__tablename__" {
+                // SQLAlchemy / SQLModel: `__tablename__ = "orders"` inside a model class.
+                enclosing_class.byte_range()
+            } else {
+                // Django: `db_table = "orders"` strictly inside `class Meta:`.
+                let is_meta = enclosing_class
+                    .child_by_field_name("name")
+                    .is_some_and(|n| text(n, source) == "Meta");
+                if !is_meta {
+                    return;
+                }
+                // Attach to the enclosing model class if `class Meta` is nested in one.
+                let mut outer = enclosing_class;
+                let mut model_range = enclosing_class.byte_range();
+                while let Some(p) = outer.parent() {
+                    match p.kind() {
+                        "class_definition" => {
+                            model_range = p.byte_range();
+                            break;
+                        }
+                        "function_definition" | "lambda" => break,
+                        _ => outer = p,
+                    }
+                }
+                model_range
+            };
+            if let Some(lit) = orm_static_string_literal(grammar, right, source)
+                && let Some(table) = valid_orm_table_name(lit)
+            {
+                out.push((table, right.start_position().row + 1, owner_range));
+            }
+        }
+        Grammar::Python if kind == "call" => {
+            // SQLAlchemy Core: `Table("orders", metadata, ...)` / `sa.Table("orders", Base.metadata, ...)`.
+            let Some(func) = node.child_by_field_name("function") else {
+                return;
+            };
+            let is_table_ctor = match func.kind() {
+                "identifier" => text(func, source) == "Table",
+                "attribute" => func
+                    .child_by_field_name("attribute")
+                    .is_some_and(|a| text(a, source) == "Table"),
+                _ => false,
+            };
+            if !is_table_ctor {
+                return;
+            }
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return;
+            };
+            let pos = py_positional_args(args);
+            let Some(&first) = pos.first() else {
+                return;
+            };
+            // Soundness guard: SQLAlchemy `Table(name, metadata, ...)` always passes a
+            // non-string metadata object (positional arg 1 or `metadata=` kwarg), which
+            // excludes 1-arg UI tables and Rich `Table("Col1", "Col2")` calls.
+            let has_metadata = (pos.len() >= 2 && pos[1].kind() != "string")
+                || py_kwarg_value(args, &["metadata"], source).is_some();
+            if !has_metadata {
+                return;
+            }
+            let Some(lit) = orm_static_string_literal(grammar, first, source) else {
+                return;
+            };
+            let schema = py_kwarg_value(args, &["schema"], source)
+                .and_then(|s| orm_static_string_literal(grammar, s, source));
+            if let Some(table) = orm_qualify_table(schema, lit) {
+                out.push((table, first.start_position().row + 1, node.byte_range()));
+            }
+        }
+        Grammar::Java if grammar == Grammar::Java && kind == "annotation" => {
+            // JPA / Hibernate: `@Table(name = "orders")` / `@jakarta.persistence.Table(name = "orders", schema = "app")`.
+            let Some(name_node) = node.child_by_field_name("name") else {
+                return;
+            };
+            let short = text(name_node, source)
+                .rsplit('.')
+                .next()
+                .unwrap_or_default();
+            if short != "Table" {
+                return;
+            }
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return;
+            };
+            let mut table_val: Option<(Node<'_>, &str)> = None;
+            let mut schema_raw: Option<&str> = None;
+            let mut cur = args.walk();
+            for child in args.named_children(&mut cur) {
+                if child.kind() != "element_value_pair" {
+                    continue;
+                }
+                let Some(key) = child.child_by_field_name("key").map(|k| text(k, source)) else {
+                    continue;
+                };
+                let Some(val) = child.child_by_field_name("value") else {
+                    continue;
+                };
+                if key == "name" {
+                    if let Some(lit) = orm_static_string_literal(grammar, val, source) {
+                        table_val = Some((val, lit));
+                    }
+                } else if key == "schema"
+                    && let Some(lit) = orm_static_string_literal(grammar, val, source)
+                {
+                    schema_raw = Some(lit);
+                }
+            }
+            let Some((val_node, table_raw)) = table_val else {
+                return;
+            };
+            let Some(table) = orm_qualify_table(schema_raw, table_raw) else {
+                return;
+            };
+            let mut owner_range = node.byte_range();
+            let mut cur = node;
+            while let Some(p) = cur.parent() {
+                if matches!(p.kind(), "class_declaration" | "record_declaration") {
+                    owner_range = p.byte_range();
+                    break;
+                }
+                cur = p;
+            }
+            out.push((table, val_node.start_position().row + 1, owner_range));
+        }
+        Grammar::Java if grammar == Grammar::Kotlin && kind == "annotation" => {
+            // Kotlin JPA / Hibernate: `@Table(name = "orders")` / `@jakarta.persistence.Table(name = "orders", schema = "app")`.
+            let mut acur = node.walk();
+            let Some(ctor) = node
+                .named_children(&mut acur)
+                .find(|c| c.kind() == "constructor_invocation")
+            else {
+                return;
+            };
+            let mut ccur = ctor.walk();
+            let mut is_table = false;
+            let mut val_args = None;
+            for ch in ctor.named_children(&mut ccur) {
+                match ch.kind() {
+                    "user_type" => {
+                        let raw = text(ch, source).trim();
+                        if raw.rsplit('.').next() == Some("Table") {
+                            is_table = true;
+                        }
+                    }
+                    "value_arguments" => val_args = Some(ch),
+                    _ => {}
+                }
+            }
+            if !is_table {
+                return;
+            }
+            let Some(args) = val_args else {
+                return;
+            };
+            let mut table_val: Option<(Node<'_>, &str)> = None;
+            let mut schema_raw: Option<&str> = None;
+            let mut vcur = args.walk();
+            for arg in args.named_children(&mut vcur) {
+                if arg.kind() != "value_argument" {
+                    continue;
+                }
+                let mut icur = arg.walk();
+                let parts: Vec<Node<'_>> = arg.named_children(&mut icur).collect();
+                if parts.len() != 2 || parts[0].kind() != "identifier" {
+                    continue;
+                }
+                let key = text(parts[0], source);
+                let val = parts[1];
+                if key == "name" {
+                    if let Some(lit) = orm_static_string_literal(grammar, val, source) {
+                        table_val = Some((val, lit));
+                    }
+                } else if key == "schema"
+                    && let Some(lit) = orm_static_string_literal(grammar, val, source)
+                {
+                    schema_raw = Some(lit);
+                }
+            }
+            let Some((val_node, table_raw)) = table_val else {
+                return;
+            };
+            let Some(table) = orm_qualify_table(schema_raw, table_raw) else {
+                return;
+            };
+            let mut owner_range = node.byte_range();
+            let mut cur = node;
+            while let Some(p) = cur.parent() {
+                if p.kind() == "class_declaration" {
+                    owner_range = p.byte_range();
+                    break;
+                }
+                cur = p;
+            }
+            out.push((table, val_node.start_position().row + 1, owner_range));
+        }
+        Grammar::Ruby if kind == "assignment" => {
+            // ActiveRecord: `self.table_name = "orders"`.
+            let Some(left) = node
+                .child_by_field_name("left")
+                .filter(|l| l.kind() == "call")
+            else {
+                return;
+            };
+            let is_self_table_name = left
+                .child_by_field_name("receiver")
+                .is_some_and(|r| r.kind() == "self")
+                && left
+                    .child_by_field_name("method")
+                    .is_some_and(|m| text(m, source) == "table_name");
+            if !is_self_table_name {
+                return;
+            }
+            let Some(right) = node.child_by_field_name("right") else {
+                return;
+            };
+            if let Some(lit) = orm_static_string_literal(grammar, right, source)
+                && let Some(table) = valid_orm_table_name(lit)
+            {
+                out.push((table, right.start_position().row + 1, node.byte_range()));
+            }
+        }
+        Grammar::Php if kind == "property_declaration" => {
+            // Laravel Eloquent: `protected $table = 'orders';` inside a class.
+            let mut cur = node;
+            let class_decl = loop {
+                let Some(p) = cur.parent() else {
+                    return;
+                };
+                if p.kind() == "class_declaration" {
+                    break p;
+                }
+                if p.kind() == "program" {
+                    return;
+                }
+                cur = p;
+            };
+            let mut pcur = node.walk();
+            for elem in node.named_children(&mut pcur) {
+                if elem.kind() != "property_element" {
+                    continue;
+                }
+                let is_table = elem
+                    .child_by_field_name("name")
+                    .is_some_and(|n| text(n, source) == "$table");
+                if !is_table {
+                    continue;
+                }
+                if let Some(val) = elem.child_by_field_name("default_value")
+                    && let Some(lit) = orm_static_string_literal(grammar, val, source)
+                    && let Some(table) = valid_orm_table_name(lit)
+                {
+                    out.push((table, val.start_position().row + 1, class_decl.byte_range()));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -24337,5 +25663,674 @@ mod tests {
             );
         }
         let _ = &mut parsers;
+    }
+
+    #[cfg(feature = "lang-core")]
+    #[test]
+    fn nextjs_and_sveltekit_file_based_routes_and_exported_handlers() {
+        // 1. Path normalization for Next.js App Router and SvelteKit `+server.*`.
+        assert_eq!(
+            nextjs_route_path("src/app/(shop)/api/orders/[id]/route.ts").as_deref(),
+            Some("/api/orders/:param")
+        );
+        assert_eq!(
+            nextjs_route_path("app/(marketing)/@modal/orders/[...slug]/route.tsx").as_deref(),
+            Some("/orders/:param")
+        );
+        assert_eq!(
+            nextjs_route_path("src/app/docs/[[...slug]]/route.mjs").as_deref(),
+            Some("/docs/:param")
+        );
+        assert_eq!(
+            nextjs_route_path("src/app/api/app/route.ts").as_deref(),
+            Some("/api/app")
+        );
+        assert_eq!(nextjs_route_path("app/route.ts").as_deref(), Some("/"));
+        assert_eq!(
+            nextjs_route_path("src/routes/(shop)/api/orders/[id]/+server.ts").as_deref(),
+            Some("/api/orders/:param")
+        );
+        assert_eq!(
+            nextjs_route_path("src/routes/api/items/[id=integer]/+server.js").as_deref(),
+            Some("/api/items/:param")
+        );
+        assert_eq!(
+            nextjs_route_path("routes/(app)/[[lang]]/orders/[...rest]/+server.ts").as_deref(),
+            Some("/:param/orders/:param")
+        );
+        assert_eq!(
+            nextjs_route_path("src/routes/+server.ts").as_deref(),
+            Some("/")
+        );
+        assert_eq!(nextjs_route_path("src/app/api/orders/page.ts"), None);
+        assert_eq!(nextjs_route_path("src/routes/api/orders/+page.ts"), None);
+        assert_eq!(nextjs_route_path("api/orders/route.ts"), None);
+        assert_eq!(nextjs_route_path("api/orders/+server.ts"), None);
+
+        // 2. Next.js App Router handler exports (`export async function`, `export const`,
+        //    wrapped HOFs, identifier aliases, `satisfies`, `as`).
+        let mut parsers = Parsers::default();
+        let next_src = concat!(
+            "function helper() {}\n",
+            "export const NOT_A_ROUTE = \"GET\";\n",
+            "export async function GET(req: Request) { return Response.json({}); }\n",
+            "export const POST = async (req: Request) => Response.json({});\n",
+            "export const PUT = withAuth(async (req: Request) => Response.json({}));\n",
+            "export const PATCH = handlePatch;\n",
+            "export const DELETE = (async () => Response.json({})) satisfies Handler;\n",
+            "export const HEAD = handler as Handler;\n",
+            "export function OPTIONS() { return new Response(null); }\n",
+        );
+        let next_facts = parsers
+            .parse_file(
+                Grammar::TypeScript,
+                "src/app/(shop)/api/orders/[id]/route.ts",
+                next_src,
+            )
+            .unwrap();
+        let next_routes: Vec<_> = next_facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    next_facts.definitions[r.handler].name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            next_routes,
+            vec![
+                (Some(HttpMethod::Get), "/api/orders/:param", "GET"),
+                (Some(HttpMethod::Post), "/api/orders/:param", "POST"),
+                (Some(HttpMethod::Put), "/api/orders/:param", "PUT"),
+                (Some(HttpMethod::Patch), "/api/orders/:param", "PATCH"),
+                (Some(HttpMethod::Delete), "/api/orders/:param", "DELETE"),
+                (Some(HttpMethod::Head), "/api/orders/:param", "HEAD"),
+                (Some(HttpMethod::Options), "/api/orders/:param", "OPTIONS"),
+            ]
+        );
+        assert_eq!(
+            file_based_routes("src/app/(shop)/api/orders/[id]/route.ts", &next_facts),
+            next_facts.routes
+        );
+
+        // Non-exported `function GET()` in `parse_file` is NOT emitted as a route.
+        let private_facts = parsers
+            .parse_file(
+                Grammar::TypeScript,
+                "src/app/api/orders/route.ts",
+                "function GET() { return null; }\nexport const GET_STR = 'GET';\n",
+            )
+            .unwrap();
+        assert!(
+            private_facts.routes.is_empty(),
+            "non-exported handler must not emit a route: {:?}",
+            private_facts.routes
+        );
+
+        // Plain JS `.mjs` App Router file with `export const POST = withAuth(...)`.
+        let js_facts = parsers
+            .parse_file(
+                Grammar::JavaScript,
+                "app/(marketing)/@modal/api/orders/[...slug]/route.mjs",
+                "export async function GET() {}\nexport const POST = withAuth(create);\n",
+            )
+            .unwrap();
+        let js_routes: Vec<_> = js_facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    js_facts.definitions[r.handler].name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            js_routes,
+            vec![
+                (Some(HttpMethod::Get), "/api/orders/:param", "GET"),
+                (Some(HttpMethod::Post), "/api/orders/:param", "POST"),
+            ]
+        );
+
+        // 3. SvelteKit `+server.ts` file-based route derivation.
+        let sk_src = concat!(
+            "export const GET: RequestHandler = async ({ params }) => json({});\n",
+            "export async function POST({ request }: RequestEvent) { return json({}); }\n",
+            "export const DELETE = withAuth(deleteOrder);\n",
+        );
+        let sk_facts = parsers
+            .parse_file(
+                Grammar::TypeScript,
+                "src/routes/(shop)/api/orders/[id]/+server.ts",
+                sk_src,
+            )
+            .unwrap();
+        let sk_routes: Vec<_> = sk_facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    sk_facts.definitions[r.handler].name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sk_routes,
+            vec![
+                (Some(HttpMethod::Get), "/api/orders/:param", "GET"),
+                (Some(HttpMethod::Post), "/api/orders/:param", "POST"),
+                (Some(HttpMethod::Delete), "/api/orders/:param", "DELETE"),
+            ]
+        );
+    }
+
+    #[test]
+    fn orm_to_sql_table_links_across_ts_python_java_kotlin_ruby_and_php() {
+        let mut parsers = Parsers::default();
+
+        #[cfg(feature = "lang-core")]
+        {
+            // TypeScript: Drizzle, Kysely, Knex, TypeORM + negative soundness checks.
+            let ts = concat!(
+                "const orders = pgTable(\"orders\", { id: serial(\"id\") });\n",
+                "const items = mysqlTable(\"order_items\", { id: int(\"id\") });\n",
+                "const custs = sqliteTable(\"customers\", { id: integer(\"id\") });\n",
+                "const invs = pgCore.pgTable(\"invoices\", { id: serial(\"id\") });\n",
+                "function queryAll(db: any, trx: any, knex: any, prefix: string, tbl: string) {\n",
+                "  db.selectFrom(\"orders\").selectAll();\n",
+                "  db.insertInto(\"order_items\").values({});\n",
+                "  db.updateTable(\"customers\").set({});\n",
+                "  db.deleteFrom(\"audit_logs\");\n",
+                "  db.selectFrom([\"orders\", \"customers\"]);\n",
+                "  trx.selectFrom(\"app.shipments\");\n",
+                "  knex(\"orders\").select();\n",
+                "  knex<Order>(\"order_items\").select();\n",
+                "  knex.table(\"customers\").select();\n",
+                "  this.knex.from(\"payments\").select();\n",
+                "  // Negatives: dynamic templates, single-char, empty, invalid, unknown receivers.\n",
+                "  pgTable(`${prefix}_orders`, {});\n",
+                "  db.selectFrom(`orders_${prefix}`);\n",
+                "  knex(tbl);\n",
+                "  pgTable(\"\", {});\n",
+                "  pgTable(\"a\", {});\n",
+                "  db.selectFrom(\"x\");\n",
+                "  knex(\"a.b.c\");\n",
+                "  pgTable(\"123\", {});\n",
+                "  otherObj.table(\"non_knex_table\");\n",
+                "}\n",
+                "@Entity(\"orders\")\n",
+                "export class OrderEntity {}\n",
+                "@Entity({ name: \"order_items\", schema: \"app\" })\n",
+                "class OrderItemEntity {}\n",
+                "@Entity(\"customers\", { schema: \"public\" })\n",
+                "export class CustomerEntity {}\n",
+                "@Entity(DYNAMIC_TABLE)\n",
+                "class DynamicEntity {}\n",
+            );
+            let ts_facts = parsers.parse(Grammar::TypeScript, ts).unwrap();
+            let ts_data: Vec<(Option<&str>, &str)> = ts_facts
+                .references
+                .iter()
+                .filter(|r| r.kind == Kind::Data)
+                .map(|r| {
+                    (
+                        r.from.map(|id| ts_facts.definitions[id].name.as_str()),
+                        r.name.as_str(),
+                    )
+                })
+                .collect();
+            for expected in [
+                (None, "orders"),
+                (None, "order_items"),
+                (None, "customers"),
+                (None, "invoices"),
+                (Some("queryAll"), "orders"),
+                (Some("queryAll"), "order_items"),
+                (Some("queryAll"), "customers"),
+                (Some("queryAll"), "audit_logs"),
+                (Some("queryAll"), "app.shipments"),
+                (Some("queryAll"), "payments"),
+                (Some("OrderEntity"), "orders"),
+                (Some("OrderItemEntity"), "app.order_items"),
+                (Some("CustomerEntity"), "public.customers"),
+            ] {
+                assert!(
+                    ts_data.contains(&expected),
+                    "ts missing ORM data ref {expected:?} in {ts_data:?}"
+                );
+            }
+            for forbidden in ["a", "x", "123", "a.b.c", "non_knex_table", ""] {
+                assert!(
+                    !ts_data.iter().any(|(_, name)| *name == forbidden),
+                    "ts emitted forbidden ORM data ref {forbidden:?} in {ts_data:?}"
+                );
+            }
+
+            // Python: SQLAlchemy (`__tablename__` + `Table(...)`), SQLModel, Django `class Meta: db_table`.
+            let py = concat!(
+                "class Order(Base):\n",
+                "    __tablename__ = \"orders\"\n",
+                "class Invoice(SQLModel, table=True):\n",
+                "    __tablename__: str = \"invoices\"\n",
+                "orders_tbl = Table(\"purchase_orders\", metadata, Column(\"id\"))\n",
+                "items_tbl = sa.Table(\"order_items\", Base.metadata, schema=\"app\")\n",
+                "class Customer(models.Model):\n",
+                "    class Meta:\n",
+                "        db_table = \"customers\"\n",
+                "# Negatives:\n",
+                "rich_tbl = Table(\"Orders\", \"Total\")\n",
+                "one_arg = Table(\"solo_table\")\n",
+                "class NotMeta:\n",
+                "    db_table = \"not_django_meta\"\n",
+                "class BadNames:\n",
+                "    __tablename__ = \"x\"\n",
+                "def local_fn(prefix: str):\n",
+                "    __tablename__ = \"fn_local_table\"\n",
+                "    bad = Table(f\"{prefix}_orders\", metadata)\n",
+            );
+            let py_facts = parsers.parse(Grammar::Python, py).unwrap();
+            let py_data: Vec<(Option<&str>, &str)> = py_facts
+                .references
+                .iter()
+                .filter(|r| r.kind == Kind::Data)
+                .map(|r| {
+                    (
+                        r.from.map(|id| py_facts.definitions[id].name.as_str()),
+                        r.name.as_str(),
+                    )
+                })
+                .collect();
+            for expected in [
+                (Some("Order"), "orders"),
+                (Some("Invoice"), "invoices"),
+                (Some("orders_tbl"), "purchase_orders"),
+                (Some("items_tbl"), "app.order_items"),
+                (Some("Customer"), "customers"),
+            ] {
+                assert!(
+                    py_data.contains(&expected),
+                    "py missing ORM data ref {expected:?} in {py_data:?}"
+                );
+            }
+            for forbidden in ["solo_table", "not_django_meta", "x", "fn_local_table"] {
+                assert!(
+                    !py_data.iter().any(|(_, name)| *name == forbidden),
+                    "py emitted forbidden ORM data ref {forbidden:?} in {py_data:?}"
+                );
+            }
+        }
+
+        #[cfg(feature = "lang-jvm")]
+        {
+            // Java JPA/Hibernate `@Table(name = ...)`.
+            let java = concat!(
+                "@Table(name = \"orders\")\n",
+                "class Order {}\n",
+                "@jakarta.persistence.Table(name = \"order_items\", schema = \"app\")\n",
+                "class OrderItem {}\n",
+                "@Table(name = \"a\")\n",
+                "class Noise {}\n",
+                "@Table(name = TABLE_CONST)\n",
+                "class Dynamic {}\n",
+            );
+            let java_facts = parsers.parse(Grammar::Java, java).unwrap();
+            let java_data: Vec<(Option<&str>, &str)> = java_facts
+                .references
+                .iter()
+                .filter(|r| r.kind == Kind::Data)
+                .map(|r| {
+                    (
+                        r.from.map(|id| java_facts.definitions[id].name.as_str()),
+                        r.name.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                java_data,
+                vec![
+                    (Some("Order"), "orders"),
+                    (Some("OrderItem"), "app.order_items"),
+                ]
+            );
+
+            // Kotlin JPA/Hibernate `@Table(name = ...)`.
+            let kt = concat!(
+                "@Table(name = \"orders\")\n",
+                "class Order\n",
+                "@jakarta.persistence.Table(name = \"order_items\", schema = \"app\")\n",
+                "class OrderItem\n",
+                "@Table(name = \"$dyn\")\n",
+                "class Dynamic\n",
+                "@Table(name = \"x\")\n",
+                "class Noise\n",
+            );
+            let kt_facts = parsers.parse(Grammar::Kotlin, kt).unwrap();
+            let kt_data: Vec<(Option<&str>, &str)> = kt_facts
+                .references
+                .iter()
+                .filter(|r| r.kind == Kind::Data)
+                .map(|r| {
+                    (
+                        r.from.map(|id| kt_facts.definitions[id].name.as_str()),
+                        r.name.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                kt_data,
+                vec![
+                    (Some("Order"), "orders"),
+                    (Some("OrderItem"), "app.order_items"),
+                ]
+            );
+        }
+
+        #[cfg(feature = "lang-web")]
+        {
+            // Ruby ActiveRecord `self.table_name = "orders"`.
+            let rb = concat!(
+                "class Order < ApplicationRecord\n",
+                "  self.table_name = \"orders\"\n",
+                "end\n",
+                "class OrderItem < ApplicationRecord\n",
+                "  self.table_name = 'app.order_items'\n",
+                "end\n",
+                "class Dynamic < ApplicationRecord\n",
+                "  self.table_name = \"#{prefix}_orders\"\n",
+                "  self.table_name = \"a\"\n",
+                "  table_name = \"local_only\"\n",
+                "end\n",
+            );
+            let rb_facts = parsers.parse(Grammar::Ruby, rb).unwrap();
+            let rb_data: Vec<(Option<&str>, &str)> = rb_facts
+                .references
+                .iter()
+                .filter(|r| r.kind == Kind::Data)
+                .map(|r| {
+                    (
+                        r.from.map(|id| rb_facts.definitions[id].name.as_str()),
+                        r.name.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                rb_data,
+                vec![
+                    (Some("Order"), "orders"),
+                    (Some("OrderItem"), "app.order_items"),
+                ]
+            );
+
+            // PHP Laravel Eloquent `protected $table = 'orders';`.
+            let php = concat!(
+                "<?php\n",
+                "class Order extends Model {\n",
+                "    protected $table = 'orders';\n",
+                "}\n",
+                "class Invoice extends Model {\n",
+                "    protected string $table = \"app.invoices\";\n",
+                "}\n",
+                "class Bad extends Model {\n",
+                "    protected $table = \"$dyn\";\n",
+                "    protected $table = 'x';\n",
+                "}\n",
+                "$table = 'top_level_var';\n",
+            );
+            let php_facts = parsers.parse(Grammar::Php, php).unwrap();
+            let php_data: Vec<(Option<&str>, &str)> = php_facts
+                .references
+                .iter()
+                .filter(|r| r.kind == Kind::Data)
+                .map(|r| {
+                    (
+                        r.from.map(|id| php_facts.definitions[id].name.as_str()),
+                        r.name.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                php_data,
+                vec![(Some("Order"), "orders"), (Some("Invoice"), "app.invoices"),]
+            );
+        }
+
+        let _ = &mut parsers;
+    }
+
+    #[cfg(feature = "lang-core")]
+    #[test]
+    fn python_async_with_and_pytest_fixture_receivers() {
+        let mut parsers = Parsers::default();
+        let py = concat!(
+            "from contextlib import asynccontextmanager\n", // 1
+            "from typing import AsyncContextManager, AsyncIterator, Iterator\n", // 2
+            "import pytest\n",                              // 3
+            "class ApiClient:\n",                           // 4
+            "    async def fetch(self): pass\n",            // 5
+            "class DbConn:\n",                              // 6
+            "    def execute(self): pass\n",                // 7
+            "class ClientSession:\n",                       // 8
+            "    async def __aenter__(self) -> ApiClient: return ApiClient()\n", // 9
+            "class SyncSession:\n",                         // 10
+            "    def __enter__(self) -> DbConn: return DbConn()\n", // 11
+            "class OrderService:\n",                        // 12
+            "    def create(self): pass\n",                 // 13
+            "class OtherService:\n",                        // 14
+            "    def create(self): pass\n",                 // 15
+            "def open_client() -> AsyncContextManager[ApiClient]: pass\n", // 16
+            "@asynccontextmanager\n",                       // 17
+            "async def open_stream() -> AsyncIterator[ApiClient]:\n", // 18
+            "    yield ApiClient()\n",                      // 19
+            "def open_session() -> ClientSession: return ClientSession()\n", // 20
+            "async def use_contexts():\n",                  // 21
+            "    async with open_client() as client:\n",    // 22
+            "        await client.fetch()\n",               // 23
+            "    async with open_stream() as stream_client:\n", // 24
+            "        await stream_client.fetch()\n",        // 25
+            "    async with open_session() as sess_client:\n", // 26
+            "        await sess_client.fetch()\n",          // 27
+            "    async with (open_client() as c1, ClientSession() as c2):\n", // 28
+            "        await c1.fetch()\n",                   // 29
+            "        await c2.fetch()\n",                   // 30
+            "    with SyncSession() as conn:\n",            // 31
+            "        conn.execute()\n",                     // 32
+            "    async with unknown_cm() as unk:\n",        // 33
+            "        await unk.fetch()\n",                  // 34
+            "@pytest.fixture\n",                            // 35
+            "def order_service() -> OrderService:\n",       // 36
+            "    return OrderService()\n",                  // 37
+            "@pytest.fixture(scope=\"module\")\n",          // 38
+            "def db_conn() -> Iterator[DbConn]:\n",         // 39
+            "    yield DbConn()\n",                         // 40
+            "@pytest.fixture(name=\"aliased_svc\")\n",      // 41
+            "def _make_svc() -> OrderService:\n",           // 42
+            "    return OrderService()\n",                  // 43
+            "@pytest_asyncio.fixture\n",                    // 44
+            "async def async_client() -> AsyncIterator[ApiClient]:\n", // 45
+            "    yield ApiClient()\n",                      // 46
+            "def test_order_typed(order_service: OrderService):\n", // 47
+            "    order_service.create()\n",                 // 48
+            "def test_order_fixtures(order_service, db_conn, aliased_svc, unknown_arg):\n", // 49
+            "    order_service.create()\n",                 // 50
+            "    db_conn.execute()\n",                      // 51
+            "    aliased_svc.create()\n",                   // 52
+            "    unknown_arg.create()\n",                   // 53
+            "async def test_async_fixture(async_client):\n", // 54
+            "    await async_client.fetch()\n",             // 55
+            "def test_override(order_service: OtherService):\n", // 56
+            "    order_service.create()\n",                 // 57
+            "def regular_helper(order_service):\n",         // 58
+            "    order_service.create()\n",                 // 59
+        );
+        let facts = parsers.parse(Grammar::Python, py).unwrap();
+        let calls: Vec<(usize, &str, Option<&str>)> = facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| (r.line, r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+
+        for expected in [
+            (23, "fetch", Some("ApiClient")),
+            (25, "fetch", Some("ApiClient")),
+            (27, "fetch", Some("ApiClient")),
+            (29, "fetch", Some("ApiClient")),
+            (30, "fetch", Some("ApiClient")),
+            (32, "execute", Some("DbConn")),
+            (34, "fetch", None),
+            (48, "create", Some("OrderService")),
+            (50, "create", Some("OrderService")),
+            (51, "execute", Some("DbConn")),
+            (52, "create", Some("OrderService")),
+            (53, "create", None),
+            (55, "fetch", Some("ApiClient")),
+            (57, "create", Some("OtherService")),
+            (59, "create", None),
+        ] {
+            assert!(
+                calls.contains(&expected),
+                "py async-with/pytest missing {expected:?} in {calls:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "lang-core")]
+    #[test]
+    fn go_defer_go_statements_and_generic_instantiated_receivers() {
+        let mut parsers = Parsers::default();
+        let go = concat!(
+            "package app\n",                                                               // 1
+            "type Order struct{}\n",                                                       // 2
+            "func (o *Order) Total() {}\n",                                                // 3
+            "type Repo[T any] struct { latest *T }\n",                                     // 4
+            "func NewRepo[T any]() *Repo[T] { return &Repo[T]{} }\n",                      // 5
+            "func NewRepoFromSeed[T any](seed T) *Repo[T] { return &Repo[T]{} }\n",        // 6
+            "func Unwrap[T any](r *Repo[T]) *T { return r.latest }\n",                     // 7
+            "func (r *Repo[T]) Save() {}\n",                                               // 8
+            "func (r *Repo[T]) Close() {}\n",                                              // 9
+            "func (r *Repo[T]) Flush() {}\n",                                              // 10
+            "func (r *Repo[T]) First() *T { return r.latest }\n",                          // 11
+            "func (r *Repo[T]) All() []*T { return nil }\n",                               // 12
+            "func (r *Repo[T]) Handle(x T) {\n",                                           // 13
+            "\tr.Save()\n",                                                                // 14
+            "\tx.Total()\n",                                                               // 15
+            "}\n",                                                                         // 16
+            "type OrderRepo struct { *Repo[Order] }\n",                                    // 17
+            "type OrderService struct { repo *Repo[Order] }\n",                            // 18
+            "func (s *OrderService) Close() {}\n",                                         // 19
+            "func (s *OrderService) Process() {}\n",                                       // 20
+            "func (s *OrderService) Repo() *Repo[Order] { return s.repo }\n",              // 21
+            "func NewService() *OrderService { return &OrderService{} }\n",                // 22
+            "func exercise(raw any) {\n",                                                  // 23
+            "\tsvc := NewService()\n",                                                     // 24
+            "\tdefer svc.Close()\n",                                                       // 25
+            "\tgo svc.Process()\n",                                                        // 26
+            "\tdefer func() { svc.Close() }()\n",                                          // 27
+            "\tgo func() { svc.Process() }()\n",                                           // 28
+            "\tgo func(s *OrderService) { s.Process() }(svc)\n",                           // 29
+            "\tdefer svc.Repo().Close()\n",                                                // 30
+            "\trepo := NewRepo[Order]()\n",                                                // 31
+            "\trepo.Save()\n",                                                             // 32
+            "\tdefer repo.Close()\n",                                                      // 33
+            "\tgo repo.Flush()\n",                                                         // 34
+            "\trepo.First().Total()\n",                                                    // 35
+            "\trepo.latest.Total()\n",                                                     // 36
+            "\tfor _, o := range repo.All() { o.Total() }\n",                              // 37
+            "\tvar r Repo[Order]\n",                                                       // 38
+            "\tr.Save()\n",                                                                // 39
+            "\tr.First().Total()\n",                                                       // 40
+            "\tvar rp *Repo[Order]\n",                                                     // 41
+            "\trp.Save()\n",                                                               // 42
+            "\trl := &Repo[Order]{}\n",                                                    // 43
+            "\trl.Save()\n",                                                               // 44
+            "\trl.First().Total()\n",                                                      // 45
+            "\trn := new(Repo[Order])\n",                                                  // 46
+            "\trn.Save()\n",                                                               // 47
+            "\to := Unwrap[Order](repo)\n",                                                // 48
+            "\to.Total()\n",                                                               // 49
+            "\tor := &OrderRepo{}\n",                                                      // 50
+            "\tor.Save()\n",                                                               // 51
+            "\tor.First().Total()\n",                                                      // 52
+            "\trawRepo := NewRepoFromSeed(raw)\n",                                         // 53
+            "\trawRepo.Save()\n",                                                          // 54
+            "\trawRepo.First().Total()\n",                                                 // 55
+            "\tptrRepo := NewRepo[*Order]()\n",                                            // 56
+            "\tptrRepo.Save()\n",                                                          // 57
+            "\tptrRepo.First().Total()\n",                                                 // 58
+            "\tpairRepo := NewPair[string, Order]()\n",                                    // 59
+            "\tpairRepo.Save()\n",                                                         // 60
+            "\tpairRepo.First().Total()\n",                                                // 61
+            "\topened, err := OpenRepo[Order](raw)\n",                                     // 62
+            "\tif err == nil { defer opened.Close(); opened.First().Total() }\n",          // 63
+            "\tunk := UnknownGeneric[Order](raw)\n",                                       // 64
+            "\tunk.Save()\n",                                                              // 65
+            "}\n",                                                                         // 66
+            "func NewPair[K comparable, V any]() *Repo[V] { return &Repo[V]{} }\n",        // 67
+            "func OpenRepo[T any](db any) (*Repo[T], error) { return &Repo[T]{}, nil }\n", // 68
+        );
+        let facts = parsers.parse(Grammar::Go, go).unwrap();
+        let calls: Vec<(usize, &str, Option<&str>)> = facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| (r.line, r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+
+        for expected in [
+            (14, "Save", Some("Repo")),
+            (15, "Total", None),
+            (25, "Close", Some("OrderService")),
+            (26, "Process", Some("OrderService")),
+            (27, "Close", Some("OrderService")),
+            (28, "Process", Some("OrderService")),
+            (29, "Process", Some("OrderService")),
+            (30, "Repo", Some("OrderService")),
+            (30, "Close", Some("Repo")),
+            (32, "Save", Some("Repo")),
+            (33, "Close", Some("Repo")),
+            (34, "Flush", Some("Repo")),
+            (35, "First", Some("Repo")),
+            (35, "Total", Some("Order")),
+            (36, "Total", Some("Order")),
+            (37, "All", Some("Repo")),
+            (37, "Total", Some("Order")),
+            (39, "Save", Some("Repo")),
+            (40, "First", Some("Repo")),
+            (40, "Total", Some("Order")),
+            (42, "Save", Some("Repo")),
+            (44, "Save", Some("Repo")),
+            (45, "First", Some("Repo")),
+            (45, "Total", Some("Order")),
+            (47, "Save", Some("Repo")),
+            (49, "Total", Some("Order")),
+            (51, "Save", Some("Repo")),
+            (52, "First", Some("Repo")),
+            (52, "Total", Some("Order")),
+            (54, "Save", Some("Repo")),
+            (55, "First", Some("Repo")),
+            (55, "Total", None),
+            (57, "Save", Some("Repo")),
+            (58, "First", Some("Repo")),
+            (58, "Total", Some("Order")),
+            (60, "Save", Some("Repo")),
+            (61, "First", Some("Repo")),
+            (61, "Total", Some("Order")),
+            (63, "Close", Some("Repo")),
+            (63, "First", Some("Repo")),
+            (63, "Total", Some("Order")),
+            (65, "Save", None),
+        ] {
+            assert!(
+                calls.contains(&expected),
+                "go defer/go/generics missing {expected:?} in {calls:?}"
+            );
+        }
     }
 }
