@@ -1012,7 +1012,7 @@ def cmd_parity_diff(args):
 
 def cmd_anchor(args):
     import cc_anchor
-    return cc_anchor.main(args)
+    return cc_anchor.main(args, sys.modules[__name__])
 
 
 def cmd_reconcile(args):

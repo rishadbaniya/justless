@@ -5,6 +5,7 @@ pub mod adaptive;
 pub mod capture;
 pub mod exec;
 pub mod history;
+pub mod label;
 pub mod observations;
 pub mod seen;
 pub mod statusline;

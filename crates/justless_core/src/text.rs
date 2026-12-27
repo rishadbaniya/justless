@@ -12,8 +12,6 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::view_util::short_slice;
-
 /// Parsers recurse once per level of source nesting, so a deep but valid file
 /// needs more stack than the default main thread has.
 pub const STACK_BYTES: usize = 512 << 20;
@@ -95,6 +93,13 @@ pub fn revision_for(file: &str, bytes: &[u8]) -> String {
     hash.update([0]);
     hash.update(bytes);
     format!("{:x}", hash.finalize())[..24].to_owned()
+}
+
+/// Slice `s` to at most `max_bytes` bytes on a valid UTF-8 character boundary
+/// without allocating or appending an ellipsis.
+#[inline]
+pub fn short_slice(s: &str, max_bytes: usize) -> &str {
+    &s[..s.floor_char_boundary(s.len().min(max_bytes))]
 }
 
 pub fn short(s: &str, len: usize) -> String {

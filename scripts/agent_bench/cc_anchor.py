@@ -106,14 +106,14 @@ def anchor_rid(args, task, arm, rep, pins):
     return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
-def anchor_once(args, task, arm, rep, ledger, pricing, upstream, real_key, results_path, fake=None, pins=None):
-    import run as run_module
+def anchor_once(args, task, arm, rep, ledger, pricing, upstream, real_key, results_path, fake=None, pins=None,
+                run_module=None):
     pins = pins or {}
     rid = anchor_rid(args, task, arm, rep, pins)
     run_dir = Path(args.runroot) / ("cc" + rid[:10])
     if run_dir.exists():
         shutil.rmtree(str(run_dir))
-    snap = run_module.snapshot_dir(args.home, task)
+    snap = run_module.snapshot_dir(args.home, task) if run_module else Path(args.home) / "snapshots" / task["id"]
     repo = run_dir / "repo"
     workspace.clone_tree(snap / "repo", repo)
     target = run_dir / "target"
@@ -126,12 +126,19 @@ def anchor_once(args, task, arm, rep, ledger, pricing, upstream, real_key, resul
     allow_exec = []
     if config.ARMS[arm]["justless"]:
         jl = run_dir / "jlbin"
-        run_module.install_pinned(Path(pins["binary_path"]), jl / "justless", pins["justless_sha256"])
+        if run_module:
+            run_module.install_pinned(Path(pins["binary_path"]), jl / "justless", pins["justless_sha256"])
+        else:
+            workspace.install_binary(Path(pins["binary_path"]), jl / "justless")
+            if config.sha256_file(jl / "justless") != pins["justless_sha256"]:
+                raise RuntimeError("installed justless %s does not match the pinned sha256 %s"
+                                   % (jl / "justless", pins["justless_sha256"][:16]))
         allow_exec.append(jl / "justless")
     env = workspace.tool_env(repo.resolve(), home, bindir, target, jl, tmp=run_dir / "tmp")
     deny = sandbox.default_denies(config, [Path(args.home), Path(args.runroot)])
     cc_dir = Path(args.cc_binary).parent
-    hidden = sandbox.cargo_git_denies(config.CARGO_HOME, run_module.own_repos(task), snap / "repo")
+    own = run_module.own_repos(task) if run_module else ([] if task.get("source_root") else [task["repo"]])
+    hidden = sandbox.cargo_git_denies(config.CARGO_HOME, own, snap / "repo")
     text = sandbox.profile(run_dir, deny_read=deny, allow_read=sandbox.default_allows(config) + [cc_dir],
                            deny_after=hidden, write_regexes=sandbox.cargo_write_regexes(config.CARGO_HOME),
                            allow_exec=allow_exec + [Path(args.cc_binary)])
@@ -234,8 +241,8 @@ def anchor_once(args, task, arm, rep, ledger, pricing, upstream, real_key, resul
     return record
 
 
-def main(args):
-    import run as run_module
+def main(args, run_module):
+    """Run the real Claude Code anchor using helpers from the caller's `run` module."""
     task_list = run_module.load_tasks(args, analysis=not args.dry_anchor)
     if args.per_family:
         task_list = tasks_module.first_per_family(task_list, args.per_family)
@@ -287,7 +294,7 @@ def main(args):
                 if anchor_rid(args, task, arm, 1, pins) in done:
                     continue
                 record = anchor_once(args, task, arm, 1, ledger, pricing, upstream, key,
-                                     campaign_dir / "results.jsonl", fake, pins)
+                                     campaign_dir / "results.jsonl", fake, pins, run_module=run_module)
                 rows.append(record)
                 print("%-40s %s %-14s stopped_by %-12s cost %.4f claude_md_seen=%s" % (
                     task["id"], arm, record["failure_mode"], record["stopped_by"], record["totals"]["cost_usd"],

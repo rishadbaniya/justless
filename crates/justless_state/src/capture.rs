@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, TempDir};
 
-use crate::history;
+use crate::label;
+use justless_core::text::{human_bytes, millis, now_ms, open_regular};
 use justless_core::view_util::{StreamRangeTag, short_slice, strip_ansi_cow};
 use justless_core::workspace::{Location, Workspace, lock_state, private_dir, write_json};
 use justless_reports::summary::{Parser, Summary};
@@ -194,7 +195,7 @@ impl Run {
             status: -1,
             raw_bytes: 0,
             preview_bytes: 0,
-            completed_ms: history::now_ms(),
+            completed_ms: now_ms(),
             family: family.to_owned(),
             label: label.to_owned(),
             command_key: String::new(),
@@ -235,8 +236,8 @@ fn truncation(archived: &[u64], produced: &[u64]) -> String {
             text.push_str(&format!(
                 "[{} archive truncated at {} of {}]\n",
                 stream.name(),
-                history::human_bytes(kept),
-                history::human_bytes(produced)
+                human_bytes(kept),
+                human_bytes(produced)
             ));
         }
     }
@@ -382,7 +383,7 @@ pub fn execute_shaped(workspace: &Workspace, args: &[OsString], shape: Shape<'_>
     command.args(&args[1..]);
     let family = family.unwrap_or_else(|| family_of(args, &selection));
     // A read-only checkout or sandbox must not stop the command itself.
-    let mut archive = match Archive::create(workspace, &family, &history::label(&words), hook) {
+    let mut archive = match Archive::create(workspace, &family, &label::label(&words), hook) {
         Ok(archive) => archive,
         // A process that `spawn` starts needs its run directory.
         Err(error) if spawn.is_some() => return Err(error.context("cannot record this run")),
@@ -1542,7 +1543,7 @@ impl Capture<'_> {
             drained: archive.late,
             budget_bytes: Some(max_bytes),
             explicit_budget,
-            label: origin.map_or_else(|| history::label(words), |o| o.label.clone()),
+            label: origin.map_or_else(|| label::label(words), |o| o.label.clone()),
             note: origin.map(|o| o.note.clone()).unwrap_or_default(),
             argv: if argv_withheld { Vec::new() } else { argv },
             argv_withheld,
@@ -2333,7 +2334,7 @@ impl Capture<'_> {
             {
                 eprintln!("justless: could not update run baseline: {error:#}");
             }
-            history::prune_after_run(
+            prune_after_run(
                 workspace,
                 &run.id,
                 run.raw_bytes,
@@ -2476,8 +2477,8 @@ fn footer(
     } else {
         format!(
             "{separator}[justless {id} · {} of {} shown{redacted}{exit}]\n",
-            history::human_bytes(run.preview_bytes as u64),
-            history::human_bytes(run.raw_bytes)
+            human_bytes(run.preview_bytes as u64),
+            human_bytes(run.raw_bytes)
         )
     };
     // The marker names the run, and `log`, `search` and `context --run` look for it
@@ -4553,8 +4554,8 @@ pub fn log(directory: &Path, streams: &[Stream], from: usize, to: usize) -> Resu
             notes.push_str(&format!(
                 "[justless: {} archive truncated at {} of {}; the rest was not stored]\n",
                 stream.name(),
-                history::human_bytes(kept),
-                history::human_bytes(total)
+                human_bytes(kept),
+                human_bytes(total)
             ));
         }
         // A background process can keep writing after the command exits. Those
@@ -4980,6 +4981,316 @@ pub fn matches(
     Ok(())
 }
 
+/// Largest `record.json` kept in memory while scanning or sorting run records.
+/// Larger files stream their fields on demand so `resume` and `prune` never
+/// buffer huge diagnostic records.
+pub(crate) const INLINE_RECORD_CAP: u64 = 64 * 1024;
+
+/// How long a run directory without a record or a lock can still be starting.
+/// Justless locks a new run before it writes the run's first record.
+const STARTING_MS: u64 = 60 * 1000;
+/// How long an unfinished run without a lock file, recorded where locks are
+/// unavailable or by an earlier Justless, counts as still in progress.
+const UNLOCKED_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether another Justless process is still recording this run. That process
+/// holds the run's lock for as long as it lives, so a free lock means it was killed
+/// and the run is pruned like any other. A finished run has no lock file.
+fn in_flight(directory: &Path, age_ms: u64) -> bool {
+    #[derive(Deserialize)]
+    struct State {
+        #[serde(default)]
+        unfinished: bool,
+    }
+    let record = directory.join("record.json");
+    match recording(directory) {
+        // The first record is written once the lock is held, so a free lock without
+        // a record can belong to a run that is just starting.
+        Some(recording) => recording || age_ms < STARTING_MS && !record.exists(),
+        // Only a recent run can still be in progress, so older records stay unread.
+        None => {
+            age_ms < UNLOCKED_MS
+                && match open_regular(&record) {
+                    Ok(mut file) => {
+                        let mut head = Vec::new();
+                        if Read::read_to_end(
+                            &mut Read::take(&mut file, INLINE_RECORD_CAP),
+                            &mut head,
+                        )
+                        .is_err()
+                        {
+                            return false;
+                        }
+                        // Finished records omit `unfinished` (`skip_serializing_if = Not::not`),
+                        // so a fast byte check skips JSON parsing for finished runs.
+                        if (head.len() as u64) < INLINE_RECORD_CAP {
+                            head.windows(12).any(|w| w == b"\"unfinished\"")
+                                && serde_json::from_slice::<State>(&head)
+                                    .is_ok_and(|state| state.unfinished)
+                        } else {
+                            open_regular(&record)
+                                .ok()
+                                .and_then(|f| {
+                                    serde_json::from_reader::<_, State>(BufReader::new(f)).ok()
+                                })
+                                .is_some_and(|state| state.unfinished)
+                        }
+                    }
+                    Err(_) => age_ms < STARTING_MS,
+                }
+        }
+    }
+}
+
+struct Stored {
+    id: String,
+    modified: u64,
+    referenced: bool,
+    files: Vec<(u64, u64, u64)>,
+}
+
+const PRUNE_STATE: &str = "prune-state.json";
+/// Small caps (tight budgets or tests) always run an exact full scan, which is
+/// already sub-millisecond with only a handful of runs.
+const FAST_PRUNE_MIN_RUNS: usize = 16;
+const FAST_PRUNE_MIN_BYTES: u64 = 1024 * 1024;
+/// Re-audit exact disk usage at least this often even while under the limits.
+const PRUNE_AUDIT_INTERVAL: usize = 64;
+/// Maximum oldest removable runs cached in `prune-state.json` for O(1) steady-state eviction.
+const PRUNE_QUEUE_CAP: usize = PRUNE_AUDIT_INTERVAL;
+/// Per-run upper-bound headroom for metadata files (`record.json`, `replays.json`,
+/// `recalls.json`) beyond raw stream lengths.
+const PRUNE_META_HEADROOM: u64 = 4096;
+
+#[derive(Default, Serialize, Deserialize)]
+struct PruneState {
+    upper_bytes: u64,
+    known_dirs: usize,
+    runs_since_audit: usize,
+    in_flight: bool,
+    /// Bounded tail of oldest removable kept `(id, exclusive_bytes)` from the
+    /// last full `prune()`, stored newest-to-oldest so `.pop()` yields the single
+    /// oldest removable candidate in O(1). Only non-`current`, non-baseline runs
+    /// enter this queue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    oldest: Vec<(String, u64)>,
+}
+
+fn valid_run_dir_name(id: &str) -> bool {
+    if !id.starts_with("run-") || id.len() <= "run-".len() {
+        return false;
+    }
+    let mut components = Path::new(id).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
+fn load_prune_state(workspace: &Workspace) -> Option<PruneState> {
+    let bytes = justless_core::text::read_regular(&workspace.state.join(PRUNE_STATE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_prune_state(workspace: &Workspace, state: &PruneState) {
+    if let Ok(bytes) = serde_json::to_vec(state) {
+        let _ = fs::write(workspace.state.join(PRUNE_STATE), bytes);
+    }
+}
+
+/// Amortized retention check called after recording a single run under
+/// `capture.lock`. Skips the O(N_runs + N_baselines) disk scan when:
+/// - `dir_count <= max_runs` and `next_bytes <= max_bytes`, or
+/// - `dir_count == max_runs + 1` and `next_bytes <= max_bytes`, evicting the
+///   single oldest cached removable run in O(1) syscalls after verifying it is
+///   not `current`, is a real directory, and is not in-flight (non-baseline was
+///   verified at the last audit, and `capture` only ever points baselines at
+///   newly created runs).
+///
+/// Falls back to a full `prune()` every `PRUNE_AUDIT_INTERVAL` runs, whenever
+/// the cached queue empties, or whenever any bound or check cannot be verified.
+pub fn prune_after_run(
+    workspace: &Workspace,
+    current: &str,
+    added_bytes: u64,
+    drained: bool,
+    max_runs: usize,
+    max_bytes: u64,
+) -> usize {
+    let runs = workspace.state.join("runs");
+    if !drained
+        && max_runs >= FAST_PRUNE_MIN_RUNS
+        && max_bytes >= FAST_PRUNE_MIN_BYTES
+        && let Some(mut state) = load_prune_state(workspace)
+        && !state.in_flight
+        && state.runs_since_audit < PRUNE_AUDIT_INTERVAL
+        && let Ok(entries) = fs::read_dir(&runs)
+    {
+        let dir_count = entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("run-"))
+                    && entry.file_type().is_ok_and(|t| t.is_dir())
+            })
+            .count();
+        let added = added_bytes.saturating_add(PRUNE_META_HEADROOM);
+        let next_bytes = state.upper_bytes.saturating_add(added);
+        if dir_count <= max_runs
+            && dir_count == state.known_dirs.saturating_add(1)
+            && next_bytes <= max_bytes
+        {
+            state.upper_bytes = next_bytes;
+            state.known_dirs = dir_count;
+            state.runs_since_audit += 1;
+            save_prune_state(workspace, &state);
+            return 0;
+        }
+        if dir_count == max_runs.saturating_add(1)
+            && dir_count == state.known_dirs.saturating_add(1)
+            && next_bytes <= max_bytes
+            && let Some((evict_id, evict_bytes)) = state.oldest.pop()
+            && evict_id != current
+            && valid_run_dir_name(&evict_id)
+        {
+            let candidate = runs.join(&evict_id);
+            if fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_dir()) {
+                let now = now_ms();
+                let modified = fs::metadata(candidate.join("record.json"))
+                    .or_else(|_| fs::metadata(&candidate))
+                    .and_then(|meta| meta.modified())
+                    .map_or(now, millis);
+                if !in_flight(&candidate, now.saturating_sub(modified))
+                    && fs::remove_dir_all(&candidate).is_ok()
+                {
+                    state.upper_bytes = next_bytes.saturating_sub(evict_bytes);
+                    state.known_dirs = max_runs;
+                    state.runs_since_audit += 1;
+                    save_prune_state(workspace, &state);
+                    return 1;
+                }
+            }
+        }
+    }
+    prune(workspace, current, max_runs, max_bytes)
+}
+
+/// Delete the oldest runs beyond `max_runs` or `max_bytes`. The current run and runs
+/// that another live Justless process is still recording are always kept, and runs
+/// that a rerun compares against go last. The caller holds the capture lock.
+/// Returns the number of deleted runs.
+pub fn prune(workspace: &Workspace, current: &str, max_runs: usize, max_bytes: u64) -> usize {
+    let runs = workspace.state.join("runs");
+    let Ok(entries) = fs::read_dir(&runs) else {
+        return 0;
+    };
+    let baselines: BTreeMap<String, Vec<PathBuf>> = fs::read_dir(workspace.state.join("baselines"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let id = io::read_to_string(open_regular(&entry.path()).ok()?).ok()?;
+            Some((id.trim().to_owned(), entry.path()))
+        })
+        .fold(BTreeMap::new(), |mut map, (id, path)| {
+            map.entry(id).or_default().push(path);
+            map
+        });
+    let now = now_ms();
+    let mut stored = Vec::new();
+    let mut in_flight_count = 0usize;
+    for entry in entries.flatten() {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if !id.starts_with("run-") || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let directory = entry.path();
+        let modified = fs::metadata(directory.join("record.json"))
+            .or_else(|_| fs::metadata(&directory))
+            .and_then(|meta| meta.modified())
+            .map_or(now, millis);
+        if id != current && in_flight(&directory, now.saturating_sub(modified)) {
+            in_flight_count += 1;
+            continue;
+        }
+        let files = fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|file| file.metadata().ok())
+            .map(|meta| file_identity(&meta))
+            .collect();
+        stored.push(Stored {
+            referenced: baselines.contains_key(&id),
+            id,
+            modified,
+            files,
+        });
+    }
+    // Keep the current run, then runs that reruns compare against, then the newest.
+    stored.sort_by_key(|run| {
+        (
+            run.id != current,
+            !run.referenced,
+            std::cmp::Reverse(run.modified),
+        )
+    });
+    // Files that kept runs hold. A file shared through hard links stays on disk while
+    // any kept run links it, so it counts once, against the first run kept with it.
+    // A deleted run holds nothing, so an older run that shares its file pays for it.
+    let mut held = std::collections::BTreeSet::new();
+    let mut removable = Vec::new();
+    let (mut count, mut bytes, mut deleted) = (0usize, 0u64, 0usize);
+    for run in stored {
+        let added: Vec<_> = run
+            .files
+            .iter()
+            .filter(|(device, inode, _)| *inode == 0 || !held.contains(&(*device, *inode)))
+            .collect();
+        let size: u64 = added.iter().map(|(_, _, size)| size).sum();
+        let keep =
+            run.id == current || (count < max_runs && bytes.saturating_add(size) <= max_bytes);
+        if !keep && fs::remove_dir_all(runs.join(&run.id)).is_ok() {
+            deleted += 1;
+            for baseline in baselines.get(&run.id).into_iter().flatten() {
+                let _ = fs::remove_file(baseline);
+            }
+            continue;
+        }
+        count += 1;
+        bytes = bytes.saturating_add(size);
+        held.extend(added.iter().map(|(device, inode, _)| (*device, *inode)));
+        if keep && run.id != current && !run.referenced {
+            removable.push((run.id, size));
+        }
+    }
+    let start = removable.len().saturating_sub(PRUNE_QUEUE_CAP);
+    let oldest = removable.split_off(start);
+    save_prune_state(
+        workspace,
+        &PruneState {
+            upper_bytes: bytes,
+            known_dirs: count + in_flight_count,
+            runs_since_audit: 0,
+            in_flight: in_flight_count > 0,
+            oldest,
+        },
+    );
+    deleted
+}
+
+fn file_identity(meta: &fs::Metadata) -> (u64, u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.len())
+    }
+    #[cfg(not(unix))]
+    {
+        (0, 0, meta.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5210,7 +5521,7 @@ done"#,
         assert!(!explicit_budget);
 
         let family = family_of(&args, &selection);
-        let mut archive = Archive::create(&ws, &family, &history::label(&words), true).unwrap();
+        let mut archive = Archive::create(&ws, &family, &label::label(&words), true).unwrap();
         let mut cmd = Command::new(&args[0]);
         cmd.current_dir(&ws.cwd).args(&args[1..]);
         let status = exit_code(
@@ -5620,7 +5931,7 @@ done"#,
         assert_eq!(family, "xcodebuild");
 
         let run_case = |merged: bool, cap: u64, session: &str| {
-            let mut archive = Archive::create(&ws, &family, &history::label(&words), true).unwrap();
+            let mut archive = Archive::create(&ws, &family, &label::label(&words), true).unwrap();
             let mut cmd = Command::new(&args[0]);
             cmd.current_dir(&ws.cwd).args(&args[1..]);
             let status = exit_code(archive.run(&mut cmd, cap, merged).unwrap().unwrap());
@@ -5763,7 +6074,7 @@ done"#,
             let selection =
                 justless_shell::filters::Selection::for_run(&args, &settings.filters).unwrap();
             let family = family_of(&args, &selection);
-            let mut archive = Archive::create(&ws, &family, &history::label(&words), true).unwrap();
+            let mut archive = Archive::create(&ws, &family, &label::label(&words), true).unwrap();
             let mut cmd = Command::new(&args[0]);
             cmd.current_dir(&ws.cwd).args(&args[1..]);
             let status = exit_code(
@@ -6527,5 +6838,169 @@ tail = 2
             fail_tail_text.contains("[… 10 earlier lines omitted …]"),
             "{fail_tail_text}"
         );
+    }
+
+    /// Pruning read the record of each recent run without a lock, which blocked
+    /// every `justless run` for good when that record was a named pipe.
+    #[cfg(unix)]
+    #[test]
+    fn prune_skips_a_run_record_that_is_a_named_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+        let record = ws.state.join("runs/run-fifo/record.json");
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let made = Command::new("mkfifo").arg(&record).status().unwrap();
+        assert!(made.success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(prune(&ws, "run-current", 0, 0));
+        });
+        let pruned = receiver.recv_timeout(std::time::Duration::from_secs(30));
+        if pruned.is_err() {
+            // A writer releases the blocked open, so the thread ends.
+            drop(fs::OpenOptions::new().write(true).open(&record));
+            panic!("prune blocked on a named pipe");
+        }
+    }
+
+    #[test]
+    fn prune_after_run_evicts_steady_state_in_o1_and_respects_baselines_and_invariants() {
+        use std::time::SystemTime;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+        ws.prepare_state().unwrap();
+        let runs = ws.state.join("runs");
+        let baselines = ws.state.join("baselines");
+        fs::create_dir_all(&runs).unwrap();
+        fs::create_dir_all(&baselines).unwrap();
+
+        let max_runs = 20usize;
+        let max_bytes = 2 * 1024 * 1024u64;
+        let make_run = |idx: usize, payload_len: usize| -> String {
+            let id = format!("run-{idx:04}");
+            let dir = runs.join(&id);
+            fs::create_dir_all(&dir).unwrap();
+            let rec = dir.join("record.json");
+            fs::write(&rec, format!(r#"{{"id":"{id}","status":0}}"#)).unwrap();
+            fs::write(dir.join("stdout"), vec![b'a'; payload_len]).unwrap();
+            // Space mtimes distinctly (oldest first) using filetime via touch-like order:
+            // use File::set_modified (std in Rust 1.75+) for deterministic oldest ordering.
+            let stamp =
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + idx as u64);
+            File::options()
+                .write(true)
+                .open(&rec)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            id
+        };
+
+        // Populate exactly `max_runs` runs, marking run-0001 as a baseline so it
+        // must never be queued or evicted before unreferenced runs.
+        for i in 1..=max_runs {
+            make_run(i, 1024);
+        }
+        fs::write(baselines.join("b1"), "run-0001\n").unwrap();
+
+        // Seed PruneState with a full audit.
+        assert_eq!(prune(&ws, "run-0020", max_runs, max_bytes), 0);
+        let state = load_prune_state(&ws).expect("prune state saved");
+        assert_eq!(state.known_dirs, max_runs);
+        assert_eq!(state.runs_since_audit, 0);
+        // run-0001 (baseline) and run-0020 (current) must not be in the queue;
+        // oldest removable at the back of `oldest` must be run-0002.
+        assert!(!state.oldest.iter().any(|(id, _)| id == "run-0001"));
+        assert!(!state.oldest.iter().any(|(id, _)| id == "run-0020"));
+        assert_eq!(state.oldest.last().unwrap().0, "run-0002");
+
+        // 1. Steady-state 1-for-1 eviction: adding 1 run hits `max_runs + 1`,
+        //    evicts run-0002 via the O(1) fast path (runs_since_audit -> 1), and
+        //    preserves baseline run-0001.
+        let r21 = make_run(21, 1024);
+        assert_eq!(
+            prune_after_run(&ws, &r21, 1024, false, max_runs, max_bytes),
+            1
+        );
+        assert!(!runs.join("run-0002").exists());
+        assert!(runs.join("run-0001").exists());
+        let state = load_prune_state(&ws).unwrap();
+        assert_eq!(state.runs_since_audit, 1);
+        assert_eq!(state.known_dirs, max_runs);
+        assert_eq!(state.oldest.last().unwrap().0, "run-0003");
+
+        // 2. If the next queued candidate is now in-flight (unfinished recent
+        //    record), fast eviction refuses to delete it and falls back to full
+        //    `prune()` (which resets `runs_since_audit` to 0 and protects it).
+        let now_stamp = SystemTime::now();
+        let rec3 = runs.join("run-0003/record.json");
+        fs::write(&rec3, r#"{"id":"run-0003","unfinished":true}"#).unwrap();
+        File::options()
+            .write(true)
+            .open(&rec3)
+            .unwrap()
+            .set_modified(now_stamp)
+            .unwrap();
+        let r22 = make_run(22, 1024);
+        // With 1 in-flight run + 20 finished runs, fast eviction refuses to
+        // delete `run-0003` and falls back to full `prune()`, which protects
+        // `run-0003`, keeps the 20 finished runs, and records `in_flight = true`.
+        assert_eq!(
+            prune_after_run(&ws, &r22, 1024, false, max_runs, max_bytes),
+            0
+        );
+        assert!(runs.join("run-0003").exists(), "in-flight run must be kept");
+        let state = load_prune_state(&ws).unwrap();
+        assert_eq!(state.runs_since_audit, 0);
+        assert!(state.in_flight);
+
+        // Finish run-0003 and re-audit so all 21 are finished (1 evicted -> 20 kept).
+        fs::write(&rec3, r#"{"id":"run-0003","status":0}"#).unwrap();
+        File::options()
+            .write(true)
+            .open(&rec3)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_003))
+            .unwrap();
+        assert_eq!(prune(&ws, &r22, max_runs, max_bytes), 1);
+        assert!(!runs.join("run-0003").exists());
+
+        // 3. Audit interval trigger: when `runs_since_audit == PRUNE_AUDIT_INTERVAL`,
+        //    `prune_after_run` falls back to full `prune()` and resets to 0.
+        let mut st = load_prune_state(&ws).unwrap();
+        st.runs_since_audit = PRUNE_AUDIT_INTERVAL;
+        save_prune_state(&ws, &st);
+        let r23 = make_run(23, 1024);
+        assert_eq!(
+            prune_after_run(&ws, &r23, 1024, false, max_runs, max_bytes),
+            1
+        );
+        let st = load_prune_state(&ws).unwrap();
+        assert_eq!(st.runs_since_audit, 0);
+        assert_eq!(st.known_dirs, max_runs);
+
+        // 4. Empty queue trigger: falls back to full `prune()` and refills queue.
+        let mut st = load_prune_state(&ws).unwrap();
+        st.oldest.clear();
+        st.runs_since_audit = 5;
+        save_prune_state(&ws, &st);
+        let r24 = make_run(24, 1024);
+        assert_eq!(
+            prune_after_run(&ws, &r24, 1024, false, max_runs, max_bytes),
+            1
+        );
+        let st = load_prune_state(&ws).unwrap();
+        assert_eq!(st.runs_since_audit, 0);
+        assert!(!st.oldest.is_empty());
+
+        // 5. Exceeding `max_bytes` forces full `prune()` so byte cap always holds.
+        let r25 = make_run(25, 1_500_000);
+        let removed = prune_after_run(&ws, &r25, 1_500_000, false, max_runs, 1_510_000);
+        assert!(removed >= 1);
+        let st = load_prune_state(&ws).unwrap();
+        assert_eq!(st.runs_since_audit, 0);
+        assert!(st.upper_bytes <= 1_510_000);
+        assert!(st.known_dirs <= max_runs);
     }
 }

@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::text::Stream;
+pub use crate::text::short_slice;
 
 /// Strip ANSI CSI and OSC escape sequences (including truncated trailing CSI/OSC
 /// sequences at EOL or before `\r`/`\n` so clipped lines never drop parsed nodes
@@ -155,13 +156,6 @@ pub const fn row_elision_line_len(omitted: usize, first_line: usize, last_line: 
         + " omitted ".len()
         + ref_len
         + " ...\n".len()
-}
-
-/// Slice `s` to at most `max_bytes` bytes on a valid UTF-8 character boundary
-/// without allocating or appending an ellipsis.
-#[inline]
-pub fn short_slice(s: &str, max_bytes: usize) -> &str {
-    &s[..s.floor_char_boundary(s.len().min(max_bytes))]
 }
 
 /// Truncate `text` to at most `max_bytes` bytes on a valid UTF-8 character
