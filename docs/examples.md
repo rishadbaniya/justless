@@ -703,7 +703,7 @@ Custom filters: 1 configured (0 user, 1 project)
 Sources:
   user:    …/justless/filters.toml (0 rules)
   project: …/.justless.toml (1 rule)
-Built-in progress filters: 58 (238 routed commands in justless_shell::known)
+Built-in progress filters: 60 (249 routed commands in justless_shell::known)
 Precedence: project overrides user on equal command length; longest command prefix wins; custom rules override built-in progress rules.
 
   [user   ] absent  …/justless/filters.toml (0 rules)
@@ -926,3 +926,36 @@ Import cycles: none
 ```
 
 The interactive graph explorer (`justless map --html`) surfaces the same findings behind an `Unused (N)` toolbar toggle and inspector panel with `All` / `Private/internal` / `Exported` filter pills, while `justless map --html --changed` highlights untested changed symbols with a `Coverage gaps (K)` pill and dashed canvas rings.
+
+## Inspect built-in structured profiles (`deptree`, `kubectl top`, `git worktree`)
+
+`justless filters show` inspects which built-in structured profile, progress rule, or custom `[[filters]]` rule handles a command — including the expanded 15-ecosystem dependency tree compactors (`poetry show --tree`, `composer show --tree`, `mix deps.tree`, `swift package show-dependencies`, `dotnet list package`) and ops/Git views (`git worktree list`, `git submodule status`, `kubectl top pods`, `docker stats --no-stream`, `kubectl rollout status`):
+
+```sh
+justless filters show -- git worktree list
+justless filters show -- kubectl top pods
+justless filters show -- poetry show --tree
+justless filters show -- dotnet list package --include-transitive
+```
+
+```text
+Command:         git worktree list
+Match:           built-in structured profile (git worktree list)
+Shadowed:        none
+Routed by hooks: yes (built-in hook)
+
+Command:         kubectl top pods
+Match:           built-in structured profile (kubectl top)
+Shadowed:        none
+Routed by hooks: yes (built-in known::routes)
+
+Command:         poetry show --tree
+Match:           built-in structured profile (deptree)
+Shadowed:        none
+Routed by hooks: yes (built-in known::routes)
+
+Command:         dotnet list package --include-transitive
+Match:           built-in structured profile (deptree)
+Shadowed:        none
+Routed by hooks: yes (built-in known::routes)
+```

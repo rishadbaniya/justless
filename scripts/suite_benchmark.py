@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Wave 1-12 benchmark suite exercising 30 real Justless compactors.
+"""Reproducible Wave 1-17 benchmark suite exercising 32 real Justless compactors.
 
 Every byte measured here is genuinely produced by the target `justless` binary
 inside an isolated temporary workspace (never modifying the repository's own
@@ -3806,6 +3806,589 @@ def case_30_path_and_polyglot_graph(binary: Path, work: Path, home: Path) -> dic
     )
 
 
+# ---------------------------------------------------------------------------
+# Case 31: logfmt_access_and_stacks (logfmt + CLF HTTP access + 4-runtime stacks via exec)
+# ---------------------------------------------------------------------------
+def case_31_logfmt_access_and_stacks(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    case_dir = work / "case31"
+    ws = case_dir / "ws"
+    ws.mkdir(parents=True)
+    (ws / ".justless.toml").write_text("", encoding="utf-8")
+    env = clean_env(home)
+
+    # 31a: Interleaved `logfmt` (slog/Prometheus/Traefik) + standalone Nginx Combined
+    # HTTP access logs with benign `err=nil`, pinned `level=ERROR`, and pinned HTTP 5xx.
+    log_lines: list[str] = []
+    for i in range(1, 91):
+        mm = (i // 60) % 60
+        ss = i % 60
+        log_lines.append(
+            f'time=2026-12-27T10:{mm:02d}:{ss:02d}.{(i * 17) % 1000:03d}Z '
+            f'level=INFO service=gateway msg="request handled" method=GET '
+            f"path=/api/orders/{10000 + i} status=200 duration={4.2 + (i % 20) * 0.7:.1f}ms "
+            f"request_id=req_{i:08x}"
+        )
+        if i <= 15:
+            benign = ("err=nil errors=0", "err=<nil> errors=0", 'err="" errors=0')[i % 3]
+            log_lines.append(
+                f'time=2026-12-27T10:{mm:02d}:{ss:02d}Z level=INFO service=gateway '
+                f'msg="cache refresh" {benign} duration={2 + i}ms trace_id=tr_{i:06x}'
+            )
+        if i == 42:
+            log_lines.append(
+                'time=2026-12-27T10:00:42.420Z level=ERROR service=gateway '
+                'msg="database connection timeout" err="dial tcp 10.0.1.9:5432: i/o timeout" '
+                "req_id=req_err_42"
+            )
+        if i == 77:
+            log_lines.append(
+                '10.0.0.88 - alice [27/Dec/2026:10:01:17 +0000] '
+                '"POST /api/orders/4421 HTTP/1.1" 502 552 "-" "curl/8.7.1"'
+            )
+        else:
+            log_lines.append(
+                f"10.0.0.{10 + (i % 50)} - - [27/Dec/2026:10:{mm:02d}:{ss:02d} +0000] "
+                f'"GET /api/orders/{9000 + i}?page={(i % 5) + 1} HTTP/1.1" 200 {1200 + i * 3} '
+                '"-" "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)"'
+            )
+    log_file = case_dir / "gateway_and_nginx.log"
+    log_raw = "\n".join(log_lines) + "\n"
+    log_file.write_text(log_raw, encoding="utf-8")
+
+    # 31b: Deep stack traces across the 4 newly added runtimes (.NET/C#, Ruby/Rails,
+    # PHP/Laravel/Symfony, and Elixir/OTP), with workspace-relative frames kept verbatim
+    # and deep framework/dependency runs collapsed with exact `in stdout:A-B` pointers.
+    stack_lines: list[str] = [
+        "System.InvalidOperationException: Order creation failed",
+        "   at MyApp.Services.OrderService.Create(Order order) in src/OrderService.cs:line 42",
+    ]
+    for i in range(1, 27):
+        stack_lines.append(
+            f"   at Microsoft.AspNetCore.Routing.MiddlewareStage{i:02d}.InvokeAsync(HttpContext httpContext, RequestDelegate next)"
+        )
+    stack_lines.extend(
+        [
+            "   at System.Runtime.CompilerServices.TaskAwaiter.ThrowForNonSuccess(Task task)",
+            "   at MyApp.Controllers.OrderController.Post(OrderDto dto) in src/OrderController.cs:line 18",
+            "--- End of stack trace from previous location ---",
+            "",
+            "app/services/order_service.rb:42:in `create': PG::UniqueViolation (ActiveRecord::RecordNotUnique)",
+            "\tfrom app/services/order_service.rb:42:in `create'",
+        ]
+    )
+    for i in range(1, 25):
+        stack_lines.append(
+            f"\tfrom /usr/local/bundle/gems/activerecord-7.1.3/lib/active_record/middleware_layer_{i:02d}.rb:{100 + i}:in `call'"
+        )
+    stack_lines.extend(
+        [
+            "\tfrom /Users/dev/.rbenv/versions/3.3.0/lib/ruby/gems/3.3.0/gems/actionpack-7.1.3/lib/action_dispatch/middleware/executor.rb:14:in `call'",
+            "\tfrom /usr/lib/ruby/3.3.0/net/http.rb:1520:in `transport_request'",
+            "\tfrom app/controllers/orders_controller.rb:18:in 'OrdersController#create'",
+            "",
+            "PHP Fatal error:  Uncaught RuntimeException: Order failed in app/Services/OrderService.php:42",
+            "Stack trace:",
+            "#0 app/Services/OrderService.php(42): App\\Services\\OrderService->create(Object(App\\Models\\Order))",
+        ]
+    )
+    for i in range(1, 25):
+        stack_lines.append(
+            f"#{i} vendor/laravel/framework/src/Illuminate/Pipeline/Stage{i:02d}.php({100 + i}): Illuminate\\Pipeline\\Pipeline->Illuminate\\Pipeline\\{{closure}}(Object(Illuminate\\Http\\Request))"
+        )
+    stack_lines.extend(
+        [
+            "#25 vendor/symfony/http-kernel/HttpKernel.php(166): Symfony\\Component\\HttpKernel\\HttpKernel->handleRaw(Object(Illuminate\\Http\\Request), 1)",
+            "#26 [internal function]: Illuminate\\Routing\\Controller->callAction('store', Array)",
+            "#27 app/Http/Controllers/OrderController.php(29): App\\Http\\Controllers\\OrderController->store(Object(Illuminate\\Http\\Request))",
+            "#28 {main}",
+            "  thrown in app/Services/OrderService.php on line 42",
+            "",
+            "** (Postgrex.Error) ERROR 23505 (unique_violation)",
+            "    (ecto_sql 3.11.1) lib/ecto/adapters/sql.ex:1054: Ecto.Adapters.SQL.raise_sql_call_error/1",
+        ]
+    )
+    for i in range(1, 25):
+        stack_lines.append(
+            f"    (phoenix 1.7.14) lib/phoenix/router_stage_{i:02d}.ex:{200 + i}: Phoenix.Router.__call__/5"
+        )
+    stack_lines.extend(
+        [
+            "    (plug 1.16.1) lib/plug/router.ex:246: Plug.Router.dispatch/2",
+            "    (stdlib 5.2) :gen_server.call/3",
+            "    (my_app 0.1.0) lib/my_app/orders.ex:42: MyApp.Orders.create/1",
+        ]
+    )
+    stack_file = case_dir / "four_runtime_stacks.log"
+    stack_raw = "\n".join(stack_lines) + "\n"
+    stack_file.write_text(stack_raw, encoding="utf-8")
+
+    t0 = time.monotonic()
+    jl_logs = run_cmd(
+        [str(binary), "exec", "--lang", "sh", "--file", str(log_file), 'cat "$1"'],
+        ws,
+        env,
+    )
+    jl_stacks = run_cmd(
+        [str(binary), "exec", "--lang", "sh", "--file", str(stack_file), 'cat "$1"'],
+        ws,
+        env,
+    )
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    if jl_logs.returncode != 0 or jl_stacks.returncode != 0:
+        raise AssertionError(
+            f"[logfmt_access_and_stacks] exec failed: "
+            f"logs={jl_logs.returncode} ({jl_logs.stderr.decode('utf-8', 'replace')}), "
+            f"stacks={jl_stacks.returncode} ({jl_stacks.stderr.decode('utf-8', 'replace')})"
+        )
+
+    rid_logs = extract_run_id(jl_logs)
+    rid_stacks = extract_run_id(jl_stacks)
+    if not rid_logs or not rid_stacks:
+        raise AssertionError(
+            f"[logfmt_access_and_stacks] missing run IDs: logs={rid_logs}, stacks={rid_stacks}"
+        )
+
+    logs_out = jl_logs.stdout.decode("utf-8", errors="replace")
+    stacks_out = jl_stacks.stdout.decode("utf-8", errors="replace")
+
+    # Verify logfmt + CLF HTTP access folding, pinned errors/5xx, and exact [stdout:A-B] replay.
+    assert_contains(logs_out, "Errors & warnings:", "logfmt_access")
+    assert_contains(logs_out, "database connection timeout", "logfmt_access")
+    assert_contains(logs_out, 'POST /api/orders/4421 HTTP/1.1" 502', "logfmt_access")
+    assert_contains(logs_out, "request handled", "logfmt_access")
+    assert_range_replays(
+        binary, ws, env, rid_logs, logs_out, {"stdout": log_raw}, "logfmt_access", "stdout"
+    )
+
+    # Verify 4-runtime stacktrace collapsing keeps workspace frames verbatim and replays exact lines.
+    for ws_frame in (
+        "src/OrderService.cs:line 42",
+        "src/OrderController.cs:line 18",
+        "app/services/order_service.rb:42",
+        "app/controllers/orders_controller.rb:18",
+        "app/Services/OrderService.php(42)",
+        "app/Http/Controllers/OrderController.php(29)",
+        "lib/my_app/orders.ex:42",
+    ):
+        assert_contains(stacks_out, ws_frame, "four_runtime_stacks")
+    assert_contains(stacks_out, "Microsoft.AspNetCore", "four_runtime_stacks")
+    assert_contains(stacks_out, "activerecord", "four_runtime_stacks")
+    assert_contains(stacks_out, "laravel/framework", "four_runtime_stacks")
+    assert_contains(stacks_out, "phoenix", "four_runtime_stacks")
+
+    stack_range_re = re.compile(r"in (stdout|stderr):(\d+)-(\d+)\]")
+    stack_ranges = list(stack_range_re.finditer(stacks_out))
+    if len(stack_ranges) < 4:
+        raise AssertionError(
+            f"[four_runtime_stacks] expected collapsed ranges for all 4 runtimes:\n{stacks_out}"
+        )
+    for m in stack_ranges:
+        stream, start, end = m.group(1), int(m.group(2)), int(m.group(3))
+        replayed = replay_log(binary, ws, env, rid_stacks, stream, start, end)
+        expected = slice_lines(stack_raw, start, end)
+        if replayed != expected:
+            raise AssertionError(
+                f"[four_runtime_stacks] replay mismatch for {stream}:{start}-{end}"
+            )
+
+    raw_bytes = len(log_raw.encode("utf-8")) + len(stack_raw.encode("utf-8"))
+    jl_bytes = (
+        len(jl_logs.stdout)
+        + len(jl_logs.stderr)
+        + len(jl_stacks.stdout)
+        + len(jl_stacks.stderr)
+    )
+    cut_pct, _ = make_metrics(raw_bytes, jl_bytes)
+    if cut_pct < 85.0:
+        raise AssertionError(
+            f"[logfmt_access_and_stacks] expected >=85% compaction, got {cut_pct}% "
+            f"(raw={raw_bytes}, justless={jl_bytes})"
+        )
+
+    return make_case(
+        case_id="logfmt_access_and_stacks",
+        label="logfmt + CLF + 4-rt stacks",
+        subtitle="slog/Nginx 5xx + .NET/Rb/PHP/Ex",
+        category="logs",
+        raw_bytes=raw_bytes,
+        justless_bytes=jl_bytes,
+        raw_lines=log_raw.count("\n") + stack_raw.count("\n"),
+        justless_lines=(
+            count_lines(jl_logs.stdout)
+            + count_lines(jl_logs.stderr)
+            + count_lines(jl_stacks.stdout)
+            + count_lines(jl_stacks.stderr)
+        ),
+        exit_code=0,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            f"overall {cut_pct:.1f}% compaction (>=85%) across logfmt, CLF HTTP access logs & 4-runtime stacks",
+            "logfmt ERROR + Nginx 502 pinned while 200 OK & benign err=nil bursts fold with exact [stdout:A-B] replay",
+            ".NET/C#, Ruby/Rails, PHP/Laravel, and Elixir/OTP workspace frames kept verbatim while external runs collapse & replay byte-exact",
+        ],
+        subcases=[
+            {
+                "id": "logfmt_and_clf_access",
+                "raw_bytes": len(log_raw.encode("utf-8")),
+                "justless_bytes": len(jl_logs.stdout) + len(jl_logs.stderr),
+                "run_id": rid_logs,
+            },
+            {
+                "id": "four_runtime_stacks",
+                "raw_bytes": len(stack_raw.encode("utf-8")),
+                "justless_bytes": len(jl_stacks.stdout) + len(jl_stacks.stderr),
+                "run_id": rid_stacks,
+            },
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 32: modern_locks_ops_and_deptree (.terraform.lock.hcl + deno.lock, kubectl top,
+#          docker stats --no-stream, dotnet list package, poetry show --tree)
+# ---------------------------------------------------------------------------
+def case_32_modern_locks_ops_and_deptree(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    case_dir = work / "case32"
+    repo = case_dir / "repo"
+    bin_dir = case_dir / "bin"
+    ws = case_dir / "ws"
+    repo.mkdir(parents=True)
+    ws.mkdir(parents=True)
+    (ws / ".justless.toml").write_text("", encoding="utf-8")
+
+    # 32a: Git repo diff with `.terraform.lock.hcl` (provider bumps + checksum tamper flag)
+    # and `deno.lock` v5 (JSR + npm + remote updates) alongside a small TypeScript fix.
+    git_env = clean_env(home)
+    git_run(repo, git_env, "init", "-q", "-b", "main")
+    (repo / ".justless.toml").write_text("", encoding="utf-8")
+    (repo / ".git/info/exclude").write_text(".justless/\n.justless.toml\n", encoding="utf-8")
+    (repo / "src").mkdir()
+
+    def build_tf_lock(providers: list[tuple[str, str, str, list[str]]]) -> str:
+        blocks = ['# This file is maintained automatically by "terraform init".\n']
+        for addr, version, constraint, hashes in providers:
+            hash_lines = "\n".join(f'    "{h}",' for h in hashes)
+            blocks.append(
+                f'provider "{addr}" {{\n'
+                f'  version     = "{version}"\n'
+                f'  constraints = "{constraint}"\n'
+                f"  hashes = [\n{hash_lines}\n  ]\n"
+                f"}}\n"
+            )
+        return "\n".join(blocks)
+
+    tf_names = [
+        "hashicorp/aws",
+        "hashicorp/google",
+        "hashicorp/azurerm",
+        "hashicorp/kubernetes",
+        "hashicorp/helm",
+        "hashicorp/tls",
+        "hashicorp/random",
+        "hashicorp/null",
+    ]
+    tf_old = [
+        (
+            f"registry.terraform.io/{name}",
+            f"5.{idx}.0",
+            f"~> 5.{idx}",
+            [f"h1:oldHash{idx:02d}A{'x' * 32}=", f"zh:oldHash{idx:02d}B{'a1b2c3d4' * 6}"],
+        )
+        for idx, name in enumerate(tf_names, start=1)
+    ]
+    tf_new: list[tuple[str, str, str, list[str]]] = []
+    for idx, name in enumerate(tf_names, start=1):
+        if name == "hashicorp/null":
+            continue  # removed provider
+        if name == "hashicorp/random":
+            # Same version with substituted checksum -> must trigger supply-chain flag!
+            tf_new.append(
+                (
+                    f"registry.terraform.io/{name}",
+                    f"5.{idx}.0",
+                    f"~> 5.{idx}",
+                    [f"h1:TAMPERED{idx:02d}{'z' * 31}=", f"zh:oldHash{idx:02d}B{'a1b2c3d4' * 6}"],
+                )
+            )
+        else:
+            tf_new.append(
+                (
+                    f"registry.terraform.io/{name}",
+                    f"5.{idx}.4",
+                    f"~> 5.{idx}",
+                    [f"h1:newHash{idx:02d}A{'y' * 32}=", f"zh:newHash{idx:02d}B{'d4c3b2a1' * 6}"],
+                )
+            )
+    tf_new.append(
+        (
+            "registry.terraform.io/hashicorp/vault",
+            "4.5.0",
+            "~> 4.5",
+            [f"h1:vaultHash01{'v' * 31}=", f"zh:vaultHash02{'f0e1d2c3' * 6}"],
+        )
+    )
+
+    def build_deno_lock(jsr_pkgs: dict[str, tuple[str, str]], npm_pkgs: dict[str, tuple[str, str]]) -> str:
+        specifiers: dict[str, str] = {}
+        jsr: dict[str, Any] = {}
+        npm: dict[str, Any] = {}
+        for name, (ver, integrity) in sorted(jsr_pkgs.items()):
+            specifiers[f"jsr:{name}@^{ver.split('.')[0]}"] = ver
+            jsr[f"{name}@{ver}"] = {"integrity": integrity}
+        for name, (ver, integrity) in sorted(npm_pkgs.items()):
+            specifiers[f"npm:{name}@^{ver.split('.')[0]}"] = ver
+            npm[f"{name}@{ver}"] = {"integrity": integrity}
+        doc = {
+            "version": "5",
+            "specifiers": specifiers,
+            "jsr": jsr,
+            "npm": npm,
+            "workspace": {"dependencies": ["jsr:@std/mod01@^1", "npm:pkg-node-01@^2"]},
+        }
+        return json.dumps(doc, indent=2) + "\n"
+
+    deno_jsr_old = {f"@std/mod{i:02d}": (f"1.{i}.0", f"oldjsr{i:02d}{'a1b2c3d4' * 6}") for i in range(1, 13)}
+    deno_npm_old = {f"pkg-node-{i:02d}": (f"2.{i}.0", f"sha512-oldnpm{i:02d}{'e5f6a7b8' * 6}") for i in range(1, 9)}
+    deno_jsr_new = {f"@std/mod{i:02d}": (f"1.{i}.3", f"newjsr{i:02d}{'11223344' * 6}") for i in range(1, 13)}
+    deno_jsr_new["@std/fmt"] = ("1.0.5", f"addfmt01{'99887766' * 6}")
+    deno_npm_new = {f"pkg-node-{i:02d}": (f"2.{i}.2", f"sha512-newnpm{i:02d}{'55667788' * 6}") for i in range(1, 8)}
+
+    (repo / ".terraform.lock.hcl").write_text(build_tf_lock(tf_old), encoding="utf-8")
+    (repo / "deno.lock").write_text(build_deno_lock(deno_jsr_old, deno_npm_old), encoding="utf-8")
+    (repo / "src/handler.ts").write_text(
+        "export function computeRetryDelay(attempt: number): number {\n"
+        "  return attempt * 100;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    git_run(repo, git_env, "add", "-A")
+    git_run(repo, git_env, "commit", "-q", "-m", "initial")
+
+    (repo / ".terraform.lock.hcl").write_text(build_tf_lock(tf_new), encoding="utf-8")
+    (repo / "deno.lock").write_text(build_deno_lock(deno_jsr_new, deno_npm_new), encoding="utf-8")
+    (repo / "src/handler.ts").write_text(
+        "export function computeRetryDelay(attempt: number): number {\n"
+        "  return Math.min(attempt * 250, 5000);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    # 32b: `kubectl top pods -A` (250 pods across namespaces with CPU & MEM hogs at bottom)
+    top_lines = ["NAMESPACE     NAME                               CPU(cores)   MEMORY(bytes)"]
+    for i in range(1, 249):
+        top_lines.append(f"prod          worker-{i:03d}-7f8b9c-x1              15m          64Mi")
+    top_lines.append("prod          cpu-burner-5d4c3b-a2               3800m        256Mi")
+    top_lines.append("prod          mem-cache-9a8b7c-z9                40m          8192Mi")
+    top_raw = "\n".join(top_lines) + "\n"
+
+    # 32c: `docker stats --no-stream` (100 wide rows with ANSI clear-screen + CPU/MEM hogs at bottom)
+    stats_lines = [
+        "\x1b[2J\x1b[HCONTAINER ID   NAME                        CPU %     MEM USAGE / LIMIT     MEM %     NET I/O           BLOCK I/O         PIDS"
+    ]
+    for i in range(1, 99):
+        stats_lines.append(
+            f"{0xaa00_0000_0000 + i:012x}   acme-sidecar-{i:02d}             0.25%     32MiB / 4GiB          0.78%     12MB / 8MB        0B / 0B           4"
+        )
+    stats_lines.append(
+        "b2c3d4e5f6a7   acme-worker-prod-1          184.20%   512MiB / 4GiB         12.50%    840MB / 1.12GB    210MB / 98.4MB    128"
+    )
+    stats_lines.append(
+        "c3d4e5f6a7b8   acme-postgres-1             4.50%     3.40GiB / 4GiB        85.00%    2.4GB / 1.9GB     1.2GB / 890MB     64"
+    )
+    stats_raw = "\n".join(stats_lines) + "\n"
+
+    # 32d: `dotnet list package --include-transitive` (4 top-level + 85 transitive packages)
+    dotnet_lines = [
+        "Project 'MyApp' has the following package references",
+        "   [net8.0]: ",
+        "   Top-level Package                     Requested   Resolved",
+        "   > Microsoft.AspNetCore.OpenApi        8.0.8       8.0.8",
+        "   > Newtonsoft.Json                     13.0.1      13.0.1",
+        "   > Npgsql                              [8.0.0, )   8.0.4",
+        "   > Serilog.AspNetCore                  8.0.2       8.0.2   (A)",
+        "",
+        "   Transitive Package                                Resolved",
+    ]
+    for i in range(1, 43):
+        dotnet_lines.append(f"   > Microsoft.Extensions.Component{i:02d}            8.0.0")
+    for i in range(1, 39):
+        dotnet_lines.append(f"   > System.Runtime.Feature{i:02d}                    8.0.4")
+    for i in range(1, 5):
+        dotnet_lines.append(f"   > Serilog.Sinks.Target{i:02d}                      5.0.0")
+    dotnet_lines.append("   > Polly                                           8.4.1")
+    dotnet_raw = "\n".join(dotnet_lines) + "\n"
+
+    # 32e: `poetry show --tree` (multi-package tree with repeated subtrees, warning & duplicate)
+    poetry_lines = [
+        "Warning: The lock file is not up to date with the latest changes in pyproject.toml.",
+        "fastapi 0.115.0 FastAPI framework, high performance, easy to learn, fast to code, ready for production",
+        "├── pydantic >=1.7.4,<3.0.0",
+        "│   ├── annotated-types >=0.4.0",
+        "│   ├── pydantic-core 2.23.4",
+        "│   │   └── typing-extensions >=4.6.0,!=4.7.0",
+        "│   └── typing-extensions >=4.6.1",
+        "└── starlette >=0.37.2,<0.40.0",
+        "    └── anyio >=3.4.0,<5",
+        "        ├── idna >=2.8",
+        "        └── sniffio >=1.1",
+    ]
+    for i in range(1, 13):
+        poetry_lines.extend(
+            [
+                f"service-client-{i:02d} 1.{i}.0 Internal HTTP client wrapper library for microservice #{i:02d} with retries",
+                "├── httpx >=0.27.0,<1.0.0",
+                "│   ├── anyio >=3.4.0,<5",
+                "│   │   ├── idna >=2.8",
+                "│   │   └── sniffio >=1.1",
+                "│   ├── certifi *",
+                "│   └── httpcore ==1.*",
+                "│       ├── certifi *",
+                "│       └── h11 >=0.13,<0.15",
+                "└── pydantic >=2.0.0",
+                "    ├── annotated-types >=0.4.0",
+                "    ├── pydantic-core 2.23.4",
+                "    │   └── typing-extensions >=4.6.0,!=4.7.0",
+                "    └── typing-extensions >=4.6.1",
+            ]
+        )
+    poetry_raw = "\n".join(poetry_lines) + "\n"
+
+    write_fixture_shim(bin_dir, "kubectl", case_dir, top_raw, "", exit_code=0)
+    write_fixture_shim(bin_dir, "docker", case_dir, stats_raw, "", exit_code=0)
+    write_fixture_shim(bin_dir, "dotnet", case_dir, dotnet_raw, "", exit_code=0)
+    write_fixture_shim(bin_dir, "poetry", case_dir, poetry_raw, "", exit_code=0)
+    env = clean_env(home, bin_dir)
+
+    t0 = time.monotonic()
+    raw_diff, jl_diff, rid_diff = run_hook_pair(binary, repo, git_env, ["git", "diff", "HEAD"])
+    raw_top, jl_top, rid_top = run_hook_pair(binary, ws, env, ["kubectl", "top", "pods", "-A"])
+    raw_stats, jl_stats, rid_stats = run_hook_pair(binary, ws, env, ["docker", "stats", "--no-stream"])
+    raw_dn, jl_dn, rid_dn = run_hook_pair(
+        binary, ws, env, ["dotnet", "list", "package", "--include-transitive"]
+    )
+    raw_po, jl_po, rid_po = run_hook_pair(binary, ws, env, ["poetry", "show", "--tree"])
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    for label, proc in [
+        ("git diff", jl_diff),
+        ("kubectl top", jl_top),
+        ("docker stats", jl_stats),
+        ("dotnet list package", jl_dn),
+        ("poetry show --tree", jl_po),
+    ]:
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"[modern_locks_ops_and_deptree] {label} exited {proc.returncode}: "
+                f"{proc.stderr.decode('utf-8', 'replace')}"
+            )
+
+    diff_raw = raw_diff.stdout.decode("utf-8", errors="replace")
+    diff_out = jl_diff.stdout.decode("utf-8", errors="replace")
+    top_out = jl_top.stdout.decode("utf-8", errors="replace")
+    stats_out = jl_stats.stdout.decode("utf-8", errors="replace")
+    dn_out = jl_dn.stdout.decode("utf-8", errors="replace")
+    po_out = jl_po.stdout.decode("utf-8", errors="replace")
+
+    # Verify .terraform.lock.hcl + deno.lock diff summaries, tamper flag, verbatim code edit, and replay.
+    assert_contains(diff_out, ".terraform.lock.hcl", "tf_deno_diff")
+    assert_contains(diff_out, "checksum changed on existing version", "tf_deno_diff")
+    assert_contains(diff_out, "deno.lock", "tf_deno_diff")
+    assert_contains(diff_out, "+  return Math.min(attempt * 250, 5000);", "tf_deno_diff")
+    assert_range_replays(
+        binary, repo, git_env, rid_diff, diff_out, {"stdout": diff_raw}, "tf_deno_diff", "stdout"
+    )
+
+    # Verify kubectl top pods dual-top CPU/MEM pinning and replay.
+    assert_contains(top_out, "kubectl top pods: 250 pods", "kubectl_top")
+    assert_contains(top_out, "prod/cpu-burner-5d4c3b-a2  3800m  256Mi", "kubectl_top")
+    assert_contains(top_out, "prod/mem-cache-9a8b7c-z9  40m  8192Mi", "kubectl_top")
+    assert_range_replays(
+        binary, ws, env, rid_top, top_out, {"stdout": top_raw}, "kubectl_top", "stdout"
+    )
+
+    # Verify docker stats --no-stream ANSI strip, CPU/MEM pinning, and replay.
+    if "\x1b" in stats_out:
+        raise AssertionError(f"[docker_stats] ANSI escape leaked:\n{stats_out}")
+    assert_contains(stats_out, "docker stats: 100 containers", "docker_stats")
+    assert_contains(stats_out, "acme-worker-prod-1  184.20%", "docker_stats")
+    assert_contains(stats_out, "acme-postgres-1  4.50%  3.40GiB (85.00%)", "docker_stats")
+    assert_range_replays(
+        binary, ws, env, rid_stats, stats_out, {"stdout": stats_raw}, "docker_stats", "stdout"
+    )
+
+    # Verify dotnet list package namespace folding and replay.
+    assert_contains(dn_out, "dotnet list package: Project 'MyApp' [net8.0] · 4 top-level, 85 transitive", "dotnet_pkg")
+    assert_contains(dn_out, "Microsoft.* ×42", "dotnet_pkg")
+    assert_contains(dn_out, "System.* ×38", "dotnet_pkg")
+    assert_range_replays(
+        binary, ws, env, rid_dn, dn_out, {"stdout": dotnet_raw}, "dotnet_pkg", "stdout"
+    )
+
+    # Verify poetry show --tree warning preservation, subtree dedup, and replay.
+    assert_contains(po_out, "poetry show --tree", "poetry_tree")
+    assert_contains(po_out, "Warning: The lock file is not up to date", "poetry_tree")
+    assert_range_replays(
+        binary, ws, env, rid_po, po_out, {"stdout": poetry_raw}, "poetry_tree", "stdout"
+    )
+
+    raw_bytes = (
+        len(raw_diff.stdout)
+        + len(raw_top.stdout)
+        + len(raw_stats.stdout)
+        + len(raw_dn.stdout)
+        + len(raw_po.stdout)
+    )
+    jl_bytes = (
+        len(jl_diff.stdout) + len(jl_diff.stderr)
+        + len(jl_top.stdout) + len(jl_top.stderr)
+        + len(jl_stats.stdout) + len(jl_stats.stderr)
+        + len(jl_dn.stdout) + len(jl_dn.stderr)
+        + len(jl_po.stdout) + len(jl_po.stderr)
+    )
+    raw_lines = (
+        count_lines(raw_diff.stdout)
+        + count_lines(raw_top.stdout)
+        + count_lines(raw_stats.stdout)
+        + count_lines(raw_dn.stdout)
+        + count_lines(raw_po.stdout)
+    )
+    jl_lines = (
+        count_lines(jl_diff.stdout) + count_lines(jl_diff.stderr)
+        + count_lines(jl_top.stdout) + count_lines(jl_top.stderr)
+        + count_lines(jl_stats.stdout) + count_lines(jl_stats.stderr)
+        + count_lines(jl_dn.stdout) + count_lines(jl_dn.stderr)
+        + count_lines(jl_po.stdout) + count_lines(jl_po.stderr)
+    )
+
+    return make_case(
+        case_id="modern_locks_ops_and_deptree",
+        label="locks + top/stats + deptree",
+        subtitle="tf/deno locks, top/stats, dotnet/poetry",
+        category="deps",
+        raw_bytes=raw_bytes,
+        justless_bytes=jl_bytes,
+        raw_lines=raw_lines,
+        justless_lines=jl_lines,
+        exit_code=0,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            ".terraform.lock.hcl (with checksum tamper flag) + deno.lock v5 diffs folded while src/handler.ts stays verbatim",
+            "kubectl top pods (250 pods) + docker stats --no-stream (100 containers) pin top CPU & MEM consumers cleanly",
+            "dotnet list package --include-transitive + poetry show --tree compact with exact [stdout:A-B] replays across all 5 commands",
+        ],
+        subcases=[
+            {"id": "tf_deno_lock_diff", "raw_bytes": len(raw_diff.stdout), "justless_bytes": len(jl_diff.stdout) + len(jl_diff.stderr), "run_id": rid_diff},
+            {"id": "kubectl_top_pods", "raw_bytes": len(raw_top.stdout), "justless_bytes": len(jl_top.stdout) + len(jl_top.stderr), "run_id": rid_top},
+            {"id": "docker_stats", "raw_bytes": len(raw_stats.stdout), "justless_bytes": len(jl_stats.stdout) + len(jl_stats.stderr), "run_id": rid_stats},
+            {"id": "dotnet_list_package", "raw_bytes": len(raw_dn.stdout), "justless_bytes": len(jl_dn.stdout) + len(jl_dn.stderr), "run_id": rid_dn},
+            {"id": "poetry_show_tree", "raw_bytes": len(raw_po.stdout), "justless_bytes": len(jl_po.stdout) + len(jl_po.stderr), "run_id": rid_po},
+        ],
+    )
+
+
 def format_bytes(n: int) -> str:
     if n >= 1024:
         return f"{n / 1024:.1f} KB"
@@ -3884,6 +4467,8 @@ def run_suite(binary: Path) -> dict[str, Any]:
             lambda: case_28_unused_and_review(binary, work, home),
             lambda: case_29_security_iac_lint(binary, work, home),
             lambda: case_30_path_and_polyglot_graph(binary, work, home),
+            lambda: case_31_logfmt_access_and_stacks(binary, work, home),
+            lambda: case_32_modern_locks_ops_and_deptree(binary, work, home),
         ]
 
         def run_repo_cases() -> list[dict[str, Any]]:
@@ -3948,15 +4533,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify all 30 invariants, exit codes, strict compression, and exact replays",
+        help="Verify all 32 invariants, exit codes, strict compression, and exact replays",
     )
     args = parser.parse_args(argv)
 
     report = run_suite(args.binary)
 
     if args.check:
-        if len(report["cases"]) != 30:
-            raise AssertionError(f"expected 30 benchmark cases, got {len(report['cases'])}")
+        if len(report["cases"]) != 32:
+            raise AssertionError(f"expected 32 benchmark cases, got {len(report['cases'])}")
         for c in report["cases"]:
             if not c["checks"]:
                 raise AssertionError(f"[{c['id']}] recorded no invariant checks")
