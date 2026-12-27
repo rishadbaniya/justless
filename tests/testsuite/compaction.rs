@@ -73,11 +73,11 @@ fn json_output_is_shown_as_tables_that_log_reverses() {
 fn json_reads_stay_exact_when_they_fit_unless_compact_json_is_smaller() {
     let dir = workspace("");
     let root = dir.path();
-    // A Secret in one line, whose base64 the floor would cut, and a pretty-printed
-    // Deployment that holds no array of objects.
+    // A compact single-line Pod JSON whose base64 annotation the floor would cut,
+    // and a pretty-printed Deployment that holds no array of objects.
     let base64 = "QmFzZTY0IGRhdGEgdGhhdCBydW5zIGxvbmcK".repeat(8);
-    let secret = format!(
-        "{{\"apiVersion\":\"v1\",\"data\":{{\"tls.crt\":\"{base64}\"}},\"kind\":\"Secret\"}}\n"
+    let pod = format!(
+        "{{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{{\"annotations\":{{\"blob\":\"{base64}\"}},\"name\":\"api\"}}}}\n"
     );
     let deployment = json!({"apiVersion": "apps/v1", "kind": "Deployment",
         "metadata": {"name": "api", "labels": {"app": "ledger", "tier": "api"}},
@@ -85,7 +85,7 @@ fn json_reads_stay_exact_when_they_fit_unless_compact_json_is_smaller() {
             "template": {"spec": {"containers": [{"name": "api", "image": "ledger:1.4"}]}}},
         "status": {"readyReplicas": 3, "updatedReplicas": 3}});
     let pretty = format!("{}\n", serde_json::to_string_pretty(&deployment).unwrap());
-    fs::write(root.join("secret.json"), &secret).unwrap();
+    fs::write(root.join("pod.json"), &pod).unwrap();
     fs::write(root.join("deploy.json"), &pretty).unwrap();
     let bin = root.join("bin");
     fs::create_dir(&bin).unwrap();
@@ -101,8 +101,8 @@ fn json_reads_stay_exact_when_they_fit_unless_compact_json_is_smaller() {
         assert!(output.status.success(), "{line}: {output:?}");
         output
     };
-    let output = run("run --hook -- kubectl get secret -o json");
-    assert_eq!(text(&output.stdout), secret);
+    let output = run("run --hook -- kubectl get pod -o json");
+    assert_eq!(text(&output.stdout), pod);
     assert_eq!(text(&output.stderr), "");
     let output = run("run --hook -- kubectl get deploy -o json");
     let compact = serde_json::to_string(&deployment).unwrap();
