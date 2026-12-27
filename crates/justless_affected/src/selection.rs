@@ -28,12 +28,14 @@ use justless_graph::impact::{
     is_polyglot_test_file, is_shared_dart_helper, is_shared_js_config_or_setup,
     is_shared_ruby_helper, join_rel, resolve_relative_path, rspec_subject_tests, walk,
 };
-use justless_graph::index::{Definition, Fingerprint, Index};
+use justless_graph::index::{Definition, Edge, Fingerprint, Index};
 use justless_graph::map::{is_test_file, name};
 use justless_syntax::doctests::{
     Docs, Group, doc_like, markdown_examples, may_hold_examples, spans_lines,
 };
+use justless_syntax::idl_graph::IdlLanguage;
 use justless_syntax::polyglot::Grammar;
+use justless_syntax::rust_syntax::Kind as EdgeKind;
 
 /// Hops followed from each changed symbol. Deep enough to be complete in
 /// practice; a walk that stops at a cap falls back instead of truncating.
@@ -702,10 +704,286 @@ fn enclosing_test(index: &Index, file: &str, line: usize) -> Option<usize> {
 /// in its text: MATLAB and Octave use `.m` too. A `.m` file the index does not
 /// hold, such as a deleted one, has no language and counts as data.
 fn language(index: &Index, file: &str) -> Option<&'static str> {
+    if let Some(idl) = index.idl_language(file) {
+        return Some(idl.name());
+    }
     match justless_graph::map::language(file)? {
         "Objective-C" if index.grammar(file) != Some(Grammar::ObjectiveC) => None,
         other => Some(other),
     }
+}
+
+/// Whether `file` is an API/IDL/SQL schema contract file (OpenAPI, AsyncAPI,
+/// Protobuf, GraphQL, Prisma, or SQL).
+fn is_schema_file(index: &Index, file: &str) -> bool {
+    index.idl_language(file).is_some()
+        || IdlLanguage::for_file(file).is_some()
+        || index.grammar(file) == Some(Grammar::Sql)
+        || Grammar::for_file(file) == Some(Grammar::Sql)
+}
+
+/// Whether `file` is a database migration file or global schema dump that can
+/// alter every test in the suite.
+fn is_schema_migration_file(file: &str) -> bool {
+    file == "db/schema.rb"
+        || file.ends_with("/db/schema.rb")
+        || file == "db/structure.sql"
+        || file.ends_with("/db/structure.sql")
+        || has_dir_segment(file, "migrations/")
+        || has_dir_segment(file, "migration/")
+        || has_dir_segment(file, "migrate/")
+        || has_dir_segment(file, "alembic/versions/")
+        || has_dir_segment(file, "flyway/")
+        || has_dir_segment(file, "liquibase/")
+}
+
+/// Whether `file` configures schema code generation or database migrations.
+fn is_schema_codegen_config(file: &str) -> bool {
+    let name = file_name(file);
+    matches!(
+        name,
+        "buf.gen.yaml"
+            | "buf.gen.yml"
+            | "buf.yaml"
+            | "buf.yml"
+            | "buf.work.yaml"
+            | "buf.work.yml"
+            | "buf.lock"
+            | "codegen.yml"
+            | "codegen.yaml"
+            | "codegen.ts"
+            | "codegen.js"
+            | "codegen.mjs"
+            | "codegen.cjs"
+            | "codegen.json"
+            | "sqlc.yaml"
+            | "sqlc.yml"
+            | "sqlc.json"
+            | "diesel.toml"
+            | "sqlx-data.json"
+            | "alembic.ini"
+            | "flyway.conf"
+            | "liquibase.properties"
+            | ".graphqlrc"
+    ) || name.starts_with("graphql.config.")
+        || name.starts_with(".graphqlrc.")
+        || name.starts_with("drizzle.config.")
+        || name.starts_with("orval.config.")
+        || name.starts_with("openapi-ts.config.")
+        || name.starts_with("openapi-generator-config.")
+        || has_dir_segment(file, ".sqlx/")
+}
+
+/// Returns a repo-level build script or schema codegen config that could
+/// compile or generate code from `schema_file`, requiring a conservative
+/// full-suite fallback.
+fn repo_schema_codegen_config(
+    workspace: &Workspace,
+    index: &Index,
+    runner: &Runner,
+    schema_file: &str,
+) -> Option<String> {
+    if runner.kind.is_cargo() {
+        if let Some(cargo) = &runner.cargo {
+            let mut active = BTreeSet::new();
+            for pkg in &cargo.scope {
+                active.extend(cargo.closure(pkg));
+            }
+            for pkg in &cargo.packages {
+                if !active.contains(&pkg.name) {
+                    continue;
+                }
+                if let Some(build_target) = pkg.targets.iter().find(|t| t.kind == "custom-build") {
+                    return Some(build_target.src.clone());
+                }
+                let build_rs = join_rel(&pkg.dir, "build.rs");
+                if index.files.contains_key(&build_rs) || workspace.root.join(&build_rs).is_file() {
+                    return Some(build_rs);
+                }
+            }
+        }
+        let root_build_rs = join_rel(&runner.root, "build.rs");
+        if index.files.contains_key(&root_build_rs) || workspace.root.join(&root_build_rs).is_file()
+        {
+            return Some(root_build_rs);
+        }
+    }
+
+    let idl = index
+        .idl_language(schema_file)
+        .or_else(|| IdlLanguage::for_file(schema_file));
+    let is_sql = index.grammar(schema_file) == Some(Grammar::Sql)
+        || Grammar::for_file(schema_file) == Some(Grammar::Sql);
+
+    let matches_codegen = |candidate: &str| -> bool {
+        let name = file_name(candidate);
+        match idl {
+            Some(IdlLanguage::Protobuf) => matches!(name, "buf.gen.yaml" | "buf.gen.yml"),
+            Some(IdlLanguage::GraphQl) => matches!(
+                name,
+                "codegen.yml"
+                    | "codegen.yaml"
+                    | "codegen.ts"
+                    | "codegen.js"
+                    | "codegen.mjs"
+                    | "codegen.cjs"
+                    | "codegen.json"
+            ),
+            Some(IdlLanguage::OpenApi) => {
+                name.starts_with("orval.config.")
+                    || name.starts_with("openapi-ts.config.")
+                    || name.starts_with("openapi-generator-config.")
+            }
+            _ if is_sql => matches!(name, "sqlc.yaml" | "sqlc.yml" | "sqlc.json" | "diesel.toml"),
+            _ => false,
+        }
+    };
+
+    if let Some(found) = index.files.keys().find(|f| matches_codegen(f)) {
+        return Some(found.clone());
+    }
+    let root_candidates: &[&str] = match idl {
+        Some(IdlLanguage::Protobuf) => &["buf.gen.yaml", "buf.gen.yml"],
+        Some(IdlLanguage::GraphQl) => &[
+            "codegen.yml",
+            "codegen.yaml",
+            "codegen.ts",
+            "codegen.js",
+            "codegen.mjs",
+            "codegen.cjs",
+            "codegen.json",
+        ],
+        Some(IdlLanguage::OpenApi) => &[
+            "orval.config.ts",
+            "orval.config.js",
+            "orval.config.mjs",
+            "openapi-ts.config.ts",
+            "openapi-ts.config.js",
+            "openapi-generator-config.json",
+            "openapi-generator-config.yaml",
+            "openapi-generator-config.yml",
+        ],
+        _ if is_sql => &["sqlc.yaml", "sqlc.yml", "sqlc.json", "diesel.toml"],
+        _ => &[],
+    };
+    for name in root_candidates {
+        for base_dir in [runner.root.as_str(), ""] {
+            let rel = join_rel(base_dir, name);
+            if workspace.root.join(&rel).is_file() {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
+/// Checks conservatively whether any non-schema indexed code file under the
+/// runner's scope loads or embeds `schema_file` dynamically at runtime (e.g.
+/// `include_str!`, `fs::read_to_string`, `open(...)`, `readFileSync`,
+/// `os.ReadFile`, `//go:embed`, or a global test helper fixture).
+fn schema_runtime_read(
+    index: &Index,
+    texts: &mut Texts,
+    runner: &Runner,
+    schema_file: &str,
+) -> Option<(String, usize)> {
+    let base_name = file_name(schema_file);
+    if base_name.len() < 3 {
+        return None;
+    }
+    let suffix_match = format!("/{base_name}");
+    let lines = find(index, texts, base_name, false)?;
+    for (path, line_no) in lines {
+        if path == schema_file
+            || is_schema_file(index, &path)
+            || inert(&path)
+            || (!runner.contains(&path) && path.contains('/'))
+        {
+            continue;
+        }
+        let Some(text) = texts.line(&path, line_no) else {
+            continue;
+        };
+        let trimmed = text.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("//go:embed") {
+            let hits = rest.split_whitespace().any(|tok| {
+                tok == schema_file
+                    || tok == base_name
+                    || tok.ends_with(&suffix_match)
+                    || resolve(&path, tok).as_deref() == Some(schema_file)
+            });
+            if hits {
+                return Some((path, line_no));
+            }
+            continue;
+        }
+        if comment_only(text) || doc_line(text) {
+            continue;
+        }
+        let literal_hit = literals(text).into_iter().any(|lit| {
+            lit == schema_file
+                || lit == base_name
+                || lit.ends_with(&suffix_match)
+                || resolve(&path, &lit).as_deref() == Some(schema_file)
+        });
+        if literal_hit {
+            return Some((path, line_no));
+        }
+    }
+    None
+}
+
+/// If `method_id` is a Rust method declared inside a local `trait` block,
+/// returns the enclosing trait's definition id.
+fn parent_rust_trait(index: &Index, method_id: usize) -> Option<usize> {
+    let def = index.definitions.get(method_id)?;
+    if def.kind != "method" || !def.location.file.ends_with(".rs") {
+        return None;
+    }
+    let (prefix, _) = def.qualified.rsplit_once("::")?;
+    index.at(&def.location).into_iter().find(|&tid| {
+        if tid == method_id {
+            return false;
+        }
+        let tdef = &index.definitions[tid];
+        tdef.kind == "trait"
+            && tdef.qualified == prefix
+            && tdef.location.start <= def.location.start
+            && def.location.end <= tdef.location.end
+    })
+}
+
+/// True when `edge` is a Rust trait-dispatch edge emitted by the index from a
+/// local trait method (`Trait::m`) to a concrete `impl Trait for Type` method
+/// (`Type::m`).
+fn is_rust_trait_dispatch_edge(index: &Index, edge: &Edge) -> bool {
+    if edge.kind != EdgeKind::Method || !edge.inferred {
+        return false;
+    }
+    let Some(from_id) = edge.from else {
+        return false;
+    };
+    if from_id == edge.to {
+        return false;
+    }
+    let Some(from_def) = index.definitions.get(from_id) else {
+        return false;
+    };
+    let Some(to_def) = index.definitions.get(edge.to) else {
+        return false;
+    };
+    if from_def.kind != "method"
+        || to_def.kind != "method"
+        || edge.location.file != to_def.location.file
+        || edge.location.start != to_def.declaration
+        || edge.location.end != to_def.declaration
+    {
+        return false;
+    }
+    if from_def.qualified.rsplit("::").next() != to_def.qualified.rsplit("::").next() {
+        return false;
+    }
+    parent_rust_trait(index, from_id).is_some() && parent_rust_trait(index, edge.to).is_none()
 }
 
 /// A language, with JavaScript, its typed dialects and the Vue, Svelte and
@@ -735,8 +1013,26 @@ fn git_text(workspace: &Workspace, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Definition names and kinds in a file's text, by the same parser `read` uses.
+/// Definition names and kinds in a file's text, by the same parser `read` uses
+/// (plus the zero-dep IDL/OpenAPI/AsyncAPI parser for schema files).
 fn symbols(file: &str, text: String) -> Option<BTreeSet<(String, String)>> {
+    if let Some(idl) = IdlLanguage::detect(file, &text) {
+        let facts = justless_syntax::idl_graph::parse(idl, &text);
+        return Some(
+            facts
+                .definitions
+                .into_iter()
+                .filter(|def| !matches!(def.kind.as_str(), "import" | "file" | "module"))
+                .map(|def| {
+                    let last = def.path.rsplit("::").next().unwrap_or(&def.path).to_owned();
+                    (
+                        last.rsplit('.').next().unwrap_or(&last).to_owned(),
+                        def.kind,
+                    )
+                })
+                .collect(),
+        );
+    }
     let mut snapshot = justless_syntax::snapshot::Snapshot::from_text(file, text);
     snapshot.index(file).ok()?;
     Some(
@@ -1305,6 +1601,24 @@ fn file_trigger(
             format!("{file} changed: dependency versions can affect every test"),
         ));
     }
+    if is_schema_codegen_config(file) {
+        return Some(Reason::new(
+            "schema-codegen",
+            format!(
+                "{file} changed: schema codegen or migration configuration can affect every test"
+            ),
+        ));
+    }
+    if file == "db/schema.rb"
+        || file.ends_with("/db/schema.rb")
+        || file == "db/structure.sql"
+        || file.ends_with("/db/structure.sql")
+    {
+        return Some(Reason::new(
+            "workspace-config",
+            format!("{file} changed: global database schema dump can affect every test"),
+        ));
+    }
     let at_root = directory == runner.root;
     let workspace_config = match name {
         "rust-toolchain"
@@ -1621,6 +1935,15 @@ struct Analysis {
     /// Changed C#, Java, Kotlin, PHP, Elixir and Swift files and the files
     /// that name them, directly or through others.
     type_reach: BTreeSet<String>,
+    /// Changed API/IDL/SQL schema files (not ignored by `test.ignore`).
+    schema_files: BTreeSet<String>,
+    /// Changed schema files with at least one hunk outside concrete indexed
+    /// schema symbols (or unindexed/empty/opaque diffs).
+    schema_unindexed_hunks: BTreeMap<String, String>,
+    /// Schema symbols removed or renamed from each changed schema file.
+    schema_removed_symbols: BTreeMap<String, Vec<String>>,
+    /// Concrete indexed schema symbol IDs directly touched by changed hunks.
+    schema_hunk_seeds: BTreeMap<String, BTreeSet<usize>>,
 }
 
 impl Analysis {
@@ -1705,6 +2028,13 @@ pub fn plan(
     // the project file that runner needs. Tests no runner knows vouch for
     // nothing, so the code falls back.
     for file in std::mem::take(&mut analysis.unmentioned_code) {
+        // Non-migration schema files are checked per-runner with dedicated
+        // schema soundness guards (and clear schema fallback messages).
+        // Unlinked migration SQL files still fall through so existing
+        // `data-unlinked` diagnostics stay intact alongside migration guards.
+        if analysis.schema_files.contains(&file) && !is_schema_migration_file(&file) {
+            continue;
+        }
         let runnable = runners
             .iter()
             .any(|runner| in_scope_language(runner, &file));
@@ -1739,6 +2069,16 @@ pub fn plan(
             });
         }
     }
+    sort_dedup_notes(&mut analysis.ignored);
+    // Schema files that do not sit inside any single runner's root (such as a
+    // top-level `spec/openapi.yaml` shared by `backend/` and `web/`) apply to
+    // every runner in the workspace.
+    let shared_schemas: BTreeSet<String> = analysis
+        .schema_files
+        .iter()
+        .filter(|file| !runners.iter().any(|runner| runner.contains(file)))
+        .cloned()
+        .collect();
     let changes_notes: Vec<Note> = analysis
         .files
         .iter()
@@ -1747,7 +2087,14 @@ pub fn plan(
     let full_on = build_globs(&workspace.root, &settings.full_suite_on);
     let mut plans = Vec::new();
     for runner in &runners {
-        let mut runner_plan = plan_runner(workspace, index, runner, &analysis, no_fallback);
+        let mut runner_plan = plan_runner(
+            workspace,
+            index,
+            runner,
+            &analysis,
+            &shared_schemas,
+            no_fallback,
+        );
         if let Some(globs) = &full_on {
             for (file, _) in &analysis.files {
                 if runner_plan.mode != Mode::Command
@@ -1898,7 +2245,165 @@ fn analyze(
         if !exists {
             analysis.deleted.insert((*file).to_owned());
         }
-        if language(index, file).is_none() {
+        let ignored_by_settings = ignore_globs
+            .as_ref()
+            .is_some_and(|globs| globs.matched_path_or_any_parents(file, false).is_ignore());
+        let is_schema = is_schema_file(index, file)
+            || (tracked
+                && matches!(
+                    Path::new(file).extension().and_then(|e| e.to_str()),
+                    Some("yaml" | "yml" | "json" | "YAML" | "YML" | "JSON")
+                )
+                && git_text_raw(workspace, &["show", &format!("{rev}:./{file}")])
+                    .is_some_and(|old| IdlLanguage::detect(file, &old).is_some()));
+        if is_schema && !ignored_by_settings {
+            analysis.schema_files.insert((*file).to_owned());
+            if exists {
+                if let Some(error) = index.errors.get(*file) {
+                    analysis.schema_unindexed_hunks.insert(
+                        (*file).to_owned(),
+                        format!(
+                            "{file} has a parse error ({})",
+                            justless_reports::summary::short(error, 120)
+                        ),
+                    );
+                } else if !index.files.contains_key(*file) {
+                    analysis
+                        .schema_unindexed_hunks
+                        .insert((*file).to_owned(), format!("{file} is not indexed"));
+                } else {
+                    for change in list {
+                        match change {
+                            Change::Ranges(ranges) => {
+                                for &(start, end) in ranges {
+                                    for line_no in start..=end {
+                                        if texts
+                                            .line(file, line_no)
+                                            .is_some_and(|line| line.trim().is_empty())
+                                        {
+                                            continue;
+                                        }
+                                        let concrete: Vec<usize> =
+                                            defs_at_line(index, file, line_no)
+                                                .into_iter()
+                                                .filter(|&id| {
+                                                    !matches!(
+                                                        definitions[id].kind.as_str(),
+                                                        "file" | "module" | "import"
+                                                    )
+                                                })
+                                                .collect();
+                                        if concrete.is_empty() {
+                                            analysis
+                                                .schema_unindexed_hunks
+                                                .entry((*file).to_owned())
+                                                .or_insert_with(|| {
+                                                    format!(
+                                                        "{file}:{line_no} is outside indexed schema symbols"
+                                                    )
+                                                });
+                                        } else {
+                                            let picked: Vec<usize> = concrete
+                                                .iter()
+                                                .copied()
+                                                .filter(|&id| {
+                                                    let span = &definitions[id].location;
+                                                    let declared = (start..=end)
+                                                        .contains(&definitions[id].declaration);
+                                                    let innermost =
+                                                        !concrete.iter().any(|&other| {
+                                                            let inner =
+                                                                &definitions[other].location;
+                                                            inner != span
+                                                                && span.start <= inner.start
+                                                                && inner.end <= span.end
+                                                        });
+                                                    declared || innermost
+                                                })
+                                                .collect();
+                                            for id in picked {
+                                                analysis
+                                                    .schema_hunk_seeds
+                                                    .entry((*file).to_owned())
+                                                    .or_default()
+                                                    .insert(id);
+                                                analysis.add_seed(
+                                                    id,
+                                                    format!("changed {file}:{start}-{end}"),
+                                                    true,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Change::Deleted(deletions) => {
+                                for deletion in deletions {
+                                    if !deletion.symbols.is_empty() {
+                                        analysis
+                                            .schema_unindexed_hunks
+                                            .entry((*file).to_owned())
+                                            .or_insert_with(|| {
+                                                format!(
+                                                    "{file}:{} removed schema symbol(s)",
+                                                    deletion.after.max(1)
+                                                )
+                                            });
+                                        continue;
+                                    }
+                                    let anchor = deletion.after;
+                                    let enclosing_sym = (anchor >= 1).then(|| {
+                                        defs_at_line(index, file, anchor).into_iter().find(|&id| {
+                                            let def = &definitions[id];
+                                            !matches!(
+                                                def.kind.as_str(),
+                                                "file" | "module" | "import"
+                                            ) && def.location.start <= anchor
+                                                && anchor < def.location.end
+                                        })
+                                    });
+                                    if let Some(Some(id)) = enclosing_sym {
+                                        analysis
+                                            .schema_hunk_seeds
+                                            .entry((*file).to_owned())
+                                            .or_default()
+                                            .insert(id);
+                                        analysis.add_seed(
+                                            id,
+                                            format!("changed {file}:{anchor}"),
+                                            true,
+                                        );
+                                    } else {
+                                        analysis
+                                            .schema_unindexed_hunks
+                                            .entry((*file).to_owned())
+                                            .or_insert_with(|| {
+                                                format!(
+                                                    "{file}:{} deleted lines outside indexed schema symbols",
+                                                    anchor.max(1)
+                                                )
+                                            });
+                                    }
+                                }
+                            }
+                            Change::Unindexed
+                            | Change::Empty
+                            | Change::StagedDiffers
+                            | Change::FileLevel(_) => {
+                                analysis
+                                    .schema_unindexed_hunks
+                                    .entry((*file).to_owned())
+                                    .or_insert_with(|| {
+                                        format!("{file} changed without indexed line ranges")
+                                    });
+                            }
+                            Change::Origin(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        if language(index, file).is_none() && !is_schema {
             continue;
         }
         // Definitions present at the base and gone now, renamed ones included.
@@ -1920,6 +2425,12 @@ fn analyze(
                     .map(|(name, _)| name.as_str())
                     .filter(|name| !current.contains(name))
                     .collect();
+                if is_schema && !removed.is_empty() {
+                    analysis.schema_removed_symbols.insert(
+                        (*file).to_owned(),
+                        removed.iter().map(|name| (*name).to_owned()).collect(),
+                    );
+                }
                 for removed_name in removed {
                     analysis.seed_notes.push(Note::new(
                         removed_name.to_owned(),
@@ -2127,6 +2638,11 @@ fn analyze(
             if &path == file || under(&path, file) {
                 continue;
             }
+            // Schema-to-schema `$ref`/`import` links are already resolved in the
+            // code graph; do not convert them into text-only path mentions.
+            if is_schema_file(index, file) && is_schema_file(index, &path) {
+                continue;
+            }
             // Ancestor directories count only from code, not from prose.
             if language(index, &path).is_none() {
                 continue;
@@ -2323,7 +2839,13 @@ fn analyze(
     // JS/TS barrel re-exports & static dynamic imports / require() / vi.mock()
     // augmentation: propagate from changed & reached JS/TS files to whole test files.
     let changed_js = changed_matching(&analysis.files, is_js_file);
-    if !changed_js.is_empty() {
+    let reached_js = !analysis.schema_files.is_empty()
+        && analysis.seeds.iter().any(|seed| {
+            seed.dependents
+                .keys()
+                .any(|&dep| is_js_file(&definitions[dep].location.file))
+        });
+    if !changed_js.is_empty() || reached_js {
         let js_graph = JsGraph::build(workspace, index);
         for seed in &mut analysis.seeds {
             let js_starts = seed_matching_files(definitions, seed, is_js_file);
@@ -2340,14 +2862,16 @@ fn analyze(
         }
         // Also propagate directly from changed JS/TS files that had no symbol seed
         // (such as barrel files holding only `export * from '...'` statements).
-        record_direct_hits(
-            &mut analysis.mentioned_files,
-            js_graph
-                .reach_from(index, &changed_js)
-                .test_files
-                .into_iter()
-                .map(|(f, (_, why, _))| (f, why)),
-        );
+        if !changed_js.is_empty() {
+            record_direct_hits(
+                &mut analysis.mentioned_files,
+                js_graph
+                    .reach_from(index, &changed_js)
+                    .test_files
+                    .into_iter()
+                    .map(|(f, (_, why, _))| (f, why)),
+            );
+        }
         analysis.js_graph = Some(js_graph);
     }
 
@@ -2610,6 +3134,31 @@ fn walk_seed(
         seed.capped = Some(name(&definitions[id]).to_owned());
     }
     collect(index, &reached, &BTreeMap::new(), false, &mut seed);
+    // Schema seeds also merge `Index::related_tests` (which uses
+    // `related_tests_from_seeds_where` to expand schema-linked code types and
+    // their owned methods cleanly across language boundaries).
+    if is_schema_file(index, &definitions[id].location.file)
+        && !matches!(definitions[id].kind.as_str(), "file" | "module" | "import")
+    {
+        let related = index.related_tests(id, MAX_NAMES + 1);
+        if related.len() > MAX_NAMES {
+            seed.capped = Some(name(&definitions[id]).to_owned());
+        } else {
+            let sym = name(&definitions[id]);
+            for (test_id, hops, inferred) in related {
+                let suffix = if hops == 1 { "" } else { "s" };
+                insert_better_hit(
+                    &mut seed.tests,
+                    test_id,
+                    Hit {
+                        hops,
+                        possible: inferred,
+                        why: format!("graph-linked from schema {sym} ({hops} hop{suffix})"),
+                    },
+                );
+            }
+        }
+    }
     let mut inside = components_reached(index, &reached);
     for _ in 0..8 {
         inside.retain(|node, _| !started_nodes.contains(node));
@@ -4230,22 +4779,41 @@ fn collect(
             by_dependent.insert(reach.dependent, reach);
         }
     }
-    let chain = |from: Dependent| -> String {
+    let chain = |from: Dependent| -> (String, bool) {
         let mut links = Vec::new();
         let mut current = from;
         let mut root = None;
+        let mut steps = 0usize;
+        let mut all_certain_or_dispatch = !through_type;
+        let mut seen = HashSet::new();
         while let Some(reach) = by_dependent.get(&current) {
-            links.push(format!(
-                "{}{} at {} → {}",
-                if reach.edge.inferred { "possible " } else { "" },
-                relationship(reach.edge.kind),
-                reach.edge.location,
-                name(&definitions[reach.via])
-            ));
-            root = Some(reach.via);
-            if links.len() == CHAIN {
+            if !seen.insert(current) || steps >= DEPTH {
+                all_certain_or_dispatch = false;
                 break;
             }
+            steps += 1;
+            let dispatch = is_rust_trait_dispatch_edge(index, reach.edge);
+            if reach.edge.inferred && !dispatch {
+                all_certain_or_dispatch = false;
+            }
+            if links.len() < CHAIN {
+                links.push(format!(
+                    "{}{} at {} → {}",
+                    if reach.edge.inferred && !dispatch {
+                        "possible "
+                    } else {
+                        ""
+                    },
+                    if dispatch {
+                        "trait dispatch"
+                    } else {
+                        relationship(reach.edge.kind)
+                    },
+                    reach.edge.location,
+                    name(&definitions[reach.via])
+                ));
+            }
+            root = Some(reach.via);
             current = Dependent::Symbol(reach.via);
         }
         let mut why = links.join(" · ");
@@ -4254,12 +4822,13 @@ fn collect(
         {
             why = format!("{note} · {why}");
         }
-        why
+        (why, !all_certain_or_dispatch)
     };
     for (offset, level) in reached.levels.iter().enumerate() {
         let hops = offset + 1;
         for reach in level {
-            let possible = reach.possible || through_type;
+            let (why, chain_possible) = chain(reach.dependent);
+            let possible = through_type || (reach.possible && chain_possible);
             match reach.dependent {
                 Dependent::Symbol(id) if definitions[id].test => {
                     insert_better_hit(
@@ -4268,7 +4837,7 @@ fn collect(
                         Hit {
                             hops,
                             possible,
-                            why: chain(reach.dependent),
+                            why,
                         },
                     );
                 }
@@ -4284,7 +4853,7 @@ fn collect(
                         Hit {
                             hops,
                             possible,
-                            why: chain(reach.dependent),
+                            why,
                         },
                     );
                 }
@@ -4300,7 +4869,7 @@ fn collect(
                         seed.files.entry(file.to_owned()).or_insert_with(|| Hit {
                             hops,
                             possible,
-                            why: chain(reach.dependent),
+                            why,
                         });
                     }
                 }
@@ -4347,6 +4916,10 @@ fn escalate(
     }
     if no_fallback {
         plan.reasons.extend(reasons);
+        plan.reasons
+            .sort_by(|a, b| (a.code, &a.message).cmp(&(b.code, &b.message)));
+        plan.reasons
+            .dedup_by(|a, b| a.code == b.code && a.message == b.message);
         if plan.mode == Mode::Subset && !plan.steps.is_empty() {
             plan.mode = Mode::LowConfidence;
         }
@@ -4402,6 +4975,7 @@ fn plan_runner(
     index: &Index,
     runner: &Runner,
     analysis: &Analysis,
+    shared_schemas: &BTreeSet<String>,
     no_fallback: bool,
 ) -> RunnerPlan {
     if let Some(flag) = &runner.selects {
@@ -4434,7 +5008,14 @@ fn plan_runner(
         return plan;
     }
     if runner.kind == Kind::BazelTest {
-        return plan_bazel_runner(workspace, index, runner, analysis, no_fallback);
+        return plan_bazel_runner(
+            workspace,
+            index,
+            runner,
+            analysis,
+            shared_schemas,
+            no_fallback,
+        );
     }
     // A change with no line range can reach tests anywhere, whatever their root.
     let mut reasons: Vec<Reason> = analysis.file_level.values().cloned().collect();
@@ -5110,6 +5691,154 @@ fn plan_runner(
         }
     }
 
+    // Sound cross-layer schema-to-test guards: ONLY allow a test subset for a
+    // modified OpenAPI, AsyncAPI, Protobuf, GraphQL, Prisma, or SQL schema file
+    // when it is not a migration/codegen trigger, has no `build.rs`/codegen or
+    // dynamic runtime file read, every changed hunk maps cleanly to concrete
+    // indexed schema symbol(s), and every touched schema symbol has explicit
+    // non-empty graph links to downstream code AND runnable tests in scope.
+    if !analysis.schema_files.is_empty() {
+        let mut schema_texts = Texts::new(workspace);
+        for file in &analysis.schema_files {
+            if triggered_files.contains(file.as_str()) {
+                continue;
+            }
+            let reaches_runner = analysis.seeds.iter().enumerate().any(|(idx, seed)| {
+                definitions[seed.id].location.file == *file
+                    && (seed.tests.keys().any(|&tid| kept(tid))
+                        || seed.files.keys().any(|f| runnable(f))
+                        || deno_seed_files
+                            .get(&idx)
+                            .is_some_and(|m| m.keys().any(|f| runnable(f)))
+                        || py_seed_files
+                            .get(&idx)
+                            .is_some_and(|m| m.keys().any(|f| runnable(f)))
+                        || minitest_seed_files
+                            .get(&idx)
+                            .is_some_and(|m| m.keys().any(|f| runnable(f))))
+            });
+            let applies = runner.contains(file) || shared_schemas.contains(file) || reaches_runner;
+            if !applies {
+                continue;
+            }
+            if is_schema_migration_file(file) {
+                reasons.push(Reason::new(
+                    "schema-migration",
+                    format!("{file} is a schema migration file; running the full suite"),
+                ));
+                continue;
+            }
+            if analysis.deleted.contains(file) {
+                reasons.push(Reason::new(
+                    "schema-unbounded",
+                    format!(
+                        "{file} was deleted; schema file changed with no statically bounded test subset"
+                    ),
+                ));
+                continue;
+            }
+            if let Some(cfg) = repo_schema_codegen_config(workspace, index, runner, file) {
+                reasons.push(Reason::new(
+                    "schema-codegen",
+                    format!(
+                        "{file} changed with schema codegen ({cfg}); impact cannot be bounded statically"
+                    ),
+                ));
+                continue;
+            }
+            if let Some((reader, line)) =
+                schema_runtime_read(index, &mut schema_texts, runner, file)
+            {
+                reasons.push(Reason::new(
+                    "schema-runtime-load",
+                    format!(
+                        "{file} is read dynamically at runtime at {reader}:{line}; running the full suite"
+                    ),
+                ));
+                continue;
+            }
+            if let Some(removed) = analysis.schema_removed_symbols.get(file) {
+                reasons.push(Reason::new(
+                    "schema-unbounded",
+                    format!(
+                        "schema symbol {} removed from {file}; schema file changed with no statically bounded test subset",
+                        removed.join(", ")
+                    ),
+                ));
+                continue;
+            }
+            if let Some(detail) = analysis.schema_unindexed_hunks.get(file) {
+                reasons.push(Reason::new(
+                    "schema-unbounded",
+                    format!("{detail}; schema file changed with no statically bounded test subset"),
+                ));
+                continue;
+            }
+            let Some(hunk_seeds) = analysis
+                .schema_hunk_seeds
+                .get(file)
+                .filter(|set| !set.is_empty())
+            else {
+                reasons.push(Reason::new(
+                    "schema-unbounded",
+                    format!("{file}: schema file changed with no statically bounded test subset"),
+                ));
+                continue;
+            };
+            for &seed_id in hunk_seeds {
+                let Some(&seed_idx) = analysis.seed_ids.get(&seed_id) else {
+                    reasons.push(Reason::new(
+                        "schema-unbounded",
+                        format!(
+                            "{file}: schema file changed with no statically bounded test subset"
+                        ),
+                    ));
+                    continue;
+                };
+                let seed = &analysis.seeds[seed_idx];
+                if let Some(capped) = &seed.capped {
+                    reasons.push(Reason::new(
+                        "walk-capped",
+                        format!(
+                            "the impact walk from {capped} stopped at its cap; the subset could be incomplete"
+                        ),
+                    ));
+                    continue;
+                }
+                let has_runnable_test = seed.tests.keys().any(|&tid| kept(tid))
+                    || seed.files.keys().any(|f| runnable(f))
+                    || deno_seed_files
+                        .get(&seed_idx)
+                        .is_some_and(|m| m.keys().any(|f| runnable(f)))
+                    || py_seed_files
+                        .get(&seed_idx)
+                        .is_some_and(|m| m.keys().any(|f| runnable(f)))
+                    || minitest_seed_files
+                        .get(&seed_idx)
+                        .is_some_and(|m| m.keys().any(|f| runnable(f)));
+                let has_downstream_code = seed.dependents.keys().any(|&dep| {
+                    let dep_file = &definitions[dep].location.file;
+                    !is_schema_file(index, dep_file)
+                        && (affects(runner, dep_file)
+                            || (runner.contains(dep_file) && in_scope_language(runner, dep_file)))
+                }) || seed.tests.keys().any(|&tid| {
+                    let test_file = &definitions[tid].location.file;
+                    !is_schema_file(index, test_file) && kept(tid)
+                });
+                if !has_runnable_test || !has_downstream_code {
+                    reasons.push(Reason::new(
+                        "schema-unbounded",
+                        format!(
+                            "{file}: schema file changed with no statically bounded test subset (symbol {} has no linked tests in {} scope)",
+                            name(&definitions[seed_id]),
+                            runner.kind.label()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
     // Conservative JS/TS barrel re-export and computed dynamic import guards:
     // widen to the full suite whenever a touched barrel has alias/unresolved
     // importers or a computed `import(expr)`/`require(expr)` may load a changed file.
@@ -5648,11 +6377,13 @@ fn cargo_plan(
     };
     for seed in &analysis.seeds {
         let definition = &definitions[seed.id];
-        if !affects(runner, &definition.location.file) {
+        let seed_affects = affects(runner, &definition.location.file);
+        let seed_is_schema = is_schema_file(index, &definition.location.file);
+        if !seed_affects && !seed_is_schema {
             continue;
         }
         let touches_prod = !definition.test && !seed.cfg_test_container;
-        if let Some((package, target)) = target_of(cargo, definition) {
+        if seed_affects && let Some((package, target)) = target_of(cargo, definition) {
             mark_target(package, target, touches_prod, true);
         }
         for (&dependent, &distance) in &seed.dependents {
@@ -5660,7 +6391,7 @@ fn cargo_plan(
             if affects(runner, &dependent.location.file)
                 && let Some((package, target)) = target_of(cargo, dependent)
             {
-                mark_target(package, target, touches_prod, distance == 1);
+                mark_target(package, target, touches_prod, seed_affects && distance == 1);
             }
         }
     }
@@ -5939,16 +6670,24 @@ fn cargo_plan(
             StepKind::Filtered,
             cargo_argv(&runner.base, &target_flags(&filtered), &test_args),
         );
+        let mut widen_keys = BTreeMap::<String, BTreeSet<(String, String)>>::new();
         for ((package, target), list) in &named {
             let key = target_key(package, target);
             step.names
                 .entry(key.clone())
                 .or_default()
                 .extend(list.iter().cloned());
-            step.widen.insert(
-                key,
-                target_flags(&BTreeSet::from([(package.clone(), target.clone())])),
-            );
+            widen_keys
+                .entry(key)
+                .or_default()
+                .insert((package.clone(), target.clone()));
+        }
+        for names_list in step.names.values_mut() {
+            names_list.sort();
+            names_list.dedup();
+        }
+        for (key, keys) in widen_keys {
+            step.widen.insert(key, target_flags(&keys));
         }
         plan.steps.push(step);
     }
@@ -7759,6 +8498,36 @@ fn file_plan(
                 );
             }
         }
+        Kind::Pytest => {
+            for id in &mut ids {
+                let file_part = units.get(id).map_or(id.as_str(), |s| s.target.as_str());
+                if file_part.contains("::") {
+                    return full_plan(
+                        runner,
+                        vec![Reason::new(
+                            "ambiguous-filter",
+                            format!(
+                                "{file_part} contains '::', which pytest reads as a node-ID separator"
+                            ),
+                        )],
+                    );
+                }
+                if file_part.contains(['[', ']']) {
+                    return full_plan(
+                        runner,
+                        vec![Reason::new(
+                            "ambiguous-filter",
+                            format!(
+                                "{file_part} contains '[' or ']', which pytest reads as parametrization brackets"
+                            ),
+                        )],
+                    );
+                }
+                if id.starts_with('-') {
+                    *id = format!("./{id}");
+                }
+            }
+        }
         Kind::Phpunit | Kind::Mix => {
             for id in &mut ids {
                 if id.starts_with('-') {
@@ -8254,6 +9023,25 @@ pub fn go_argv(base: &[String], packages: &[String]) -> Vec<String> {
     argv
 }
 
+/// Builds a `go test -run` regular expression matching `names`.
+/// Go splits `-run` on unbracketed `/` into per-level subtest regexes, so a
+/// single subtest path anchors and regex-escapes each `/`-separated level, while
+/// multiple names anchor their top-level test prefixes cleanly.
+pub(crate) fn go_run_pattern(names: &[String]) -> String {
+    if names.len() == 1 && names[0].contains('/') {
+        return names[0]
+            .split('/')
+            .map(|seg| format!("^{}$", regex_escaped(seg)))
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+    let tops: BTreeSet<String> = names
+        .iter()
+        .map(|name| regex_escaped(name.split('/').next().unwrap_or(name)))
+        .collect();
+    format!("^({})$", tops.into_iter().collect::<Vec<_>>().join("|"))
+}
+
 /// Go: `go test -v PACKAGES -run '^(TestA|TestB)$'` for top-level tests, and
 /// whole packages for tests `-run` cannot name, such as suite methods.
 fn go_plan(
@@ -8333,23 +9121,31 @@ fn go_plan(
         .count();
     if !named.is_empty() {
         let packages: Vec<String> = named.keys().cloned().collect();
+        let list: Vec<String> = named
+            .values()
+            .flatten()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let mut argv = go_argv(&runner.base, &packages);
         argv.push("-run".into());
-        let list: BTreeSet<&String> = named.values().flatten().collect();
-        argv.push(format!(
-            "^({})$",
-            list.into_iter().cloned().collect::<Vec<_>>().join("|")
-        ));
-        let mut step = Step::new(StepKind::Filtered, argv);
-        step.widen = packages
-            .iter()
-            .map(|package| (package.clone(), vec![package.clone()]))
-            .collect();
-        step.names = named
-            .into_iter()
-            .map(|(package, names)| (package, names.into_iter().collect()))
-            .collect();
-        plan.steps.push(step);
+        argv.push(go_run_pattern(&list));
+        if list.len() > MAX_NAMES || argv_bytes(&argv) > MAX_ARGV_BYTES {
+            whole.extend(packages);
+            named.clear();
+        } else {
+            let mut step = Step::new(StepKind::Filtered, argv);
+            step.widen = packages
+                .iter()
+                .map(|package| (package.clone(), vec![package.clone()]))
+                .collect();
+            step.names = named
+                .into_iter()
+                .map(|(package, names)| (package, names.into_iter().collect()))
+                .collect();
+            plan.steps.push(step);
+        }
     }
     if !whole.is_empty() {
         let packages: Vec<String> = whole.into_iter().collect();
@@ -8361,6 +9157,8 @@ fn go_plan(
     if plan.steps.is_empty() {
         plan.mode = Mode::Nothing;
     }
+    selected.sort_by(|a, b| (&a.target, &a.id).cmp(&(&b.target, &b.id)));
+    selected.dedup_by(|a, b| a.target == b.target && a.id == b.id);
     plan.tests = selected;
     plan
 }
@@ -10509,6 +11307,7 @@ fn plan_bazel_runner(
     index: &Index,
     runner: &Runner,
     analysis: &Analysis,
+    shared_schemas: &BTreeSet<String>,
     no_fallback: bool,
 ) -> RunnerPlan {
     let mut reasons: Vec<Reason> = analysis.file_level.values().cloned().collect();
@@ -10544,6 +11343,14 @@ fn plan_bazel_runner(
         if let Some(reason) = file_trigger(workspace, index, runner, file) {
             triggered_files.insert(file.as_str());
             reasons.push(reason);
+        } else if is_schema_migration_file(file)
+            && (runner.contains(file) || shared_schemas.contains(file))
+        {
+            triggered_files.insert(file.as_str());
+            reasons.push(Reason::new(
+                "schema-migration",
+                format!("{file} is a schema migration file; running the full suite"),
+            ));
         }
     }
 
@@ -14775,6 +15582,1125 @@ mod tests {
         assert_eq!(
             p3.runners[0].steps[0].argv,
             ["bazel", "test", "//svc:calc_test"]
+        );
+    }
+
+    #[test]
+    fn rust_trait_and_trait_impl_edits_select_dyn_generic_supertrait_and_concrete_tests() {
+        let worker_src = concat!(
+            "use crate::scanner::{Base, Scanner, UnusedTrait};\n",
+            "pub struct Worker;\n",
+            "impl Worker {\n",
+            "    fn scan_detail(&self) -> u32 { 42 }\n",
+            "    fn base_detail(&self) -> u32 { 7 }\n",
+            "}\n",
+            "impl Base for Worker {\n",
+            "    fn base_op(&self) -> u32 { self.base_detail() }\n",
+            "}\n",
+            "impl Scanner for Worker {\n",
+            "    fn scan(&self) -> u32 { self.scan_detail() }\n",
+            "}\n",
+            "impl UnusedTrait for Worker {\n",
+            "    fn unused_op(&self) -> u32 { 99 }\n",
+            "}\n",
+        );
+        let scanner_src = concat!(
+            "pub trait Base {\n",
+            "    fn base_op(&self) -> u32;\n",
+            "}\n",
+            "pub trait Scanner: Base {\n",
+            "    fn scan(&self) -> u32;\n",
+            "    fn describe(&self) -> u32 {\n",
+            "        self.scan() + self.base_op()\n",
+            "    }\n",
+            "}\n",
+            "pub trait UnusedTrait {\n",
+            "    fn unused_op(&self) -> u32;\n",
+            "}\n",
+        );
+        let (dir, workspace) = git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"trait_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod scanner;\npub mod worker;\npub mod other;\npub mod runner;\npub mod direct;\npub mod unrelated;\n",
+            ),
+            ("src/scanner.rs", scanner_src),
+            ("src/worker.rs", worker_src),
+            (
+                "src/other.rs",
+                concat!(
+                    "use crate::scanner::{Base, Scanner};\n",
+                    "pub struct OtherWorker;\n",
+                    "impl Base for OtherWorker {\n",
+                    "    fn base_op(&self) -> u32 { 3 }\n",
+                    "}\n",
+                    "impl Scanner for OtherWorker {\n",
+                    "    fn scan(&self) -> u32 { 11 }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/runner.rs",
+                concat!(
+                    "use crate::scanner::Scanner;\n",
+                    "pub fn via_dyn(s: &dyn Scanner) -> u32 { s.scan() + s.base_op() }\n",
+                    "pub fn via_generic<T: Scanner>(s: &T) -> u32 { s.scan() }\n",
+                    "pub fn via_default(w: &crate::worker::Worker) -> u32 { w.describe() }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    use super::*;\n",
+                    "    use crate::worker::Worker;\n",
+                    "    #[test] fn test_dyn() { assert_eq!(via_dyn(&Worker), 49); }\n",
+                    "    #[test] fn test_generic() { assert_eq!(via_generic(&Worker), 42); }\n",
+                    "    #[test] fn test_default() { assert_eq!(via_default(&Worker), 49); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/direct.rs",
+                concat!(
+                    "use crate::scanner::Scanner;\n",
+                    "use crate::worker::Worker;\n",
+                    "use crate::other::OtherWorker;\n",
+                    "pub fn direct_worker(w: &Worker) -> u32 { w.scan() }\n",
+                    "pub fn direct_other(o: &OtherWorker) -> u32 { o.scan() }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    use super::*;\n",
+                    "    #[test] fn test_direct_worker() { assert_eq!(direct_worker(&Worker), 42); }\n",
+                    "    #[test] fn test_direct_other() { assert_eq!(direct_other(&OtherWorker), 11); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/unrelated.rs",
+                concat!(
+                    "pub fn nope(x: u32) -> u32 { x + 1 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    use super::*;\n",
+                    "    #[test] fn u1() { assert_eq!(nope(1), 2); }\n",
+                    "    #[test] fn u2() { assert_eq!(nope(2), 3); }\n",
+                    "    #[test] fn u3() { assert_eq!(nope(3), 4); }\n",
+                    "    #[test] fn u4() { assert_eq!(nope(4), 5); }\n",
+                    "    #[test] fn u5() { assert_eq!(nope(5), 6); }\n",
+                    "    #[test] fn u6() { assert_eq!(nope(6), 7); }\n",
+                    "    #[test] fn u7() { assert_eq!(nope(7), 8); }\n",
+                    "    #[test] fn u8() { assert_eq!(nope(8), 9); }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        let worker_path = dir.path().join("src/worker.rs");
+        let scanner_path = dir.path().join("src/scanner.rs");
+
+        // 1. Editing a private helper called ONLY by `impl Scanner for Worker`
+        //    selects `&dyn Scanner`, `<T: Scanner>`, default method, and direct
+        //    concrete tests cleanly WITHOUT `inferred-only` fallback or unrelated tests.
+        fs::write(&worker_path, worker_src.replace("42", "43")).unwrap();
+        let p_impl = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r = &p_impl.runners[0];
+        assert_eq!(r.mode, Mode::Subset, "{:?}", reason_lines(r));
+        let selected_ids: Vec<&str> = r.tests.iter().map(|t| t.id.as_str()).collect();
+        for expected in [
+            "runner::tests::test_dyn",
+            "runner::tests::test_generic",
+            "runner::tests::test_default",
+            "direct::tests::test_direct_worker",
+        ] {
+            assert!(
+                selected_ids.contains(&expected),
+                "impl Scanner edit missed {expected}: {selected_ids:?}"
+            );
+        }
+        assert!(
+            !selected_ids.iter().any(|id| id.contains("unrelated")),
+            "unrelated tests must not be selected: {selected_ids:?}"
+        );
+        assert!(
+            r.tests
+                .iter()
+                .any(|t| t.id == "runner::tests::test_dyn" && t.why.contains("trait dispatch")),
+            "expected trait dispatch evidence in why: {:?}",
+            r.tests.iter().map(|t| (&t.id, &t.why)).collect::<Vec<_>>()
+        );
+
+        // Nextest also selects the same bounded subset cleanly.
+        let p_nx = plan_for(
+            &workspace,
+            Some(&["cargo", "nextest", "run", "--offline"]),
+            false,
+        );
+        assert_eq!(
+            p_nx.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&p_nx.runners[0])
+        );
+        assert!(
+            p_nx.runners[0].steps[0]
+                .argv
+                .contains(&"runner::tests::test_dyn".to_owned())
+        );
+
+        // 2. Editing a supertrait impl helper (`impl Base for Worker`) selects
+        //    `&dyn Scanner` supertrait callers cleanly as a subset.
+        fs::write(&worker_path, worker_src.replace(" 7 ", " 8 ")).unwrap();
+        let p_super = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r_super = &p_super.runners[0];
+        assert_eq!(r_super.mode, Mode::Subset, "{:?}", reason_lines(r_super));
+        let super_ids: Vec<&str> = r_super.tests.iter().map(|t| t.id.as_str()).collect();
+        assert!(
+            super_ids.contains(&"runner::tests::test_dyn"),
+            "supertrait edit missed test_dyn: {super_ids:?}"
+        );
+        assert!(
+            super_ids.contains(&"runner::tests::test_default"),
+            "supertrait edit missed test_default: {super_ids:?}"
+        );
+
+        // 3. Editing an untested trait impl (`impl UnusedTrait for Worker`) MUST fall back.
+        fs::write(&worker_path, worker_src.replace("99", "100")).unwrap();
+        let p_unused = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        assert_eq!(p_unused.runners[0].mode, Mode::Full);
+        assert!(
+            p_unused.runners[0]
+                .reasons
+                .iter()
+                .any(|reason| reason.code == "no-tests"),
+            "{:?}",
+            reason_lines(&p_unused.runners[0])
+        );
+        fs::write(&worker_path, worker_src).unwrap();
+
+        // 4. Editing a trait method (`Scanner::scan` or `Scanner::describe`) selects
+        //    BOTH trait callers (`&dyn Scanner`, `<T: Scanner>`) AND concrete impl tests!
+        fs::write(
+            &scanner_path,
+            scanner_src.replace(
+                "fn scan(&self) -> u32;",
+                "fn scan(&self) -> u32; // changed",
+            ),
+        )
+        .unwrap();
+        let p_trait = plan_for(&workspace, Some(&["cargo", "test", "--offline"]), false);
+        let r_trait = &p_trait.runners[0];
+        assert_eq!(r_trait.mode, Mode::Subset, "{:?}", reason_lines(r_trait));
+        let trait_ids: Vec<&str> = r_trait.tests.iter().map(|t| t.id.as_str()).collect();
+        for expected in [
+            "runner::tests::test_dyn",
+            "runner::tests::test_generic",
+            "runner::tests::test_default",
+            "direct::tests::test_direct_worker",
+            "direct::tests::test_direct_other",
+        ] {
+            assert!(
+                trait_ids.contains(&expected),
+                "trait method edit missed {expected}: {trait_ids:?}"
+            );
+        }
+        assert!(
+            !trait_ids.iter().any(|id| id.contains("unrelated")),
+            "unrelated tests must not be selected: {trait_ids:?}"
+        );
+    }
+
+    #[test]
+    fn schema_edits_select_bounded_openapi_asyncapi_graphql_proto_and_sql_subsets() {
+        // A. OpenAPI (`spec/common.yaml` + `spec/openapi.yaml`) -> Python FastAPI & Vitest TS.
+        if Grammar::Python.is_available() && Grammar::TypeScript.is_available() {
+            let common_yaml = concat!(
+                "openapi: 3.0.3\n",
+                "components:\n",
+                "  schemas:\n",
+                "    Money:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        amount:\n",
+                "          type: integer\n",
+            );
+            let openapi_yaml = concat!(
+                "openapi: 3.0.3\n",
+                "servers:\n",
+                "  - url: /api/v1\n",
+                "paths:\n",
+                "  /orders/{id}:\n",
+                "    get:\n",
+                "      operationId: getOrder\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          content:\n",
+                "            application/json:\n",
+                "              schema:\n",
+                "                $ref: '#/components/schemas/Order'\n",
+                "components:\n",
+                "  schemas:\n",
+                "    Order:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        total:\n",
+                "          $ref: './common.yaml#/components/schemas/Money'\n",
+            );
+            let (dir, workspace) = git_repo(&[
+                ("spec/common.yaml", common_yaml),
+                ("spec/openapi.yaml", openapi_yaml),
+                ("backend/pytest.ini", "[pytest]\n"),
+                (
+                    "backend/orders.py",
+                    concat!(
+                        "from fastapi import APIRouter\n",
+                        "router = APIRouter(prefix=\"/api/v1\")\n\n",
+                        "@router.get(\"/orders/{order_id}\")\n",
+                        "def get_order_handler(order_id: str):\n",
+                        "    return {\"id\": order_id}\n",
+                    ),
+                ),
+                (
+                    "backend/test_orders.py",
+                    concat!(
+                        "from backend.orders import get_order_handler\n\n",
+                        "def test_get_order_handler():\n",
+                        "    assert get_order_handler(\"1\")\n",
+                    ),
+                ),
+                (
+                    "backend/test_unrelated.py",
+                    concat!(
+                        "def test_unrelated_one():\n    assert 1 == 1\n\n",
+                        "def test_unrelated_two():\n    assert 2 == 2\n\n",
+                        "def test_unrelated_three():\n    assert 3 == 3\n",
+                    ),
+                ),
+                (
+                    "web/package.json",
+                    r#"{"devDependencies":{"vitest":"^1.0.0"}}"#,
+                ),
+                (
+                    "web/orders.ts",
+                    "export async function fetchOrder(id: string) { return fetch(`/api/v1/orders/${id}`); }\n",
+                ),
+                (
+                    "web/orders.test.ts",
+                    "import { fetchOrder } from './orders';\nit('fetches order', () => fetchOrder('1'));\n",
+                ),
+                ("web/u1.test.ts", "it('u1', () => {});\n"),
+                ("web/u2.test.ts", "it('u2', () => {});\n"),
+                ("web/u3.test.ts", "it('u3', () => {});\n"),
+            ]);
+
+            // Editing `Money` in `spec/common.yaml` selects bounded subsets for BOTH pytest & vitest!
+            fs::write(
+                dir.path().join("spec/common.yaml"),
+                common_yaml.replace("type: integer", "type: number"),
+            )
+            .unwrap();
+            let p_py = plan_for(&workspace, Some(&["pytest"]), false);
+            assert_eq!(
+                p_py.runners[0].mode,
+                Mode::Subset,
+                "{:?}",
+                reason_lines(&p_py.runners[0])
+            );
+            assert!(
+                p_py.runners[0].steps[0]
+                    .argv
+                    .iter()
+                    .any(|arg| arg.starts_with("backend/test_orders.py")),
+                "{:?}",
+                p_py.runners[0].steps[0].argv
+            );
+            assert!(
+                !p_py.runners[0].steps[0]
+                    .argv
+                    .iter()
+                    .any(|arg| arg.contains("test_unrelated")),
+                "{:?}",
+                p_py.runners[0].steps[0].argv
+            );
+
+            let p_ts = plan_for(&workspace, Some(&["vitest", "run"]), false);
+            assert_eq!(
+                p_ts.runners[0].mode,
+                Mode::Subset,
+                "{:?}",
+                reason_lines(&p_ts.runners[0])
+            );
+            assert_eq!(
+                p_ts.runners[0].steps[0].argv,
+                ["vitest", "run", "web/orders.test.ts"]
+            );
+        }
+
+        // B. AsyncAPI (`spec/asyncapi.yaml`) -> Rust handler & Cargo subset (no build.rs).
+        let asyncapi_yaml = concat!(
+            "asyncapi: 3.0.0\n",
+            "info:\n",
+            "  title: Billing Events\n",
+            "  version: 1.0.0\n",
+            "channels:\n",
+            "  ordersCreated:\n",
+            "    address: orders.created\n",
+            "    messages:\n",
+            "      OrderCreated:\n",
+            "        $ref: '#/components/messages/OrderCreated'\n",
+            "components:\n",
+            "  messages:\n",
+            "    OrderCreated:\n",
+            "      payload:\n",
+            "        $ref: '#/components/schemas/OrderCreatedPayload'\n",
+            "  schemas:\n",
+            "    OrderCreatedPayload:\n",
+            "      type: object\n",
+            "      properties:\n",
+            "        order_id:\n",
+            "          type: string\n",
+        );
+        let (dir_async, ws_async) = git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"evt_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("spec/asyncapi.yaml", asyncapi_yaml),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub struct OrderCreatedPayload { pub order_id: String }\n",
+                    "pub fn handle_event(p: OrderCreatedPayload) -> usize { p.order_id.len() }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    use super::*;\n",
+                    "    #[test] fn test_event() { assert_eq!(handle_event(OrderCreatedPayload { order_id: \"1\".into() }), 1); }\n",
+                    "    #[test] fn u1() { assert_eq!(1, 1); }\n",
+                    "    #[test] fn u2() { assert_eq!(2, 2); }\n",
+                    "    #[test] fn u3() { assert_eq!(3, 3); }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+        fs::write(
+            dir_async.path().join("spec/asyncapi.yaml"),
+            asyncapi_yaml.replace("type: string", "type: integer"),
+        )
+        .unwrap();
+        let p_async = plan_for(&ws_async, Some(&["cargo", "test", "--offline"]), false);
+        assert_eq!(
+            p_async.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&p_async.runners[0])
+        );
+        assert!(
+            p_async.runners[0].steps[0]
+                .argv
+                .contains(&"tests::test_event".to_owned()),
+            "{:?}",
+            p_async.runners[0].steps[0].argv
+        );
+
+        // C. GraphQL (`schema/base.graphql` + `schema/ops.gql`) & Prisma
+        //    (`prisma/customer.prisma` + `prisma/orders.prisma`) -> Vitest subsets.
+        if Grammar::TypeScript.is_available() {
+            let base_gql = "type BillingCurrency {\n  code: String!\n}\n";
+            let cust_prisma = "model AccountHolder {\n  id Int @id\n}\n";
+            let (dir_gql, ws_gql) = git_repo(&[
+                ("schema/base.graphql", base_gql),
+                (
+                    "schema/ops.gql",
+                    concat!(
+                        "type BillingInvoice { id: ID!, currency: BillingCurrency! }\n",
+                        "type Query { billingInvoice(id: ID!): BillingInvoice }\n",
+                    ),
+                ),
+                ("prisma/customer.prisma", cust_prisma),
+                (
+                    "prisma/orders.prisma",
+                    concat!(
+                        "model PurchaseLedger {\n",
+                        "  id       Int           @id\n",
+                        "  holderId Int\n",
+                        "  holder   AccountHolder @relation(fields: [holderId], references: [id])\n",
+                        "}\n",
+                    ),
+                ),
+                ("package.json", r#"{"devDependencies":{"vitest":"^1.0.0"}}"#),
+                (
+                    "web/handlers.ts",
+                    concat!(
+                        "import { PrismaClient } from '@prisma/client';\n",
+                        "export function resolveInvoice(resolver: QueryResolver, id: string) {\n",
+                        "  return resolver.billingInvoice(id);\n",
+                        "}\n",
+                        "export function findLedger(prisma: PrismaClient, id: number) {\n",
+                        "  return prisma.purchaseLedger.findUnique({ where: { id } });\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "web/handlers.test.ts",
+                    concat!(
+                        "import { resolveInvoice, findLedger } from './handlers';\n",
+                        "it('resolves', () => { resolveInvoice({} as any, '1'); });\n",
+                        "it('finds ledger', () => { findLedger({} as any, 1); });\n",
+                    ),
+                ),
+                ("web/u1.test.ts", "it('u1', () => {});\n"),
+                ("web/u2.test.ts", "it('u2', () => {});\n"),
+                ("web/u3.test.ts", "it('u3', () => {});\n"),
+            ]);
+            fs::write(
+                dir_gql.path().join("schema/base.graphql"),
+                base_gql.replace("String!", "ID!"),
+            )
+            .unwrap();
+            let p_gql = plan_for(&ws_gql, Some(&["vitest", "run"]), false);
+            assert_eq!(
+                p_gql.runners[0].mode,
+                Mode::Subset,
+                "{:?}",
+                reason_lines(&p_gql.runners[0])
+            );
+            assert_eq!(
+                p_gql.runners[0].steps[0].argv,
+                ["vitest", "run", "web/handlers.test.ts"]
+            );
+            fs::write(dir_gql.path().join("schema/base.graphql"), base_gql).unwrap();
+
+            fs::write(
+                dir_gql.path().join("prisma/customer.prisma"),
+                cust_prisma.replace("id Int @id", "id BigInt @id"),
+            )
+            .unwrap();
+            let p_prisma = plan_for(&ws_gql, Some(&["vitest", "run"]), false);
+            assert_eq!(
+                p_prisma.runners[0].mode,
+                Mode::Subset,
+                "{:?}",
+                reason_lines(&p_prisma.runners[0])
+            );
+            assert_eq!(
+                p_prisma.runners[0].steps[0].argv,
+                ["vitest", "run", "web/handlers.test.ts"]
+            );
+        }
+
+        // D. Non-migration SQL (`db/schema.sql`, NOT read at runtime) -> Python pytest subset.
+        if Grammar::Sql.is_available() && Grammar::Python.is_available() {
+            let schema_sql = concat!(
+                "CREATE TABLE purchase_orders (\n",
+                "  order_id INTEGER PRIMARY KEY,\n",
+                "  total_cents INTEGER NOT NULL\n",
+                ");\n",
+            );
+            let (dir_sql, ws_sql) = git_repo(&[
+                ("db/schema.sql", schema_sql),
+                (
+                    "backend/repo.py",
+                    "def query_orders(db):\n    return db.execute('SELECT order_id FROM purchase_orders')\n",
+                ),
+                (
+                    "backend/test_orders.py",
+                    concat!(
+                        "from backend.repo import query_orders\n",
+                        "def test_query_orders():\n    assert query_orders(None) is not None\n",
+                    ),
+                ),
+                (
+                    "backend/test_unrelated.py",
+                    concat!(
+                        "def test_u1():\n    assert 1 == 1\n",
+                        "def test_u2():\n    assert 2 == 2\n",
+                        "def test_u3():\n    assert 3 == 3\n",
+                    ),
+                ),
+            ]);
+            fs::write(
+                dir_sql.path().join("db/schema.sql"),
+                schema_sql.replace("INTEGER NOT NULL", "BIGINT NOT NULL"),
+            )
+            .unwrap();
+            let p_sql = plan_for(&ws_sql, Some(&["pytest"]), false);
+            assert_eq!(
+                p_sql.runners[0].mode,
+                Mode::Subset,
+                "{:?}",
+                reason_lines(&p_sql.runners[0])
+            );
+            assert!(
+                p_sql.runners[0].steps[0]
+                    .argv
+                    .iter()
+                    .any(|arg| arg.starts_with("backend/test_orders.py")),
+                "{:?}",
+                p_sql.runners[0].steps[0].argv
+            );
+            assert!(
+                !p_sql.runners[0].steps[0]
+                    .argv
+                    .iter()
+                    .any(|arg| arg.contains("test_unrelated")),
+                "{:?}",
+                p_sql.runners[0].steps[0].argv
+            );
+        }
+
+        // E. Protobuf (`proto/common.proto` + `proto/orders.proto`) -> Cargo WITHOUT `build.rs`.
+        let common_proto = "syntax = \"proto3\";\nmessage Money {\n  int64 nanos = 1;\n}\n";
+        let (dir_proto, ws_proto) = git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"proto_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("proto/common.proto", common_proto),
+            (
+                "proto/orders.proto",
+                concat!(
+                    "syntax = \"proto3\";\n",
+                    "import \"proto/common.proto\";\n",
+                    "message CreateOrderRequest { Money total = 1; }\n",
+                    "message ProtoOrder { string id = 1; Money total = 2; }\n",
+                    "service OrderService {\n",
+                    "  rpc CreateOrder(CreateOrderRequest) returns (ProtoOrder);\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub fn submit_order(req: pb::CreateOrderRequest) -> pb::ProtoOrder {\n",
+                    "    pb::OrderServiceClient::CreateOrder(req)\n",
+                    "}\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    use super::*;\n",
+                    "    #[test] fn test_submit_order() { let _ = submit_order(todo!()); }\n",
+                    "    #[test] fn u1() { assert_eq!(1, 1); }\n",
+                    "    #[test] fn u2() { assert_eq!(2, 2); }\n",
+                    "    #[test] fn u3() { assert_eq!(3, 3); }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+        fs::write(
+            dir_proto.path().join("proto/common.proto"),
+            common_proto.replace("int64 nanos = 1;", "int64 units = 1;"),
+        )
+        .unwrap();
+        let p_proto = plan_for(&ws_proto, Some(&["cargo", "test", "--offline"]), false);
+        assert_eq!(
+            p_proto.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&p_proto.runners[0])
+        );
+        assert!(
+            p_proto.runners[0].steps[0]
+                .argv
+                .contains(&"tests::test_submit_order".to_owned()),
+            "{:?}",
+            p_proto.runners[0].steps[0].argv
+        );
+    }
+
+    #[test]
+    fn schema_edits_fall_back_conservatively_on_migrations_codegen_build_rs_runtime_reads_and_unbounded_hunks()
+     {
+        // 1. Cargo workspace WITH `build.rs`: editing `.proto` MUST fall back with `schema-codegen`.
+        let common_proto = "syntax = \"proto3\";\nmessage Money {\n  int64 nanos = 1;\n}\n";
+        let (dir_brs, ws_brs) = git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"proto_brs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "build.rs",
+                "fn main() { println!(\"cargo:rerun-if-changed=proto\"); }\n",
+            ),
+            ("proto/common.proto", common_proto),
+            (
+                "proto/orders.proto",
+                "syntax = \"proto3\";\nimport \"proto/common.proto\";\nservice OrderService { rpc CreateOrder(Money) returns (Money); }\n",
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub fn submit_order(req: pb::Money) -> pb::Money { pb::OrderServiceClient::CreateOrder(req) }\n",
+                    "#[cfg(test)] mod tests {\n",
+                    "    use super::*;\n",
+                    "    #[test] fn test_submit_order() { let _ = submit_order(todo!()); }\n",
+                    "    #[test] fn u1() {}\n    #[test] fn u2() {}\n    #[test] fn u3() {}\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+        fs::write(
+            dir_brs.path().join("proto/common.proto"),
+            common_proto.replace("int64 nanos = 1;", "int64 units = 1;"),
+        )
+        .unwrap();
+        let p_brs = plan_for(&ws_brs, Some(&["cargo", "test", "--offline"]), false);
+        assert_eq!(p_brs.runners[0].mode, Mode::Full);
+        assert!(
+            p_brs.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "schema-codegen" && r.message.contains("build.rs")),
+            "{:?}",
+            reason_lines(&p_brs.runners[0])
+        );
+
+        // 2. `buf.gen.yaml` present or edited: editing `.proto` or `buf.gen.yaml` MUST fall back.
+        let (dir_buf, ws_buf) = git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"proto_buf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("buf.gen.yaml", "version: v1\nplugins: []\n"),
+            ("proto/common.proto", common_proto),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub fn use_money(m: pb::Money) -> pb::Money { m }\n",
+                    "#[cfg(test)] mod tests {\n",
+                    "    use super::*;\n",
+                    "    #[test] fn test_money() { let _ = use_money(todo!()); }\n",
+                    "    #[test] fn u1() {}\n    #[test] fn u2() {}\n    #[test] fn u3() {}\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+        fs::write(
+            dir_buf.path().join("proto/common.proto"),
+            common_proto.replace("nanos", "units"),
+        )
+        .unwrap();
+        let p_buf = plan_for(&ws_buf, Some(&["cargo", "test", "--offline"]), false);
+        assert_eq!(p_buf.runners[0].mode, Mode::Full);
+        assert!(
+            p_buf.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "schema-codegen" && r.message.contains("buf.gen.yaml")),
+            "{:?}",
+            reason_lines(&p_buf.runners[0])
+        );
+        fs::write(dir_buf.path().join("proto/common.proto"), common_proto).unwrap();
+        fs::write(
+            dir_buf.path().join("buf.gen.yaml"),
+            "version: v2\nplugins: []\n",
+        )
+        .unwrap();
+        let p_buf_cfg = plan_for(&ws_buf, Some(&["cargo", "test", "--offline"]), false);
+        assert_eq!(p_buf_cfg.runners[0].mode, Mode::Full);
+        assert!(
+            p_buf_cfg.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "schema-codegen"),
+            "{:?}",
+            reason_lines(&p_buf_cfg.runners[0])
+        );
+
+        // 3. Migrations (`migrations/**`, `prisma/migrations/**`, `db/structure.sql`) & global
+        //    runtime schema test fixture (`open("db/schema.sql")`) MUST ALWAYS fall back!
+        if Grammar::Sql.is_available() && Grammar::Python.is_available() {
+            let schema_sql = "CREATE TABLE purchase_orders (\n  order_id INTEGER PRIMARY KEY\n);\n";
+            let mig_sql = "ALTER TABLE purchase_orders ADD COLUMN note TEXT;\n";
+            let prisma_mig = "CREATE TABLE purchase_orders (order_id INTEGER PRIMARY KEY);\n";
+            let (dir_mig, ws_mig) = git_repo(&[
+                ("db/schema.sql", schema_sql),
+                ("db/structure.sql", schema_sql),
+                ("migrations/001_orders.sql", mig_sql),
+                ("prisma/migrations/20260101_init/migration.sql", prisma_mig),
+                (
+                    "backend/db_helper.py",
+                    "from pathlib import Path\ndef load_schema():\n    return Path('db/schema.sql').read_text()\n",
+                ),
+                (
+                    "backend/repo.py",
+                    "def query_orders(db):\n    return db.execute('SELECT order_id FROM purchase_orders')\n",
+                ),
+                (
+                    "backend/test_orders.py",
+                    concat!(
+                        "from backend.repo import query_orders\n",
+                        "def test_query_orders():\n    assert query_orders(None) is not None\n",
+                        "def test_u1():\n    assert 1 == 1\n",
+                        "def test_u2():\n    assert 2 == 2\n",
+                        "def test_u3():\n    assert 3 == 3\n",
+                    ),
+                ),
+            ]);
+
+            // 3a. Runtime schema read in `backend/db_helper.py` forces fallback on `db/schema.sql`.
+            fs::write(
+                dir_mig.path().join("db/schema.sql"),
+                schema_sql.replace("INTEGER PRIMARY KEY", "BIGINT PRIMARY KEY"),
+            )
+            .unwrap();
+            let p_rt = plan_for(&ws_mig, Some(&["pytest"]), false);
+            assert_eq!(p_rt.runners[0].mode, Mode::Full);
+            assert!(
+                p_rt.runners[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "schema-runtime-load" && r.message.contains("db_helper.py")),
+                "{:?}",
+                reason_lines(&p_rt.runners[0])
+            );
+            fs::write(dir_mig.path().join("db/schema.sql"), schema_sql).unwrap();
+
+            // 3b. `migrations/001_orders.sql` & `prisma/migrations/...` fall back with `schema-migration`.
+            for (rel, orig, replacement) in [
+                (
+                    "migrations/001_orders.sql",
+                    mig_sql,
+                    "ALTER TABLE purchase_orders ADD COLUMN memo TEXT;\n",
+                ),
+                (
+                    "prisma/migrations/20260101_init/migration.sql",
+                    prisma_mig,
+                    "CREATE TABLE purchase_orders (order_id BIGINT PRIMARY KEY);\n",
+                ),
+            ] {
+                fs::write(dir_mig.path().join(rel), replacement).unwrap();
+                let p_m = plan_for(&ws_mig, Some(&["pytest"]), false);
+                assert_eq!(p_m.runners[0].mode, Mode::Full, "{rel}");
+                assert!(
+                    p_m.runners[0]
+                        .reasons
+                        .iter()
+                        .any(|r| r.code == "schema-migration"),
+                    "{rel}: {:?}",
+                    reason_lines(&p_m.runners[0])
+                );
+                fs::write(dir_mig.path().join(rel), orig).unwrap();
+            }
+
+            // 3c. `db/structure.sql` falls back for pytest too (not only Minitest).
+            fs::write(
+                dir_mig.path().join("db/structure.sql"),
+                schema_sql.replace("INTEGER", "BIGINT"),
+            )
+            .unwrap();
+            let p_struct = plan_for(&ws_mig, Some(&["pytest"]), false);
+            assert_eq!(p_struct.runners[0].mode, Mode::Full);
+            fs::write(dir_mig.path().join("db/structure.sql"), schema_sql).unwrap();
+        }
+
+        // 4. OpenAPI soundness guards: unindexed top-level edit, 0-link symbol,
+        //    deleted symbol, mixed linked+unlinked edit, and deleted schema file.
+        if Grammar::Python.is_available() {
+            let openapi_yaml = concat!(
+                "openapi: 3.0.3\n",
+                "servers:\n",
+                "  - url: /api/v1\n",
+                "paths:\n",
+                "  /orders/{id}:\n",
+                "    get:\n",
+                "      operationId: getOrder\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          content:\n",
+                "            application/json:\n",
+                "              schema:\n",
+                "                $ref: '#/components/schemas/Order'\n",
+                "components:\n",
+                "  schemas:\n",
+                "    Order:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        id:\n",
+                "          type: string\n",
+                "    OrphanModel:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        flag:\n",
+                "          type: boolean\n",
+            );
+            let (dir_oa, ws_oa) = git_repo(&[
+                ("spec/openapi.yaml", openapi_yaml),
+                (
+                    "backend/orders.py",
+                    concat!(
+                        "from fastapi import APIRouter\n",
+                        "router = APIRouter(prefix=\"/api/v1\")\n\n",
+                        "@router.get(\"/orders/{order_id}\")\n",
+                        "def get_order_handler(order_id: str):\n",
+                        "    return {\"id\": order_id}\n",
+                    ),
+                ),
+                (
+                    "backend/test_orders.py",
+                    concat!(
+                        "from backend.orders import get_order_handler\n",
+                        "def test_get_order_handler():\n    assert get_order_handler(\"1\")\n",
+                        "def test_u1():\n    assert 1 == 1\n",
+                        "def test_u2():\n    assert 2 == 2\n",
+                        "def test_u3():\n    assert 3 == 3\n",
+                    ),
+                ),
+            ]);
+            let oa_path = dir_oa.path().join("spec/openapi.yaml");
+
+            // 4a. Top-level `servers:` edit (outside indexed schema symbols) -> `schema-unbounded`.
+            fs::write(&oa_path, openapi_yaml.replace("/api/v1", "/api/v2")).unwrap();
+            let p_top = plan_for(&ws_oa, Some(&["pytest"]), false);
+            assert_eq!(p_top.runners[0].mode, Mode::Full);
+            assert!(
+                p_top.runners[0].reasons.iter().any(|r| {
+                    r.code == "schema-unbounded"
+                        && r.message
+                            .contains("schema file changed with no statically bounded test subset")
+                }),
+                "{:?}",
+                reason_lines(&p_top.runners[0])
+            );
+
+            // 4b. Unlinked schema symbol `OrphanModel` (0 graph-linked tests) -> `schema-unbounded`.
+            fs::write(
+                &oa_path,
+                openapi_yaml.replace("type: boolean", "type: integer"),
+            )
+            .unwrap();
+            let p_orphan = plan_for(&ws_oa, Some(&["pytest"]), false);
+            assert_eq!(p_orphan.runners[0].mode, Mode::Full);
+            assert!(
+                p_orphan.runners[0].reasons.iter().any(|r| {
+                    r.code == "schema-unbounded"
+                        && r.message.contains("OrphanModel")
+                        && r.message
+                            .contains("schema file changed with no statically bounded test subset")
+                }),
+                "{:?}",
+                reason_lines(&p_orphan.runners[0])
+            );
+
+            // 4c. Mixed edit touching BOTH linked `Order` and unlinked `OrphanModel` -> `schema-unbounded`!
+            fs::write(
+                &oa_path,
+                openapi_yaml
+                    .replace("type: string", "type: number")
+                    .replace("type: boolean", "type: integer"),
+            )
+            .unwrap();
+            let p_mixed = plan_for(&ws_oa, Some(&["pytest"]), false);
+            assert_eq!(p_mixed.runners[0].mode, Mode::Full);
+            assert!(
+                p_mixed.runners[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "schema-unbounded"),
+                "{:?}",
+                reason_lines(&p_mixed.runners[0])
+            );
+
+            // 4d. Removing a schema symbol (`OrphanModel`) -> `schema-unbounded`!
+            let without_orphan = openapi_yaml.split("    OrphanModel:").next().unwrap();
+            fs::write(&oa_path, without_orphan).unwrap();
+            let p_rm_sym = plan_for(&ws_oa, Some(&["pytest"]), false);
+            assert_eq!(p_rm_sym.runners[0].mode, Mode::Full);
+            assert!(
+                p_rm_sym.runners[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "schema-unbounded"),
+                "{:?}",
+                reason_lines(&p_rm_sym.runners[0])
+            );
+
+            // 4e. Deleting the schema file outright -> `schema-unbounded`!
+            fs::remove_file(&oa_path).unwrap();
+            let p_del = plan_for(&ws_oa, Some(&["pytest"]), false);
+            assert_eq!(p_del.runners[0].mode, Mode::Full);
+            assert!(
+                p_del.runners[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "schema-unbounded"),
+                "{:?}",
+                reason_lines(&p_del.runners[0])
+            );
+        }
+    }
+
+    #[test]
+    fn multi_runner_edge_cases_go_regex_pytest_special_paths_cargo_widen_and_nextest_filters() {
+        // 1. Go `-run` pattern escaping & subtest slash semantics.
+        assert_eq!(
+            go_run_pattern(&["TestAlpha".into(), "TestBeta".into()]),
+            "^(TestAlpha|TestBeta)$"
+        );
+        assert_eq!(go_run_pattern(&["TestA.B+C".into()]), "^(TestA\\.B\\+C)$");
+        assert_eq!(
+            go_run_pattern(&["TestSuite/case+1/sub.2".into()]),
+            "^TestSuite$/^case\\+1$/^sub\\.2$"
+        );
+        assert_eq!(
+            go_run_pattern(&["TestA/sub+1".into(), "TestB".into()]),
+            "^(TestA|TestB)$"
+        );
+
+        // 2. pytest special file paths: leading `-` gets `./` prefix; `[...]` falls back safely;
+        //    `-k` keeps command as given; `--collect-only` stays full/unknown.
+        if Grammar::Python.is_available() {
+            let tax_py = "def vat(n):\n    return n // 5\n";
+            let (dir_pt, ws_pt) = git_repo(&[
+                ("billing/tax.py", tax_py),
+                (
+                    "-edge/test_tax.py",
+                    "from billing.tax import vat\ndef test_vat():\n    assert vat(10) == 2\n",
+                ),
+                ("tests/test_u1.py", "def test_u1():\n    assert 1 == 1\n"),
+                ("tests/test_u2.py", "def test_u2():\n    assert 2 == 2\n"),
+                ("tests/test_u3.py", "def test_u3():\n    assert 3 == 3\n"),
+            ]);
+            fs::write(
+                dir_pt.path().join("billing/tax.py"),
+                tax_py.replace("n // 5", "n * 2 // 10"),
+            )
+            .unwrap();
+            let p_dash = plan_for(&ws_pt, Some(&["pytest"]), false);
+            assert_eq!(
+                p_dash.runners[0].mode,
+                Mode::Subset,
+                "{:?}",
+                reason_lines(&p_dash.runners[0])
+            );
+            assert_eq!(
+                p_dash.runners[0].steps[0].argv,
+                ["pytest", "./-edge/test_tax.py"]
+            );
+
+            // `-k` keeps command as given (`Mode::Command`).
+            let p_k = plan_for(&ws_pt, Some(&["pytest", "-k", "vat and not slow"]), false);
+            assert_eq!(p_k.runners[0].mode, Mode::Command);
+
+            // `--collect-only` is non-run mode -> never narrowed.
+            let p_co = plan_for(&ws_pt, Some(&["pytest", "--collect-only"]), false);
+            assert_eq!(p_co.runners[0].mode, Mode::Full);
+            assert_eq!(p_co.runners[0].reasons[0].code, "unknown-runner");
+
+            // Bracketed directory path (`tests/v[1]/test_tax.py`) falls back with `ambiguous-filter`.
+            let (dir_br, ws_br) = git_repo(&[
+                ("billing/tax.py", tax_py),
+                (
+                    "tests/v[1]/test_tax.py",
+                    "from billing.tax import vat\ndef test_vat():\n    assert vat(10) == 2\n",
+                ),
+                ("tests/test_u1.py", "def test_u1():\n    assert 1 == 1\n"),
+                ("tests/test_u2.py", "def test_u2():\n    assert 2 == 2\n"),
+                ("tests/test_u3.py", "def test_u3():\n    assert 3 == 3\n"),
+            ]);
+            fs::write(
+                dir_br.path().join("billing/tax.py"),
+                tax_py.replace("n // 5", "n * 2 // 10"),
+            )
+            .unwrap();
+            let p_br = plan_for(&ws_br, Some(&["pytest"]), false);
+            assert_eq!(p_br.runners[0].mode, Mode::Full);
+            assert!(
+                p_br.runners[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "ambiguous-filter"),
+                "{:?}",
+                reason_lines(&p_br.runners[0])
+            );
+        }
+
+        // 3. Cargo: merged `--lib` + `--bin` widen flags, integration `--test foo` target,
+        //    and `nextest -E` staying `Mode::Command`.
+        let lib_rs = concat!(
+            "pub fn vat(n: u64) -> u64 { n / 5 }\n",
+            "#[cfg(test)] mod tests {\n",
+            "    #[test] fn lib_vat() { assert_eq!(super::vat(10), 2); }\n",
+            "    #[test] fn u1() {}\n    #[test] fn u2() {}\n    #[test] fn u3() {}\n",
+            "    #[test] fn u4() {}\n    #[test] fn u5() {}\n    #[test] fn u6() {}\n",
+            "}\n",
+        );
+        let (dir_cg, ws_cg) = git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", lib_rs),
+            (
+                "src/main.rs",
+                concat!(
+                    "fn main() { println!(\"{}\", api::vat(10)); }\n",
+                    "#[cfg(test)] mod tests {\n",
+                    "    #[test] fn bin_vat() { assert_eq!(api::vat(20), 4); }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "tests/flow.rs",
+                "#[test] fn integration_vat() { assert_eq!(api::vat(50), 10); }\n",
+            ),
+        ]);
+        fs::write(
+            dir_cg.path().join("src/lib.rs"),
+            lib_rs.replace("n / 5", "n * 20 / 100"),
+        )
+        .unwrap();
+        let p_cg = plan_for(&ws_cg, Some(&["cargo", "test", "--offline"]), false);
+        let r_cg = &p_cg.runners[0];
+        assert_eq!(r_cg.mode, Mode::Subset, "{:?}", reason_lines(r_cg));
+        let step = &r_cg.steps[0];
+        assert_eq!(step.kind, StepKind::Filtered);
+        assert!(step.argv.contains(&"--exact".to_owned()));
+        assert!(step.argv.contains(&"--lib".to_owned()));
+        assert!(step.argv.contains(&"--bin".to_owned()));
+        assert!(step.argv.contains(&"--test".to_owned()));
+        assert!(step.argv.contains(&"flow".to_owned()));
+        // Widening key `"api"` (shared by `--lib` and `--bin api`) MUST preserve BOTH targets!
+        let api_widen = step.widen.get("api").expect("api widen flags");
+        assert!(
+            api_widen.contains(&"--lib".to_owned()) && api_widen.contains(&"--bin".to_owned()),
+            "widen flags for shared lib+bin target key dropped a target: {api_widen:?}"
+        );
+        assert_eq!(
+            step.names.get("flow").map(Vec::as_slice),
+            Some(&["integration_vat".to_owned()][..])
+        );
+
+        // `cargo nextest run -E 'package(api)'` stays `Mode::Command`.
+        let p_nx_e = plan_for(
+            &ws_cg,
+            Some(&["cargo", "nextest", "run", "-E", "package(api)"]),
+            false,
+        );
+        assert_eq!(p_nx_e.runners[0].mode, Mode::Command);
+
+        // 4. Bazel: migration file forces conservative `schema-migration` full-suite fallback.
+        let (dir_bz, ws_bz) = git_repo(&[
+            ("MODULE.bazel", "module(name = \"demo\")\n"),
+            (
+                "BUILD.bazel",
+                "sh_test(name = \"a_test\", srcs = [\"a.sh\"])\nsh_test(name = \"b_test\", srcs = [\"b.sh\"])\n",
+            ),
+            ("a.sh", "#!/bin/sh\nexit 0\n"),
+            ("b.sh", "#!/bin/sh\nexit 0\n"),
+            ("migrations/001_init.sql", "CREATE TABLE t (id INT);\n"),
+        ]);
+        fs::write(
+            dir_bz.path().join("migrations/001_init.sql"),
+            "CREATE TABLE t (id BIGINT);\n",
+        )
+        .unwrap();
+        let p_bz = plan_for(&ws_bz, Some(&["bazel", "test", "//..."]), false);
+        assert_eq!(p_bz.runners[0].mode, Mode::Full);
+        assert!(
+            p_bz.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "schema-migration"),
+            "{:?}",
+            reason_lines(&p_bz.runners[0])
         );
     }
 }

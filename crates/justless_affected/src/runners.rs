@@ -74,6 +74,10 @@ impl Kind {
         (Self::Command, "command", ""),
     ];
 
+    pub fn all() -> [Self; 23] {
+        Self::META.map(|(kind, _, _)| kind)
+    }
+
     pub fn label(self) -> &'static str {
         Self::META.iter().find(|(k, _, _)| *k == self).unwrap().1
     }
@@ -4927,6 +4931,20 @@ fn classify(workspace: &Workspace, index: &Index, cwd: &str, command: &[String])
         }
         ("cargo", ["nextest", ..]) => Runner::unknown(cwd, base, "cargo nextest"),
         ("pytest" | "py.test", tail) | ("python" | "python3", ["-m", "pytest", tail @ ..]) => {
+            if has_flag(
+                tail,
+                &[
+                    "--collect-only",
+                    "--co",
+                    "--fixtures",
+                    "--markers",
+                    "--help",
+                    "-h",
+                    "--version",
+                ],
+            ) {
+                return Runner::unknown(cwd, base, "pytest non-run mode");
+            }
             Runner::with_selects(Kind::Pytest, cwd, base, scan_selects(tail, &PYTEST_SPEC))
         }
         ("jest", tail) => {
@@ -6000,7 +6018,7 @@ pub fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
             let parsers: [&dyn Fn() -> Tally; 21] = [
                 &|| cargo_tally(stdout, stderr),
                 &|| nextest_tally(stdout, stderr),
-                &|| pytest_tally(stdout),
+                &|| pytest_tally(&both),
                 &|| js_tally(&both),
                 &|| bun_tally(&both),
                 &|| node_test_tally(&both),
@@ -6063,7 +6081,8 @@ fn nextest_tally(stdout: &str, stderr: &str) -> Tally {
 
     for text in [stderr, stdout] {
         finish_output(&mut tally, &mut output);
-        for line in text.lines() {
+        for raw in text.lines() {
+            let line = justless_core::view_util::strip_ansi_cow(raw);
             let trimmed = line.trim();
             let outcome = justless_reports::cargo_tests::nextest_status(trimmed);
             if BOUNDARIES.iter().any(|p| trimmed.starts_with(p))
@@ -6083,7 +6102,7 @@ fn nextest_tally(stdout: &str, stderr: &str) -> Tally {
                 continue;
             }
             if let Some((_, _, lines)) = &mut output {
-                lines.push(line.to_owned());
+                lines.push(line.into_owned());
                 continue;
             }
             if trimmed.starts_with("Summary [")
@@ -6171,8 +6190,9 @@ fn cargo_tally(stdout: &str, stderr: &str) -> Tally {
     let mut tally = Tally::default();
     let binaries: Vec<String> = stderr
         .lines()
-        .filter_map(|line| {
-            let line = line.trim();
+        .filter_map(|raw| {
+            let clean = justless_core::view_util::strip_ansi_cow(raw);
+            let line = clean.trim();
             if let Some(rest) = line.strip_prefix("Running ") {
                 // `Running unittests src/lib.rs (target/debug/deps/ledger_core-1a2b)`
                 let binary = rest.rsplit_once('(')?.1.trim_end_matches(')');
@@ -6185,8 +6205,12 @@ fn cargo_tally(stdout: &str, stderr: &str) -> Tally {
             }
         })
         .collect();
-    let blocks = stdout
+    let stdout_lines: Vec<String> = stdout
         .lines()
+        .map(|raw| justless_core::view_util::strip_ansi_cow(raw).into_owned())
+        .collect();
+    let blocks = stdout_lines
+        .iter()
         .filter(|line| {
             line.starts_with("running ") && line.ends_with(" test")
                 || line.starts_with("running ") && line.ends_with(" tests")
@@ -6199,7 +6223,8 @@ fn cargo_tally(stdout: &str, stderr: &str) -> Tally {
     let mut named = 0usize;
     // The `---- NAME stdout ----` block being read: its target, name and lines.
     let mut output: Option<(String, String, Vec<&str>)> = None;
-    for line in stdout.lines() {
+    for line in &stdout_lines {
+        let line = line.as_str();
         if output.is_some()
             && (line == "failures:"
                 || line.starts_with("test result:")
@@ -6296,9 +6321,14 @@ fn count_before_any(line: &str, targets: &[&str]) -> Option<usize> {
 
 fn pytest_tally(stdout: &str) -> Tally {
     let mut tally = Tally::default();
-    for line in stdout.lines() {
+    for raw in stdout.lines() {
+        let line = justless_core::view_util::strip_ansi_cow(raw);
+        let line = line.as_ref();
         let trimmed = line.trim_matches(['=', ' ']);
-        if let Some(rest) = line.strip_prefix("ERROR: not found: ") {
+        if let Some(rest) = line
+            .strip_prefix("ERROR: not found: ")
+            .or_else(|| line.strip_prefix("ERROR: file or directory not found: "))
+        {
             tally.not_found.push(rest.trim().to_owned());
         }
         // Short summary lines: `FAILED tests/test_a.py::test_b - assert 1 == 2`,
@@ -6326,18 +6356,29 @@ fn pytest_tally(stdout: &str) -> Tally {
         }
         if trimmed.contains(" in ")
             && trimmed.starts_with(|c: char| c.is_ascii_digit())
-            && [" passed", " failed", " error", " skipped", " deselected"]
-                .iter()
-                .any(|w| trimmed.contains(w))
+            && [
+                " passed",
+                " failed",
+                " error",
+                " skipped",
+                " deselected",
+                " xfailed",
+                " xpassed",
+            ]
+            .iter()
+            .any(|w| trimmed.contains(w))
         {
             tally.known = true;
             let passed = count_before(trimmed, "passed").unwrap_or(0);
             let failed = count_before(trimmed, "failed").unwrap_or(0);
             let errors = count_before_any(trimmed, &["errors", "error"]).unwrap_or(0);
+            let xfailed = count_before(trimmed, "xfailed").unwrap_or(0);
+            let xpassed = count_before(trimmed, "xpassed").unwrap_or(0);
             tally.ignored = count_before(trimmed, "skipped").unwrap_or(0);
-            tally.ran = passed + failed + errors;
+            tally.ran = passed + failed + errors + xfailed + xpassed;
         } else if trimmed.starts_with("no tests ran") {
             tally.known = true;
+            tally.no_tests_matched = true;
         }
     }
     tally
@@ -6884,8 +6925,70 @@ fn rspec_tally(text: &str) -> Tally {
 
 fn go_tally(stdout: &str) -> Tally {
     let mut tally = Tally::default();
-    for line in stdout.lines() {
+    for raw in stdout.lines() {
+        let clean = justless_core::view_util::strip_ansi_cow(raw);
+        let line = clean.as_ref();
         let trimmed = line.trim();
+        // `go test -json` emits one JSON event object per line.
+        if trimmed.starts_with('{')
+            && trimmed.ends_with('}')
+            && let Ok(event) = serde_json::from_str::<Value>(trimmed)
+            && let Some(action) = event.get("Action").and_then(Value::as_str)
+        {
+            let test = event.get("Test").and_then(Value::as_str);
+            match (action, test) {
+                ("pass", Some(name)) => {
+                    tally.known = true;
+                    tally.ran += 1;
+                    if !name.contains('/') {
+                        tally
+                            .names
+                            .entry("*".into())
+                            .or_default()
+                            .insert(name.to_owned());
+                    }
+                }
+                ("fail", Some(name)) => {
+                    tally.known = true;
+                    tally.ran += 1;
+                    tally.push_failed(name);
+                    if !name.contains('/') {
+                        tally
+                            .names
+                            .entry("*".into())
+                            .or_default()
+                            .insert(name.to_owned());
+                    }
+                }
+                ("skip", Some(name)) => {
+                    tally.known = true;
+                    tally.ignored += 1;
+                    if !name.contains('/') {
+                        tally
+                            .names
+                            .entry("*".into())
+                            .or_default()
+                            .insert(name.to_owned());
+                    }
+                }
+                ("pass" | "fail", None) => {
+                    tally.known = true;
+                    tally.packages += 1;
+                }
+                ("output", None) => {
+                    if let Some(out) = event.get("Output").and_then(Value::as_str) {
+                        let out = out.trim();
+                        if (out.starts_with("ok ") || out.starts_with("ok\t"))
+                            && out.ends_with("(cached)")
+                        {
+                            tally.cached += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         if trimmed.starts_with("ok ") || trimmed.starts_with("ok\t") {
             tally.known = true;
             tally.packages += 1;
@@ -6913,8 +7016,17 @@ fn go_tally(stdout: &str) -> Tally {
                     .or_default()
                     .insert(name.to_owned());
             }
-        } else if trimmed.starts_with("--- SKIP: ") {
+        } else if let Some(rest) = trimmed.strip_prefix("--- SKIP: ") {
             tally.ignored += 1;
+            if line.starts_with("--- ") {
+                tally.known = true;
+                let name = rest.split_whitespace().next().unwrap_or(rest);
+                tally
+                    .names
+                    .entry("*".into())
+                    .or_default()
+                    .insert(name.to_owned());
+            }
         }
     }
     tally
@@ -9862,5 +9974,135 @@ error: test run failed
         );
         assert!(cmd_tally.known);
         assert_eq!(cmd_tally.ran, 1);
+    }
+
+    #[test]
+    fn pytest_go_cargo_and_nextest_edge_case_filters_and_tallies_are_sound() {
+        // 1. pytest: `-k` (separate, `=`, attached, bundled short flags), `--deselect`,
+        //    and non-run modes (`--collect-only`, `--co`, `--fixtures`, `--markers`, `--version`).
+        assert_eq!(
+            scan_selects(&["-k", "foo and not bar"], &PYTEST_SPEC).as_deref(),
+            Some("-k")
+        );
+        assert_eq!(
+            scan_selects(&["-k=test_tax[0.2]"], &PYTEST_SPEC).as_deref(),
+            Some("-k=test_tax[0.2]")
+        );
+        assert_eq!(
+            scan_selects(&["-ktest_vat"], &PYTEST_SPEC).as_deref(),
+            Some("-ktest_vat")
+        );
+        assert_eq!(
+            scan_selects(&["-vk", "test_vat"], &PYTEST_SPEC).as_deref(),
+            Some("-vk")
+        );
+        assert_eq!(
+            scan_selects(&["--deselect=tests/test_a.py::test_x[1]"], &PYTEST_SPEC).as_deref(),
+            Some("--deselect=tests/test_a.py::test_x[1]")
+        );
+        assert_eq!(scan_selects(&["-q", "-m", "unit"], &PYTEST_SPEC), None);
+
+        // pytest tally: ANSI colors, `file or directory not found`, xfailed/xpassed, no tests ran.
+        let pt_ansi = tally(
+            Kind::Pytest,
+            "\x1b[31mFAILED tests/test_a.py::test_rate[0.2] - assert 1 == 2\x1b[0m\n\
+             \x1b[33mERROR: file or directory not found: tests/missing.py\x1b[0m\n\
+             \x1b[32m==== 1 failed, 2 passed, 1 xfailed, 1 xpassed, 1 skipped in 0.14s ====\x1b[0m\n",
+            "",
+        );
+        assert!(pt_ansi.known);
+        assert_eq!(pt_ansi.ran, 5);
+        assert_eq!(pt_ansi.ignored, 1);
+        assert_eq!(pt_ansi.failed, ["tests/test_a.py::test_rate[0.2]"]);
+        assert_eq!(pt_ansi.not_found, ["tests/missing.py"]);
+        assert!(!pt_ansi.no_tests_matched);
+
+        let pt_empty = tally(Kind::Pytest, "==== no tests ran in 0.01s ====\n", "");
+        assert!(pt_empty.known);
+        assert_eq!(pt_empty.ran, 0);
+        assert!(pt_empty.no_tests_matched);
+
+        // 2. go test: `-json` NDJSON events (top-level, subtest slash, skip, cached package)
+        //    and plain-text top-level `--- SKIP:`.
+        let go_json = tally(
+            Kind::Go,
+            concat!(
+                "{\"Action\":\"pass\",\"Package\":\"example.com/shop/price\",\"Test\":\"TestVat/sub_case\"}\n",
+                "{\"Action\":\"pass\",\"Package\":\"example.com/shop/price\",\"Test\":\"TestVat\"}\n",
+                "{\"Action\":\"skip\",\"Package\":\"example.com/shop/price\",\"Test\":\"TestDb\"}\n",
+                "{\"Action\":\"fail\",\"Package\":\"example.com/shop/cart\",\"Test\":\"TestCart/empty\"}\n",
+                "{\"Action\":\"fail\",\"Package\":\"example.com/shop/cart\",\"Test\":\"TestCart\"}\n",
+                "{\"Action\":\"output\",\"Package\":\"example.com/shop/price\",\"Output\":\"ok  \\texample.com/shop/price\\t(cached)\\n\"}\n",
+                "{\"Action\":\"pass\",\"Package\":\"example.com/shop/price\"}\n",
+                "{\"Action\":\"fail\",\"Package\":\"example.com/shop/cart\"}\n",
+            ),
+            "",
+        );
+        assert!(go_json.known);
+        assert_eq!(go_json.ran, 4);
+        assert_eq!(go_json.ignored, 1);
+        assert_eq!(go_json.packages, 2);
+        assert_eq!(go_json.cached, 1);
+        assert_eq!(go_json.failed, ["TestCart/empty", "TestCart"]);
+        assert!(go_json.names["*"].contains("TestVat"));
+        assert!(go_json.names["*"].contains("TestDb"));
+        assert!(go_json.names["*"].contains("TestCart"));
+        assert!(!go_json.names["*"].contains("TestVat/sub_case"));
+
+        let go_skip_plain = tally(
+            Kind::Go,
+            "=== RUN   TestSkipMe\n--- SKIP: TestSkipMe (0.00s)\n    skip_test.go:4: skipped\nPASS\nok  \texample.com/shop/price\t0.01s\n",
+            "",
+        );
+        assert!(go_skip_plain.known);
+        assert_eq!(go_skip_plain.ignored, 1);
+        assert!(go_skip_plain.names["*"].contains("TestSkipMe"));
+
+        // 3. nextest: `-E`, `-E=`, attached `-Eexpr`, `--filterset`, `--filter-expr`,
+        //    `--default-filter`, and ANSI-colored stderr status lines.
+        for args in [
+            &["-E", "package(api) & test(/^tax::/)"][..],
+            &["-E=binary_id(api::cli) + test(=exact_case)"][..],
+            &["-Etest(vat)"][..],
+            &["--filterset", "not test(slow)"][..],
+            &["--filter-expr", "test(vat)"][..],
+            &["--default-filter", "all()"][..],
+        ] {
+            assert!(
+                nextest_selects(args).is_some(),
+                "expected nextest selector detection for {args:?}"
+            );
+        }
+        let nx_ansi = tally(
+            Kind::Nextest,
+            "",
+            "\x1b[1;32m        PASS\x1b[0m [   0.003s] demo-pkg::cli integration_case\n\
+             \x1b[1;32m     Summary\x1b[0m [   0.010s] 1 test run: 1 passed, 0 skipped\n",
+        );
+        assert!(nx_ansi.known);
+        assert_eq!(nx_ansi.ran, 1);
+        assert!(nx_ansi.names["demo-pkg::cli"].contains("integration_case"));
+
+        // 4. cargo tally: ANSI-colored output + integration test target with hyphens.
+        let cg_ansi = tally(
+            Kind::Cargo,
+            "\nrunning 1 test\ntest integration_ok ... \x1b[32mok\x1b[0m\n\ntest result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "\x1b[1;32m     Running\x1b[0m tests/my-cli.rs (target/debug/deps/my_cli-9a8b7c)\n",
+        );
+        assert!(cg_ansi.known);
+        assert_eq!(cg_ansi.ran, 1);
+        assert!(cg_ansi.names["my_cli"].contains("integration_ok"));
+
+        // 5. All 23 runner kinds have distinct non-empty labels, valid units, and deterministic serde tags.
+        let kinds = Kind::all();
+        assert_eq!(kinds.len(), 23);
+        let mut serialized = BTreeSet::new();
+        for kind in kinds {
+            assert!(!kind.label().is_empty(), "{kind:?}");
+            assert!(!kind.unit().is_empty(), "{kind:?}");
+            let tag = serde_json::to_value(kind).unwrap();
+            let s = tag.as_str().expect("runner kind must serialize as string");
+            assert!(serialized.insert(s.to_owned()), "duplicate kind tag {s}");
+        }
     }
 }

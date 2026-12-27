@@ -829,6 +829,18 @@ fn widening(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> Option<(usiz
     Some((count, selection::cargo_argv(&runner.base, &flags, &[])))
 }
 
+fn pytest_collected_none(outcome: &Outcome) -> bool {
+    if outcome.unavailable.is_some()
+        || !outcome.tally.failed.is_empty()
+        || outcome.tally.errors > 0
+        || outcome.tally.ran > 0
+        || outcome.tally.ignored > 0
+    {
+        return false;
+    }
+    outcome.status == 5 || (outcome.status == 0 && outcome.tally.no_tests_matched)
+}
+
 /// Whether a filtered JS/TS, Mocha, Deno, Dart/Flutter, RSpec, Minitest, Zig,
 /// or Bazel step matched zero tests (and had no failures or suite/build errors),
 /// requiring a conservative fallback to the full suite.
@@ -1052,7 +1064,7 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
             let selected = &step.argv[runner.base.len().min(step.argv.len())..];
             let rejected =
                 pytest && outcome.status == 4 && selected.iter().any(|id| id.contains("::"));
-            let mut collected_none = pytest && outcome.status == 5;
+            let mut collected_none = pytest && pytest_collected_none(&outcome);
             let file_zero_ran = file_runner_ran_zero(runner, step, &outcome);
             let file_missed = if file_zero_ran {
                 None
@@ -1201,7 +1213,7 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                     &echoed(&argv),
                     options,
                 )?;
-                collected_none = outcome.status == 5;
+                collected_none = pytest_collected_none(&outcome);
                 result.record(outcome, "widened", &argv, !collected_none);
             }
             if collected_none {
@@ -1214,6 +1226,11 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                     code: "runner-mismatch",
                     message: "pytest collected none of the selected tests".into(),
                 });
+                result.status = 0;
+                result.ran = 0;
+                result.known = false;
+                result.failed.clear();
+                result.failures.clear();
                 run_and_record(
                     &mut result,
                     workspace,
@@ -1223,6 +1240,7 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                     "full",
                     options,
                 )?;
+                break;
             }
         }
         if status == 0 && result.status != 0 {
@@ -2407,6 +2425,205 @@ mod tests {
                 ""
             ),
             (false, None)
+        );
+    }
+
+    #[test]
+    fn dry_run_json_is_structured_and_deterministic_for_all_23_runner_kinds() {
+        let kinds = Kind::all();
+        assert_eq!(kinds.len(), 23);
+
+        let runners: Vec<RunnerPlan> = kinds
+            .into_iter()
+            .map(|kind| {
+                let mut rp = runner_plan(kind, &[kind.label()]);
+                rp.steps.push(Step {
+                    kind: StepKind::Filtered,
+                    argv: vec![kind.label().to_owned(), "sample_target".to_owned()],
+                    names: BTreeMap::new(),
+                    widen: BTreeMap::new(),
+                    built: Vec::new(),
+                    filters: Vec::new(),
+                });
+                rp
+            })
+            .collect();
+
+        let plan = Plan {
+            version: 1,
+            base: "HEAD abc1234".into(),
+            note: None,
+            changes: vec![selection::Note {
+                subject: "src/lib.rs".into(),
+                detail: "modified".into(),
+            }],
+            seeds: vec![selection::Note {
+                subject: "calc [function] src/lib.rs:1-3".into(),
+                detail: "changed src/lib.rs:2".into(),
+            }],
+            ignored: Vec::new(),
+            runners,
+        };
+
+        let first = serde_json::to_string_pretty(&plan).expect("first JSON serialization");
+        let second = serde_json::to_string_pretty(&plan).expect("second JSON serialization");
+        assert_eq!(first, second, "dry-run JSON must be strictly deterministic");
+
+        let parsed: Value = serde_json::from_str(&first).expect("valid JSON");
+        assert_eq!(parsed["version"], json!(1));
+        assert_eq!(parsed["base"], json!("HEAD abc1234"));
+        assert!(parsed.get("note").is_none());
+        let arr = parsed["runners"].as_array().expect("runners array");
+        assert_eq!(arr.len(), 23);
+        let mut seen_tags = BTreeSet::new();
+        for (kind, entry) in Kind::all().into_iter().zip(arr) {
+            let tag = entry["runner"].as_str().expect("runner string");
+            assert!(seen_tags.insert(tag.to_owned()), "duplicate tag {tag}");
+            assert_eq!(entry["mode"], json!("subset"));
+            assert_eq!(entry["unit"], json!(kind.unit()));
+            assert_eq!(entry["indexed"], json!(4));
+            assert_eq!(entry["selected"], json!(1));
+            assert!(entry["steps"].is_array());
+            assert!(entry["reasons"].is_array());
+            assert!(entry["tests"].is_array());
+            assert!(entry["skipped"].is_array());
+            // Verify every runner kind also renders cleanly via `runner_line`.
+            let rendered = runner_line(&runner_plan(kind, &[kind.label()]));
+            assert!(
+                rendered.contains(kind.label()),
+                "runner_line missing label for {kind:?}: {rendered}"
+            );
+        }
+        assert_eq!(seen_tags.len(), 23);
+    }
+
+    #[test]
+    fn pytest_go_json_and_cargo_multi_target_widening_behave_soundly() {
+        // 1. pytest collected_none catches both exit 5 and plugin-overridden exit 0 `no tests ran`.
+        let pt_exit5 = Outcome {
+            status: 5,
+            run: None,
+            tally: runners::tally(Kind::Pytest, "==== no tests ran in 0.01s ====\n", ""),
+            elapsed_ms: 0,
+            shown: 0,
+            raw: 0,
+            unavailable: None,
+        };
+        assert!(pytest_collected_none(&pt_exit5));
+        let pt_exit0_empty = Outcome {
+            status: 0,
+            run: None,
+            tally: runners::tally(Kind::Pytest, "==== no tests ran in 0.01s ====\n", ""),
+            elapsed_ms: 0,
+            shown: 0,
+            raw: 0,
+            unavailable: None,
+        };
+        assert!(pytest_collected_none(&pt_exit0_empty));
+        let pt_ran_ok = Outcome {
+            status: 0,
+            run: None,
+            tally: runners::tally(Kind::Pytest, "==== 1 passed in 0.01s ====\n", ""),
+            elapsed_ms: 0,
+            shown: 0,
+            raw: 0,
+            unavailable: None,
+        };
+        assert!(!pytest_collected_none(&pt_ran_ok));
+
+        // 2. go test -json + top-level skip: reported tests are NOT falsely widened,
+        //    while genuinely missing tests widen their package cleanly.
+        let mut go_step = filtered(
+            &[
+                ("./price", &["TestVat", "TestSkip"]),
+                ("./cart", &["TestMissing"]),
+            ],
+            &[
+                "go",
+                "test",
+                "-json",
+                "./price",
+                "./cart",
+                "-run",
+                "^(TestMissing|TestSkip|TestVat)$",
+            ],
+        );
+        go_step
+            .widen
+            .insert("./price".into(), vec!["./price".into()]);
+        go_step.widen.insert("./cart".into(), vec!["./cart".into()]);
+        let go_plan = runner_plan(Kind::Go, &["go", "test", "-json", "./..."]);
+        let go_outcome = Outcome {
+            status: 0,
+            run: None,
+            tally: runners::tally(
+                Kind::Go,
+                concat!(
+                    "{\"Action\":\"pass\",\"Package\":\"example.com/shop/price\",\"Test\":\"TestVat/sub\"}\n",
+                    "{\"Action\":\"pass\",\"Package\":\"example.com/shop/price\",\"Test\":\"TestVat\"}\n",
+                    "{\"Action\":\"skip\",\"Package\":\"example.com/shop/price\",\"Test\":\"TestSkip\"}\n",
+                    "{\"Action\":\"pass\",\"Package\":\"example.com/shop/price\"}\n",
+                    "{\"Action\":\"pass\",\"Package\":\"example.com/shop/cart\"}\n",
+                ),
+                "",
+            ),
+            elapsed_ms: 0,
+            shown: 0,
+            raw: 0,
+            unavailable: None,
+        };
+        let (count, argv) =
+            widening(&go_plan, &go_step, &go_outcome).expect("missing cart test should widen");
+        assert_eq!(count, 1);
+        assert_eq!(argv, ["go", "test", "-json", "./cart"]);
+
+        // 3. Cargo widening with merged lib + bin flags preserves both targets.
+        let mut cargo_step = filtered(
+            &[("api", &["bin_case", "lib_case"])],
+            &[
+                "cargo", "test", "-p", "api", "--bin", "api", "--lib", "--", "bin_case",
+                "lib_case", "--exact",
+            ],
+        );
+        cargo_step.widen.insert(
+            "api".into(),
+            vec![
+                "-p".into(),
+                "api".into(),
+                "--bin".into(),
+                "api".into(),
+                "--lib".into(),
+            ],
+        );
+        let cargo_plan = runner_plan(Kind::Cargo, &["cargo", "test", "--offline"]);
+        let cargo_outcome = Outcome {
+            status: 0,
+            run: None,
+            tally: runners::tally(
+                Kind::Cargo,
+                "\nrunning 1 test\ntest lib_case ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+                "     Running unittests src/lib.rs (target/debug/deps/api-1)\n",
+            ),
+            elapsed_ms: 0,
+            shown: 0,
+            raw: 0,
+            unavailable: None,
+        };
+        let (count, argv) = widening(&cargo_plan, &cargo_step, &cargo_outcome)
+            .expect("missing bin_case should widen");
+        assert_eq!(count, 1);
+        assert_eq!(
+            argv,
+            [
+                "cargo",
+                "test",
+                "--offline",
+                "-p",
+                "api",
+                "--bin",
+                "api",
+                "--lib"
+            ]
         );
     }
 }
