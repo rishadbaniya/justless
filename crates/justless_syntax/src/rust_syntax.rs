@@ -990,6 +990,12 @@ struct Extractor {
     fn_route_indices: HashMap<usize, Vec<usize>>,
     /// Unique same-file function symbols keyed by `(module, name)`.
     local_fns: HashMap<(Vec<String>, String), Option<usize>>,
+    /// Pre-scanned same-file `#[fixture]` / `#[rstest::fixture]` functions keyed by `(module, name)`.
+    local_fixtures: HashSet<(Vec<String>, String)>,
+    /// Pre-scanned module-level glob imports (`use prefix::*;`) keyed by `module`.
+    local_use_globs: HashMap<Vec<String>, Vec<Vec<String>>>,
+    /// Pre-scanned module-level named/aliased imports keyed by `(module, local_name)`.
+    local_use_aliases: HashMap<(Vec<String>, String), Vec<Vec<String>>>,
     /// Deferred same-file mounts (`.nest`, `.merge`, `.service`, `.configure`, `.mount`).
     deferred_mounts: Vec<DeferredMount>,
     /// Indices in `syntax.routes` superseded by a prefixed mount/nest/merge.
@@ -1800,8 +1806,12 @@ impl Extractor {
                     }
                 }
                 Item::Fn(function) => {
+                    let name = identifier(&function.sig.ident);
+                    if is_fixture_attr(&function.attrs) {
+                        self.local_fixtures
+                            .insert((self.module.clone(), name.clone()));
+                    }
                     if let syn::ReturnType::Type(_, ret_ty) = &function.sig.output {
-                        let name = identifier(&function.sig.ident);
                         let is_async = function.sig.asyncness.is_some();
                         let prev_floor = self.push_generics_floor();
                         let ty = self.with_generics_ret(&function.sig.generics, |this| {
@@ -1816,6 +1826,10 @@ impl Extractor {
                             );
                         }
                     }
+                }
+                Item::Use(value) => {
+                    let mut prefix = Vec::with_capacity(4);
+                    self.pre_scan_use_tree(&value.tree, &mut prefix);
                 }
                 Item::Const(value) => {
                     if let Some(sql) = expr_static_str(&value.expr) {
@@ -1873,6 +1887,286 @@ impl Extractor {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn pre_scan_use_tree(&mut self, tree: &UseTree, prefix: &mut Vec<String>) {
+        match tree {
+            UseTree::Path(part) => {
+                let saved = prefix.len();
+                prefix.push(identifier(&part.ident));
+                self.pre_scan_use_tree(&part.tree, prefix);
+                prefix.truncate(saved);
+            }
+            UseTree::Group(group) => {
+                for item in &group.items {
+                    self.pre_scan_use_tree(item, prefix);
+                }
+            }
+            UseTree::Glob(_) => {
+                self.local_use_globs
+                    .entry(self.module.clone())
+                    .or_default()
+                    .push(prefix.clone());
+            }
+            UseTree::Name(name) => {
+                let n = identifier(&name.ident);
+                if n == "self" {
+                    if let Some(alias) = prefix.last().cloned() {
+                        self.local_use_aliases
+                            .entry((self.module.clone(), alias))
+                            .or_default()
+                            .push(prefix.clone());
+                    }
+                } else {
+                    let mut full = Vec::with_capacity(prefix.len() + 1);
+                    full.extend(prefix.iter().cloned());
+                    full.push(n.clone());
+                    self.local_use_aliases
+                        .entry((self.module.clone(), n))
+                        .or_default()
+                        .push(full);
+                }
+            }
+            UseTree::Rename(rename) => {
+                let alias = identifier(&rename.rename);
+                let full = if rename.ident == "self" {
+                    prefix.clone()
+                } else {
+                    let mut p = Vec::with_capacity(prefix.len() + 1);
+                    p.extend(prefix.iter().cloned());
+                    p.push(identifier(&rename.ident));
+                    p
+                };
+                self.local_use_aliases
+                    .entry((self.module.clone(), alias))
+                    .or_default()
+                    .push(full);
+            }
+        }
+    }
+
+    fn resolve_local_module_candidates(&self, mod_path: &[String]) -> Vec<Vec<String>> {
+        if mod_path.is_empty() {
+            return vec![self.module.clone()];
+        }
+        match mod_path[0].as_str() {
+            "crate" => vec![mod_path[1..].to_vec()],
+            "self" => {
+                let mut resolved = self.module.clone();
+                resolved.extend(mod_path[1..].iter().cloned());
+                vec![resolved]
+            }
+            "super" => {
+                let supers = mod_path
+                    .iter()
+                    .take_while(|s| s.as_str() == "super")
+                    .count();
+                if supers > self.module.len() {
+                    return Vec::new();
+                }
+                let mut resolved = self.module[..self.module.len() - supers].to_vec();
+                resolved.extend(mod_path[supers..].iter().cloned());
+                vec![resolved]
+            }
+            _ => {
+                let mut rel = self.module.clone();
+                rel.extend(mod_path.iter().cloned());
+                let mut out = vec![rel];
+                if !self.module.is_empty() {
+                    out.push(mod_path.to_vec());
+                }
+                out
+            }
+        }
+    }
+
+    fn fixture_in_scope(&self, name: &str) -> bool {
+        if self
+            .local_fixtures
+            .contains(&(self.module.clone(), name.to_owned()))
+        {
+            return true;
+        }
+        if let Some(paths) = self
+            .local_use_aliases
+            .get(&(self.module.clone(), name.to_owned()))
+        {
+            for path in paths {
+                if let Some((item_name, mod_part)) = path.split_last() {
+                    for target_mod in self.resolve_local_module_candidates(mod_part) {
+                        if self
+                            .local_fixtures
+                            .contains(&(target_mod, item_name.clone()))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(globs) = self.local_use_globs.get(&self.module) {
+            for glob_mod in globs {
+                for target_mod in self.resolve_local_module_candidates(glob_mod) {
+                    if self.local_fixtures.contains(&(target_mod, name.to_owned())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn record_rstest_fixture_calls(&mut self, function: &syn::ItemFn) {
+        if !is_rstest_attr(&function.attrs) && !is_fixture_attr(&function.attrs) {
+            return;
+        }
+        let fn_name = identifier(&function.sig.ident);
+        for input in &function.sig.inputs {
+            let syn::FnArg::Typed(param) = input else {
+                continue;
+            };
+            let mut explicit_from: Option<(Vec<String>, Span)> = None;
+            let mut non_fixture_param = false;
+            for attr in &param.attrs {
+                let Some(last) = attr.path().segments.last() else {
+                    continue;
+                };
+                if last.ident == "from"
+                    && let syn::Meta::List(list) = &attr.meta
+                    && let Ok(path) = list.parse_args::<syn::Path>()
+                {
+                    explicit_from = Some((path_parts(&path), path.span()));
+                } else if last.ident == "with"
+                    && let syn::Meta::List(list) = &attr.meta
+                    && let Ok(args) =
+                        list.parse_args_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                {
+                    for arg in &args {
+                        self.visit_expr(arg);
+                    }
+                } else if matches!(
+                    last.ident.to_string().as_str(),
+                    "case" | "values" | "files" | "default"
+                ) {
+                    non_fixture_param = true;
+                }
+            }
+            if let Some((path, span)) = explicit_from {
+                self.reference(path, Kind::Call, span, false);
+            } else if !non_fixture_param && let Some(ident) = param_binding_ident(&param.pat) {
+                let name = identifier(ident);
+                if name != fn_name && self.fixture_in_scope(&name) {
+                    self.reference(vec![name], Kind::Call, ident.span(), false);
+                }
+            }
+        }
+    }
+
+    fn visit_macro_tokens_fallback(&mut self, tokens: proc_macro2::TokenStream, depth: u8) {
+        use proc_macro2::{Delimiter, Spacing, TokenTree};
+        use syn::parse::Parser as _;
+        if depth >= 16 {
+            return;
+        }
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut i = 0usize;
+        while i < trees.len() {
+            match &trees[i] {
+                TokenTree::Group(group) => {
+                    if group.delimiter() == Delimiter::Brace
+                        && let Ok(block) = syn::parse2::<syn::Block>(
+                            proc_macro2::TokenStream::from(trees[i].clone()),
+                        )
+                    {
+                        self.visit_block(&block);
+                    } else if matches!(
+                        group.delimiter(),
+                        Delimiter::Parenthesis | Delimiter::Bracket
+                    ) && let Ok(exprs) =
+                        Punctuated::<Expr, Token![,]>::parse_terminated.parse2(group.stream())
+                    {
+                        for expr in &exprs {
+                            self.visit_expr(expr);
+                        }
+                    } else {
+                        self.visit_macro_tokens_fallback(group.stream(), depth + 1);
+                    }
+                    i += 1;
+                }
+                TokenTree::Ident(first_ident) => {
+                    let after_dot =
+                        i > 0 && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == '.');
+                    let mut path = vec![identifier(first_ident)];
+                    let span = first_ident.span();
+                    let mut end = i + 1;
+                    if !after_dot {
+                        while end + 2 < trees.len()
+                            && matches!(
+                                &trees[end],
+                                TokenTree::Punct(p) if p.as_char() == ':' && p.spacing() == Spacing::Joint
+                            )
+                            && matches!(&trees[end + 1], TokenTree::Punct(p) if p.as_char() == ':')
+                            && let TokenTree::Ident(seg) = &trees[end + 2]
+                        {
+                            path.push(identifier(seg));
+                            end += 3;
+                        }
+                    }
+                    if end + 1 < trees.len()
+                        && matches!(&trees[end], TokenTree::Punct(p) if p.as_char() == '!')
+                        && let TokenTree::Group(group) = &trees[end + 1]
+                    {
+                        let is_proptest = path.last().map(String::as_str) == Some("proptest");
+                        if !is_proptest {
+                            let mut mac_stream = proc_macro2::TokenStream::new();
+                            for tt in &trees[i..=end + 1] {
+                                mac_stream.extend(std::iter::once(tt.clone()));
+                            }
+                            if let Ok(inner_mac) = syn::parse2::<syn::Macro>(mac_stream) {
+                                let before = self.syntax.references.len();
+                                self.visit_macro(&inner_mac);
+                                if self.syntax.references.len() == before {
+                                    self.visit_macro_tokens_fallback(group.stream(), depth + 1);
+                                }
+                                i = end + 2;
+                                continue;
+                            }
+                        }
+                        self.visit_macro_tokens_fallback(group.stream(), depth + 1);
+                        i = end + 2;
+                        continue;
+                    }
+                    if end < trees.len()
+                        && let TokenTree::Group(group) = &trees[end]
+                        && group.delimiter() == Delimiter::Parenthesis
+                    {
+                        if after_dot {
+                            self.reference(path, Kind::Method, span, true);
+                        } else if path.len() > 1 || !is_rust_keyword(&path[0]) {
+                            self.reference(path, Kind::Call, span, false);
+                        }
+                        if let Ok(exprs) =
+                            Punctuated::<Expr, Token![,]>::parse_terminated.parse2(group.stream())
+                        {
+                            for expr in &exprs {
+                                self.visit_expr(expr);
+                            }
+                        } else {
+                            self.visit_macro_tokens_fallback(group.stream(), depth + 1);
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                    if !after_dot && (path.len() > 1 || !is_rust_keyword(&path[0])) {
+                        self.reference(path, Kind::Reference, span, false);
+                    }
+                    i = end;
+                }
+                _ => {
+                    i += 1;
+                }
             }
         }
     }
@@ -4690,6 +4984,7 @@ impl<'ast> Visit<'ast> for Extractor {
                         );
                     }
                     this.record_attr_routes(&function.attrs, symbol);
+                    this.record_rstest_fixture_calls(function);
                     this.signature(&function.sig, |this| visit::visit_item_fn(this, function));
                 },
             ),
@@ -5540,6 +5835,8 @@ impl<'ast> Visit<'ast> for Extractor {
                 self.visit_proptest_fns(&entries);
             } else if let Ok(closure) = mac.parse_body_with(parse_proptest_closure) {
                 self.visit_proptest_closure(&closure);
+            } else {
+                self.visit_macro_tokens_fallback(mac.tokens.clone(), 0);
             }
             return;
         }
@@ -7123,40 +7420,51 @@ fn parse_proptest_fns(input: syn::parse::ParseStream<'_>) -> syn::Result<Vec<Pro
 }
 
 fn parse_proptest_closure(input: syn::parse::ParseStream<'_>) -> syn::Result<ProptestClosureEntry> {
-    let config = if !input.peek(Token![|]) {
+    let starts_closure = input.peek(Token![|])
+        || input.peek(Token![||])
+        || (input.peek(Token![move]) && (input.peek2(Token![|]) || input.peek2(Token![||])));
+    let config = if !starts_closure {
         let cfg: Expr = input.parse()?;
         let _: Token![,] = input.parse()?;
         Some(cfg)
     } else {
         None
     };
-    let _: Token![|] = input.parse()?;
-    let params = if input.peek(syn::token::Paren) {
-        let content;
-        syn::parenthesized!(content in input);
-        parse_proptest_params(&content)?
+    let _: Option<Token![move]> = input.parse()?;
+    let params = if input.peek(Token![||]) {
+        let _: Token![||] = input.parse()?;
+        Vec::new()
     } else {
-        let mut params = Vec::new();
-        while !input.peek(Token![|]) {
-            let pat = Pat::parse_single(input)?;
-            if input.peek(Token![in]) {
-                let _: Token![in] = input.parse()?;
-                let strategy: Expr = input.parse()?;
-                params.push(ProptestParam::Strategy { pat, strategy });
-            } else if input.peek(Token![:]) {
-                let _: Token![:] = input.parse()?;
-                let ty: Type = input.parse()?;
-                params.push(ProptestParam::Typed { pat, ty });
-            } else {
-                return Err(input.error("expected `in` or `:` in proptest! closure parameter"));
+        let _: Token![|] = input.parse()?;
+        let params = if input.peek(syn::token::Paren) {
+            let content;
+            syn::parenthesized!(content in input);
+            parse_proptest_params(&content)?
+        } else {
+            let mut params = Vec::new();
+            while !input.peek(Token![|]) {
+                let _ = syn::Attribute::parse_outer(input)?;
+                let pat = Pat::parse_single(input)?;
+                if input.peek(Token![in]) {
+                    let _: Token![in] = input.parse()?;
+                    let strategy: Expr = input.parse()?;
+                    params.push(ProptestParam::Strategy { pat, strategy });
+                } else if input.peek(Token![:]) {
+                    let _: Token![:] = input.parse()?;
+                    let ty: Type = input.parse()?;
+                    params.push(ProptestParam::Typed { pat, ty });
+                } else {
+                    return Err(input.error("expected `in` or `:` in proptest! closure parameter"));
+                }
+                if !input.peek(Token![|]) {
+                    let _: Token![,] = input.parse()?;
+                }
             }
-            if !input.peek(Token![|]) {
-                let _: Token![,] = input.parse()?;
-            }
-        }
+            params
+        };
+        let _: Token![|] = input.parse()?;
         params
     };
-    let _: Token![|] = input.parse()?;
     let body: syn::Block = input.parse()?;
     let _ = input.parse::<Option<Token![,]>>()?;
     if !input.is_empty() {
@@ -8529,6 +8837,98 @@ fn is_test(attributes: &[syn::Attribute]) -> bool {
     attributes
         .iter()
         .any(|attribute| is_test_meta(&attribute.meta, 0))
+}
+
+fn is_attr_last_ident(meta: &syn::Meta, target: &str, depth: u8) -> bool {
+    if meta
+        .path()
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == target)
+    {
+        return true;
+    }
+    if depth < 4
+        && meta.path().is_ident("cfg_attr")
+        && let syn::Meta::List(list) = meta
+        && let Ok(args) = list.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+    {
+        return args
+            .iter()
+            .skip(1)
+            .any(|arg| is_attr_last_ident(arg, target, depth + 1));
+    }
+    false
+}
+
+fn is_rstest_attr(attributes: &[syn::Attribute]) -> bool {
+    attributes
+        .iter()
+        .any(|attr| is_attr_last_ident(&attr.meta, "rstest", 0))
+}
+
+fn is_fixture_attr(attributes: &[syn::Attribute]) -> bool {
+    attributes
+        .iter()
+        .any(|attr| is_attr_last_ident(&attr.meta, "fixture", 0))
+}
+
+fn param_binding_ident(pat: &Pat) -> Option<&syn::Ident> {
+    match pat {
+        Pat::Ident(ident) => Some(&ident.ident),
+        Pat::Paren(paren) => param_binding_ident(&paren.pat),
+        Pat::Reference(reference) => param_binding_ident(&reference.pat),
+        _ => None,
+    }
+}
+
+fn is_rust_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async"
+            | "await"
+            | "box"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "macro"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "raw"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "try"
+            | "type"
+            | "union"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "yield"
+    )
 }
 
 #[cfg(test)]
@@ -11445,6 +11845,143 @@ mod tests {
                     && (r.path.first().map(String::as_str) == Some("From")
                         || r.path.first().map(String::as_str) == Some("TryFrom"))),
                 "bare trait call on line {line} must not fabricate `From`/`TryFrom` as target type"
+            );
+        }
+    }
+
+    #[test]
+    fn proptest_move_closure_and_fallback_and_rstest_fixture_calls() {
+        let src = concat!(
+            "fn rate() -> u64 { 20 }\n",
+            "fn vat(x: u64) -> u64 { x * rate() / 100 }\n",
+            "fn gen_amount() -> u64 { 100 }\n",
+            "#[fixture]\n",
+            "fn base_fx() -> u64 { rate() }\n",
+            "#[rstest::fixture]\n",
+            "fn derived_fx(base_fx: u64) -> u64 { base_fx + 1 }\n",
+            "#[rstest]\n",
+            "fn checks_tax(fx_after: u64, derived_fx: u64, #[from(base_fx)] renamed: u64, #[case] base_fx: u64) {\n",
+            "    assert!(fx_after + derived_fx + renamed + base_fx > 0);\n",
+            "}\n",
+            "#[fixture]\n",
+            "fn fx_after() -> u64 { rate() }\n",
+            "#[cfg(test)]\n",
+            "mod nested {\n",
+            "    use super::*;\n",
+            "    #[rstest::rstest]\n",
+            "    fn checks_from_parent(base_fx: u64, #[from(super::fx_after)] (a, _): (u64, u64)) {\n",
+            "        assert_eq!(base_fx, a);\n",
+            "    }\n",
+            "    #[test]\n",
+            "    fn prop_move_bare() {\n",
+            "        proptest!(move |(x in gen_amount())| {\n",
+            "            prop_assert!(vat(x) >= 0);\n",
+            "        });\n",
+            "    }\n",
+            "    #[test]\n",
+            "    fn prop_move_with_cfg() {\n",
+            "        proptest!(ProptestConfig::with_cases(16), move |(x in gen_amount())| {\n",
+            "            prop_assert!(vat(x) >= 0);\n",
+            "        });\n",
+            "    }\n",
+            "    #[test]\n",
+            "    fn prop_unparseable_fallback() {\n",
+            "        proptest!(ProptestConfig::default(), move |(x in gen_amount())| prop_assert!(vat(x) >= 0));\n",
+            "    }\n",
+            "}\n",
+        );
+        let syntax = parse(src).unwrap();
+
+        let calls_of = |fn_name: &str| -> Vec<Vec<String>> {
+            let idx = syntax
+                .symbols
+                .iter()
+                .position(|s| s.name == fn_name)
+                .unwrap_or_else(|| panic!("missing symbol `{fn_name}`"));
+            syntax
+                .references
+                .iter()
+                .filter(|r| r.from == Some(idx) && r.kind == Kind::Call)
+                .map(|r| r.path.clone())
+                .collect()
+        };
+
+        // `#[fixture]` is not marked as a test, while `#[rstest]` is.
+        assert!(
+            !syntax
+                .symbols
+                .iter()
+                .find(|s| s.name == "base_fx")
+                .unwrap()
+                .test
+        );
+        assert!(
+            syntax
+                .symbols
+                .iter()
+                .find(|s| s.name == "checks_tax")
+                .unwrap()
+                .test
+        );
+        assert!(
+            syntax
+                .symbols
+                .iter()
+                .find(|s| s.name == "checks_from_parent")
+                .unwrap()
+                .test
+        );
+
+        // Transitive fixture edge: `derived_fx` -> `base_fx` -> `rate`.
+        assert!(calls_of("base_fx").contains(&vec!["rate".into()]));
+        assert!(calls_of("derived_fx").contains(&vec!["base_fx".into()]));
+
+        // `checks_tax` emits `Kind::Call` for forward-declared `fx_after`, `derived_fx`,
+        // and `#[from(base_fx)]`, while `#[case] base_fx` does not emit a second duplicate call.
+        let checks_tax_calls = calls_of("checks_tax");
+        assert!(
+            checks_tax_calls.contains(&vec!["fx_after".into()]),
+            "{checks_tax_calls:?}"
+        );
+        assert!(
+            checks_tax_calls.contains(&vec!["derived_fx".into()]),
+            "{checks_tax_calls:?}"
+        );
+        assert_eq!(
+            checks_tax_calls
+                .iter()
+                .filter(|p| *p == &vec!["base_fx".to_owned()])
+                .count(),
+            1,
+            "#[case] base_fx must not emit an extra fixture call: {checks_tax_calls:?}"
+        );
+
+        // `checks_from_parent` resolves `base_fx` via `use super::*;` and `#[from(super::fx_after)]`.
+        let parent_calls = calls_of("checks_from_parent");
+        assert!(
+            parent_calls.contains(&vec!["base_fx".into()]),
+            "{parent_calls:?}"
+        );
+        assert!(
+            parent_calls.contains(&vec!["super".into(), "fx_after".into()]),
+            "{parent_calls:?}"
+        );
+
+        // All three `proptest!` forms (`move |...|`, `cfg, move |...|`, and unparseable fallback)
+        // emit `Kind::Call` to both `gen_amount` and `vat`.
+        for prop_fn in [
+            "prop_move_bare",
+            "prop_move_with_cfg",
+            "prop_unparseable_fallback",
+        ] {
+            let calls = calls_of(prop_fn);
+            assert!(
+                calls.contains(&vec!["gen_amount".into()]),
+                "{prop_fn} missing gen_amount call: {calls:?}"
+            );
+            assert!(
+                calls.contains(&vec!["vat".into()]),
+                "{prop_fn} missing vat call: {calls:?}"
             );
         }
     }

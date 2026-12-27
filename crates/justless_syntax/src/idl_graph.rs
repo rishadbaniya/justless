@@ -397,6 +397,7 @@ fn parse_proto(source: &str, line_starts: &[usize], facts: &mut IdlFacts) {
         &mut package_name,
         None,
         false,
+        0,
         facts,
     );
     // Resolve same-file package-qualified message/enum references (e.g.
@@ -505,6 +506,8 @@ fn skip_proto_stmt_tail(tokens: &[Tok], pos: &mut usize) -> usize {
     last_end
 }
 
+const MAX_PROTO_DEPTH: usize = 64;
+
 #[allow(clippy::too_many_arguments)]
 fn parse_proto_items(
     source: &str,
@@ -515,6 +518,7 @@ fn parse_proto_items(
     package_name: &mut Option<String>,
     owner: Option<usize>,
     in_block: bool,
+    depth: usize,
     facts: &mut IdlFacts,
 ) -> usize {
     let mut last_end = tokens.get(pos.saturating_sub(1)).map_or(0, |tok| tok.end);
@@ -664,20 +668,26 @@ fn parse_proto_items(
                     test: false,
                 });
                 if *pos < tokens.len() && tokens[*pos].is_punct(b'{') {
-                    *pos += 1;
-                    scope.push(msg_name);
-                    let end_byte = parse_proto_items(
-                        source,
-                        line_starts,
-                        tokens,
-                        pos,
-                        scope,
-                        package_name,
-                        Some(def_id),
-                        true,
-                        facts,
-                    );
-                    scope.pop();
+                    let end_byte = if depth >= MAX_PROTO_DEPTH {
+                        skip_balanced(tokens, pos, b'{', b'}')
+                    } else {
+                        *pos += 1;
+                        scope.push(msg_name);
+                        let end_byte = parse_proto_items(
+                            source,
+                            line_starts,
+                            tokens,
+                            pos,
+                            scope,
+                            package_name,
+                            Some(def_id),
+                            true,
+                            depth + 1,
+                            facts,
+                        );
+                        scope.pop();
+                        end_byte
+                    };
                     facts.definitions[def_id].bytes = start_byte..end_byte;
                     facts.definitions[def_id].end =
                         span_end_line(line_starts, start_byte, end_byte);
@@ -730,18 +740,23 @@ fn parse_proto_items(
                 *pos += 1;
             }
             if *pos < tokens.len() && tokens[*pos].is_punct(b'{') {
-                *pos += 1;
-                last_end = parse_proto_items(
-                    source,
-                    line_starts,
-                    tokens,
-                    pos,
-                    scope,
-                    package_name,
-                    owner,
-                    true,
-                    facts,
-                );
+                if depth >= MAX_PROTO_DEPTH {
+                    last_end = skip_balanced(tokens, pos, b'{', b'}');
+                } else {
+                    *pos += 1;
+                    last_end = parse_proto_items(
+                        source,
+                        line_starts,
+                        tokens,
+                        pos,
+                        scope,
+                        package_name,
+                        owner,
+                        true,
+                        depth + 1,
+                        facts,
+                    );
+                }
             } else {
                 last_end = skip_proto_stmt_tail(tokens, pos);
             }
@@ -764,18 +779,23 @@ fn parse_proto_items(
                 });
             }
             if *pos < tokens.len() && tokens[*pos].is_punct(b'{') {
-                *pos += 1;
-                last_end = parse_proto_items(
-                    source,
-                    line_starts,
-                    tokens,
-                    pos,
-                    scope,
-                    package_name,
-                    owner,
-                    true,
-                    facts,
-                );
+                if depth >= MAX_PROTO_DEPTH {
+                    last_end = skip_balanced(tokens, pos, b'{', b'}');
+                } else {
+                    *pos += 1;
+                    last_end = parse_proto_items(
+                        source,
+                        line_starts,
+                        tokens,
+                        pos,
+                        scope,
+                        package_name,
+                        owner,
+                        true,
+                        depth + 1,
+                        facts,
+                    );
+                }
             } else {
                 last_end = skip_proto_stmt_tail(tokens, pos);
             }
@@ -876,20 +896,26 @@ fn parse_proto_items(
                             declaration: line_of(line_starts, name_tok.start),
                             test: false,
                         });
-                        *pos += 1;
-                        scope.push(group_name);
-                        let end_byte = parse_proto_items(
-                            source,
-                            line_starts,
-                            tokens,
-                            pos,
-                            scope,
-                            package_name,
-                            Some(def_id),
-                            true,
-                            facts,
-                        );
-                        scope.pop();
+                        let end_byte = if depth >= MAX_PROTO_DEPTH {
+                            skip_balanced(tokens, pos, b'{', b'}')
+                        } else {
+                            *pos += 1;
+                            scope.push(group_name);
+                            let end_byte = parse_proto_items(
+                                source,
+                                line_starts,
+                                tokens,
+                                pos,
+                                scope,
+                                package_name,
+                                Some(def_id),
+                                true,
+                                depth + 1,
+                                facts,
+                            );
+                            scope.pop();
+                            end_byte
+                        };
                         facts.definitions[def_id].bytes = field_start..end_byte;
                         facts.definitions[def_id].end =
                             span_end_line(line_starts, field_start, end_byte);
@@ -4238,6 +4264,7 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
     enum CompSub {
         None,
         Schemas,
+        PathItems,
         Alias(&'static str),
     }
 
@@ -4254,6 +4281,15 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
         op_indent: usize,
         child_indent: Option<usize>,
         refs: Vec<(usize, String)>,
+    }
+
+    struct ActivePathItem {
+        name: String,
+        item_indent: usize,
+        method_indent: Option<usize>,
+        active_op: Option<ActiveOp>,
+        ops: Vec<OpenApiOpRaw>,
+        item_refs: Vec<(usize, String)>,
     }
 
     struct ActiveSchema {
@@ -4307,6 +4343,8 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
     let mut comp_sub = CompSub::None;
     let mut schema_indent: Option<usize> = None;
     let mut active_schema: Option<ActiveSchema> = None;
+    let mut path_item_indent: Option<usize> = None;
+    let mut active_path_item: Option<ActivePathItem> = None;
     let mut alias_indent: Option<usize> = None;
     let mut active_alias: Option<(String, String)> = None;
 
@@ -4324,6 +4362,44 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                 end_line: op.last_line.max(op.start_line),
                 refs: op.refs,
             });
+        }
+    };
+
+    let close_path_item_op = |item: &mut ActivePathItem| {
+        if let Some(op) = item.active_op.take() {
+            item.ops.push(OpenApiOpRaw {
+                path_key: op.path_key,
+                is_webhook: op.is_webhook,
+                method: op.method,
+                operation_id: op.operation_id,
+                start_byte: op.start_byte,
+                end_byte: op.last_byte.max(op.header_end),
+                header_end: op.header_end,
+                start_line: op.start_line,
+                end_line: op.last_line.max(op.start_line),
+                refs: op.refs,
+            });
+        }
+    };
+
+    let close_path_item = |active_path_item: &mut Option<ActivePathItem>,
+                           out: &mut OpenApiCollected| {
+        if let Some(mut item) = active_path_item.take() {
+            close_path_item_op(&mut item);
+            if item.ops.is_empty() {
+                if !item.item_refs.is_empty() {
+                    out.component_aliases
+                        .entry(("pathItems".to_owned(), item.name))
+                        .or_default()
+                        .extend(item.item_refs.into_iter().map(|(_, r)| r));
+                }
+            } else {
+                out.path_items.push(OpenApiPathItemRaw {
+                    name: item.name,
+                    ops: item.ops,
+                    item_refs: item.item_refs,
+                });
+            }
         }
     };
 
@@ -4374,6 +4450,13 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                     op.last_line = line_no;
                     op.last_byte = line_end;
                 }
+                if let Some(pi_op) = active_path_item
+                    .as_mut()
+                    .and_then(|pi| pi.active_op.as_mut())
+                {
+                    pi_op.last_line = line_no;
+                    pi_op.last_byte = line_end;
+                }
                 if let Some(schema) = active_schema.as_mut() {
                     schema.last_line = line_no;
                     schema.last_byte = line_end;
@@ -4395,12 +4478,14 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
             close_op(&mut active_op, &mut out);
             flush_path_refs(&mut path_level_refs, path_first_op_idx, &mut out);
             close_schema(&mut active_schema, &mut out);
+            close_path_item(&mut active_path_item, &mut out);
             current_path = None;
             path_indent = None;
             method_indent = None;
             comp_sub_indent = None;
             comp_sub = CompSub::None;
             schema_indent = None;
+            path_item_indent = None;
             alias_indent = None;
             active_alias = None;
             section = TopSection::None;
@@ -4528,6 +4613,20 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                         if is_yaml_block_scalar_header(val_clean) {
                             block_scalar_indent = Some(indent);
                         } else if key.starts_with('/') || (webhook && !key.starts_with('$')) {
+                            if val_clean.starts_with('{') {
+                                if let Some(ref_str) = extract_yaml_flow_top_key(val_clean, "$ref")
+                                    && let Some(item_name) =
+                                        extract_internal_path_item_ref(&ref_str)
+                                {
+                                    out.path_item_bindings
+                                        .push((key.clone(), item_name, webhook));
+                                }
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(rest, &mut line_refs);
+                                for r in line_refs.drain(..) {
+                                    path_level_refs.push((line_no, r));
+                                }
+                            }
                             current_path = Some(key);
                         }
                     }
@@ -4574,6 +4673,17 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                                 });
                             } else {
                                 // Path-item level key (`$ref`, `parameters`, etc.)
+                                if key == "$ref"
+                                    && let Some(ref_str) = unquote_yaml_scalar(val_clean)
+                                    && let Some(item_name) =
+                                        extract_internal_path_item_ref(&ref_str)
+                                {
+                                    out.path_item_bindings.push((
+                                        path_key.to_owned(),
+                                        item_name,
+                                        webhook,
+                                    ));
+                                }
                                 line_refs.clear();
                                 extract_yaml_refs_on_line(trimmed, &mut line_refs);
                                 for r in line_refs.drain(..) {
@@ -4634,6 +4744,11 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                 {
                     close_schema(&mut active_schema, &mut out);
                 }
+                if let Some(item) = active_path_item.as_ref()
+                    && indent <= item.item_indent
+                {
+                    close_path_item(&mut active_path_item, &mut out);
+                }
                 if let Some(ai) = alias_indent
                     && indent <= ai
                 {
@@ -4643,7 +4758,9 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                 let sub_indent = *comp_sub_indent.get_or_insert(indent);
                 if indent < sub_indent {
                     close_schema(&mut active_schema, &mut out);
+                    close_path_item(&mut active_path_item, &mut out);
                     schema_indent = None;
+                    path_item_indent = None;
                     alias_indent = None;
                     active_alias = None;
                     comp_sub = CompSub::None;
@@ -4651,7 +4768,9 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                 }
                 if indent == sub_indent {
                     close_schema(&mut active_schema, &mut out);
+                    close_path_item(&mut active_path_item, &mut out);
                     schema_indent = None;
+                    path_item_indent = None;
                     alias_indent = None;
                     active_alias = None;
                     comp_sub = CompSub::None;
@@ -4662,10 +4781,10 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                         } else {
                             comp_sub = match key.as_str() {
                                 "schemas" => CompSub::Schemas,
+                                "pathItems" => CompSub::PathItems,
                                 "responses" => CompSub::Alias("responses"),
                                 "requestBodies" => CompSub::Alias("requestBodies"),
                                 "parameters" => CompSub::Alias("parameters"),
-                                "pathItems" => CompSub::Alias("pathItems"),
                                 _ => CompSub::None,
                             };
                         }
@@ -4713,6 +4832,125 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
                             extract_yaml_refs_on_line(trimmed, &mut line_refs);
                             for r in line_refs.drain(..) {
                                 schema.refs.push((line_no, r));
+                            }
+                        }
+                    }
+                    CompSub::PathItems => {
+                        let pi_indent = *path_item_indent.get_or_insert(indent);
+                        if indent == pi_indent {
+                            if let Some((name, rest)) = split_yaml_key_val(trimmed) {
+                                let val_clean = strip_yaml_inline_comment(rest).trim();
+                                let mut item_refs = Vec::new();
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(rest, &mut line_refs);
+                                for r in line_refs.drain(..) {
+                                    item_refs.push((line_no, r));
+                                }
+                                active_path_item = Some(ActivePathItem {
+                                    name,
+                                    item_indent: indent,
+                                    method_indent: None,
+                                    active_op: None,
+                                    ops: Vec::new(),
+                                    item_refs,
+                                });
+                                if is_yaml_block_scalar_header(val_clean) {
+                                    block_scalar_indent = Some(indent);
+                                }
+                            }
+                        } else if let Some(item) = active_path_item.as_mut() {
+                            if let Some(op) = item.active_op.as_ref()
+                                && indent <= op.op_indent
+                            {
+                                close_path_item_op(item);
+                            }
+                            if item.active_op.is_none() {
+                                let m_indent = *item.method_indent.get_or_insert(indent);
+                                if indent == m_indent {
+                                    if let Some((key, rest)) = split_yaml_key_val(trimmed) {
+                                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                                        if is_yaml_block_scalar_header(val_clean) {
+                                            block_scalar_indent = Some(indent);
+                                            continue;
+                                        }
+                                        if let Some(http_method) = HttpMethod::parse(&key) {
+                                            let lead_ws = line.len() - trimmed.len();
+                                            let start_byte = line_start + lead_ws;
+                                            let op_id = if val_clean.starts_with('{') {
+                                                extract_yaml_flow_top_key(val_clean, "operationId")
+                                            } else {
+                                                None
+                                            };
+                                            line_refs.clear();
+                                            extract_yaml_refs_on_line(rest, &mut line_refs);
+                                            let refs =
+                                                line_refs.drain(..).map(|r| (line_no, r)).collect();
+                                            item.active_op = Some(ActiveOp {
+                                                path_key: item.name.clone(),
+                                                is_webhook: false,
+                                                method: http_method,
+                                                operation_id: op_id,
+                                                start_byte,
+                                                header_end: line_end,
+                                                start_line: line_no,
+                                                last_line: line_no,
+                                                last_byte: line_end,
+                                                op_indent: indent,
+                                                child_indent: None,
+                                                refs,
+                                            });
+                                        } else {
+                                            line_refs.clear();
+                                            extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                                            for r in line_refs.drain(..) {
+                                                item.item_refs.push((line_no, r));
+                                            }
+                                        }
+                                    }
+                                } else if indent > m_indent {
+                                    if let Some((_, rest)) = split_yaml_key_val(trimmed) {
+                                        let val_clean = strip_yaml_inline_comment(rest).trim();
+                                        if is_yaml_block_scalar_header(val_clean) {
+                                            block_scalar_indent = Some(indent);
+                                            continue;
+                                        }
+                                    }
+                                    line_refs.clear();
+                                    extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                                    for r in line_refs.drain(..) {
+                                        item.item_refs.push((line_no, r));
+                                    }
+                                }
+                            } else if let Some(op) = item.active_op.as_mut() {
+                                op.last_line = line_no;
+                                op.last_byte = line_end;
+                                let is_direct_child = match op.child_indent {
+                                    None if !trimmed.starts_with('-') => {
+                                        op.child_indent = Some(indent);
+                                        true
+                                    }
+                                    Some(ci) => indent == ci,
+                                    _ => false,
+                                };
+                                if let Some((k, rest)) = split_yaml_key_val(trimmed) {
+                                    let val_clean = strip_yaml_inline_comment(rest).trim();
+                                    if is_yaml_block_scalar_header(val_clean) {
+                                        block_scalar_indent = Some(indent);
+                                        continue;
+                                    }
+                                    if is_direct_child
+                                        && k == "operationId"
+                                        && op.operation_id.is_none()
+                                        && let Some(op_id) = unquote_yaml_scalar(val_clean)
+                                    {
+                                        op.operation_id = Some(op_id);
+                                    }
+                                }
+                                line_refs.clear();
+                                extract_yaml_refs_on_line(trimmed, &mut line_refs);
+                                for r in line_refs.drain(..) {
+                                    op.refs.push((line_no, r));
+                                }
                             }
                         }
                     }
@@ -4806,6 +5044,7 @@ fn collect_openapi_yaml(source: &str, bom: usize, line_starts: &[usize]) -> Open
     close_op(&mut active_op, &mut out);
     flush_path_refs(&mut path_level_refs, path_first_op_idx, &mut out);
     close_schema(&mut active_schema, &mut out);
+    close_path_item(&mut active_path_item, &mut out);
     out
 }
 
@@ -8676,6 +8915,168 @@ extend input OrderFilter @tag(name: "v2") {
                 ("AuditInfo", Some("Node")),
                 ("OrderFilter", None),
                 ("CurrencyCode", Some("OrderFilter")),
+            ]
+        );
+    }
+
+    #[test]
+    fn proto_deeply_nested_messages_do_not_overflow_stack() {
+        let deep_unclosed = "message M { ".repeat(5000);
+        let facts = parse(IdlLanguage::Protobuf, &deep_unclosed);
+        assert_eq!(facts.definitions.len(), MAX_PROTO_DEPTH + 1);
+        for def in &facts.definitions {
+            assert!(def.bytes.start <= def.bytes.end && def.bytes.end <= deep_unclosed.len());
+        }
+
+        let mut deep_balanced = String::new();
+        for i in 0..120 {
+            deep_balanced.push_str(&format!("message M{i} {{\n"));
+        }
+        deep_balanced.push_str("  int32 x = 1;\n");
+        for _ in 0..120 {
+            deep_balanced.push_str("}\n");
+        }
+        deep_balanced.push_str("message Tail { string id = 1; }\n");
+        let balanced = parse(IdlLanguage::Protobuf, &deep_balanced);
+        assert!(
+            balanced.definitions.iter().any(|d| d.name == "Tail"),
+            "messages after a deep block must still be parsed: {:?}",
+            balanced.definitions
+        );
+    }
+
+    #[test]
+    fn openapi_31_yaml_components_path_items_and_path_and_webhook_refs() {
+        let yaml = "\
+openapi: 3.1.0
+info:
+  title: Orders
+  version: 1.0.0
+paths:
+  /items:
+    $ref: '#/components/pathItems/ItemOps'
+  /alias-only:
+    $ref: '#/components/pathItems/AliasOnly'
+webhooks:
+  itemShipped:
+    $ref: '#/components/pathItems/ShippedWebhook'
+  itemFlow: { $ref: '#/components/pathItems/FlowWebhook' }
+components:
+  pathItems:
+    ItemOps:
+      parameters:
+        - $ref: '#/components/parameters/TenantHeader'
+      get:
+        description: |
+          Lists items for the tenant.
+        responses:
+          '200':
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/Item'
+      post:
+        operationId: createItem
+        requestBody:
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NewItem'
+    ShippedWebhook:
+      post:
+        operationId: onItemShipped
+        requestBody:
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+    FlowWebhook:
+      post:
+        requestBody:
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+    AliasOnly:
+      $ref: '#/components/schemas/AliasTarget'
+  parameters:
+    TenantHeader:
+      schema:
+        $ref: '#/components/schemas/TenantId'
+  schemas:
+    Item:
+      type: object
+    NewItem:
+      type: object
+    TenantId:
+      type: string
+    AliasTarget:
+      type: object
+";
+        let facts = parse(IdlLanguage::OpenApi, yaml);
+        let names: Vec<&str> = facts.definitions.iter().map(|d| d.name.as_str()).collect();
+        for expected in [
+            "GET /items",
+            "createItem",
+            "onItemShipped",
+            "POST itemFlow",
+            "Item",
+            "NewItem",
+            "TenantId",
+            "AliasTarget",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+
+        let refs_of = |owner: &str| -> Vec<&str> {
+            let idx = names.iter().position(|n| *n == owner).unwrap();
+            facts
+                .references
+                .iter()
+                .filter(|r| r.from == Some(idx))
+                .map(|r| r.name.as_str())
+                .collect()
+        };
+        assert!(refs_of("GET /items").contains(&"Item"));
+        assert!(refs_of("GET /items").contains(&"TenantId"));
+        assert!(refs_of("createItem").contains(&"NewItem"));
+        assert!(refs_of("createItem").contains(&"TenantId"));
+        assert!(refs_of("onItemShipped").contains(&"Item"));
+        assert!(refs_of("POST itemFlow").contains(&"Item"));
+
+        // `AliasOnly` has no inline HTTP methods, so its `$ref` falls back to `component_aliases`
+        // and reaches `AliasTarget` at file scope.
+        assert!(
+            facts
+                .references
+                .iter()
+                .any(|r| r.from.is_none() && r.name == "AliasTarget"),
+            "expected AliasOnly fallback ref to AliasTarget: {:?}",
+            facts.references
+        );
+
+        // Byte spans for `GET /items` include its block-scalar description and schema ref.
+        let get_def = facts
+            .definitions
+            .iter()
+            .find(|d| d.name == "GET /items")
+            .unwrap();
+        let get_src = &yaml[get_def.bytes.clone()];
+        assert!(get_src.starts_with("get:"), "{get_src}");
+        assert!(get_src.contains("Lists items for the tenant."), "{get_src}");
+        assert!(get_src.contains("#/components/schemas/Item"), "{get_src}");
+
+        // HTTP routes bind `/items` to both `GET` and `POST`, while event-named webhooks do not.
+        let route_pairs: Vec<(Option<HttpMethod>, &str)> = facts
+            .routes
+            .iter()
+            .map(|r| (r.method, r.path.as_str()))
+            .collect();
+        assert_eq!(
+            route_pairs,
+            vec![
+                (Some(HttpMethod::Get), "/items"),
+                (Some(HttpMethod::Post), "/items"),
             ]
         );
     }

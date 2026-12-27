@@ -13533,38 +13533,68 @@ impl CppFileEnv {
     }
 
     fn peel_aliases(&self, ty: CppType) -> CppType {
-        let mut cur = ty;
-        for _ in 0..4 {
-            match cur {
-                CppType::Value(ref name) => {
-                    if let Some(Some(aliased)) = self.aliases.get(name) {
-                        cur = aliased.clone();
-                    } else {
-                        break;
-                    }
-                }
-                CppType::Pointer(inner) => {
-                    return CppType::Pointer(Box::new(self.peel_aliases(*inner)));
-                }
-                CppType::SmartPtr(inner) => {
-                    return CppType::SmartPtr(Box::new(self.peel_aliases(*inner)));
-                }
-                CppType::Optional(inner) => {
-                    return CppType::Optional(Box::new(self.peel_aliases(*inner)));
-                }
-                CppType::WeakPtr(inner) => {
-                    return CppType::WeakPtr(Box::new(self.peel_aliases(*inner)));
-                }
-                CppType::RefWrapper(inner) => {
-                    return CppType::RefWrapper(Box::new(self.peel_aliases(*inner)));
-                }
-                CppType::Collection(inner) => {
-                    return CppType::Collection(Box::new(self.peel_aliases(*inner)));
-                }
-                CppType::Map(inner) => return CppType::Map(Box::new(self.peel_aliases(*inner))),
-            }
+        const MAX_ALIAS_PEEL_DEPTH: usize = 16;
+        let mut visited = HashSet::new();
+        self.peel_aliases_inner(ty, MAX_ALIAS_PEEL_DEPTH, &mut visited)
+    }
+
+    fn peel_aliases_inner<'a>(
+        &'a self,
+        ty: CppType,
+        depth: usize,
+        visited: &mut HashSet<&'a str>,
+    ) -> CppType {
+        if depth == 0 {
+            return ty;
         }
-        cur
+        match ty {
+            CppType::Value(ref name) => {
+                if let Some((alias_key, Some(aliased))) = self.aliases.get_key_value(name)
+                    && visited.insert(alias_key.as_str())
+                {
+                    let resolved = self.peel_aliases_inner(aliased.clone(), depth - 1, visited);
+                    visited.remove(alias_key.as_str());
+                    resolved
+                } else {
+                    ty
+                }
+            }
+            CppType::Pointer(inner) => CppType::Pointer(Box::new(self.peel_aliases_inner(
+                *inner,
+                depth - 1,
+                visited,
+            ))),
+            CppType::SmartPtr(inner) => CppType::SmartPtr(Box::new(self.peel_aliases_inner(
+                *inner,
+                depth - 1,
+                visited,
+            ))),
+            CppType::Optional(inner) => CppType::Optional(Box::new(self.peel_aliases_inner(
+                *inner,
+                depth - 1,
+                visited,
+            ))),
+            CppType::WeakPtr(inner) => CppType::WeakPtr(Box::new(self.peel_aliases_inner(
+                *inner,
+                depth - 1,
+                visited,
+            ))),
+            CppType::RefWrapper(inner) => CppType::RefWrapper(Box::new(self.peel_aliases_inner(
+                *inner,
+                depth - 1,
+                visited,
+            ))),
+            CppType::Collection(inner) => CppType::Collection(Box::new(self.peel_aliases_inner(
+                *inner,
+                depth - 1,
+                visited,
+            ))),
+            CppType::Map(inner) => CppType::Map(Box::new(self.peel_aliases_inner(
+                *inner,
+                depth - 1,
+                visited,
+            ))),
+        }
     }
 
     fn lookup_field(&self, owner: &str, field: &str) -> Option<CppType> {
@@ -17560,20 +17590,33 @@ fn normalize_django_re_path(raw: &str) -> String {
             i += 1;
             while i < bytes.len() && depth > 0 {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                    if let Some(ch) = s[i + 1..].chars().next() {
+                        i += 1 + ch.len_utf8();
+                    } else {
+                        i += 1;
+                    }
                     continue;
                 }
                 match bytes[i] {
-                    b'(' => depth += 1,
-                    b')' => depth -= 1,
-                    _ => {}
+                    b'(' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    _ => {
+                        let ch = s[i..].chars().next().unwrap();
+                        i += ch.len_utf8();
+                    }
                 }
-                i += 1;
             }
             out.push_str(":param");
         } else if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            out.push(bytes[i + 1] as char);
-            i += 2;
+            let ch = s[i + 1..].chars().next().unwrap();
+            out.push(ch);
+            i += 1 + ch.len_utf8();
         } else {
             let ch = s[i..].chars().next().unwrap();
             out.push(ch);
@@ -28562,5 +28605,58 @@ mod tests {
                 "Python async-with missing {expected:?} in {py_calls:?}"
             );
         }
+    }
+
+    #[test]
+    fn cpp_cyclic_aliases_terminate_without_stack_overflow() {
+        let mut parsers = Parsers::default();
+        let src = concat!(
+            "struct Node { void touch(); };\n",
+            "typedef Node* Node;\n",
+            "using A = std::vector<B>;\n",
+            "using B = std::vector<A>;\n",
+            "using Loop1 = Loop2;\n",
+            "using Loop2 = Loop1;\n",
+            "void exercise(Node n, A a, Loop1 l) {\n",
+            "    n->touch();\n",
+            "    a.size();\n",
+            "    l.ping();\n",
+            "}\n",
+        );
+        let facts = parsers.parse(Grammar::Cpp, src).unwrap();
+        assert!(
+            facts.references.iter().any(|r| r.kind == Kind::Call
+                && r.name == "touch"
+                && r.qualifier.as_deref() == Some("Node")),
+            "expected Node::touch call after bounded alias peeling: {:?}",
+            facts.references
+        );
+    }
+
+    #[test]
+    fn django_re_path_escaped_multibyte_utf8_does_not_panic() {
+        assert_eq!(normalize_django_re_path(r"^api/\é/$"), "api/é/");
+        assert_eq!(
+            normalize_django_re_path(r"^api/(?P<slug>\é+)/\é/$"),
+            "api/:param/é/"
+        );
+        assert_eq!(
+            normalize_django_re_path(r"^api/(?P<unclosed>\é"),
+            "api/:param"
+        );
+
+        let mut parsers = Parsers::default();
+        let py = concat!(
+            "from django.urls import re_path\n",
+            "def cafe_view(request): pass\n",
+            "urlpatterns = [\n",
+            "    re_path(r\"^api/\\é/$\", cafe_view),\n",
+            "    re_path(r\"^api/(?P<id>\\é+)/\\é/$\", cafe_view),\n",
+            "]\n",
+        );
+        let facts = parsers.parse(Grammar::Python, py).unwrap();
+        let paths: Vec<&str> = facts.routes.iter().map(|r| r.path.as_str()).collect();
+        assert!(paths.contains(&"/api/é"), "routes: {paths:?}");
+        assert!(paths.contains(&"/api/:param/é"), "routes: {paths:?}");
     }
 }

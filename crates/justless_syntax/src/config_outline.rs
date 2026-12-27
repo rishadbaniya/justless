@@ -36,7 +36,8 @@ pub struct Section {
     pub header_end: usize,
 }
 
-/// Whether `file` is a dotenv file (`.env`, `.env.*`, or `*.env`).
+/// Whether `file` is a dotenv file (`.env`, `.env.*`, `.env-*`, `.env_*`,
+/// `.envrc`, or `*.env`).
 pub(crate) fn is_env_file(file: &str) -> bool {
     let path = Path::new(file);
     let lower_name = path
@@ -45,7 +46,10 @@ pub(crate) fn is_env_file(file: &str) -> bool {
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     lower_name == ".env"
+        || lower_name == ".envrc"
         || lower_name.starts_with(".env.")
+        || lower_name.starts_with(".env-")
+        || lower_name.starts_with(".env_")
         || path
             .extension()
             .and_then(|e| e.to_str())
@@ -83,7 +87,7 @@ pub fn sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
 
-    if lower_name == ".env" || lower_name.starts_with(".env.") || ext.as_deref() == Some("env") {
+    if is_env_file(file) {
         return env_sections(text, line_starts);
     }
     if matches!(
@@ -803,7 +807,7 @@ static YAML_SECRET_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn yaml_is_secret_data_key(key: &str) -> bool {
-    matches!(key, "data" | "stringData" | "binaryData")
+    matches!(key, "data" | "stringData" | "binaryData" | "encryptedData")
 }
 
 fn yaml_text_names_credential(lower: &str) -> bool {
@@ -994,7 +998,7 @@ fn hide_sensitive_signatures(text: &str, mut sections: Vec<Section>) -> Vec<Sect
         let sig = text
             .get(section.signature_start..section.header_end)
             .unwrap_or_default();
-        if yaml_value_is_sensitive(sig) {
+        if yaml_value_is_sensitive(sig) || justless_core::redact::finds_secret(sig) {
             section.header_end = section.signature_start;
         }
     }
@@ -5017,12 +5021,16 @@ fn json_sections(file: &str, text: &str, line_starts: &[usize], json5: bool) -> 
     let Some(root) = parser.parse_root() else {
         return Vec::new();
     };
-    let hide_values = is_tfvars_json_file(file);
+    let is_k8s_secret = match &root {
+        JsonRoot::Object(members) => json_object_is_k8s_secret(text, members, json5),
+        JsonRoot::Array(elements) => json_array_has_k8s_secret(text, elements, json5),
+    };
+    let hide_values = is_tfvars_json_file(file) || is_k8s_secret;
     let mut sections = match root {
         JsonRoot::Object(members) => {
             json_object_sections(file, text, line_starts, &members, json5, hide_values)
         }
-        JsonRoot::Array(elements) => json_array_sections(text, line_starts, &elements),
+        JsonRoot::Array(elements) => json_array_sections(text, line_starts, &elements, hide_values),
     };
     for section in &mut sections {
         let sig = text
@@ -5032,6 +5040,20 @@ fn json_sections(file: &str, text: &str, line_starts: &[usize], json5: bool) -> 
             let safe = section.bytes.start;
             section.signature_start = safe;
             section.header_end = safe;
+        }
+    }
+    if sections.is_empty() && is_k8s_secret && !text.is_empty() {
+        let offset = |line: usize| line_offset(line_starts, text.len(), line);
+        let total = line_starts.len().max(1);
+        for line in (0..total).step_by(80) {
+            let end = offset(line + 80);
+            sections.push(Section {
+                name: format!("lines-{}", line + 1),
+                kind: "text",
+                bytes: offset(line)..end,
+                signature_start: offset(line),
+                header_end: offset(line),
+            });
         }
     }
     sections
@@ -5119,7 +5141,11 @@ fn json_object_sections(
         };
         out.push(Section {
             name: member.name.clone(),
-            kind: if hide_values { "var" } else { "key" },
+            kind: if is_tfvars_json_file(file) {
+                "var"
+            } else {
+                "key"
+            },
             bytes,
             signature_start,
             header_end,
@@ -5862,12 +5888,76 @@ fn openapi_json_sections(
 }
 
 fn json_object_is_k8s_secret(text: &str, members: &[JsonMember], json5: bool) -> bool {
-    members.iter().any(|m| {
-        m.name.eq_ignore_ascii_case("kind")
-            && text
-                .get(m.val_start..m.val_end)
-                .and_then(|raw| decode_json_string_literal(raw, json5))
-                .is_none_or(|val| yaml_kind_is_secret(&val))
+    json_object_is_k8s_secret_depth(text, members, json5, 0)
+}
+
+fn json_object_is_k8s_secret_depth(
+    text: &str,
+    members: &[JsonMember],
+    json5: bool,
+    depth: usize,
+) -> bool {
+    let mut is_list = false;
+    for m in members {
+        if !m.name.eq_ignore_ascii_case("kind") {
+            continue;
+        }
+        match text
+            .get(m.val_start..m.val_end)
+            .and_then(|raw| decode_json_string_literal(raw, json5))
+        {
+            None => return true,
+            Some(val) => {
+                if yaml_kind_is_secret(&val) {
+                    return true;
+                }
+                if val.eq_ignore_ascii_case("list") {
+                    is_list = true;
+                }
+            }
+        }
+    }
+    if is_list {
+        if depth >= 4 {
+            return true;
+        }
+        for m in members {
+            if !m.name.eq_ignore_ascii_case("items") {
+                continue;
+            }
+            let Some(slice) = text.get(m.val_start..m.val_end) else {
+                continue;
+            };
+            if slice.trim() == "null" {
+                continue;
+            }
+            let mut scanner = JsonScanner::new(slice, json5);
+            let Some(JsonRoot::Array(elements)) = scanner.parse_root() else {
+                return true;
+            };
+            for elem in elements {
+                let Some(item_slice) = slice.get(elem.start..elem.end) else {
+                    continue;
+                };
+                if let Some(item_members) =
+                    parse_json_object_at(item_slice, 0, item_slice.len(), json5)
+                    && json_object_is_k8s_secret_depth(item_slice, &item_members, json5, depth + 1)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn json_array_has_k8s_secret(text: &str, elements: &[JsonElement], json5: bool) -> bool {
+    elements.iter().any(|elem| {
+        text.get(elem.start..elem.end)
+            .and_then(|slice| {
+                parse_json_object_at(slice, 0, slice.len(), json5).map(|m| (slice, m))
+            })
+            .is_some_and(|(slice, members)| json_object_is_k8s_secret(slice, &members, json5))
     })
 }
 
@@ -6160,6 +6250,7 @@ fn json_array_sections(
     text: &str,
     line_starts: &[usize],
     elements: &[JsonElement],
+    hide_values: bool,
 ) -> Vec<Section> {
     if elements.len() < 2 {
         return Vec::new();
@@ -6179,9 +6270,11 @@ fn json_array_sections(
     }
 
     let mut label_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for elem in elements {
-        if let Some(label) = elem.label.as_deref() {
-            *label_counts.entry(label).or_default() += 1;
+    if !hide_values {
+        for elem in elements {
+            if let Some(label) = elem.label.as_deref() {
+                *label_counts.entry(label).or_default() += 1;
+            }
         }
     }
 
@@ -6201,21 +6294,32 @@ fn json_array_sections(
         } else {
             elem.start..elem.end
         };
-        let header_end = if first_line == last_line && elem.end - elem.start > 100 {
-            text.floor_char_boundary(elem.start + 100).min(bytes.end)
+        let (signature_start, header_end) = if hide_values {
+            (bytes.start, bytes.start)
         } else {
-            offset(first_line + 1).min(bytes.end)
+            let header_end = if first_line == last_line && elem.end - elem.start > 100 {
+                text.floor_char_boundary(elem.start + 100).min(bytes.end)
+            } else {
+                offset(first_line + 1).min(bytes.end)
+            };
+            (elem.start, header_end)
         };
-        let name = match elem.label.as_deref() {
-            Some(label) if label_counts.get(label).copied().unwrap_or(0) == 1 => label.to_owned(),
-            Some(label) => format!("[{idx}] {label}"),
-            None => format!("[{idx}]"),
+        let name = if hide_values {
+            format!("[{idx}]")
+        } else {
+            match elem.label.as_deref() {
+                Some(label) if label_counts.get(label).copied().unwrap_or(0) == 1 => {
+                    label.to_owned()
+                }
+                Some(label) => format!("[{idx}] {label}"),
+                None => format!("[{idx}]"),
+            }
         };
         out.push(Section {
             name,
             kind: "item",
             bytes,
-            signature_start: elem.start,
+            signature_start,
             header_end,
         });
     }
@@ -16959,5 +17063,231 @@ mod tests {
         let span = snap.resolve(&format!("{rev}#10"), None, true).unwrap();
         assert_eq!(&snap.text[span], &crlf[crlf_found[9].bytes.clone()]);
         assert!(snap.text[crlf_found[9].bytes.clone()].starts_with("  \"dependencies\": {\r\n"));
+    }
+
+    #[test]
+    fn k8s_json_secret_and_secret_list_outlines_never_leak_values_and_encrypted_data_is_hidden() {
+        let blob_a = concat!("c3VwZXItc2VjcmV0", "LWJsb2ItMDAx");
+        let blob_b = concat!("QWdCYkNjRGRFZUZm", "R2dIaElpSmo=");
+        let blob_c = concat!("c2VhbGVkLXBheWxv", "YWQtOTk5OQ==");
+
+        // 1. Multiline K8s JSON Secret with innocuous data key names must hide ALL values.
+        let k8s_secret_json = format!(
+            concat!(
+                "{{\n",
+                "  \"apiVersion\": \"v1\",\n",
+                "  \"kind\": \"Secret\",\n",
+                "  \"metadata\": {{\n",
+                "    \"name\": \"app-creds\",\n",
+                "    \"namespace\": \"prod\"\n",
+                "  }},\n",
+                "  \"data\": {{\n",
+                "    \"CONFIG_BLOB\": \"{blob_a}\",\n",
+                "    \"EXTRA_FIELD\": \"{blob_b}\"\n",
+                "  }}\n",
+                "}}\n"
+            ),
+            blob_a = blob_a,
+            blob_b = blob_b
+        );
+        let sec_found = sections(
+            "k8s/secret.json",
+            &k8s_secret_json,
+            &line_starts(&k8s_secret_json),
+        );
+        assert_section_invariants(&k8s_secret_json, &sec_found);
+        assert!(
+            sec_found.iter().all(|s| s.signature_start == s.header_end),
+            "K8s JSON Secret must emit empty signatures: {sec_found:?}"
+        );
+        let sec_page = outline_page("k8s/secret.json", &k8s_secret_json);
+        for forbidden in [blob_a, blob_b] {
+            assert!(
+                !sec_page.contains(forbidden),
+                "leaked {forbidden}:\n{sec_page}"
+            );
+        }
+
+        // 2. Single-line compact K8s JSON Secret must NOT leak via Snapshot text-page fallback.
+        let compact_secret = format!(
+            "{{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{{\"CONFIG_BLOB\":\"{blob_a}\"}}}}\n"
+        );
+        let compact_page = outline_page("k8s/compact.json", &compact_secret);
+        assert!(
+            !compact_page.contains(blob_a),
+            "compact K8s JSON Secret leaked:\n{compact_page}"
+        );
+
+        // 3. K8s JSON SecretList and mixed List containing Secret / ExternalSecret / SealedSecret.
+        let secret_list_json = format!(
+            concat!(
+                "{{\n",
+                "  \"apiVersion\": \"v1\",\n",
+                "  \"kind\": \"SecretList\",\n",
+                "  \"items\": [\n",
+                "    {{\n",
+                "      \"apiVersion\": \"v1\",\n",
+                "      \"kind\": \"Secret\",\n",
+                "      \"data\": {{ \"RAW_BLOB\": \"{blob_a}\" }}\n",
+                "    }}\n",
+                "  ]\n",
+                "}}\n"
+            ),
+            blob_a = blob_a
+        );
+        let sl_page = outline_page("k8s/secret-list.json", &secret_list_json);
+        assert!(!sl_page.contains(blob_a), "SecretList leaked:\n{sl_page}");
+
+        for item_kind in ["Secret", "ExternalSecret", "SealedSecret"] {
+            let mixed_list_json = format!(
+                concat!(
+                    "{{\n",
+                    "  \"apiVersion\": \"v1\",\n",
+                    "  \"kind\": \"List\",\n",
+                    "  \"items\": [\n",
+                    "    {{ \"apiVersion\": \"v1\", \"kind\": \"ConfigMap\", \"data\": {{ \"mode\": \"prod\" }} }},\n",
+                    "    {{ \"apiVersion\": \"v1\", \"kind\": \"{item_kind}\", \"data\": {{ \"RAW_BLOB\": \"{blob_c}\" }} }}\n",
+                    "  ]\n",
+                    "}}\n"
+                ),
+                item_kind = item_kind,
+                blob_c = blob_c
+            );
+            let ml_found = sections(
+                "k8s/list.json",
+                &mixed_list_json,
+                &line_starts(&mixed_list_json),
+            );
+            assert_section_invariants(&mixed_list_json, &ml_found);
+            assert!(
+                ml_found.iter().all(|s| s.signature_start == s.header_end),
+                "List with {item_kind} must hide all signatures: {ml_found:?}"
+            );
+            let ml_page = outline_page("k8s/list.json", &mixed_list_json);
+            assert!(
+                !ml_page.contains(blob_c),
+                "List with {item_kind} leaked:\n{ml_page}"
+            );
+        }
+
+        // Non-secret K8s List keeps normal signatures.
+        let plain_list = concat!(
+            "{\n",
+            "  \"apiVersion\": \"v1\",\n",
+            "  \"kind\": \"List\",\n",
+            "  \"items\": [\n",
+            "    { \"apiVersion\": \"v1\", \"kind\": \"ConfigMap\", \"data\": { \"mode\": \"prod\" } }\n",
+            "  ]\n",
+            "}\n"
+        );
+        let pl_found = sections("k8s/plain-list.json", plain_list, &line_starts(plain_list));
+        assert!(
+            pl_found.iter().any(|s| s.header_end > s.signature_start),
+            "plain K8s List should keep non-sensitive signatures: {pl_found:?}"
+        );
+
+        // 4. `encryptedData` is treated as a YAML secret data key even outside SealedSecret kind.
+        assert!(yaml_is_secret_data_key("encryptedData"));
+        let yaml_enc = format!(
+            "metadata:\n  name: app\nencryptedData: {{ payload: \"{blob_c}\" }}\nother:\n  enabled: true\n"
+        );
+        let enc_page = outline_page("k8s/custom.yaml", &yaml_enc);
+        assert!(
+            !enc_page.contains(blob_c),
+            "YAML encryptedData leaked:\n{enc_page}"
+        );
+    }
+
+    #[test]
+    fn env_file_variants_and_vendor_tokens_in_dockerfile_makefile_justfile_never_leak() {
+        for path in [
+            ".env",
+            ".env.local",
+            ".env-prod",
+            ".env_staging",
+            ".envrc",
+            "deploy/.ENV-PROD",
+            "config/app.env",
+        ] {
+            assert!(is_env_file(path), "expected is_env_file({path}) == true");
+        }
+        for path in ["env.txt", "my.envrc.bak", "settings.json"] {
+            assert!(!is_env_file(path), "expected is_env_file({path}) == false");
+        }
+
+        let env_val = concat!("SuperSecret", "EnvVal8842");
+        let env_body = format!("export APP_MODE={env_val}\nexport REGION=us-east-1\n");
+        for path in [".env-prod", ".env_local", ".envrc"] {
+            let found = sections(path, &env_body, &line_starts(&env_body));
+            assert_section_invariants(&env_body, &found);
+            let page = outline_page(path, &env_body);
+            assert!(!page.contains(env_val), "{path} leaked:\n{page}");
+            assert!(page.contains("APP_MODE"), "{path} should list key:\n{page}");
+        }
+
+        // Vendor tokens detected by `justless_core::redact::finds_secret` must never leak
+        // in Dockerfile, Makefile, or Justfile outlines via `hide_sensitive_signatures`.
+        let whsec = concat!("whsec_", "k9Qp3mX7vR2nL8wZ", "4tY6bH1cF5jD9sK2");
+        let gsk = concat!(
+            "gsk_",
+            "k9Qp3mX7vR2nL8wZ",
+            "4tY6bH1cF5jD9sK2",
+            "uN8pM3qW7rT4vX6z"
+        );
+        let xai = concat!("xai-", "m4K9pQ2xV7rN1wZ8", "cT5bH3jF6sL0dY9u", "P2qW4eR7");
+        for tok in [whsec, gsk, xai] {
+            assert!(
+                justless_core::redact::finds_secret(tok),
+                "test token must trigger finds_secret: {tok}"
+            );
+        }
+
+        let dockerfile = format!(
+            concat!(
+                "ENV HOOK_ENDPOINT={whsec}\n",
+                "FROM rust:1.85 AS builder\n",
+                "RUN cargo build\n",
+                "FROM debian:bookworm-slim\n",
+                "COPY --from=builder /app /app\n"
+            ),
+            whsec = whsec
+        );
+        let df_page = outline_page("Dockerfile", &dockerfile);
+        assert!(
+            !df_page.contains(whsec),
+            "Dockerfile outline leaked whsec token:\n{df_page}"
+        );
+
+        let makefile = format!(
+            concat!(
+                "GROQ_VAL := {gsk}\n",
+                "build:\n",
+                "\tcargo build\n",
+                "test:\n",
+                "\tcargo test\n"
+            ),
+            gsk = gsk
+        );
+        let mk_page = outline_page("Makefile", &makefile);
+        assert!(
+            !mk_page.contains(gsk),
+            "Makefile outline leaked gsk token:\n{mk_page}"
+        );
+
+        let justfile = format!(
+            concat!(
+                "xai_val := \"{xai}\"\n",
+                "build:\n",
+                "    cargo build\n",
+                "test:\n",
+                "    cargo test\n"
+            ),
+            xai = xai
+        );
+        let jf_page = outline_page("Justfile", &justfile);
+        assert!(
+            !jf_page.contains(xai),
+            "Justfile outline leaked xai token:\n{jf_page}"
+        );
     }
 }
