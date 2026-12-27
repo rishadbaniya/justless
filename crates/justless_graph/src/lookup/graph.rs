@@ -2,7 +2,7 @@
 //! natural-language relational queries ("how does X connect to Y?").
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -16,8 +16,10 @@ use crate::context::{
 };
 use crate::index::{Definition, Edge, Index};
 use crate::map;
-use justless_core::workspace::Workspace;
-use justless_syntax::rust_syntax::Kind;
+use justless_core::workspace::{Location, Workspace};
+use justless_syntax::idl_graph::{self, IdlLanguage};
+use justless_syntax::polyglot::{Grammar, Parsers};
+use justless_syntax::rust_syntax::{self, HttpMethod, Kind};
 
 use super::tokens::{self, Question};
 use super::{Hit, Source};
@@ -285,12 +287,556 @@ fn split_relational_clauses(question: &str) -> Option<(String, String)> {
     None
 }
 
+/// Lightweight lookup-time graph overlay adding cross-layer Wave 34 edges
+/// that are present in syntax facts (Protobuf `google.api.http` REST routes
+/// and Prisma `@@map` SQL table mappings) without mutating or rebuilding the
+/// persistent code-graph index.
+#[derive(Default)]
+pub(super) struct GraphOverlay {
+    edges: Vec<Edge>,
+    outgoing: HashMap<usize, Vec<usize>>,
+    incoming: HashMap<usize, Vec<usize>>,
+    /// Protobuf `google.api.http` REST routes: `(method, normalized_path, rpc_def_id)`.
+    pub(super) proto_routes: Vec<(Option<HttpMethod>, String, usize)>,
+}
+
+impl GraphOverlay {
+    pub(super) fn outgoing(&self, id: usize) -> impl Iterator<Item = &Edge> {
+        self.outgoing
+            .get(&id)
+            .into_iter()
+            .flat_map(|indices| indices.iter().map(|&idx| &self.edges[idx]))
+    }
+
+    pub(super) fn incoming(&self, id: usize) -> impl Iterator<Item = &Edge> {
+        self.incoming
+            .get(&id)
+            .into_iter()
+            .flat_map(|indices| indices.iter().map(|&idx| &self.edges[idx]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_edge(
+        &mut self,
+        index: &Index,
+        seen: &mut HashSet<(usize, usize, u8)>,
+        from: usize,
+        to: usize,
+        kind: Kind,
+        file: &str,
+        line: usize,
+    ) {
+        if from == to
+            || index.outgoing(from).any(|e| e.to == to && e.kind == kind)
+            || !seen.insert((from, to, kind as u8))
+        {
+            return;
+        }
+        let edge_idx = self.edges.len();
+        self.edges.push(Edge {
+            from: Some(from),
+            to,
+            kind,
+            inferred: true,
+            location: Location {
+                file: file.to_owned(),
+                start: line,
+                end: line,
+            },
+        });
+        self.outgoing.entry(from).or_default().push(edge_idx);
+        self.incoming.entry(to).or_default().push(edge_idx);
+    }
+
+    /// Builds overlay edges for any `.proto` (`google.api.http`) or `.prisma`
+    /// (`@@map`) files indexed in `workspace`. Returns immediately with zero
+    /// disk I/O when neither file type is present.
+    pub(super) fn build(workspace: &Workspace, index: &Index) -> Self {
+        let mut proto_files = Vec::<&str>::new();
+        let mut prisma_files = Vec::<&str>::new();
+        for file in index.files.keys() {
+            match index.idl_language(file) {
+                Some(IdlLanguage::Protobuf) => proto_files.push(file.as_str()),
+                Some(IdlLanguage::Prisma) => prisma_files.push(file.as_str()),
+                _ => {}
+            }
+        }
+        if proto_files.is_empty() && prisma_files.is_empty() {
+            return Self::default();
+        }
+
+        let max_bytes = workspace.settings().map_or(
+            justless_core::workspace::Settings::default().max_file_bytes,
+            |s| s.max_file_bytes,
+        );
+        let read_text = |file: &str| -> Option<String> {
+            workspace.source_path(file).ok().and_then(|path| {
+                justless_core::text::read_regular_text_capped(&path, max_bytes).ok()
+            })
+        };
+
+        let mut overlay = Self::default();
+        let mut seen = HashSet::<(usize, usize, u8)>::new();
+
+        // 1. Protobuf `google.api.http` REST routes linking gRPC RPCs <-> OpenAPI / REST callers.
+        if !proto_files.is_empty() {
+            for &file in &proto_files {
+                let Some(text) = read_text(file) else {
+                    continue;
+                };
+                let facts = idl_graph::parse(IdlLanguage::Protobuf, &text);
+                for route in &facts.routes {
+                    let Some(tag) = facts.definitions.get(route.handler) else {
+                        continue;
+                    };
+                    let Some(rpc_id) = find_indexed_def(index, file, tag.start, tag.end, &tag.path)
+                    else {
+                        continue;
+                    };
+                    let entry = (route.method, route.path.clone(), rpc_id);
+                    if !overlay.proto_routes.contains(&entry) {
+                        overlay.proto_routes.push(entry);
+                    }
+                }
+            }
+
+            if !overlay.proto_routes.is_empty() {
+                // Link `.proto` `google.api.http` RPCs to matching OpenAPI endpoints and
+                // backend HTTP route handlers already in `index.routes()`.
+                let mut text_cache = HashMap::<String, Option<String>>::new();
+                let proto_routes_snapshot = overlay.proto_routes.clone();
+                for &(proto_method, ref proto_path, rpc_id) in &proto_routes_snapshot {
+                    let rpc_def = &index.definitions[rpc_id];
+                    let rpc_file = rpc_def.location.file.clone();
+                    let rpc_line = rpc_def.declaration;
+                    for (idx_path, target_id) in index.routes() {
+                        if target_id == rpc_id {
+                            continue;
+                        }
+                        let tdef = &index.definitions[target_id];
+                        if tdef.kind == "file" || tdef.test {
+                            continue;
+                        }
+                        if !idx_path.eq_ignore_ascii_case(proto_path) {
+                            continue;
+                        }
+                        if let Some(wanted) = proto_method
+                            && let Some(target_method) =
+                                route_def_method(workspace, tdef, max_bytes, &mut text_cache)
+                            && target_method != wanted
+                        {
+                            continue;
+                        }
+                        overlay.push_edge(
+                            index,
+                            &mut seen,
+                            rpc_id,
+                            target_id,
+                            Kind::Route,
+                            &rpc_file,
+                            rpc_line,
+                        );
+                    }
+                }
+
+                // Link workspace REST callers (`fetch`, `axios`, `ky`, etc.) whose
+                // `Kind::Route` references match a `.proto` `google.api.http` route.
+                let needles: Vec<String> = overlay
+                    .proto_routes
+                    .iter()
+                    .filter_map(|(_, path, _)| route_literal_needle(path))
+                    .collect();
+                if !needles.is_empty() {
+                    let mut parsers = Parsers::default();
+                    let routes_ref = overlay.proto_routes.clone();
+                    for file in index.files.keys() {
+                        if index.idl_language(file).is_some()
+                            || file.ends_with(".rs")
+                            || file.ends_with(".sql")
+                        {
+                            continue;
+                        }
+                        let Some(text) = read_text(file) else {
+                            continue;
+                        };
+                        if !needles.iter().any(|needle| {
+                            contains_ascii_case_insensitive(text.as_bytes(), needle.as_bytes())
+                        }) {
+                            continue;
+                        }
+                        let Some(grammar) = Grammar::detect(file, &text) else {
+                            continue;
+                        };
+                        if matches!(grammar, Grammar::Sql | Grammar::Hcl) {
+                            continue;
+                        }
+                        let Ok(facts) = parsers.parse(grammar, &text) else {
+                            continue;
+                        };
+                        for reference in &facts.references {
+                            if reference.kind != Kind::Route {
+                                continue;
+                            }
+                            let req_method =
+                                reference.qualifier.as_deref().and_then(HttpMethod::parse);
+                            let Some(rpc_id) =
+                                match_proto_route(&routes_ref, req_method, &reference.name)
+                            else {
+                                continue;
+                            };
+                            let Some(from_idx) = reference.from else {
+                                continue;
+                            };
+                            let Some(caller_tag) = facts.definitions.get(from_idx) else {
+                                continue;
+                            };
+                            let Some(caller_id) = find_indexed_def(
+                                index,
+                                file,
+                                caller_tag.start,
+                                caller_tag.end,
+                                &caller_tag.path,
+                            ) else {
+                                continue;
+                            };
+                            overlay.push_edge(
+                                index,
+                                &mut seen,
+                                caller_id,
+                                rpc_id,
+                                Kind::Route,
+                                file,
+                                reference.line,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Prisma `@@map("...")` / `@@schema("...")` -> `.sql` tables (and ORM fallback).
+        if !prisma_files.is_empty() {
+            let mut sql_exact = HashMap::<String, Vec<usize>>::new();
+            let mut sql_short = HashMap::<String, Vec<usize>>::new();
+            for (id, def) in index.definitions.iter().enumerate() {
+                if matches!(def.kind.as_str(), "table" | "view")
+                    && index.grammar(&def.location.file) == Some(Grammar::Sql)
+                {
+                    let name = map::name(def);
+                    let lower = name.to_ascii_lowercase();
+                    sql_exact.entry(lower.clone()).or_default().push(id);
+                    let short = lower.rsplit_once('.').map_or(lower.as_str(), |(_, s)| s);
+                    sql_short.entry(short.to_owned()).or_default().push(id);
+                }
+            }
+
+            let mut unmapped_prisma = HashMap::<String, Vec<usize>>::new();
+            for &file in &prisma_files {
+                let Some(text) = read_text(file) else {
+                    continue;
+                };
+                let facts = idl_graph::parse(IdlLanguage::Prisma, &text);
+                for reference in &facts.references {
+                    if reference.kind != Kind::Data {
+                        continue;
+                    }
+                    let Some(from_idx) = reference.from else {
+                        continue;
+                    };
+                    let Some(tag) = facts.definitions.get(from_idx) else {
+                        continue;
+                    };
+                    let Some(prisma_id) =
+                        find_indexed_def(index, file, tag.start, tag.end, &tag.path)
+                    else {
+                        continue;
+                    };
+                    let lower = reference.name.to_ascii_lowercase();
+                    let short = lower.rsplit_once('.').map_or(lower.as_str(), |(_, s)| s);
+                    let sql_target = unique_id(sql_exact.get(&lower))
+                        .or_else(|| unique_id(sql_short.get(short)));
+                    if let Some(sql_id) = sql_target {
+                        overlay.push_edge(
+                            index,
+                            &mut seen,
+                            prisma_id,
+                            sql_id,
+                            Kind::Data,
+                            file,
+                            reference.line,
+                        );
+                    } else {
+                        unmapped_prisma
+                            .entry(lower.clone())
+                            .or_default()
+                            .push(prisma_id);
+                        if short != lower {
+                            unmapped_prisma
+                                .entry(short.to_owned())
+                                .or_default()
+                                .push(prisma_id);
+                        }
+                    }
+                }
+            }
+
+            // Prisma-only repo (no `.sql` table for the `@@map` name): link code
+            // `Kind::Data` refs matching the mapped table directly to the Prisma model.
+            if !unmapped_prisma.is_empty() {
+                let table_keys: Vec<String> = unmapped_prisma.keys().cloned().collect();
+                let mut parsers = Parsers::default();
+                for file in index.files.keys() {
+                    if index.idl_language(file).is_some()
+                        || index.grammar(file) == Some(Grammar::Sql)
+                    {
+                        continue;
+                    }
+                    let Some(text) = read_text(file) else {
+                        continue;
+                    };
+                    if !table_keys
+                        .iter()
+                        .any(|t| contains_ascii_case_insensitive(text.as_bytes(), t.as_bytes()))
+                    {
+                        continue;
+                    }
+                    if file.ends_with(".rs") {
+                        if let Ok(syntax) = rust_syntax::parse(&text) {
+                            for reference in &syntax.references {
+                                if reference.kind != Kind::Data || reference.path.is_empty() {
+                                    continue;
+                                }
+                                let table = if reference.path.len() == 1 {
+                                    reference.path[0].to_ascii_lowercase()
+                                } else {
+                                    reference.path.join(".").to_ascii_lowercase()
+                                };
+                                let short =
+                                    table.rsplit_once('.').map_or(table.as_str(), |(_, s)| s);
+                                let Some(prisma_id) = unique_id(unmapped_prisma.get(&table))
+                                    .or_else(|| unique_id(unmapped_prisma.get(short)))
+                                else {
+                                    continue;
+                                };
+                                let Some(from_idx) = reference.from else {
+                                    continue;
+                                };
+                                let Some(sym) = syntax.symbols.get(from_idx) else {
+                                    continue;
+                                };
+                                let path_str = sym.path.join("::");
+                                if let Some(caller_id) =
+                                    find_indexed_def(index, file, sym.start, sym.end, &path_str)
+                                {
+                                    overlay.push_edge(
+                                        index,
+                                        &mut seen,
+                                        caller_id,
+                                        prisma_id,
+                                        Kind::Data,
+                                        file,
+                                        reference.line,
+                                    );
+                                }
+                            }
+                        }
+                        proc_macro2::extra::invalidate_current_thread_spans();
+                    } else if let Some(grammar) = Grammar::detect(file, &text)
+                        && !matches!(grammar, Grammar::Sql | Grammar::Hcl)
+                        && let Ok(facts) = parsers.parse(grammar, &text)
+                    {
+                        for reference in &facts.references {
+                            if reference.kind != Kind::Data {
+                                continue;
+                            }
+                            let lower = reference.name.to_ascii_lowercase();
+                            let short = lower.rsplit_once('.').map_or(lower.as_str(), |(_, s)| s);
+                            let Some(prisma_id) = unique_id(unmapped_prisma.get(&lower))
+                                .or_else(|| unique_id(unmapped_prisma.get(short)))
+                            else {
+                                continue;
+                            };
+                            let Some(from_idx) = reference.from else {
+                                continue;
+                            };
+                            let Some(caller_tag) = facts.definitions.get(from_idx) else {
+                                continue;
+                            };
+                            if let Some(caller_id) = find_indexed_def(
+                                index,
+                                file,
+                                caller_tag.start,
+                                caller_tag.end,
+                                &caller_tag.path,
+                            ) {
+                                overlay.push_edge(
+                                    index,
+                                    &mut seen,
+                                    caller_id,
+                                    prisma_id,
+                                    Kind::Data,
+                                    file,
+                                    reference.line,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        overlay
+    }
+}
+
+fn unique_id(ids: Option<&Vec<usize>>) -> Option<usize> {
+    let ids = ids?;
+    let mut uniq = ids.iter().copied();
+    let first = uniq.next()?;
+    uniq.all(|id| id == first).then_some(first)
+}
+
+fn find_indexed_def(
+    index: &Index,
+    file: &str,
+    start: usize,
+    end: usize,
+    path: &str,
+) -> Option<usize> {
+    let loc = Location {
+        file: file.to_owned(),
+        start,
+        end,
+    };
+    let tail = path.rsplit("::").next().unwrap_or(path);
+    index
+        .at(&loc)
+        .into_iter()
+        .filter(|&id| index.definitions[id].kind != "file")
+        .min_by_key(|&id| {
+            let def = &index.definitions[id];
+            let name = map::name(def);
+            let def_tail = name.rsplit("::").next().unwrap_or(name);
+            let exact_name = name == path || name.ends_with(&format!("::{path}"));
+            let tail_match = def_tail == tail;
+            let exact_span = def.location.start == start && def.location.end == end;
+            (
+                !exact_name,
+                !tail_match,
+                !exact_span,
+                def.location.end.saturating_sub(def.location.start),
+                id,
+            )
+        })
+}
+
+fn route_def_method(
+    workspace: &Workspace,
+    def: &Definition,
+    max_bytes: u64,
+    texts: &mut HashMap<String, Option<String>>,
+) -> Option<HttpMethod> {
+    let short = map::name(def);
+    let tail = short.rsplit("::").next().unwrap_or(short);
+    if let Some(m) = HttpMethod::parse(tail) {
+        return Some(m);
+    }
+    if def.kind == "endpoint" {
+        if let Some((prefix, _)) = tail.split_once(' ')
+            && let Some(m) = HttpMethod::parse(prefix)
+        {
+            return Some(m);
+        }
+        let text = texts
+            .entry(def.location.file.clone())
+            .or_insert_with(|| {
+                workspace
+                    .source_path(&def.location.file)
+                    .ok()
+                    .and_then(|p| justless_core::text::read_regular_text_capped(&p, max_bytes).ok())
+            })
+            .as_deref()?;
+        if let Some(decl) = text.lines().nth(def.declaration.saturating_sub(1))
+            && let Some((raw_key, _)) = decl.trim().split_once(':')
+            && let Some(m) = HttpMethod::parse(raw_key.trim().trim_matches(['"', '\'']))
+        {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn route_literal_needle(path: &str) -> Option<String> {
+    let mut prefix = String::new();
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        if seg == ":param" {
+            break;
+        }
+        prefix.push('/');
+        prefix.push_str(seg);
+    }
+    if !prefix.is_empty() {
+        return Some(prefix);
+    }
+    path.split('/')
+        .find(|seg| !seg.is_empty() && *seg != ":param")
+        .map(str::to_owned)
+}
+
+fn match_proto_route(
+    routes: &[(Option<HttpMethod>, String, usize)],
+    req_method: Option<HttpMethod>,
+    req_path: &str,
+) -> Option<usize> {
+    let req_segs: Vec<&str> = req_path.split('/').filter(|s| !s.is_empty()).collect();
+    if req_segs.is_empty() {
+        return None;
+    }
+    let mut best_literals = 0usize;
+    let mut matched = Vec::<usize>::new();
+    for &(route_method, ref template, rpc_id) in routes {
+        if let (Some(rm), Some(pm)) = (req_method, route_method)
+            && rm != pm
+        {
+            continue;
+        }
+        let tpl_segs: Vec<&str> = template.split('/').filter(|s| !s.is_empty()).collect();
+        if tpl_segs.len() != req_segs.len() {
+            continue;
+        }
+        let mut literals = 0usize;
+        let mut ok = true;
+        for (t, r) in tpl_segs.iter().zip(&req_segs) {
+            if *t == ":param" {
+                // Matches any concrete segment.
+            } else if t.eq_ignore_ascii_case(r) {
+                literals += 1;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || literals == 0 {
+            continue;
+        }
+        if literals > best_literals {
+            best_literals = literals;
+            matched.clear();
+            matched.push(rpc_id);
+        } else if literals == best_literals && !matched.contains(&rpc_id) {
+            matched.push(rpc_id);
+        }
+    }
+    (matched.len() == 1).then(|| matched[0])
+}
+
 /// Opens the workspace index and traces shortest connecting paths for ranked
 /// code symbols. Callers must invoke this only when `--graph` is set or
 /// [`is_relational_question`] returns true.
 pub fn trace(workspace: &Workspace, question: &str, hits: &[Hit]) -> Result<Vec<GraphPath>> {
     let index = Index::open(workspace)?;
-    Ok(trace_in(&index, question, hits))
+    let overlay = GraphOverlay::build(workspace, &index);
+    Ok(trace_in_with_overlay(&index, &overlay, question, hits))
 }
 
 fn kind_rank(kind: Kind) -> u8 {
@@ -563,13 +1109,13 @@ struct SearchScratch<'a> {
 }
 
 impl<'a> SearchScratch<'a> {
-    fn new(index: &Index) -> Self {
+    fn new(index: &Index, overlay: &GraphOverlay) -> Self {
         let node_count = index.definitions.len();
         let mut in_deg = Vec::with_capacity(node_count);
         let mut mega_hub = Vec::with_capacity(node_count);
         let mut generic_hub = Vec::with_capacity(node_count);
         for (id, def) in index.definitions.iter().enumerate() {
-            let deg = index.incoming(id).count();
+            let deg = index.incoming(id).count() + overlay.incoming(id).count();
             in_deg.push(deg.min(u32::MAX as usize) as u32);
             let is_mega = deg > MEGA_HUB_IN_DEGREE
                 || (node_count >= 40 && deg >= 16 && deg.saturating_mul(5) >= node_count);
@@ -633,6 +1179,7 @@ impl<'a> SearchScratch<'a> {
     fn directed_path(
         &mut self,
         index: &'a Index,
+        overlay: &'a GraphOverlay,
         start: usize,
         end: usize,
     ) -> Option<Vec<(&'a Edge, bool)>> {
@@ -658,8 +1205,12 @@ impl<'a> SearchScratch<'a> {
                 continue;
             }
             self.edges_buf.clear();
-            self.edges_buf
-                .extend(index.outgoing(node).filter(|e| e.to != node));
+            self.edges_buf.extend(
+                index
+                    .outgoing(node)
+                    .chain(overlay.outgoing(node))
+                    .filter(|e| e.to != node),
+            );
             self.edges_buf.sort_by_key(|e| {
                 let intermediate = e.to != end;
                 (
@@ -708,6 +1259,7 @@ impl<'a> SearchScratch<'a> {
     fn undirected_path(
         &mut self,
         index: &'a Index,
+        overlay: &'a GraphOverlay,
         start: usize,
         end: usize,
     ) -> Option<Vec<(&'a Edge, bool)>> {
@@ -738,12 +1290,18 @@ impl<'a> SearchScratch<'a> {
             self.neighbors_buf.extend(
                 index
                     .outgoing(node)
+                    .chain(overlay.outgoing(node))
                     .filter(|e| e.to != node)
                     .map(|e| (e.to, e, false))
-                    .chain(index.incoming(node).filter_map(|e| {
-                        let from = e.from?;
-                        (from != node).then_some((from, e, true))
-                    })),
+                    .chain(
+                        index
+                            .incoming(node)
+                            .chain(overlay.incoming(node))
+                            .filter_map(|e| {
+                                let from = e.from?;
+                                (from != node).then_some((from, e, true))
+                            }),
+                    ),
             );
             self.neighbors_buf.sort_by_key(|&(target, e, rev)| {
                 let intermediate = target != end;
@@ -908,7 +1466,17 @@ fn expand_trait_pool(index: &Index, pool: &mut BTreeSet<usize>) {
     }
 }
 
+#[cfg(test)]
 pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
+    trace_in_with_overlay(index, &GraphOverlay::default(), question, hits)
+}
+
+pub(super) fn trace_in_with_overlay(
+    index: &Index,
+    overlay: &GraphOverlay,
+    question: &str,
+    hits: &[Hit],
+) -> Vec<GraphPath> {
     let mut hit_ranks = BTreeMap::<usize, (usize, f64)>::new();
     for (rank, hit) in hits.iter().enumerate() {
         if let Some(id) = hit_definition(index, hit) {
@@ -1025,7 +1593,7 @@ pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
     // Prefer cross-file pairs first, falling back to same-file pairs if none connect.
     let mut found = Vec::<GraphPath>::new();
     let mut seen_routes = BTreeSet::<Vec<usize>>::new();
-    let mut scratch = SearchScratch::new(index);
+    let mut scratch = SearchScratch::new(index, overlay);
 
     for allow_same_file in [false, true] {
         if allow_same_file && !found.is_empty() {
@@ -1043,13 +1611,13 @@ pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
                     path.generic_hub_hops = scratch.generic_hub_hops(&path.nodes);
                     path
                 };
-            let path = if let Some(steps) = scratch.directed_path(index, src, dst) {
+            let path = if let Some(steps) = scratch.directed_path(index, overlay, src, dst) {
                 Some(make_path(&scratch, src, steps))
-            } else if let Some(steps) = scratch.directed_path(index, dst, src) {
+            } else if let Some(steps) = scratch.directed_path(index, overlay, dst, src) {
                 Some(make_path(&scratch, dst, steps))
             } else {
                 scratch
-                    .undirected_path(index, src, dst)
+                    .undirected_path(index, overlay, src, dst)
                     .map(|steps| make_path(&scratch, src, steps))
             };
             if let Some(graph_path) = path

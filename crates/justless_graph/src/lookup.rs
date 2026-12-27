@@ -32,6 +32,7 @@ use chunks::Class;
 use justless_core::workspace::{Invocation, Location, Workspace};
 use justless_state::capture::{self, Stream};
 use justless_syntax::idl_graph::IdlLanguage;
+use justless_syntax::polyglot::Grammar;
 use justless_syntax::rust_syntax::{HttpMethod, Kind, normalize_route_template};
 use score::{Part, Picked, Scores};
 use tokens::Question;
@@ -160,6 +161,7 @@ struct Candidate {
 struct RankedLookup {
     ranking: Ranking,
     index: Option<Index>,
+    overlay: Option<graph::GraphOverlay>,
     route_handlers: Vec<usize>,
     graph_seeds: Vec<Hit>,
 }
@@ -203,6 +205,7 @@ fn rank_with_routes_and_seeds(
         return Ok(RankedLookup {
             ranking,
             index: None,
+            overlay: None,
             route_handlers: Vec::new(),
             graph_seeds,
         });
@@ -211,13 +214,16 @@ fn rank_with_routes_and_seeds(
         return Ok(RankedLookup {
             ranking,
             index: None,
+            overlay: None,
             route_handlers: Vec::new(),
             graph_seeds,
         });
     };
+    let overlay = graph::GraphOverlay::build(workspace, &index);
     let route_handlers = apply_route_boost(
         workspace,
         &index,
+        &overlay,
         &route_query,
         &question,
         options.limit,
@@ -226,6 +232,7 @@ fn rank_with_routes_and_seeds(
     Ok(RankedLookup {
         ranking,
         index: Some(index),
+        overlay: Some(overlay),
         route_handlers,
         graph_seeds,
     })
@@ -1027,14 +1034,35 @@ fn caller_edge_method_match(
         .clone();
     if let Some(text) = text {
         let lines: Vec<&str> = text.lines().collect();
-        let from = call_line.saturating_sub(1).max(1);
-        let to = (call_line + 2).min(lines.len());
         let mut declared = Vec::new();
-        for line_no in from..=to {
-            if let Some(line) = lines.get(line_no.saturating_sub(1)) {
-                for m in detect_methods_on_line(line) {
-                    if !declared.contains(&m) {
-                        declared.push(m);
+        // Inspect the call line itself first; only scan continuation lines when
+        // the call spans multiple lines (e.g. `fetch(url, {\n  method: 'POST'\n})`),
+        // so a neighboring statement on the next line never poisons a single-line call.
+        if let Some(call_text) = lines.get(call_line.saturating_sub(1)) {
+            for m in detect_methods_on_line(call_text) {
+                if !declared.contains(&m) {
+                    declared.push(m);
+                }
+            }
+            let trimmed = call_text.trim_end();
+            let opens = call_text
+                .bytes()
+                .filter(|b| matches!(b, b'(' | b'{'))
+                .count();
+            let closes = call_text
+                .bytes()
+                .filter(|b| matches!(b, b')' | b'}'))
+                .count();
+            let multiline_call = opens > closes || trimmed.ends_with([',', '{', '(']);
+            if declared.is_empty() && multiline_call {
+                let to = (call_line + 2).min(lines.len());
+                for line_no in (call_line + 1)..=to {
+                    if let Some(line) = lines.get(line_no.saturating_sub(1)) {
+                        for m in detect_methods_on_line(line) {
+                            if !declared.contains(&m) {
+                                declared.push(m);
+                            }
+                        }
                     }
                 }
             }
@@ -1059,6 +1087,7 @@ fn caller_edge_method_match(
 fn apply_route_boost(
     workspace: &Workspace,
     index: &Index,
+    overlay: &graph::GraphOverlay,
     query: &RouteQuery,
     question: &Question,
     limit: usize,
@@ -1125,6 +1154,43 @@ fn apply_route_boost(
             .or_insert(route_score);
     }
 
+    // Also evaluate Protobuf `google.api.http` REST routes extracted from `.proto` RPCs.
+    for &(proto_method, ref route_template, rpc_id) in &overlay.proto_routes {
+        let def = &index.definitions[rpc_id];
+        if def.kind == "file" {
+            continue;
+        }
+        let mut route_score = score_route_match(query, route_template, map::name(def));
+        if route_score <= 0.0 {
+            continue;
+        }
+        if let Some(wanted) = query.method {
+            if let Some(actual) = proto_method {
+                if actual == wanted {
+                    route_score += 2.0;
+                } else {
+                    route_score = (route_score - 1.2).max(0.25);
+                }
+            }
+        } else if let Some(hinted) = query.inferred_method
+            && let Some(actual) = proto_method
+        {
+            if actual == hinted || (hinted == HttpMethod::Put && actual == HttpMethod::Patch) {
+                route_score += 0.8;
+            } else {
+                route_score = (route_score - 0.5).max(0.25);
+            }
+        }
+        best_by_handler
+            .entry(rpc_id)
+            .and_modify(|current| {
+                if route_score > *current {
+                    *current = route_score;
+                }
+            })
+            .or_insert(route_score);
+    }
+
     if best_by_handler.is_empty() {
         return Vec::new();
     }
@@ -1156,7 +1222,10 @@ fn apply_route_boost(
         .filter(|&&(_, score)| score >= top_route_score * 0.75)
     {
         let handler_is_openapi = index.definitions[handler_id].kind == "endpoint";
-        for edge in index.incoming(handler_id) {
+        for edge in index
+            .incoming(handler_id)
+            .chain(overlay.incoming(handler_id))
+        {
             if edge.kind != Kind::Route {
                 continue;
             }
@@ -1190,8 +1259,12 @@ fn apply_route_boost(
             let weight = if handler_is_openapi
                 && index
                     .outgoing(caller_id)
+                    .chain(overlay.outgoing(caller_id))
                     .any(|e| e.kind == Kind::Route && e.to == handler_id)
-                && index.incoming(caller_id).any(|e| e.kind == Kind::Route)
+                && index
+                    .incoming(caller_id)
+                    .chain(overlay.incoming(caller_id))
+                    .any(|e| e.kind == Kind::Route)
             {
                 0.85
             } else {
@@ -1304,7 +1377,11 @@ fn apply_route_boost(
         }
     }
 
-    matched_routes.into_iter().map(|(id, _)| id).collect()
+    matched_routes
+        .into_iter()
+        .filter(|&(_, score)| score >= top_route_score * 0.75)
+        .map(|(id, _)| id)
+        .collect()
 }
 
 fn anchor_hit(index: &Index, id: usize, score: f64) -> Hit {
@@ -1328,10 +1405,11 @@ fn anchor_hit(index: &Index, id: usize, score: f64) -> Hit {
 }
 
 /// Traces code-graph paths for `lookup --graph` and relational queries. When
-/// HTTP route handlers/OpenAPI operations or Rust traits matched the query,
+/// HTTP route handlers/OpenAPI operations, Protobuf `google.api.http` RPCs,
+/// Rust traits, AsyncAPI channels, or SQL/ORM/Prisma tables matched the query,
 /// augments the trace seed pool with upstream callers and downstream targets
-/// (OpenAPI operations, SQL tables/views, and concrete Rust trait impls) so
-/// `--graph` surfaces complete structural flows without mega-hub detours.
+/// so `--graph` surfaces complete cross-layer flows without mega-hub detours.
+#[cfg(test)]
 fn trace_for_lookup(
     index: &Index,
     question: &str,
@@ -1339,14 +1417,33 @@ fn trace_for_lookup(
     route_handlers: &[usize],
     explicit_graph: bool,
 ) -> Vec<graph::GraphPath> {
+    trace_for_lookup_with_overlay(
+        index,
+        &graph::GraphOverlay::default(),
+        question,
+        hits,
+        route_handlers,
+        explicit_graph,
+    )
+}
+
+fn trace_for_lookup_with_overlay(
+    index: &Index,
+    overlay: &graph::GraphOverlay,
+    question: &str,
+    hits: &[Hit],
+    route_handlers: &[usize],
+    explicit_graph: bool,
+) -> Vec<graph::GraphPath> {
     let relational = graph::is_relational_question(question);
     if relational {
-        return graph::trace_in(index, question, hits);
+        return graph::trace_in_with_overlay(index, overlay, question, hits);
     }
 
     let mut handlers: Vec<usize> = route_handlers.to_vec();
     if handlers.is_empty() && explicit_graph {
-        let route_set: HashSet<usize> = index.routes().map(|(_, id)| id).collect();
+        let mut route_set: HashSet<usize> = index.routes().map(|(_, id)| id).collect();
+        route_set.extend(overlay.proto_routes.iter().map(|&(_, _, id)| id));
         for hit in hits.iter().take(4) {
             if hit.source != Source::Code {
                 continue;
@@ -1384,17 +1481,18 @@ fn trace_for_lookup(
         }
     };
 
-    // 1. Cross-layer HTTP / OpenAPI / Backend / SQL anchoring.
+    // 1. Cross-layer HTTP / OpenAPI / Protobuf `google.api.http` / Backend / SQL anchoring.
     let mut expanded_handlers = Vec::<usize>::new();
     for &handler_id in handlers.iter().take(4) {
         if !expanded_handlers.contains(&handler_id) {
             expanded_handlers.push(handler_id);
         }
-        // An OpenAPI endpoint's implementing backend handlers point TO it via
-        // `Kind::Route`; include them so we also trace frontend callers and SQL.
+        // An OpenAPI endpoint's implementing backend handlers (or Protobuf `google.api.http`
+        // RPCs) point TO it via `Kind::Route`; include them so we also trace callers and SQL.
         if index.definitions[handler_id].kind == "endpoint" {
             let mut impls: Vec<usize> = index
                 .incoming(handler_id)
+                .chain(overlay.incoming(handler_id))
                 .filter(|edge| edge.kind == Kind::Route)
                 .filter_map(|edge| edge.from)
                 .filter(|&caller| {
@@ -1416,10 +1514,11 @@ fn trace_for_lookup(
     for &handler_id in expanded_handlers.iter().take(6) {
         push_anchor(handler_id, 0.95);
         // Upstream cross-layer `Kind::Route` callers (frontend fetch/axios, or
-        // backend handlers implementing an OpenAPI endpoint), prioritizing
-        // distinct files so one layer does not crowd out another.
+        // backend handlers / Protobuf RPCs implementing an OpenAPI endpoint),
+        // prioritizing distinct files so one layer does not crowd out another.
         let mut callers: Vec<usize> = index
             .incoming(handler_id)
+            .chain(overlay.incoming(handler_id))
             .filter(|edge| edge.kind == Kind::Route)
             .filter_map(|edge| edge.from)
             .filter(|&caller| {
@@ -1456,7 +1555,7 @@ fn trace_for_lookup(
             if depth >= 3 {
                 continue;
             }
-            for edge in index.outgoing(curr) {
+            for edge in index.outgoing(curr).chain(overlay.outgoing(curr)) {
                 let to = edge.to;
                 let to_def = &index.definitions[to];
                 if to_def.test || matches!(to_def.kind.as_str(), "file" | "module") {
@@ -1781,7 +1880,346 @@ fn trace_for_lookup(
         }
     }
 
-    graph::trace_in(index, question, &trace_hits)
+    // 4. OpenAPI 3.1 `webhooks` / `components.pathItems` / schema anchoring for
+    //    explicit `--graph` queries: connect OpenAPI webhook endpoints and
+    //    reusable pathItems to their `$ref` schemas and cross-language handlers.
+    if explicit_graph && route_handlers.is_empty() {
+        let is_openapi_def = |id: usize| {
+            let def = &index.definitions[id];
+            def.kind != "file"
+                && index.idl_language(&def.location.file) == Some(IdlLanguage::OpenApi)
+        };
+        let mut oa_seeds = BTreeMap::<usize, f64>::new();
+        let mut push_oa = |id: usize, score: f64| {
+            if is_openapi_def(id) {
+                oa_seeds
+                    .entry(id)
+                    .and_modify(|curr| {
+                        if score > *curr {
+                            *curr = score;
+                        }
+                    })
+                    .or_insert(score);
+            }
+        };
+        for hit in hits.iter().take(3) {
+            if hit.score < top_score * 0.55 {
+                continue;
+            }
+            let Some(id) = graph::hit_definition(index, hit) else {
+                continue;
+            };
+            if is_openapi_def(id) {
+                push_oa(id, hit.score);
+                continue;
+            }
+            let def = &index.definitions[id];
+            if def.kind == "file" || def.test {
+                continue;
+            }
+            for edge in index.outgoing(id).chain(overlay.outgoing(id)) {
+                if is_openapi_def(edge.to) {
+                    push_oa(edge.to, hit.score * 0.95);
+                }
+            }
+        }
+        for piece in question.split_whitespace() {
+            let clean = piece.trim_matches(|ch: char| {
+                matches!(
+                    ch,
+                    '?' | '!' | '.' | ',' | ';' | '"' | '\'' | '`' | '(' | ')' | '[' | ']'
+                )
+            });
+            if clean.len() >= 2
+                && let Ok(id) = index.select(clean)
+            {
+                push_oa(id, top_score);
+            }
+        }
+        let mut ranked_oa: Vec<(usize, f64)> = oa_seeds.into_iter().collect();
+        ranked_oa.sort_by(|&(a_id, a_score), &(b_id, b_score)| {
+            b_score
+                .total_cmp(&a_score)
+                .then_with(|| {
+                    index.definitions[a_id]
+                        .location
+                        .cmp(&index.definitions[b_id].location)
+                })
+                .then(a_id.cmp(&b_id))
+        });
+        let top_oa_score = ranked_oa.first().map_or(0.0, |&(_, s)| s);
+        for (seed_id, seed_score) in ranked_oa
+            .into_iter()
+            .take(3)
+            .filter(|&(_, score)| score >= top_oa_score * 0.65)
+        {
+            let scale = (seed_score / top_score).clamp(0.25, 1.0);
+            push_anchor(seed_id, 0.95 * scale);
+            let mut visited = BTreeSet::from([seed_id]);
+            let mut queue = VecDeque::from([(seed_id, 0usize)]);
+            let mut cluster = vec![(0usize, seed_id)];
+            while let Some((curr, depth)) = queue.pop_front() {
+                if depth >= 2 || cluster.len() >= 8 {
+                    continue;
+                }
+                let mut neighbors: Vec<usize> = index
+                    .outgoing(curr)
+                    .map(|e| e.to)
+                    .chain(index.incoming(curr).filter_map(|e| e.from))
+                    .filter(|&nb| nb != curr && is_openapi_def(nb))
+                    .collect();
+                neighbors.sort_by_key(|&id| (&index.definitions[id].location, id));
+                neighbors.dedup();
+                for nb in neighbors {
+                    if visited.insert(nb) {
+                        cluster.push((depth + 1, nb));
+                        queue.push_back((nb, depth + 1));
+                        if cluster.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+            for &(depth, oid) in cluster.iter().filter(|&&(_, id)| id != seed_id).take(3) {
+                let w = if depth == 1 { 0.91 } else { 0.87 };
+                push_anchor(oid, w * scale);
+            }
+            let mut code_links = Vec::<(usize, usize)>::new();
+            for &(depth, oid) in &cluster {
+                for edge in index.incoming(oid).chain(overlay.incoming(oid)) {
+                    let Some(caller_id) = edge.from else {
+                        continue;
+                    };
+                    if caller_id == oid || is_openapi_def(caller_id) {
+                        continue;
+                    }
+                    let cdef = &index.definitions[caller_id];
+                    if cdef.kind == "file" || cdef.test {
+                        continue;
+                    }
+                    code_links.push((depth, caller_id));
+                }
+            }
+            code_links.sort_by_key(|&(d, id)| (d, &index.definitions[id].location, id));
+            code_links.dedup_by_key(|item| item.1);
+            let mut seen_files = HashSet::<&str>::new();
+            let mut picked = Vec::<usize>::new();
+            for &(_, code_id) in &code_links {
+                if seen_files.insert(index.definitions[code_id].location.file.as_str()) {
+                    picked.push(code_id);
+                    if picked.len() == 4 {
+                        break;
+                    }
+                }
+            }
+            for code_id in picked {
+                push_anchor(code_id, 0.92 * scale);
+                let cdef = &index.definitions[code_id];
+                if matches!(
+                    cdef.kind.as_str(),
+                    "struct" | "class" | "interface" | "type" | "enum" | "record"
+                ) && index.incoming(code_id).count() <= 16
+                {
+                    let mut fn_callers: Vec<usize> = index
+                        .incoming(code_id)
+                        .filter_map(|e| e.from)
+                        .filter(|&caller| {
+                            caller != code_id
+                                && !is_openapi_def(caller)
+                                && index.definitions[caller].kind != "file"
+                                && !index.definitions[caller].test
+                        })
+                        .collect();
+                    fn_callers.sort_by_key(|&id| (&index.definitions[id].location, id));
+                    fn_callers.dedup();
+                    for fn_id in fn_callers.into_iter().take(2) {
+                        push_anchor(fn_id, 0.89 * scale);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. SQL tables/views <-> Prisma `@@map` <-> ORM / Rust (`sqlx`/`diesel`/`sea_orm`)
+    //    data-layer anchoring for explicit `--graph` queries.
+    if explicit_graph && route_handlers.is_empty() {
+        let is_schema_table = |id: usize| {
+            let def = &index.definitions[id];
+            (matches!(def.kind.as_str(), "table" | "view")
+                && index.grammar(&def.location.file) == Some(Grammar::Sql))
+                || (matches!(def.kind.as_str(), "model" | "view")
+                    && index.idl_language(&def.location.file) == Some(IdlLanguage::Prisma))
+        };
+        let mut table_seeds = BTreeMap::<usize, f64>::new();
+        let mut push_table = |id: usize, score: f64| {
+            if is_schema_table(id) {
+                table_seeds
+                    .entry(id)
+                    .and_modify(|curr| {
+                        if score > *curr {
+                            *curr = score;
+                        }
+                    })
+                    .or_insert(score);
+            }
+        };
+        for hit in hits.iter().take(3) {
+            if hit.score < top_score * 0.55 {
+                continue;
+            }
+            let Some(id) = graph::hit_definition(index, hit) else {
+                continue;
+            };
+            if is_schema_table(id) {
+                push_table(id, hit.score);
+                for edge in index.outgoing(id).chain(overlay.outgoing(id)) {
+                    if edge.kind == Kind::Data && is_schema_table(edge.to) {
+                        push_table(edge.to, hit.score * 0.98);
+                    }
+                }
+                continue;
+            }
+            let def = &index.definitions[id];
+            if def.kind == "file" || def.test {
+                continue;
+            }
+            for edge in index.outgoing(id).chain(overlay.outgoing(id)) {
+                if edge.kind == Kind::Data && is_schema_table(edge.to) {
+                    push_table(edge.to, hit.score * 0.95);
+                }
+            }
+        }
+        for piece in question.split_whitespace() {
+            let clean = piece.trim_matches(|ch: char| {
+                matches!(
+                    ch,
+                    '?' | '!' | '.' | ',' | ';' | '"' | '\'' | '`' | '(' | ')' | '[' | ']'
+                )
+            });
+            if clean.len() >= 2
+                && let Ok(id) = index.select(clean)
+            {
+                push_table(id, top_score);
+                for edge in index.outgoing(id).chain(overlay.outgoing(id)) {
+                    if edge.kind == Kind::Data && is_schema_table(edge.to) {
+                        push_table(edge.to, top_score * 0.98);
+                    }
+                }
+            }
+        }
+        let mut ranked_tables: Vec<(usize, f64)> = table_seeds.into_iter().collect();
+        ranked_tables.sort_by(|&(a_id, a_score), &(b_id, b_score)| {
+            let a_sql = index.grammar(&index.definitions[a_id].location.file) == Some(Grammar::Sql);
+            let b_sql = index.grammar(&index.definitions[b_id].location.file) == Some(Grammar::Sql);
+            b_sql
+                .cmp(&a_sql)
+                .then_with(|| b_score.total_cmp(&a_score))
+                .then_with(|| {
+                    index.definitions[a_id]
+                        .location
+                        .cmp(&index.definitions[b_id].location)
+                })
+                .then(a_id.cmp(&b_id))
+        });
+        for (table_id, table_score) in ranked_tables.into_iter().take(2) {
+            let scale = (table_score / top_score).clamp(0.30, 1.0);
+            push_anchor(table_id, 0.95 * scale);
+            let mut data_users: Vec<usize> = index
+                .incoming(table_id)
+                .chain(overlay.incoming(table_id))
+                .filter(|edge| edge.kind == Kind::Data)
+                .filter_map(|edge| edge.from)
+                .filter(|&caller| {
+                    caller != table_id
+                        && index.definitions[caller].kind != "file"
+                        && !index.definitions[caller].test
+                })
+                .collect();
+            data_users.sort_by_key(|&id| (&index.definitions[id].location, id));
+            data_users.dedup();
+            // Prefer distinct files so Rust repo, TS ORM, and Prisma model all surface together.
+            let mut seen_files = HashSet::<&str>::new();
+            let mut picked_users = Vec::<usize>::new();
+            for &uid in &data_users {
+                if seen_files.insert(index.definitions[uid].location.file.as_str()) {
+                    picked_users.push(uid);
+                    if picked_users.len() == 4 {
+                        break;
+                    }
+                }
+            }
+            for uid in picked_users {
+                push_anchor(uid, 0.92 * scale);
+                let udef = &index.definitions[uid];
+                // Also pull 1-hop callers of repo/ORM handlers & models (e.g. handler -> repo -> SQL table).
+                if index.incoming(uid).count() <= 16
+                    && index.idl_language(&udef.location.file) != Some(IdlLanguage::Prisma)
+                {
+                    let mut callers: Vec<usize> = index
+                        .incoming(uid)
+                        .filter(|e| is_call(e.kind) || e.kind == Kind::Reference)
+                        .filter_map(|e| e.from)
+                        .filter(|&c| {
+                            c != uid
+                                && c != table_id
+                                && index.definitions[c].kind != "file"
+                                && !index.definitions[c].test
+                        })
+                        .collect();
+                    callers.sort_by_key(|&id| (&index.definitions[id].location, id));
+                    callers.dedup();
+                    for cid in callers.into_iter().take(1) {
+                        push_anchor(cid, 0.90 * scale);
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Protobuf `google.api.http` RPC anchoring for explicit `--graph` queries.
+    if explicit_graph && route_handlers.is_empty() && !overlay.proto_routes.is_empty() {
+        let proto_rpc_set: HashSet<usize> =
+            overlay.proto_routes.iter().map(|&(_, _, id)| id).collect();
+        let mut rpc_seeds = Vec::<usize>::new();
+        for hit in hits.iter().take(3) {
+            if hit.score < top_score * 0.55 {
+                continue;
+            }
+            if let Some(id) = graph::hit_definition(index, hit) {
+                if proto_rpc_set.contains(&id) && !rpc_seeds.contains(&id) {
+                    rpc_seeds.push(id);
+                } else {
+                    for edge in index.outgoing(id).chain(overlay.outgoing(id)) {
+                        if proto_rpc_set.contains(&edge.to) && !rpc_seeds.contains(&edge.to) {
+                            rpc_seeds.push(edge.to);
+                        }
+                    }
+                }
+            }
+        }
+        for rpc_id in rpc_seeds.into_iter().take(3) {
+            push_anchor(rpc_id, 0.95);
+            for edge in index.incoming(rpc_id).chain(overlay.incoming(rpc_id)) {
+                if let Some(caller) = edge.from
+                    && caller != rpc_id
+                    && index.definitions[caller].kind != "file"
+                    && !index.definitions[caller].test
+                {
+                    push_anchor(caller, 0.91);
+                }
+            }
+            for edge in index.outgoing(rpc_id).chain(overlay.outgoing(rpc_id)) {
+                if edge.to != rpc_id
+                    && index.definitions[edge.to].kind != "file"
+                    && !index.definitions[edge.to].test
+                {
+                    push_anchor(edge.to, 0.90);
+                }
+            }
+        }
+    }
+
+    graph::trace_in_with_overlay(index, overlay, question, &trace_hits)
 }
 
 /// Merges ranked hits with extra code-symbol graph seeds (deduplicated by
@@ -2269,12 +2707,18 @@ fn hit<'s>(
         );
         (text.lines().collect(), indexed)
     };
-    // A workspace line the redactor would hide is never quoted, as in `pack`. Log
-    // lines have already passed through the project's own redactor.
+    // A workspace line the redactor would hide — or a K8s Secret value line —
+    // is never quoted, as in `pack`. Log lines have already passed through the
+    // project's own redactor.
     let keys = if class == Class::Log {
         Vec::new()
     } else {
         justless_core::redact::private_key_lines(all_lines.iter().copied())
+    };
+    let k8s_secrets = if class == Class::Log {
+        Vec::new()
+    } else {
+        chunks::k8s_secret_value_lines(file, &all_lines)
     };
     let lines = candidates
         .iter()
@@ -2282,6 +2726,7 @@ fn hit<'s>(
         .filter(|&(number, line)| {
             class == Class::Log
                 || !(keys.get(number - 1) == Some(&true)
+                    || k8s_secrets.get(number - 1) == Some(&true)
                     || justless_core::redact::finds_secret(line))
         })
         .collect::<Vec<_>>();
@@ -2805,6 +3250,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
     let RankedLookup {
         ranking,
         index: cached_index,
+        overlay: cached_overlay,
         route_handlers,
         graph_seeds,
     } = rank_with_routes_and_seeds(workspace, &question, &options, want_graph)?;
@@ -2817,8 +3263,13 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
                 Some(index) => index,
                 None => Index::open(workspace)?,
             };
-            Some(trace_for_lookup(
+            let overlay = match cached_overlay {
+                Some(overlay) => overlay,
+                None => graph::GraphOverlay::build(workspace, &index),
+            };
+            Some(trace_for_lookup_with_overlay(
                 &index,
+                &overlay,
                 &question,
                 &seed_hits,
                 &route_handlers,
@@ -3681,6 +4132,7 @@ export class OrderService {
         let RankedLookup {
             ranking: limited,
             index: cached_index,
+            overlay: _,
             route_handlers,
             graph_seeds,
         } = rank_with_routes_and_seeds(
@@ -4959,6 +5411,522 @@ export class OrderService {
             assert!(
                 cpp_paths[0].end.name.ends_with("OrderService::create"),
                 "{cpp_paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave35_lookup_k8s_makefile_package_json_and_secret_safety_warm_cold() {
+        assert_eq!(LOOKUP_VERSION, 8);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        };
+
+        let canary_b64 = ["c2Vj", "cmV0", "X2Nh", "bmFy", "eV92", "YWx1", "ZQ=="].concat();
+        let canary_val = "canary_x9k2_m4p7_val";
+        let tfvars_val = "canary_tfvars_9z3q_4k2m";
+        let tfstate_val = "canary_tfstate_val_8p1r";
+        let dyn_val = format!("{}_{}", "ghp", "A".repeat(36));
+
+        write(
+            "k8s/billing.yaml",
+            &format!(
+                concat!(
+                    "apiVersion: apps/v1\n",
+                    "kind: Deployment\n",
+                    "metadata:\n",
+                    "  name: billing-api\n",
+                    "  namespace: prod\n",
+                    "spec:\n",
+                    "  replicas: 3\n",
+                    "  template:\n",
+                    "    spec:\n",
+                    "      containers:\n",
+                    "        - name: billing-worker\n",
+                    "          image: ghcr.io/acme/billing-api:1.4\n",
+                    "          ports:\n",
+                    "            - containerPort: 8080\n",
+                    "---\n",
+                    "apiVersion: networking.k8s.io/v1\n",
+                    "kind: Ingress\n",
+                    "metadata:\n",
+                    "  name: billing-ingress\n",
+                    "  namespace: prod\n",
+                    "spec:\n",
+                    "  rules:\n",
+                    "    - host: api.acme.test\n",
+                    "      http:\n",
+                    "        paths:\n",
+                    "          - path: /api/orders\n",
+                    "            pathType: Prefix\n",
+                    "---\n",
+                    "apiVersion: v1\n",
+                    "kind: Secret\n",
+                    "metadata:\n",
+                    "  name: billing-db-creds\n",
+                    "  namespace: prod\n",
+                    "type: Opaque\n",
+                    "data:\n",
+                    "  DATABASE_URL: {b64}\n",
+                    "stringData:\n",
+                    "  API_KEY: {plain}\n",
+                    "  GH_TOKEN: {tok}\n",
+                ),
+                b64 = canary_b64,
+                plain = canary_val,
+                tok = dyn_val,
+            ),
+        );
+        write(
+            "Makefile",
+            concat!(
+                "REGISTRY ?= ghcr.io/acme\n",
+                ".PHONY: build test-integration docker-build\n\n",
+                "build:\n",
+                "\tcargo build --release\n\n",
+                "test-integration: build\n",
+                "\tcargo test --test integration\n\n",
+                "docker-build:\n",
+                "\tdocker build -t $(REGISTRY)/billing-api .\n",
+            ),
+        );
+        write(
+            "package.json",
+            r#"{
+  "name": "@acme/billing-web",
+  "version": "1.2.0",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "exports": {
+    ".": "./dist/index.mjs",
+    "./client": "./dist/client.mjs"
+  },
+  "scripts": {
+    "build": "vite build",
+    "test:e2e": "playwright test"
+  }
+}
+"#,
+        );
+        write(
+            "package-lock.json",
+            "{\n  \"name\": \"lock\",\n  \"packages\": { \"docker-build\": {} }\n}\n",
+        );
+        write(
+            "infra/main.tf",
+            "resource \"aws_s3_bucket\" \"billing_archive\" {\n  bucket = \"acme-billing\"\n}\n\nvariable \"env_name\" {\n  default = \"prod\"\n}\n",
+        );
+        write(
+            "infra/prod.tfvars",
+            &format!("{}_word = \"{tfvars_val}\"\n", "db_pass"),
+        );
+        write(
+            "terraform.tfstate",
+            &format!("{{\"serial\": 1, \"outputs\": {{\"val\": \"{tfstate_val}\"}}}}\n"),
+        );
+        write(".env", &format!("API_TOKEN={dyn_val}\n"));
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let opts = Options {
+            limit: 8,
+            logs: false,
+        };
+
+        // 1. K8s Deployment & Ingress queries hit the exact manifest documents!
+        let deploy_rank = rank(&workspace, "k8s deployment billing-api", &opts).unwrap();
+        assert_eq!(deploy_rank.hits[0].location.file, "k8s/billing.yaml");
+        assert_eq!(deploy_rank.hits[0].kind, "deployment");
+        assert_eq!(deploy_rank.hits[0].name, "prod/billing-api");
+
+        let ingress_rank = rank(&workspace, "ingress /api/orders", &opts).unwrap();
+        assert_eq!(ingress_rank.hits[0].location.file, "k8s/billing.yaml");
+        assert_eq!(ingress_rank.hits[0].kind, "ingress");
+        assert_eq!(ingress_rank.hits[0].name, "prod/billing-ingress");
+
+        // 2. K8s Secret: key name hits metadata-only chunk, ZERO secret values ever appear or match!
+        let sec_key_rank = rank(&workspace, "billing-db-creds DATABASE_URL", &opts).unwrap();
+        assert_eq!(sec_key_rank.hits[0].kind, "secret");
+        assert_eq!(sec_key_rank.hits[0].name, "prod/billing-db-creds");
+        let sec_rendered = render_text(&sec_key_rank, 4096);
+        for forbidden in [canary_b64.as_str(), canary_val, &dyn_val] {
+            assert!(
+                !sec_rendered.contains(forbidden),
+                "K8s secret value leaked into rendered lookup output:\n{sec_rendered}"
+            );
+        }
+        for canary_query in [canary_val, tfvars_val, tfstate_val] {
+            let r = rank(&workspace, canary_query, &opts).unwrap();
+            assert!(
+                r.hits.is_empty(),
+                "secret value query `{canary_query}` must return zero hits, got: {:?}",
+                r.hits.iter().map(|h| &h.location.file).collect::<Vec<_>>()
+            );
+        }
+
+        // 3. Makefile target query hits exact `docker-build` target.
+        let mk_rank = rank(&workspace, "makefile target docker-build", &opts).unwrap();
+        assert_eq!(mk_rank.hits[0].source, Source::Code);
+        assert_eq!(mk_rank.hits[0].location.file, "Makefile");
+        assert_eq!(mk_rank.hits[0].kind, "target");
+        assert_eq!(mk_rank.hits[0].name, "docker-build");
+
+        // 4. package.json script query hits exact `scripts.test:e2e` and `scripts.build`.
+        let e2e_rank = rank(&workspace, "package.json scripts.test:e2e", &opts).unwrap();
+        assert_eq!(e2e_rank.hits[0].location.file, "package.json");
+        assert_eq!(e2e_rank.hits[0].kind, "script");
+        assert_eq!(e2e_rank.hits[0].name, "scripts.test:e2e");
+
+        let build_rank = rank(&workspace, "package.json scripts.build", &opts).unwrap();
+        assert_eq!(build_rank.hits[0].location.file, "package.json");
+        assert_eq!(build_rank.hits[0].kind, "script");
+        assert_eq!(build_rank.hits[0].name, "scripts.build");
+
+        // 5. Warm vs cold parity after incremental edit to Makefile.
+        write(
+            "Makefile",
+            concat!(
+                "REGISTRY ?= ghcr.io/acme\n",
+                ".PHONY: build release-image\n\n",
+                "build:\n",
+                "\tcargo build --release\n\n",
+                "release-image:\n",
+                "\tdocker build -t $(REGISTRY)/billing-api:v2 .\n",
+            ),
+        );
+        let warm = rank(&workspace, "makefile target release-image", &opts).unwrap();
+        let warm_text = render_text(&warm, 4096);
+        assert_eq!(warm.hits[0].name, "release-image");
+        fs::remove_dir_all(workspace.state.join("lookup")).unwrap();
+        let cold = rank(&workspace, "makefile target release-image", &opts).unwrap();
+        let cold_text = render_text(&cold, 4096);
+        assert_eq!(warm_text, cold_text, "warm/cold parity mismatch");
+    }
+
+    #[test]
+    fn wave35_lookup_graph_openapi_webhooks_proto_http_prisma_sql_and_nextjs_sveltekit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        };
+
+        // Rust crate with `sqlx::query!` -> `purchase_orders`, plus webhook handler matching OpenAPI 3.1.
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"orders_svc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "src/lib.rs",
+            "pub mod repo;\npub mod handler;\npub mod webhooks;\n",
+        );
+        write(
+            "src/repo.rs",
+            concat!(
+                "pub async fn load_purchase_orders() {\n",
+                "    let _ = sqlx::query!(\"SELECT id FROM purchase_orders\");\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/handler.rs",
+            concat!(
+                "use crate::repo::load_purchase_orders;\n",
+                "pub async fn rust_orders_handler() {\n",
+                "    load_purchase_orders().await;\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/webhooks.rs",
+            concat!(
+                "pub struct OrderWebhookPayload { pub id: String }\n",
+                "pub fn on_order_created_webhook(_p: OrderWebhookPayload) {}\n",
+            ),
+        );
+
+        // OpenAPI 3.1 YAML with `webhooks` (`orderCreated`) + `/v1/grpc/orders/{id}`
+        // matching Protobuf `google.api.http`.
+        write(
+            "api/openapi.yaml",
+            concat!(
+                "openapi: 3.1.0\n",
+                "info:\n",
+                "  title: Orders Webhooks & gRPC Gateway\n",
+                "  version: 1.0.0\n",
+                "paths:\n",
+                "  /v1/grpc/orders/{id}:\n",
+                "    get:\n",
+                "      operationId: getGrpcOrder\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+                "webhooks:\n",
+                "  orderCreated:\n",
+                "    post:\n",
+                "      operationId: onOrderCreatedWebhook\n",
+                "      requestBody:\n",
+                "        content:\n",
+                "          application/json:\n",
+                "            schema:\n",
+                "              $ref: '#/components/schemas/OrderWebhookPayload'\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+                "components:\n",
+                "  schemas:\n",
+                "    OrderWebhookPayload:\n",
+                "      type: object\n",
+            ),
+        );
+        // OpenAPI 3.1 JSON with reusable `components.pathItems` bound to `/api/orders/{id}`.
+        write(
+            "api/orders.openapi.json",
+            r##"{
+  "openapi": "3.1.0",
+  "info": { "title": "Orders REST", "version": "1.0.0" },
+  "paths": {
+    "/api/orders/{id}": {
+      "$ref": "#/components/pathItems/OrderById"
+    }
+  },
+  "components": {
+    "pathItems": {
+      "OrderById": {
+        "get": {
+          "operationId": "getOrderById",
+          "responses": {
+            "200": {
+              "description": "ok",
+              "content": {
+                "application/json": {
+                  "schema": { "$ref": "#/components/schemas/OrderDto" }
+                }
+              }
+            }
+          }
+        },
+        "post": {
+          "operationId": "updateOrderById",
+          "responses": { "200": { "description": "ok" } }
+        }
+      }
+    },
+    "schemas": {
+      "OrderDto": { "type": "object" }
+    }
+  }
+}
+"##,
+        );
+
+        // Protobuf with `google.api.http` REST route binding.
+        write(
+            "proto/orders.proto",
+            concat!(
+                "syntax = \"proto3\";\n",
+                "package acme.orders.v1;\n",
+                "service OrderGrpcService {\n",
+                "  rpc GetGrpcOrder(GetGrpcOrderReq) returns (GrpcOrder) {\n",
+                "    option (google.api.http) = {\n",
+                "      get: \"/v1/grpc/orders/{id}\"\n",
+                "    };\n",
+                "  }\n",
+                "}\n",
+                "message GetGrpcOrderReq { string id = 1; }\n",
+                "message GrpcOrder { string id = 1; }\n",
+            ),
+        );
+
+        // SQL schema + Prisma `@@map("purchase_orders")` (different model name `OrderRecord`!).
+        write(
+            "db/schema.sql",
+            "CREATE TABLE purchase_orders (id INT PRIMARY KEY, total INT);\n",
+        );
+        write(
+            "prisma/schema.prisma",
+            concat!(
+                "model OrderRecord {\n",
+                "  id Int @id\n",
+                "  @@map(\"purchase_orders\")\n",
+                "}\n",
+            ),
+        );
+
+        // TypeScript ORM, Next.js App Router, SvelteKit `+server.ts`, and frontend callers.
+        write(
+            "src/orders.ts",
+            concat!(
+                "export function listOrdersOrm(db: any) {\n",
+                "  return db.selectFrom(\"purchase_orders\").selectAll();\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/app/(shop)/api/orders/[id]/route.ts",
+            concat!(
+                "export async function GET(req: Request) { return Response.json({}); }\n",
+                "export async function POST(req: Request) { return Response.json({}); }\n",
+            ),
+        );
+        write(
+            "src/routes/(shop)/api/items/[id]/+server.ts",
+            "export async function GET() { return Response.json({}); }\n",
+        );
+        write(
+            "src/web/client.ts",
+            concat!(
+                "export async function fetchOrderNext(id: string) {\n",
+                "  return fetch(`/api/orders/${id}`);\n",
+                "}\n",
+                "export async function fetchItemSvelte(id: string) {\n",
+                "  return fetch(`/api/items/${id}`);\n",
+                "}\n",
+                "export async function fetchGrpcRest(id: string) {\n",
+                "  return fetch(`/v1/grpc/orders/${id}`);\n",
+                "}\n",
+            ),
+        );
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let opts = Options {
+            limit: 8,
+            logs: false,
+        };
+        let index = Index::open(&workspace).unwrap();
+        let overlay = graph::GraphOverlay::build(&workspace, &index);
+        let run_graph = |q: &str| {
+            let ranked = rank_with_routes_and_seeds(&workspace, q, &opts, true).unwrap();
+            let merged = merge_graph_seeds(&ranked.ranking.hits, &ranked.graph_seeds);
+            let paths = trace_for_lookup_with_overlay(
+                &index,
+                &overlay,
+                q,
+                &merged,
+                &ranked.route_handlers,
+                true,
+            );
+            (ranked.ranking, paths)
+        };
+
+        // 1. OpenAPI 3.1 `webhooks` (`orderCreated`) links Rust handler -> webhook endpoint -> schema!
+        let (wh_rank, wh_paths) = run_graph("openapi webhook orderCreated");
+        assert!(
+            wh_rank
+                .hits
+                .iter()
+                .any(|h| h.location.file == "api/openapi.yaml"
+                    && h.name == "onOrderCreatedWebhook"),
+            "missing webhook hit via event name `orderCreated`: {:?}",
+            wh_rank.hits.iter().map(|h| (&h.location.file, &h.name)).collect::<Vec<_>>()
+        );
+        let wh_rendered = graph::render_section(&wh_paths, true, 8192);
+        assert!(
+            wh_rendered.contains("onOrderCreatedWebhook")
+                && wh_rendered.contains("OrderWebhookPayload")
+                && wh_rendered.contains("on_order_created_webhook"),
+            "expected webhook handler <-> OpenAPI webhook <-> schema path:\n{wh_rendered}"
+        );
+
+        // 2. Protobuf `google.api.http` REST route connects gRPC RPC <-> OpenAPI (and REST caller when TS available)!
+        let (grpc_rank, grpc_paths) = run_graph("GET /v1/grpc/orders/{id}");
+        assert!(
+            grpc_rank
+                .hits
+                .iter()
+                .any(|h| h.location.file == "proto/orders.proto"
+                    && h.name == "OrderGrpcService::GetGrpcOrder"),
+            "missing Protobuf RPC hit for google.api.http route: {:?}",
+            grpc_rank
+                .hits
+                .iter()
+                .map(|h| (&h.location.file, &h.name))
+                .collect::<Vec<_>>()
+        );
+        let grpc_rendered = graph::render_section(&grpc_paths, true, 8192);
+        assert!(
+            grpc_rendered.contains("GetGrpcOrder") && grpc_rendered.contains("getGrpcOrder"),
+            "expected Protobuf RPC <-> OpenAPI route path:\n{grpc_rendered}"
+        );
+        if Grammar::TypeScript.is_available() {
+            assert!(
+                grpc_rendered.contains("fetchGrpcRest"),
+                "expected REST caller fetchGrpcRest <-> Protobuf RPC path:\n{grpc_rendered}"
+            );
+        }
+
+        // 3. Prisma `@@map("purchase_orders")` + Rust `sqlx` + TS ORM -> SQL table `--graph`!
+        if Grammar::Sql.is_available() {
+            let (_, sql_paths) = run_graph("purchase_orders table rust handler");
+            let sql_rendered = graph::render_section(&sql_paths, true, 8192);
+            assert!(
+                sql_rendered.contains("purchase_orders")
+                    && sql_rendered.contains("load_purchase_orders")
+                    && sql_rendered.contains("rust_orders_handler"),
+                "expected Rust handler -> sqlx repo -> purchase_orders path:\n{sql_rendered}"
+            );
+            assert!(
+                sql_rendered.contains("OrderRecord") || {
+                    let (_, p_paths) =
+                        run_graph("how does OrderRecord connect to purchase_orders?");
+                    p_paths.iter().any(|p| {
+                        p.directed
+                            && p.start.name == "OrderRecord"
+                            && p.end.name == "purchase_orders"
+                    })
+                },
+                "expected Prisma @@map OrderRecord -> purchase_orders path:\n{sql_rendered}"
+            );
+            if Grammar::TypeScript.is_available() {
+                let (_, orm_paths) =
+                    run_graph("how does listOrdersOrm connect to purchase_orders?");
+                assert!(
+                    orm_paths.iter().any(|p| p.directed
+                        && p.start.name == "listOrdersOrm"
+                        && p.end.name == "purchase_orders"),
+                    "expected TS ORM -> purchase_orders path: {orm_paths:?}"
+                );
+            }
+        }
+
+        // 4. Next.js App Router & SvelteKit `--graph` route queries!
+        if Grammar::TypeScript.is_available() {
+            let (_, next_paths) = run_graph("GET /api/orders/{id}");
+            let next_rendered = graph::render_section(&next_paths, true, 8192);
+            assert!(
+                next_rendered.contains("fetchOrderNext")
+                    && next_rendered.contains("route.ts")
+                    && next_rendered.contains("getOrderById"),
+                "expected Next.js fetch <-> route.ts GET <-> OpenAPI pathItem path:\n{next_rendered}"
+            );
+            assert!(
+                !next_rendered.contains("updateOrderById"),
+                "mismatched POST handler must not pollute GET /api/orders/{{id}} graph:\n{next_rendered}"
+            );
+
+            let (_, sk_paths) = run_graph("GET /api/items/{id}");
+            let sk_rendered = graph::render_section(&sk_paths, true, 8192);
+            assert!(
+                sk_rendered.contains("fetchItemSvelte") && sk_rendered.contains("+server.ts"),
+                "expected SvelteKit fetch <-> +server.ts GET path:\n{sk_rendered}"
             );
         }
     }

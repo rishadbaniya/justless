@@ -571,9 +571,31 @@ fn is_identifier_hint(token: &str) -> bool {
         let mut count = 0usize;
         let valid = token.split('.').all(|part| {
             count += 1;
-            !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':'))
+                && !part.starts_with(':')
+                && !part.ends_with(':')
+                && !part
+                    .rsplit_once(':')
+                    .is_some_and(|(_, tail)| tail.bytes().all(|b| b.is_ascii_digit()))
         });
         return count >= 2 && valid && !is_path_hint(token);
+    }
+    if token.contains(':') && !token.contains('/') {
+        let mut parts = token.split(':');
+        let valid = parts.clone().count() >= 2
+            && parts.all(|part| {
+                !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            })
+            && token
+                .rsplit_once(':')
+                .is_some_and(|(_, tail)| !tail.bytes().all(|b| b.is_ascii_digit()));
+        return valid;
     }
     if token.contains('_') && token.chars().any(char::is_alphanumeric) {
         return true;
@@ -1053,6 +1075,28 @@ mod tests {
         assert!(bazel_q.terms.contains(&"pkg::unittest".to_owned()));
         assert_eq!(normalize_qualified("//pkg:unit_test"), "pkg::unittest");
         assert_eq!(normalize_qualified("user/signedup"), "user::signedup");
+
+        // npm scripts (`scripts.build`, `scripts.test:e2e`, `test:e2e`) and Makefile
+        // hyphenated targets (`docker-build`) count as identifier hints without
+        // confusing `host:port` or `file:line`.
+        let npm_q =
+            Question::parse("package.json scripts.test:e2e scripts.build test:e2e").unwrap();
+        assert_eq!(npm_q.path_hints, ["package.json"]);
+        assert_eq!(
+            npm_q.identifiers,
+            ["scripts.test:e2e", "scripts.build", "test:e2e"]
+        );
+        assert!(npm_q.terms.contains(&"scripts::test".to_owned()));
+        assert!(npm_q.terms.contains(&"test::e2e".to_owned()));
+        assert!(npm_q.terms.contains(&"scripts::build".to_owned()));
+
+        let make_q = Question::parse("makefile target docker-build").unwrap();
+        assert_eq!(make_q.identifiers, ["docker-build"]);
+        assert!(make_q.path_hints.is_empty());
+
+        let host_port = Question::parse("localhost:8080").unwrap();
+        assert!(host_port.identifiers.is_empty());
+        assert!(host_port.path_hints.is_empty());
 
         for ext in [
             "zig", "ex", "exs", "c", "h", "hpp", "hh", "hxx", "cc", "cpp", "cxx", "bzl", "cmake",

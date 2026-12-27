@@ -475,9 +475,9 @@ impl Store<'_> {
         let mut files = BTreeMap::new();
         let mut jobs = Vec::new();
         for file in candidates {
-            // `lookup` can run without approval, so credentials files never reach it,
-            // as for `find`.
-            if justless_core::text::secret_path(std::path::Path::new(&file)) {
+            // `lookup` can run without approval, so credentials, dotenv, and
+            // Terraform variable/state files never reach it.
+            if chunks::is_secret_file(&file) {
                 continue;
             }
             // lstat rather than a canonical path check: canonicalizing every file

@@ -2,12 +2,13 @@
 //! section, configuration block or text window.
 
 use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use justless_syntax::config_outline;
 use justless_syntax::idl_graph::{self, IdlLanguage};
-use justless_syntax::polyglot::{Grammar, Parsers};
-use justless_syntax::rust_syntax;
+use justless_syntax::polyglot::{self, Grammar, Parsers};
+use justless_syntax::rust_syntax::{self, HttpMethod, Kind};
 
 /// Field order inside a posting: name, signature, doc comments, body, path.
 pub const NAME: usize = 0;
@@ -122,6 +123,7 @@ const DATA_EXTENSIONS: &[&str] = &["csv", "tsv", "jsonl", "ndjson", "lock", "svg
 const LOCKFILES: &[&str] = &[
     "Cargo.lock",
     "package-lock.json",
+    "npm-shrinkwrap.json",
     "yarn.lock",
     "pnpm-lock.yaml",
     "poetry.lock",
@@ -129,6 +131,34 @@ const LOCKFILES: &[&str] = &[
     "go.sum",
     "composer.lock",
 ];
+
+/// Whether `file` is a credential, dotenv, kubeconfig, or Terraform
+/// variable/state file that must NEVER be indexed into `lookup` chunks or
+/// quoted in snippets.
+pub(crate) fn is_secret_file(file: &str) -> bool {
+    if justless_core::text::secret_path(Path::new(file)) {
+        return true;
+    }
+    let parts: Vec<String> = file
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let Some(name) = parts.last() else {
+        return false;
+    };
+    parts.iter().any(|part| part == "terraform.tfstate.d")
+        || name == ".tfvars"
+        || name.ends_with(".tfvars")
+        || name.contains(".tfvars.")
+        || name == "terraform.tfstate"
+        || name.starts_with("terraform.tfstate.")
+        || name.ends_with(".tfstate")
+        || name.contains(".tfstate.")
+        || name == "kubeconfig"
+        || name.starts_with("kubeconfig.")
+        || name.ends_with(".kubeconfig")
+}
 
 fn file_name(file: &str) -> &str {
     file.rsplit('/').next().unwrap_or(file)
@@ -156,6 +186,9 @@ fn ends_with_ignore_ascii_case(text: &str, suffix: &[u8]) -> bool {
 }
 
 fn grammar_for(file: &str, text: &str) -> Option<Grammar> {
+    if is_secret_file(file) {
+        return None;
+    }
     Grammar::detect(file, text).or_else(|| {
         (extension(file) == "hh" && Grammar::Cpp.is_available()).then_some(Grammar::Cpp)
     })
@@ -166,6 +199,13 @@ fn is_bazel_build_file(file: &str) -> bool {
         file_name(file).to_ascii_lowercase().as_str(),
         "build" | "build.bazel" | "buck"
     )
+}
+
+fn is_makefile(file: &str) -> bool {
+    let lower = file_name(file).to_ascii_lowercase();
+    matches!(lower.as_str(), "makefile" | "gnumakefile")
+        || lower.starts_with("makefile.")
+        || extension(file) == "mk"
 }
 
 fn is_build_file(file: &str) -> bool {
@@ -181,6 +221,28 @@ fn is_build_file(file: &str) -> bool {
             | "buck"
             | "cmakelists.txt"
     ) || matches!(ext.as_str(), "bzl" | "cmake")
+        || is_makefile(file)
+}
+
+fn is_terraform_file(file: &str) -> bool {
+    !is_secret_file(file) && matches!(extension(file).as_str(), "tf" | "tofu" | "hcl")
+}
+
+fn is_package_json_file(file: &str) -> bool {
+    file_name(file).eq_ignore_ascii_case("package.json")
+}
+
+fn is_yaml_file(file: &str) -> bool {
+    matches!(extension(file).as_str(), "yaml" | "yml")
+}
+
+fn is_docker_compose_file(file: &str) -> bool {
+    let lower = file_name(file).to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "docker-compose.yml" | "docker-compose.yaml" | "compose.yml" | "compose.yaml"
+    ) || ((lower.starts_with("docker-compose.") || lower.starts_with("compose."))
+        && (lower.ends_with(".yml") || lower.ends_with(".yaml")))
 }
 
 fn compute_line_starts(text: &str) -> Vec<usize> {
@@ -201,6 +263,9 @@ fn line_number(line_starts: &[usize], byte_offset: usize) -> usize {
 
 /// How a file is chunked and how its results rank.
 pub fn classify(file: &str, text: &str, lines: usize) -> Class {
+    if is_secret_file(file) {
+        return Class::Data;
+    }
     let name = file_name(file);
     let extension = extension(file);
     let is_idl = IdlLanguage::detect(file, text).is_some();
@@ -209,7 +274,7 @@ pub fn classify(file: &str, text: &str, lines: usize) -> Class {
         || ends_with_ignore_ascii_case(name, b"-lock.json")
         || LOCKFILES.contains(&name)
         || text.len() > 300 * lines.max(1)
-        || (!is_idl && extension == "json" && lines > 400)
+        || (!is_idl && !is_package_json_file(file) && extension == "json" && lines > 400)
     {
         Class::Data
     } else if matches!(extension.as_str(), "md" | "markdown" | "mdx") {
@@ -218,6 +283,7 @@ pub fn classify(file: &str, text: &str, lines: usize) -> Class {
         || grammar_for(file, text).is_some()
         || is_idl
         || is_build_file(file)
+        || is_terraform_file(file)
     {
         Class::Code
     } else {
@@ -258,6 +324,9 @@ fn is_blank(line: &str) -> bool {
 
 /// The chunks of one file, in line order. `parsers` is reused across files.
 pub fn chunk<'a>(file: &str, text: &'a str, parsers: &mut Parsers) -> Vec<Chunk<'a>> {
+    if is_secret_file(file) {
+        return Vec::new();
+    }
     let lines = text.lines().collect::<Vec<_>>();
     if lines.is_empty() {
         return Vec::new();
@@ -271,7 +340,10 @@ pub fn chunk<'a>(file: &str, text: &'a str, parsers: &mut Parsers) -> Vec<Chunk<
             Some(None) => return data(file, &lines),
             None => plain(file, &lines, Class::Code),
         },
-        Class::Text | Class::Log => plain(file, &lines, Class::Text),
+        Class::Text | Class::Log => match structured_config(file, text, &lines) {
+            Some(chunks) => chunks,
+            None => plain(file, &lines, Class::Text),
+        },
     };
     if chunks.len() > MAX_CHUNKS {
         data(file, &lines)
@@ -282,6 +354,9 @@ pub fn chunk<'a>(file: &str, text: &'a str, parsers: &mut Parsers) -> Vec<Chunk<
 
 /// The chunks of a file split like plain text, for a file whose parser failed.
 pub fn plain_text<'a>(file: &str, text: &'a str) -> Vec<Chunk<'a>> {
+    if is_secret_file(file) {
+        return Vec::new();
+    }
     let lines = text.lines().collect::<Vec<_>>();
     if lines.is_empty() {
         return Vec::new();
@@ -314,6 +389,9 @@ struct Definition {
     display: String,
     kind: String,
     test: bool,
+    /// When true (e.g. a sensitive Makefile or HCL assignment stripped by
+    /// `config_outline`), index only `NAME` and `DOC`, never signature/body values.
+    hide_body: bool,
 }
 
 fn push_term_token(buf: &mut String, token: &str) {
@@ -326,7 +404,279 @@ fn push_term_token(buf: &mut String, token: &str) {
     buf.push_str(token);
 }
 
-fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> Vec<Definition> {
+/// Maps 1-based line ranges of OpenAPI 3.1 `webhooks:` entries and
+/// `components.pathItems:` entries to `("webhook" | "pathitem", key_name)` so
+/// lookup indexes webhook event names (e.g. `orderCreated`) and reusable
+/// pathItem names into the endpoint's searchable terms even when an explicit
+/// `operationId` overrides the endpoint display name.
+fn openapi_enclosing_context(lines: &[&str]) -> Vec<(usize, usize, &'static str, String)> {
+    let first_non_empty = lines
+        .iter()
+        .map(|l| l.trim_start_matches('\u{feff}').trim_start())
+        .find(|l| !l.is_empty());
+    if first_non_empty.is_some_and(|l| l.starts_with('{')) {
+        return openapi_json_enclosing_context(lines);
+    }
+    openapi_yaml_enclosing_context(lines)
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+            }
+            Some(b'\'') => {
+                if b == b'\'' {
+                    quote = None;
+                }
+            }
+            _ => match b {
+                b'"' | b'\'' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b':' | b'-') => {
+                    quote = Some(b);
+                }
+                b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => {
+                    return &line[..i];
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    line
+}
+
+fn yaml_unquote(s: &str) -> &str {
+    let s = s.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn yaml_key_val(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if matches!(bytes[0], b'"' | b'\'') {
+        let q = bytes[0];
+        let mut i = 1;
+        while i < bytes.len() {
+            if q == b'"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                let after = trimmed[i + 1..].trim_start();
+                let rest = after.strip_prefix(':')?;
+                if rest.is_empty() || rest.starts_with([' ', '\t']) {
+                    return Some((&trimmed[1..i], rest.trim()));
+                }
+                return None;
+            }
+            i += 1;
+        }
+        return None;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' && (idx + 1 == bytes.len() || matches!(bytes[idx + 1], b' ' | b'\t')) {
+            let k = trimmed[..idx].trim();
+            if !k.is_empty() && !k.starts_with(['-', '{', '[', '?']) {
+                return Some((k, trimmed[idx + 1..].trim()));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn yaml_indent(line: &str) -> usize {
+    line.bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count()
+}
+
+fn openapi_yaml_enclosing_context(lines: &[&str]) -> Vec<(usize, usize, &'static str, String)> {
+    let mut out = Vec::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Sec {
+        None,
+        Webhooks,
+        Components,
+        PathItems,
+    }
+    let mut sec = Sec::None;
+    let mut path_items_indent = 0usize;
+    let mut entry_indent: Option<usize> = None;
+    let mut active: Option<(usize, &'static str, String)> = None;
+
+    let close = |active: &mut Option<(usize, &'static str, String)>,
+                 end_line: usize,
+                 out: &mut Vec<(usize, usize, &'static str, String)>| {
+        if let Some((start, tag, key)) = active.take()
+            && end_line >= start
+        {
+            out.push((start, end_line, tag, key));
+        }
+    };
+
+    for (idx, &raw) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let line = if idx == 0 {
+            raw.strip_prefix('\u{feff}').unwrap_or(raw)
+        } else {
+            raw
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = yaml_indent(line);
+        if indent == 0 {
+            close(&mut active, line_no.saturating_sub(1), &mut out);
+            entry_indent = None;
+            sec = match yaml_key_val(line).map(|(k, _)| k) {
+                Some("webhooks") => Sec::Webhooks,
+                Some("components") => Sec::Components,
+                _ => Sec::None,
+            };
+            continue;
+        }
+        match sec {
+            Sec::None => {}
+            Sec::Components => {
+                if let Some((k, _)) = yaml_key_val(line)
+                    && k == "pathItems"
+                {
+                    sec = Sec::PathItems;
+                    path_items_indent = indent;
+                    entry_indent = None;
+                }
+            }
+            Sec::PathItems => {
+                if indent <= path_items_indent {
+                    close(&mut active, line_no.saturating_sub(1), &mut out);
+                    entry_indent = None;
+                    if let Some((k, _)) = yaml_key_val(line)
+                        && k == "pathItems"
+                    {
+                        path_items_indent = indent;
+                    } else {
+                        sec = Sec::Components;
+                    }
+                    continue;
+                }
+                let target_ind = *entry_indent.get_or_insert(indent);
+                if indent == target_ind {
+                    close(&mut active, line_no.saturating_sub(1), &mut out);
+                    if let Some((k, _)) = yaml_key_val(line)
+                        && !k.starts_with('$')
+                    {
+                        active = Some((line_no, "pathitem", k.to_owned()));
+                    }
+                }
+            }
+            Sec::Webhooks => {
+                let target_ind = *entry_indent.get_or_insert(indent);
+                if indent == target_ind {
+                    close(&mut active, line_no.saturating_sub(1), &mut out);
+                    if let Some((k, _)) = yaml_key_val(line)
+                        && !k.starts_with('$')
+                    {
+                        active = Some((line_no, "webhook", k.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    close(&mut active, lines.len(), &mut out);
+    out
+}
+
+fn openapi_json_enclosing_context(lines: &[&str]) -> Vec<(usize, usize, &'static str, String)> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut webhooks_depth: Option<usize> = None;
+    let mut components_depth: Option<usize> = None;
+    let mut path_items_depth: Option<usize> = None;
+    let mut active: Option<(usize, usize, &'static str, String)> = None;
+
+    for (idx, &raw) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let line = if idx == 0 {
+            raw.strip_prefix('\u{feff}').unwrap_or(raw)
+        } else {
+            raw
+        };
+        let trimmed = line.trim();
+        let entry_key = trimmed.strip_prefix('"').and_then(|rest| {
+            let end = rest.find('"')?;
+            let after = rest[end + 1..].trim_start();
+            after.starts_with(':').then(|| &rest[..end])
+        });
+        let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+        let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+
+        if let Some(key) = entry_key {
+            if depth == 1 && key == "webhooks" && opens > closes {
+                webhooks_depth = Some(depth + opens - closes);
+            } else if depth == 1 && key == "components" && opens > closes {
+                components_depth = Some(depth + opens - closes);
+            } else if components_depth == Some(depth) && key == "pathItems" && opens > closes {
+                path_items_depth = Some(depth + opens - closes);
+            } else if webhooks_depth == Some(depth) && !key.starts_with('$') {
+                active = Some((line_no, depth, "webhook", key.to_owned()));
+            } else if path_items_depth == Some(depth) && !key.starts_with('$') {
+                active = Some((line_no, depth, "pathitem", key.to_owned()));
+            }
+        }
+
+        depth = depth.saturating_add(opens).saturating_sub(closes);
+        if let Some((start, entry_depth, _, _)) = &active
+            && depth <= *entry_depth
+            && line_no >= *start
+        {
+            let (start, _, tag, key) = active.take().unwrap();
+            out.push((start, line_no, tag, key));
+        }
+        if webhooks_depth.is_some_and(|d| depth < d) {
+            webhooks_depth = None;
+        }
+        if path_items_depth.is_some_and(|d| depth < d) {
+            path_items_depth = None;
+        }
+        if components_depth.is_some_and(|d| depth < d) {
+            components_depth = None;
+        }
+    }
+    if let Some((start, _, tag, key)) = active {
+        out.push((start, lines.len(), tag, key));
+    }
+    out
+}
+
+fn definitions(
+    file: &str,
+    text: &str,
+    source_lines: &[&str],
+    parsers: &mut Parsers,
+) -> Vec<Definition> {
+    let lines = source_lines.len();
     let mut definitions = Vec::new();
     if extension(file) == "rs" {
         let parsed = rust_syntax::parse(text);
@@ -342,6 +692,7 @@ fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> V
                     display,
                     kind: symbol.kind.clone(),
                     test: symbol.test,
+                    hide_body: false,
                 });
             }
         }
@@ -353,28 +704,51 @@ fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> V
     } else if let Some(grammar) = grammar_for(file, text)
         && let Ok(facts) = parsers.parse(grammar, text)
     {
+        let file_route = (grammar.family() == Grammar::JavaScript)
+            .then(|| polyglot::nextjs_route_path(file))
+            .flatten();
+        let route_framework = if file_name(file).starts_with("+server.") {
+            "sveltekit"
+        } else {
+            "nextjs"
+        };
         for definition in facts.definitions {
+            let mut terms = format!("{} {}", definition.name, definition.path);
+            let mut doc_terms = None;
+            if let Some(route_path) = file_route.as_deref()
+                && definition.name == definition.path
+                && HttpMethod::parse(&definition.name).is_some()
+                && source_lines
+                    .get(definition.start.saturating_sub(1))
+                    .is_some_and(|line| line.trim_start().starts_with("export"))
+            {
+                push_term_token(&mut terms, route_path);
+                doc_terms = Some(format!("{route_framework} route {}", definition.name));
+            }
             definitions.push(Definition {
                 start: definition.start,
                 end: definition.end,
                 declaration: definition.declaration,
-                terms: format!("{} {}", definition.name, definition.path),
-                doc_terms: None,
+                terms,
+                doc_terms,
                 display: definition.path,
                 kind: definition.kind,
                 test: definition.test,
+                hide_body: false,
             });
         }
     } else if let Some(idl_lang) = IdlLanguage::detect(file, text) {
         let facts = idl_graph::parse(idl_lang, text);
         let def_count = facts.definitions.len();
         let mut extra_terms: Vec<String> = vec![String::new(); def_count];
+        let mut has_route: Vec<bool> = vec![false; def_count];
         for route in &facts.routes {
             if let Some(slot) = extra_terms.get_mut(route.handler) {
                 if let Some(m) = route.method {
                     push_term_token(slot, m.as_str());
                 }
                 push_term_token(slot, &route.path);
+                has_route[route.handler] = true;
             }
         }
         let mut channel_addrs: Vec<Vec<&str>> = vec![Vec::new(); def_count];
@@ -389,26 +763,70 @@ fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> V
             }
         }
         let mut extra_docs: Vec<String> = vec![String::new(); def_count];
-        if idl_lang == IdlLanguage::AsyncApi {
-            for (idx, def) in facts.definitions.iter().enumerate() {
-                extra_docs[idx] = format!("asyncapi {}", def.kind);
-            }
-            for reference in &facts.references {
-                if let (Some(from_idx), Some(to_idx)) = (reference.from, reference.target)
-                    && let (Some(from_def), Some(to_def)) = (
-                        facts.definitions.get(from_idx),
-                        facts.definitions.get(to_idx),
-                    )
-                    && from_def.kind == "operation"
-                    && to_def.kind == "channel"
-                {
-                    let slot = &mut extra_docs[from_idx];
-                    push_term_token(slot, &to_def.name);
-                    for addr in &channel_addrs[to_idx] {
-                        push_term_token(slot, addr);
+        match idl_lang {
+            IdlLanguage::AsyncApi => {
+                for (idx, def) in facts.definitions.iter().enumerate() {
+                    extra_docs[idx] = format!("asyncapi {}", def.kind);
+                }
+                for reference in &facts.references {
+                    if let (Some(from_idx), Some(to_idx)) = (reference.from, reference.target)
+                        && let (Some(from_def), Some(to_def)) = (
+                            facts.definitions.get(from_idx),
+                            facts.definitions.get(to_idx),
+                        )
+                        && from_def.kind == "operation"
+                        && to_def.kind == "channel"
+                    {
+                        let slot = &mut extra_docs[from_idx];
+                        push_term_token(slot, &to_def.name);
+                        for addr in &channel_addrs[to_idx] {
+                            push_term_token(slot, addr);
+                        }
                     }
                 }
             }
+            IdlLanguage::OpenApi => {
+                let contexts = openapi_enclosing_context(source_lines);
+                for (idx, def) in facts.definitions.iter().enumerate() {
+                    let slot = &mut extra_docs[idx];
+                    push_term_token(slot, "openapi");
+                    push_term_token(slot, &def.kind);
+                    if def.kind == "endpoint"
+                        && let Some((_, _, ctx_kind, ctx_key)) = contexts
+                            .iter()
+                            .find(|(s, e, _, _)| def.start >= *s && def.start <= *e)
+                    {
+                        push_term_token(slot, ctx_kind);
+                        push_term_token(&mut extra_terms[idx], ctx_key);
+                    }
+                }
+            }
+            IdlLanguage::Protobuf => {
+                for (idx, def) in facts.definitions.iter().enumerate() {
+                    if has_route[idx] {
+                        let slot = &mut extra_docs[idx];
+                        push_term_token(slot, "protobuf grpc http rest");
+                        push_term_token(slot, &def.kind);
+                    }
+                }
+            }
+            IdlLanguage::Prisma => {
+                for (idx, def) in facts.definitions.iter().enumerate() {
+                    extra_docs[idx] = format!("prisma {}", def.kind);
+                }
+                for reference in &facts.references {
+                    if reference.kind == Kind::Data
+                        && let Some(from_idx) = reference.from
+                        && let Some(slot) = extra_terms.get_mut(from_idx)
+                    {
+                        push_term_token(slot, &reference.name);
+                        if let Some((_, short)) = reference.name.rsplit_once('.') {
+                            push_term_token(slot, short);
+                        }
+                    }
+                }
+            }
+            IdlLanguage::GraphQl => {}
         }
         for (idx, definition) in facts.definitions.into_iter().enumerate() {
             let mut terms = format!("{} {}", definition.name, definition.path);
@@ -428,13 +846,16 @@ fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> V
                 display: definition.path,
                 kind: definition.kind,
                 test: definition.test,
+                hide_body: false,
             });
         }
-    } else if is_build_file(file) {
+    } else if is_build_file(file) || is_terraform_file(file) {
         let line_starts = compute_line_starts(text);
         let sections = config_outline::sections(file, text, &line_starts);
         let bazel_pkg =
             is_bazel_build_file(file).then(|| file.rsplit_once('/').map_or("", |(dir, _)| dir));
+        let makefile = is_makefile(file);
+        let terraform = is_terraform_file(file);
         for section in sections {
             let start = line_number(&line_starts, section.bytes.start);
             let end_byte = section.bytes.end.saturating_sub(1).max(section.bytes.start);
@@ -447,15 +868,29 @@ fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> V
                 let label = format!("//{pkg}:{}", section.name);
                 push_term_token(&mut terms, &label);
             }
+            if terraform {
+                push_term_token(&mut terms, section.kind);
+            }
+            let doc_terms = if makefile {
+                Some(format!("makefile {}", section.kind))
+            } else if terraform {
+                Some(format!("terraform hcl {}", section.kind))
+            } else {
+                None
+            };
+            let hide_body = ((makefile && section.kind == "var") || terraform)
+                && start == end
+                && section.header_end == section.signature_start;
             definitions.push(Definition {
                 start,
                 end,
                 declaration,
                 terms,
-                doc_terms: None,
+                doc_terms,
                 display: section.name,
                 kind: section.kind.to_owned(),
                 test: section.kind == "test",
+                hide_body,
             });
         }
     }
@@ -522,7 +957,7 @@ fn code<'a>(
     lines: &[&'a str],
     parsers: &mut Parsers,
 ) -> Option<Option<Vec<Chunk<'a>>>> {
-    let definitions = definitions(file, text, lines.len(), parsers);
+    let definitions = definitions(file, text, lines, parsers);
     if definitions.is_empty() {
         return None;
     }
@@ -572,6 +1007,10 @@ fn code<'a>(
         chunk.add(NAME, definition.terms.clone());
         if let Some(doc_terms) = &definition.doc_terms {
             chunk.add(DOC, doc_terms.clone());
+        }
+        if definition.hide_body {
+            chunks.push(chunk);
+            continue;
         }
         let mut used = vec![false; own.len()];
         let position = |number: usize| own.binary_search(&number).ok();
@@ -728,6 +1167,1283 @@ fn markdown<'a>(file: &str, lines: &[&'a str]) -> Vec<Chunk<'a>> {
         ancestors.push((heading.level, title));
     }
     chunks
+}
+
+/// Strips the bracketed or parenthesized summary suffix `config_outline`
+/// appends to labels (e.g. `"workspaces [packages/*, apps/*]"` -> `"workspaces"`).
+fn section_base_name(label: &str) -> &str {
+    let base = label.split_once(" [").map_or(label, |(head, _)| head);
+    base.split_once(" (").map_or(base, |(head, _)| head).trim()
+}
+
+fn yaml_is_block_indicator(raw: &str) -> bool {
+    let clean = strip_yaml_comment(raw).trim();
+    let Some(rest) = clean.strip_prefix(['|', '>']) else {
+        return false;
+    };
+    rest.bytes()
+        .all(|b| matches!(b, b'+' | b'-') || b.is_ascii_digit())
+}
+
+fn is_safe_k8s_key_name(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && !key.contains(['\\', '\n', '\r', '\t', ' '])
+        && !key.contains("://")
+        && !justless_core::redact::finds_secret(key)
+}
+
+fn is_safe_k8s_scalar(raw: &str) -> Option<&str> {
+    if yaml_is_block_indicator(raw) {
+        return None;
+    }
+    let clean = strip_yaml_comment(raw).trim();
+    if clean.is_empty() || clean.starts_with(['{', '[', '*', '!']) {
+        return None;
+    }
+    let val = yaml_unquote(clean).trim();
+    if val.is_empty() || val.contains("://") || justless_core::redact::finds_secret(val) {
+        return None;
+    }
+    Some(val)
+}
+
+fn k8s_kind_is_secret(raw_val: &str) -> bool {
+    let clean = strip_yaml_comment(raw_val).trim();
+    if clean.is_empty()
+        || clean.starts_with(['*', '|', '>', '{', '[', '!', '&'])
+        || clean.contains('\\')
+    {
+        return true;
+    }
+    let lower = yaml_unquote(clean).trim().to_ascii_lowercase();
+    lower.ends_with("secret") || lower.ends_with("secretlist")
+}
+
+fn k8s_section_kind(kind: &str) -> &'static str {
+    match kind.to_ascii_lowercase().as_str() {
+        "deployment" => "deployment",
+        "statefulset" => "statefulset",
+        "daemonset" => "daemonset",
+        "replicaset" => "replicaset",
+        "replicationcontroller" => "replicationcontroller",
+        "job" => "job",
+        "cronjob" => "cronjob",
+        "pod" => "pod",
+        "service" => "service",
+        "ingress" => "ingress",
+        "httproute" => "httproute",
+        "gateway" => "gateway",
+        "configmap" => "configmap",
+        "secret" => "secret",
+        "externalsecret" => "externalsecret",
+        "sealedsecret" => "sealedsecret",
+        "serviceaccount" => "serviceaccount",
+        "role" => "role",
+        "clusterrole" => "clusterrole",
+        "rolebinding" => "rolebinding",
+        "clusterrolebinding" => "clusterrolebinding",
+        "networkpolicy" => "networkpolicy",
+        "horizontalpodautoscaler" => "hpa",
+        "poddisruptionbudget" => "pdb",
+        "persistentvolumeclaim" => "pvc",
+        "persistentvolume" => "pv",
+        "namespace" => "namespace",
+        "customresourcedefinition" => "crd",
+        "helmrelease" => "helmrelease",
+        "kustomization" => "kustomization",
+        "scaledobject" => "scaledobject",
+        "trigger" => "trigger",
+        _ => "resource",
+    }
+}
+
+/// Extracts ONLY the top-level mapping key names from a YAML flow mapping
+/// (`{ KEY_A: "val", KEY_B: "val" }`), discarding all values without storing them.
+fn yaml_flow_mapping_keys(raw: &str, out: &mut BTreeSet<String>) {
+    let clean = strip_yaml_comment(raw).trim();
+    let Some(inner) = clean.strip_prefix('{') else {
+        return;
+    };
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut expecting_key = true;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'}' if depth == 0 => break,
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                expecting_key = true;
+                i += 1;
+            }
+            b' ' | b'\t' => {
+                i += 1;
+            }
+            _ if depth == 0 && expecting_key => {
+                let start = i;
+                if matches!(bytes[i], b'"' | b'\'') {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if q == b'"' && bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                            continue;
+                        }
+                        if bytes[i] == q {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let key = yaml_unquote(&inner[start..i]);
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b':') {
+                        if is_safe_k8s_key_name(key) {
+                            out.insert(key.to_owned());
+                        }
+                        i += 1;
+                        expecting_key = false;
+                    }
+                } else {
+                    while i < bytes.len() && !matches!(bytes[i], b':' | b',' | b'}' | b'{' | b'[') {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b':') {
+                        let key = inner[start..i].trim();
+                        if is_safe_k8s_key_name(key) {
+                            out.insert(key.to_owned());
+                        }
+                        i += 1;
+                        expecting_key = false;
+                    }
+                }
+            }
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if q == b'"' && bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Splits YAML lines into 1-based inclusive `(start, end)` document ranges,
+/// ignoring `---` lines inside block scalars (`|` / `>`).
+fn split_yaml_docs(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut raw_docs: Vec<(usize, usize)> = Vec::new();
+    let mut doc_start = 1usize;
+    let mut block_parent: Option<isize> = None;
+
+    for (idx, &raw) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let line = if idx == 0 {
+            raw.strip_prefix('\u{feff}').unwrap_or(raw)
+        } else {
+            raw
+        };
+        let trimmed = line.trim();
+        let indent = yaml_indent(line);
+
+        if let Some(parent) = block_parent {
+            if !trimmed.is_empty() && (indent as isize) <= parent {
+                block_parent = None;
+            } else {
+                continue;
+            }
+        }
+
+        if indent == 0
+            && (trimmed == "---" || trimmed.starts_with("--- ") || trimmed.starts_with("---\t"))
+        {
+            if line_no > doc_start {
+                raw_docs.push((doc_start, line_no - 1));
+            }
+            doc_start = if trimmed == "---" {
+                line_no + 1
+            } else {
+                line_no
+            };
+            continue;
+        }
+        if indent == 0 && trimmed == "..." {
+            if line_no > doc_start {
+                raw_docs.push((doc_start, line_no - 1));
+            }
+            doc_start = line_no + 1;
+            continue;
+        }
+
+        let kv_line = trimmed.strip_prefix("- ").map_or(trimmed, str::trim_start);
+        if let Some((_, val)) = yaml_key_val(kv_line)
+            && yaml_is_block_indicator(val)
+        {
+            block_parent = Some(indent as isize);
+        }
+    }
+    if doc_start <= lines.len() {
+        raw_docs.push((doc_start, lines.len()));
+    }
+
+    let is_meta_noise = |line: &str| {
+        let t = line.trim();
+        t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with('%')
+            || t == "---"
+            || t == "..."
+            || (t.starts_with("{{") && t.ends_with("}}"))
+    };
+
+    let mut docs = Vec::new();
+    for (mut s, mut e) in raw_docs {
+        while s <= e && is_meta_noise(lines[s - 1]) {
+            s += 1;
+        }
+        while e >= s && is_meta_noise(lines[e - 1]) {
+            e -= 1;
+        }
+        if s <= e {
+            docs.push((s, e));
+        }
+    }
+    docs
+}
+
+fn yaml_strip_doc_prefix(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed
+        .strip_prefix("--- ")
+        .or_else(|| trimmed.strip_prefix("---\t"))
+    {
+        rest.trim_start()
+    } else {
+        line
+    }
+}
+
+fn is_k8s_secret_yaml_doc(lines: &[&str], start: usize, end: usize) -> bool {
+    let mut is_list = false;
+    let mut block_parent: Option<isize> = None;
+    for line_no in start..=end {
+        let raw = lines[line_no - 1];
+        let line = if line_no == 1 {
+            raw.strip_prefix('\u{feff}').unwrap_or(raw)
+        } else {
+            raw
+        };
+        let line = yaml_strip_doc_prefix(line);
+        let trimmed = line.trim();
+        let indent = yaml_indent(line);
+        if let Some(parent) = block_parent {
+            if !trimmed.is_empty() && (indent as isize) <= parent {
+                block_parent = None;
+            } else {
+                continue;
+            }
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "?" || trimmed.starts_with("? ") {
+            return true;
+        }
+        let kv_str = trimmed.strip_prefix("- ").map_or(trimmed, str::trim_start);
+        if let Some((k, val)) = yaml_key_val(kv_str) {
+            if yaml_is_block_indicator(val) {
+                block_parent = Some(indent as isize);
+            }
+            if indent == 0 {
+                if k == "kind" {
+                    if k8s_kind_is_secret(val) {
+                        return true;
+                    }
+                    let clean = yaml_unquote(strip_yaml_comment(val).trim());
+                    if clean.ends_with("List") {
+                        is_list = true;
+                    }
+                } else if matches!(k, "stringData" | "encryptedData") {
+                    return true;
+                }
+            } else if (k == "kind" && k8s_kind_is_secret(val))
+                || (is_list && matches!(k, "stringData" | "encryptedData"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fail-closed allowlist for a Kubernetes Secret / ExternalSecret / SealedSecret
+/// document: marks every line in `start..=end` as unsafe (`true`) EXCEPT safe
+/// `apiVersion`, `kind`, `type`, `metadata:` header and `metadata.{name,namespace,generateName}`
+/// lines (and `refreshInterval` on ExternalSecret).
+fn mark_k8s_secret_doc_unsafe(lines: &[&str], start: usize, end: usize, unsafe_mask: &mut [bool]) {
+    for slot in &mut unsafe_mask[start - 1..end] {
+        *slot = true;
+    }
+    let mut in_metadata = false;
+    let mut meta_child_indent: Option<usize> = None;
+    let mut in_spec = false;
+    let mut block_parent: Option<isize> = None;
+
+    for line_no in start..=end {
+        let raw = lines[line_no - 1];
+        let line = if line_no == 1 {
+            raw.strip_prefix('\u{feff}').unwrap_or(raw)
+        } else {
+            raw
+        };
+        let line = yaml_strip_doc_prefix(line);
+        let trimmed = line.trim();
+        let indent = yaml_indent(line);
+        if let Some(parent) = block_parent {
+            if !trimmed.is_empty() && (indent as isize) <= parent {
+                block_parent = None;
+            } else {
+                continue;
+            }
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if justless_core::redact::finds_secret(raw) {
+            continue;
+        }
+        let Some((k, val)) = yaml_key_val(trimmed) else {
+            continue;
+        };
+        if yaml_is_block_indicator(val) {
+            block_parent = Some(indent as isize);
+            continue;
+        }
+        if indent == 0 {
+            in_metadata = false;
+            meta_child_indent = None;
+            in_spec = false;
+            match k {
+                "apiVersion" | "kind" | "type" => {
+                    if is_safe_k8s_scalar(val).is_some() {
+                        unsafe_mask[line_no - 1] = false;
+                    }
+                }
+                "metadata" => {
+                    if strip_yaml_comment(val).trim().is_empty() {
+                        in_metadata = true;
+                        unsafe_mask[line_no - 1] = false;
+                    }
+                }
+                "spec" => {
+                    if strip_yaml_comment(val).trim().is_empty() {
+                        in_spec = true;
+                    }
+                }
+                _ => {}
+            }
+        } else if in_metadata {
+            let child_ind = *meta_child_indent.get_or_insert(indent);
+            if indent == child_ind
+                && matches!(k, "name" | "namespace" | "generateName")
+                && is_safe_k8s_scalar(val).is_some()
+            {
+                unsafe_mask[line_no - 1] = false;
+            }
+        } else if in_spec && k == "refreshInterval" && is_safe_k8s_scalar(val).is_some() {
+            unsafe_mask[line_no - 1] = false;
+        }
+    }
+}
+
+fn is_k8s_json_secret(lines: &[&str]) -> bool {
+    let mut has_api_version = false;
+    let mut secret_kind = false;
+    for &raw in lines {
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
+        if let Some(rest) = trimmed.strip_prefix("\"apiVersion\"")
+            && rest.trim_start().starts_with(':')
+        {
+            has_api_version = true;
+        } else if let Some(rest) = trimmed.strip_prefix("\"kind\"")
+            && let Some(after) = rest.trim_start().strip_prefix(':')
+        {
+            let val = after.trim().trim_end_matches(',').trim();
+            if k8s_kind_is_secret(val) {
+                secret_kind = true;
+            }
+        }
+    }
+    has_api_version && secret_kind
+}
+
+/// Returns a per-line mask (`true` = unsafe secret value line) for Kubernetes
+/// `Secret` / `ExternalSecret` / `SealedSecret` manifests so snippet rendering
+/// in `lookup` NEVER quotes `data:` / `stringData:` / `encryptedData:` values.
+pub fn k8s_secret_value_lines(file: &str, lines: &[&str]) -> Vec<bool> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    if is_secret_file(file) {
+        return vec![true; lines.len()];
+    }
+    if is_yaml_file(file) {
+        let docs = split_yaml_docs(lines);
+        let mut mask = Vec::new();
+        for (start, end) in docs {
+            if is_k8s_secret_yaml_doc(lines, start, end) {
+                if mask.is_empty() {
+                    mask = vec![false; lines.len()];
+                }
+                mark_k8s_secret_doc_unsafe(lines, start, end, &mut mask);
+            }
+        }
+        return mask;
+    }
+    if extension(file) == "json" && is_k8s_json_secret(lines) {
+        let mut mask = vec![true; lines.len()];
+        for (idx, &raw) in lines.iter().enumerate() {
+            let trimmed = raw.trim_start_matches('\u{feff}').trim();
+            if justless_core::redact::finds_secret(raw) {
+                continue;
+            }
+            for safe_key in [
+                "\"apiVersion\"",
+                "\"kind\"",
+                "\"type\"",
+                "\"name\"",
+                "\"namespace\"",
+            ] {
+                if let Some(rest) = trimmed.strip_prefix(safe_key)
+                    && let Some(after) = rest.trim_start().strip_prefix(':')
+                {
+                    let val = after.trim().trim_end_matches(',').trim();
+                    if is_safe_k8s_scalar(val).is_some() {
+                        mask[idx] = false;
+                    }
+                }
+            }
+        }
+        return mask;
+    }
+    Vec::new()
+}
+
+struct K8sDocMeta {
+    raw_kind: String,
+    section_kind: &'static str,
+    kind_line: usize,
+    namespace: Option<String>,
+    name: Option<String>,
+    is_secret: bool,
+    secret_type: Option<String>,
+    secret_keys: BTreeSet<String>,
+    containers: Vec<String>,
+    images: Vec<String>,
+    ports: Vec<String>,
+    hosts: Vec<String>,
+    paths: Vec<String>,
+    service_type: Option<String>,
+    ingress_class: Option<String>,
+    scale_target: Option<String>,
+    schedule: Option<String>,
+    cm_keys: BTreeSet<String>,
+}
+
+fn push_unique_vec(out: &mut Vec<String>, val: &str, max: usize) {
+    if out.len() < max && !val.is_empty() && !out.iter().any(|seen| seen == val) {
+        out.push(val.to_owned());
+    }
+}
+
+fn parse_k8s_yaml_doc(lines: &[&str], start: usize, end: usize) -> Option<K8sDocMeta> {
+    let mut has_api_version = false;
+    let mut raw_kind: Option<String> = None;
+    let mut kind_line = start;
+    let mut is_secret = is_k8s_secret_yaml_doc(lines, start, end);
+    let mut namespace: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut secret_type: Option<String> = None;
+    let mut secret_keys = BTreeSet::new();
+    let mut cm_keys = BTreeSet::new();
+    let mut containers = Vec::new();
+    let mut images = Vec::new();
+    let mut ports = Vec::new();
+    let mut hosts = Vec::new();
+    let mut paths = Vec::new();
+    let mut service_type: Option<String> = None;
+    let mut ingress_class: Option<String> = None;
+    let mut scale_target: Option<String> = None;
+    let mut schedule: Option<String> = None;
+
+    let mut top_section: Option<&str> = None;
+    let mut meta_child_indent: Option<usize> = None;
+    let mut data_map_indent: Option<usize> = None;
+    let mut data_child_indent: Option<usize> = None;
+    let mut containers_indent: Option<usize> = None;
+    let mut container_item_indent: Option<usize> = None;
+    let mut container_prop_indent: Option<usize> = None;
+    let mut scale_target_indent: Option<usize> = None;
+    let mut path_block_indent: Option<usize> = None;
+    let mut block_parent: Option<isize> = None;
+
+    for line_no in start..=end {
+        let raw = lines[line_no - 1];
+        let line = if line_no == 1 {
+            raw.strip_prefix('\u{feff}').unwrap_or(raw)
+        } else {
+            raw
+        };
+        let line = yaml_strip_doc_prefix(line);
+        let trimmed = line.trim();
+        let indent = yaml_indent(line);
+
+        if let Some(parent) = block_parent {
+            if !trimmed.is_empty() && (indent as isize) <= parent {
+                block_parent = None;
+            } else {
+                continue;
+            }
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if let Some(di) = data_map_indent
+            && indent <= di
+        {
+            data_map_indent = None;
+            data_child_indent = None;
+        }
+        if let Some(ci) = containers_indent
+            && indent <= ci
+        {
+            containers_indent = None;
+            container_item_indent = None;
+            container_prop_indent = None;
+        }
+        if let Some(si) = scale_target_indent
+            && indent <= si
+        {
+            scale_target_indent = None;
+        }
+        if let Some(pi) = path_block_indent
+            && indent <= pi
+        {
+            path_block_indent = None;
+        }
+
+        let is_dash = trimmed == "-" || trimmed.starts_with("- ");
+        let kv_str = trimmed.strip_prefix("- ").map_or(trimmed, str::trim_start);
+        let Some((k, val)) = yaml_key_val(kv_str) else {
+            continue;
+        };
+        if yaml_is_block_indicator(val) {
+            block_parent = Some(indent as isize);
+        }
+
+        if indent == 0 {
+            top_section = Some(k);
+            meta_child_indent = None;
+            match k {
+                "apiVersion" => {
+                    if !yaml_unquote(strip_yaml_comment(val).trim()).is_empty() {
+                        has_api_version = true;
+                    }
+                }
+                "kind" => {
+                    kind_line = line_no;
+                    if k8s_kind_is_secret(val) {
+                        is_secret = true;
+                    }
+                    let clean = yaml_unquote(strip_yaml_comment(val).trim());
+                    if !clean.is_empty()
+                        && !clean.contains('\\')
+                        && !clean.starts_with(['{', '[', '*'])
+                    {
+                        raw_kind = Some(clean.to_owned());
+                    }
+                }
+                "type" => {
+                    if let Some(v) = is_safe_k8s_scalar(val) {
+                        secret_type = Some(v.to_owned());
+                    }
+                }
+                "data" | "stringData" | "binaryData" | "encryptedData" => {
+                    let target_set = if is_secret
+                        || matches!(k, "stringData" | "encryptedData")
+                        || raw_kind
+                            .as_deref()
+                            .is_some_and(|rk| rk.to_ascii_lowercase().ends_with("secret"))
+                    {
+                        &mut secret_keys
+                    } else {
+                        &mut cm_keys
+                    };
+                    if strip_yaml_comment(val).trim().starts_with('{') {
+                        yaml_flow_mapping_keys(val, target_set);
+                    } else if strip_yaml_comment(val).trim().is_empty() {
+                        data_map_indent = Some(0);
+                        data_child_indent = None;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // Metadata section: extract ONLY safe `name`, `generateName`, `namespace`.
+        if top_section == Some("metadata") {
+            let child_ind = *meta_child_indent.get_or_insert(indent);
+            if indent == child_ind
+                && let Some(v) = is_safe_k8s_scalar(val)
+            {
+                match k {
+                    "name" if name.is_none() => name = Some(v.to_owned()),
+                    "generateName" if name.is_none() => name = Some(v.to_owned()),
+                    "namespace" if namespace.is_none() => namespace = Some(v.to_owned()),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        // Inside `data:` / `stringData:` / `binaryData:` / `encryptedData:` mapping:
+        // collect ONLY key names, NEVER values!
+        if data_map_indent.is_some() {
+            let target_ind = *data_child_indent.get_or_insert(indent);
+            if indent == target_ind && !is_dash && is_safe_k8s_key_name(k) {
+                if is_secret
+                    || raw_kind
+                        .as_deref()
+                        .is_some_and(|rk| rk.to_ascii_lowercase().ends_with("secret"))
+                {
+                    secret_keys.insert(k.to_owned());
+                } else {
+                    cm_keys.insert(k.to_owned());
+                }
+            }
+            continue;
+        }
+
+        // Secret-bearing resources (`Secret`, `ExternalSecret`, `SealedSecret`):
+        // extract ONLY key names (`secretKey`, `encryptedData` keys, `template.data` keys), NEVER values!
+        if is_secret {
+            match k {
+                "secretKey" => {
+                    if let Some(v) = is_safe_k8s_scalar(val)
+                        && is_safe_k8s_key_name(v)
+                    {
+                        secret_keys.insert(v.to_owned());
+                    }
+                }
+                "encryptedData" | "stringData" => {
+                    if strip_yaml_comment(val).trim().starts_with('{') {
+                        yaml_flow_mapping_keys(val, &mut secret_keys);
+                    } else if strip_yaml_comment(val).trim().is_empty() {
+                        data_map_indent = Some(indent);
+                        data_child_indent = None;
+                    }
+                }
+                "data" if indent >= 4 => {
+                    if strip_yaml_comment(val).trim().starts_with('{') {
+                        yaml_flow_mapping_keys(val, &mut secret_keys);
+                    } else if strip_yaml_comment(val).trim().is_empty() {
+                        data_map_indent = Some(indent);
+                        data_child_indent = None;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // Non-secret K8s resource metadata (containers, ports, images, ingress paths/hosts, HPA, CronJob).
+        match k {
+            "containers" | "initContainers" if strip_yaml_comment(val).trim().is_empty() => {
+                containers_indent = Some(indent);
+                container_item_indent = None;
+                container_prop_indent = None;
+            }
+            "scaleTargetRef" => {
+                scale_target_indent = Some(indent);
+            }
+            "path" => {
+                if let Some(v) = is_safe_k8s_scalar(val) {
+                    push_unique_vec(&mut paths, v, 8);
+                } else if strip_yaml_comment(val).trim().is_empty() {
+                    path_block_indent = Some(indent);
+                }
+            }
+            "value" if path_block_indent.is_some() => {
+                if let Some(v) = is_safe_k8s_scalar(val)
+                    && v.starts_with('/')
+                {
+                    push_unique_vec(&mut paths, v, 8);
+                }
+            }
+            "host" | "hostname" => {
+                if let Some(v) = is_safe_k8s_scalar(val) {
+                    push_unique_vec(&mut hosts, v, 4);
+                }
+            }
+            "ingressClassName" if ingress_class.is_none() => {
+                if let Some(v) = is_safe_k8s_scalar(val) {
+                    ingress_class = Some(v.to_owned());
+                }
+            }
+            "image" => {
+                if let Some(v) = is_safe_k8s_scalar(val) {
+                    push_unique_vec(&mut images, v, 4);
+                }
+            }
+            "containerPort" | "port" | "targetPort" | "nodePort" => {
+                if let Some(v) = is_safe_k8s_scalar(val) {
+                    push_unique_vec(&mut ports, v, 8);
+                }
+            }
+            "schedule" if schedule.is_none() => {
+                if let Some(v) = is_safe_k8s_scalar(val) {
+                    schedule = Some(v.to_owned());
+                }
+            }
+            "type" if top_section == Some("spec") && service_type.is_none() => {
+                if let Some(v) = is_safe_k8s_scalar(val) {
+                    service_type = Some(v.to_owned());
+                }
+            }
+            "name" => {
+                if scale_target_indent.is_some() && scale_target.is_none() {
+                    if let Some(v) = is_safe_k8s_scalar(val) {
+                        scale_target = Some(v.to_owned());
+                    }
+                } else if containers_indent.is_some() {
+                    if is_dash {
+                        let target_item = *container_item_indent.get_or_insert(indent);
+                        if indent == target_item {
+                            container_prop_indent = None;
+                            if let Some(v) = is_safe_k8s_scalar(val) {
+                                push_unique_vec(&mut containers, v, 6);
+                            }
+                        }
+                    } else if let Some(target_item) = container_item_indent
+                        && indent > target_item
+                    {
+                        let target_prop = *container_prop_indent.get_or_insert(indent);
+                        if indent == target_prop
+                            && let Some(v) = is_safe_k8s_scalar(val)
+                        {
+                            push_unique_vec(&mut containers, v, 6);
+                        }
+                    }
+                }
+            }
+            _ => {
+                if containers_indent.is_some() && is_dash {
+                    let target_item = *container_item_indent.get_or_insert(indent);
+                    if indent == target_item {
+                        container_prop_indent = None;
+                    }
+                } else if containers_indent.is_some()
+                    && let Some(target_item) = container_item_indent
+                    && indent > target_item
+                {
+                    container_prop_indent.get_or_insert(indent);
+                }
+            }
+        }
+    }
+
+    if !has_api_version && !is_secret {
+        return None;
+    }
+    let raw_kind = raw_kind.or_else(|| is_secret.then(|| "Secret".to_owned()))?;
+    let section_kind = k8s_section_kind(&raw_kind);
+    if matches!(section_kind, "secret" | "externalsecret" | "sealedsecret") {
+        is_secret = true;
+    }
+    Some(K8sDocMeta {
+        raw_kind,
+        section_kind,
+        kind_line,
+        namespace,
+        name,
+        is_secret,
+        secret_type,
+        secret_keys,
+        containers,
+        images,
+        ports,
+        hosts,
+        paths,
+        service_type,
+        ingress_class,
+        scale_target,
+        schedule,
+        cm_keys,
+    })
+}
+
+fn k8s_yaml_chunks<'a>(file: &str, text: &'a str, lines: &[&'a str]) -> Option<Vec<Chunk<'a>>> {
+    let docs = split_yaml_docs(lines);
+    if docs.is_empty() {
+        return None;
+    }
+    let parsed: Vec<(usize, usize, Option<K8sDocMeta>)> = docs
+        .into_iter()
+        .map(|(s, e)| (s, e, parse_k8s_yaml_doc(lines, s, e)))
+        .collect();
+    if !parsed.iter().any(|(_, _, meta)| meta.is_some()) {
+        return None;
+    }
+
+    // Cross-reference Wave 34's `config_outline::sections` for K8s section kinds
+    // when available so lookup kinds match `read --outline` in lockstep.
+    let line_starts = compute_line_starts(text);
+    let outline_kinds: HashMap<usize, &'static str> =
+        config_outline::sections(file, text, &line_starts)
+            .into_iter()
+            .filter(|sec| !matches!(sec.kind, "section" | "key" | "document"))
+            .map(|sec| (line_number(&line_starts, sec.bytes.start), sec.kind))
+            .collect();
+
+    let private_keys = justless_core::redact::private_key_lines(lines.iter().copied());
+    let mut chunks = Vec::with_capacity(parsed.len());
+    for (doc_start, doc_end, meta) in parsed {
+        let Some(meta) = meta else {
+            // Non-K8s companion document inside a multi-doc file.
+            let mut chunk =
+                Chunk::new(doc_start, doc_end, file_name(file), "document", Class::Text);
+            chunk.add(NAME, file_name(file).to_owned());
+            for line_no in doc_start..=doc_end {
+                let line = lines[line_no - 1];
+                if private_keys.get(line_no - 1) != Some(&true)
+                    && !justless_core::redact::finds_secret(line)
+                {
+                    chunk.add(BODY, line);
+                }
+            }
+            chunks.push(chunk);
+            continue;
+        };
+
+        let kind = outline_kinds
+            .get(&doc_start)
+            .copied()
+            .unwrap_or(meta.section_kind);
+        let display_name = if kind == "resource" {
+            match (&meta.namespace, &meta.name) {
+                (Some(ns), Some(n)) => format!("{}/{ns}/{n}", meta.raw_kind),
+                (None, Some(n)) => format!("{}/{n}", meta.raw_kind),
+                (Some(ns), None) => format!("{}/{ns}", meta.raw_kind),
+                (None, None) => meta.raw_kind.clone(),
+            }
+        } else {
+            match (&meta.namespace, &meta.name) {
+                (Some(ns), Some(n)) => format!("{ns}/{n}"),
+                (None, Some(n)) => n.clone(),
+                (Some(ns), None) => ns.clone(),
+                (None, None) => meta.raw_kind.clone(),
+            }
+        };
+
+        let mut chunk = Chunk::new(doc_start, doc_end, &display_name, kind, Class::Text);
+        chunk.declaration = meta.kind_line.clamp(doc_start, doc_end);
+
+        let mut name_terms = String::new();
+        push_term_token(&mut name_terms, &meta.raw_kind);
+        if kind != meta.raw_kind.to_ascii_lowercase() {
+            push_term_token(&mut name_terms, kind);
+        }
+        push_term_token(&mut name_terms, &display_name);
+        if let Some(n) = &meta.name {
+            push_term_token(&mut name_terms, n);
+        }
+        if let Some(ns) = &meta.namespace {
+            push_term_token(&mut name_terms, ns);
+        }
+
+        let mut doc_terms = format!("k8s kubernetes {kind}");
+
+        if meta.is_secret {
+            // CRITICAL SECURITY CONTRACT: index ONLY key names and safe metadata,
+            // NEVER `data:` / `stringData:` / `binaryData:` / `encryptedData:` values!
+            for k in &meta.secret_keys {
+                push_term_token(&mut name_terms, k);
+            }
+            if let Some(t) = &meta.secret_type {
+                push_term_token(&mut doc_terms, t);
+            }
+            chunk.add(NAME, name_terms);
+            chunk.add(DOC, doc_terms);
+
+            let mut unsafe_mask = vec![false; lines.len()];
+            mark_k8s_secret_doc_unsafe(lines, doc_start, doc_end, &mut unsafe_mask);
+            for line_no in doc_start..=doc_end {
+                if !unsafe_mask[line_no - 1] && private_keys.get(line_no - 1) != Some(&true) {
+                    chunk.add(SIG, lines[line_no - 1]);
+                }
+            }
+            chunks.push(chunk);
+            continue;
+        }
+
+        for c in &meta.containers {
+            push_term_token(&mut name_terms, c);
+        }
+        for p in &meta.ports {
+            push_term_token(&mut name_terms, p);
+        }
+        for h in &meta.hosts {
+            push_term_token(&mut name_terms, h);
+        }
+        for p in &meta.paths {
+            push_term_token(&mut name_terms, p);
+        }
+        if let Some(target) = &meta.scale_target {
+            push_term_token(&mut name_terms, target);
+        }
+        for k in &meta.cm_keys {
+            push_term_token(&mut name_terms, k);
+        }
+        for img in &meta.images {
+            push_term_token(&mut doc_terms, img);
+        }
+        if let Some(st) = &meta.service_type {
+            push_term_token(&mut doc_terms, st);
+        }
+        if let Some(cls) = &meta.ingress_class {
+            push_term_token(&mut doc_terms, cls);
+        }
+        if let Some(sched) = &meta.schedule {
+            push_term_token(&mut doc_terms, sched);
+        }
+
+        chunk.add(NAME, name_terms);
+        chunk.add(DOC, doc_terms);
+
+        for line_no in doc_start..=doc_end {
+            let line = lines[line_no - 1];
+            if private_keys.get(line_no - 1) == Some(&true)
+                || justless_core::redact::finds_secret(line)
+            {
+                continue;
+            }
+            if let Some(k) = key(line) {
+                chunk.add(SIG, k);
+            }
+            chunk.add(BODY, line);
+        }
+        chunks.push(chunk);
+    }
+
+    (!chunks.is_empty()).then_some(chunks)
+}
+
+/// Safe metadata-only chunking for Kubernetes JSON Secret manifests.
+fn k8s_json_secret_chunks<'a>(lines: &[&'a str]) -> Option<Vec<Chunk<'a>>> {
+    if !is_k8s_json_secret(lines) {
+        return None;
+    }
+    let mut raw_kind = String::from("Secret");
+    let mut name: Option<String> = None;
+    let mut namespace: Option<String> = None;
+    let mut secret_type: Option<String> = None;
+    let mut keys = BTreeSet::new();
+    let mut in_data = false;
+    let mut data_depth = 0usize;
+    let mut depth = 0usize;
+
+    for &raw in lines {
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
+        let entry = trimmed.strip_prefix('"').and_then(|rest| {
+            let end = rest.find('"')?;
+            let after = rest[end + 1..].trim_start().strip_prefix(':')?;
+            Some((&rest[..end], after.trim().trim_end_matches(',').trim()))
+        });
+        let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+        let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+        if let Some((k, v)) = entry {
+            if in_data && depth == data_depth {
+                if is_safe_k8s_key_name(k) {
+                    keys.insert(k.to_owned());
+                }
+            } else if !in_data {
+                match k {
+                    "kind" => {
+                        let clean = yaml_unquote(v);
+                        if !clean.is_empty() && !clean.contains('\\') {
+                            raw_kind = clean.to_owned();
+                        }
+                    }
+                    "name" if name.is_none() => {
+                        if let Some(s) = is_safe_k8s_scalar(v) {
+                            name = Some(s.to_owned());
+                        }
+                    }
+                    "namespace" if namespace.is_none() => {
+                        if let Some(s) = is_safe_k8s_scalar(v) {
+                            namespace = Some(s.to_owned());
+                        }
+                    }
+                    "type" if secret_type.is_none() => {
+                        if let Some(s) = is_safe_k8s_scalar(v) {
+                            secret_type = Some(s.to_owned());
+                        }
+                    }
+                    "data" | "stringData" | "binaryData" | "encryptedData" => {
+                        if opens > closes {
+                            in_data = true;
+                            data_depth = depth + opens - closes;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        depth = depth.saturating_add(opens).saturating_sub(closes);
+        if in_data && depth < data_depth {
+            in_data = false;
+        }
+    }
+
+    let kind = k8s_section_kind(&raw_kind);
+    let display_name = match (&namespace, &name) {
+        (Some(ns), Some(n)) => format!("{ns}/{n}"),
+        (None, Some(n)) => n.clone(),
+        _ => raw_kind.clone(),
+    };
+    let mut chunk = Chunk::new(1, lines.len(), &display_name, kind, Class::Text);
+    let mut name_terms = format!("{raw_kind} {kind} {display_name}");
+    if let Some(n) = &name {
+        push_term_token(&mut name_terms, n);
+    }
+    if let Some(ns) = &namespace {
+        push_term_token(&mut name_terms, ns);
+    }
+    for k in &keys {
+        push_term_token(&mut name_terms, k);
+    }
+    let mut doc_terms = format!("k8s kubernetes {kind}");
+    if let Some(t) = &secret_type {
+        push_term_token(&mut doc_terms, t);
+    }
+    chunk.add(NAME, name_terms);
+    chunk.add(DOC, doc_terms);
+    Some(vec![chunk])
+}
+
+/// Structural chunks for Wave 34 `package.json` and Docker Compose files via
+/// `config_outline::sections`, preserving nested line ownership and secret safety.
+fn structured_sections_chunks<'a>(
+    file: &str,
+    text: &'a str,
+    lines: &[&'a str],
+    sections: Vec<config_outline::Section>,
+    is_pkg: bool,
+) -> Option<Vec<Chunk<'a>>> {
+    if sections.is_empty() || sections.len() > MAX_CHUNKS {
+        return None;
+    }
+    let line_starts = compute_line_starts(text);
+    let private_keys = justless_core::redact::private_key_lines(lines.iter().copied());
+
+    struct Entry {
+        start: usize,
+        end: usize,
+        declaration: usize,
+        display: String,
+        kind: &'static str,
+        name_terms: String,
+        doc_terms: String,
+        hide_body: bool,
+    }
+
+    let mut entries = Vec::with_capacity(sections.len());
+    for sec in sections {
+        let start = line_number(&line_starts, sec.bytes.start).clamp(1, lines.len());
+        let end_byte = sec.bytes.end.saturating_sub(1).max(sec.bytes.start);
+        let end = line_number(&line_starts, end_byte).clamp(start, lines.len());
+        let declaration = line_number(&line_starts, sec.signature_start).clamp(start, end);
+        let base = section_base_name(&sec.name);
+
+        let (display, name_terms, doc_terms, hide_body) = if is_pkg {
+            let sensitive_single =
+                start == end && sec.header_end == sec.signature_start && sec.kind == "key";
+            match sec.kind {
+                "script" => {
+                    let qualified = format!("scripts.{}", sec.name);
+                    let terms = format!("{qualified} {}", sec.name);
+                    (
+                        qualified,
+                        terms,
+                        "package.json npm script".to_owned(),
+                        sec.header_end == sec.signature_start && start == end,
+                    )
+                }
+                "export" => {
+                    let display = if base == "exports" {
+                        "exports".to_owned()
+                    } else {
+                        format!("exports {base}")
+                    };
+                    let terms = format!("exports {base} {}", sec.name);
+                    (
+                        display,
+                        terms,
+                        "package.json export subpath".to_owned(),
+                        false,
+                    )
+                }
+                "deps" => (
+                    base.to_owned(),
+                    sec.name.clone(),
+                    "package.json dependencies".to_owned(),
+                    false,
+                ),
+                _ if base == "workspaces" => (
+                    "workspaces".to_owned(),
+                    sec.name.clone(),
+                    "package.json workspaces monorepo".to_owned(),
+                    false,
+                ),
+                _ => (
+                    base.to_owned(),
+                    sec.name.clone(),
+                    "package.json".to_owned(),
+                    sensitive_single,
+                ),
+            }
+        } else {
+            // Docker Compose
+            let hide = base == "secrets"
+                || (start == end && sec.header_end == sec.signature_start && sec.kind == "key");
+            match sec.kind {
+                "service" => {
+                    let short = base.strip_prefix("service.").unwrap_or(base);
+                    let terms = format!("{base} {short} {}", sec.name);
+                    (
+                        base.to_owned(),
+                        terms,
+                        "docker compose service".to_owned(),
+                        false,
+                    )
+                }
+                _ => (
+                    base.to_owned(),
+                    sec.name.clone(),
+                    if base == "secrets" {
+                        "docker compose secrets".to_owned()
+                    } else {
+                        "docker compose".to_owned()
+                    },
+                    hide,
+                ),
+            }
+        };
+
+        entries.push(Entry {
+            start,
+            end,
+            declaration,
+            display,
+            kind: sec.kind,
+            name_terms,
+            doc_terms,
+            hide_body,
+        });
+    }
+
+    entries.sort_by_key(|e| (e.start, std::cmp::Reverse(e.end)));
+    let ranges: Vec<(usize, usize)> = entries.iter().map(|e| (e.start, e.end)).collect();
+
+    let mut chunks = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let mut chunk = Chunk::new(
+            entry.start,
+            entry.end,
+            &entry.display,
+            entry.kind,
+            Class::Text,
+        );
+        chunk.declaration = entry.declaration;
+        chunk.add(NAME, entry.name_terms.clone());
+        chunk.add(DOC, entry.doc_terms.clone());
+        if !entry.hide_body {
+            let own = own_lines(entry.start, entry.end, &nested(&ranges, idx));
+            for number in own {
+                let line = lines[number - 1];
+                if private_keys.get(number - 1) == Some(&true)
+                    || justless_core::redact::finds_secret(line)
+                {
+                    continue;
+                }
+                if number == entry.declaration {
+                    chunk.add(SIG, line);
+                } else {
+                    if let Some(k) = key(line) {
+                        chunk.add(SIG, k);
+                    }
+                    chunk.add(BODY, line);
+                }
+            }
+        }
+        chunks.push(chunk);
+    }
+
+    let _ = file;
+    (!chunks.is_empty()).then_some(chunks)
+}
+
+/// Structural chunking for Wave 34 config formats (`Class::Text`):
+/// Kubernetes manifests (YAML + JSON secret guard), `package.json`, and
+/// Docker Compose (`docker-compose*.yml` / `compose*.yml`).
+fn structured_config<'a>(file: &str, text: &'a str, lines: &[&'a str]) -> Option<Vec<Chunk<'a>>> {
+    if is_yaml_file(file) {
+        if let Some(k8s) = k8s_yaml_chunks(file, text, lines) {
+            return Some(k8s);
+        }
+        let line_starts = compute_line_starts(text);
+        let sections = config_outline::sections(file, text, &line_starts);
+        if (is_docker_compose_file(file) || sections.iter().any(|s| s.kind == "service"))
+            && sections.iter().any(|s| s.kind == "service")
+        {
+            return structured_sections_chunks(file, text, lines, sections, false);
+        }
+        return None;
+    }
+    if extension(file) == "json" {
+        if let Some(k8s_secret) = k8s_json_secret_chunks(lines) {
+            return Some(k8s_secret);
+        }
+        if is_package_json_file(file) {
+            let line_starts = compute_line_starts(text);
+            let sections = config_outline::sections(file, text, &line_starts);
+            return structured_sections_chunks(file, text, lines, sections, true);
+        }
+    }
+    None
 }
 
 /// The name of a `[section]` header line, such as TOML or INI tables.
@@ -1703,6 +3419,355 @@ end
                         .any(|c| c.name == "MyApp.Orders::create_order")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn k8s_makefile_package_json_compose_terraform_chunking_and_secret_safety() {
+        let mut parsers = Parsers::default();
+
+        // 1. Multi-doc Kubernetes manifest: Deployment, Service, Ingress, HPA, CronJob,
+        //    ConfigMap, Secret, ExternalSecret, and SealedSecret.
+        let canary_b64 = ["c2Vj", "cmV0", "X2Nh", "bmFy", "eV92", "YWx1", "ZQ=="].concat();
+        let canary_val = "canary_x9k2_m4p7_val";
+        let ext_remote = "vault/prod/billing/canary_remote_path";
+        let sealed_blob = ["AgBy3i", "4OJSWK", "Canary", "Blob99"].concat();
+        let k8s_manifest = format!(
+            concat!(
+                "apiVersion: apps/v1\n",
+                "kind: Deployment\n",
+                "metadata:\n",
+                "  name: billing-api\n",
+                "  namespace: prod\n",
+                "spec:\n",
+                "  replicas: 3\n",
+                "  template:\n",
+                "    spec:\n",
+                "      containers:\n",
+                "        - name: billing-worker\n",
+                "          image: ghcr.io/acme/billing-api:1.4\n",
+                "          ports:\n",
+                "            - containerPort: 8080\n",
+                "---\n",
+                "apiVersion: networking.k8s.io/v1\n",
+                "kind: Ingress\n",
+                "metadata:\n",
+                "  name: billing-ingress\n",
+                "  namespace: prod\n",
+                "spec:\n",
+                "  rules:\n",
+                "    - host: api.acme.test\n",
+                "      http:\n",
+                "        paths:\n",
+                "          - path: /api/orders\n",
+                "            pathType: Prefix\n",
+                "---\n",
+                "apiVersion: autoscaling/v2\n",
+                "kind: HorizontalPodAutoscaler\n",
+                "metadata:\n",
+                "  name: billing-hpa\n",
+                "  namespace: prod\n",
+                "spec:\n",
+                "  scaleTargetRef:\n",
+                "    name: billing-api\n",
+                "  minReplicas: 2\n",
+                "  maxReplicas: 10\n",
+                "---\n",
+                "apiVersion: v1\n",
+                "kind: Secret\n",
+                "metadata:\n",
+                "  name: billing-db-creds\n",
+                "  namespace: prod\n",
+                "  annotations:\n",
+                "    last-applied: \"{plain}\"\n",
+                "type: Opaque\n",
+                "data:\n",
+                "  DATABASE_URL: {b64}\n",
+                "stringData:\n",
+                "  API_KEY: {plain}\n",
+                "---\n",
+                "apiVersion: external-secrets.io/v1beta1\n",
+                "kind: ExternalSecret\n",
+                "metadata:\n",
+                "  name: billing-ext-secret\n",
+                "  namespace: prod\n",
+                "spec:\n",
+                "  refreshInterval: 1h\n",
+                "  data:\n",
+                "    - secretKey: STRIPE_WEBHOOK_KEY\n",
+                "      remoteRef:\n",
+                "        key: {remote}\n",
+                "---\n",
+                "apiVersion: bitnami.com/v1alpha1\n",
+                "kind: SealedSecret\n",
+                "metadata:\n",
+                "  name: billing-sealed\n",
+                "  namespace: prod\n",
+                "spec:\n",
+                "  encryptedData:\n",
+                "    SIGNING_KEY: {sealed}\n",
+            ),
+            b64 = canary_b64,
+            plain = canary_val,
+            remote = ext_remote,
+            sealed = sealed_blob,
+        );
+        assert_eq!(
+            classify(
+                "k8s/stack.yaml",
+                &k8s_manifest,
+                k8s_manifest.lines().count()
+            ),
+            Class::Text
+        );
+        let k8s_chunks = chunk("k8s/stack.yaml", &k8s_manifest, &mut parsers);
+        assert_eq!(k8s_chunks.len(), 6, "{:?}", summary(&k8s_chunks));
+        let deploy = k8s_chunks
+            .iter()
+            .find(|c| c.kind == "deployment" && c.name == "prod/billing-api")
+            .unwrap();
+        assert!(
+            field(deploy, NAME)
+                .iter()
+                .any(|t| t.contains("billing-worker") && t.contains("8080")),
+            "Deployment NAME should include container name and port: {:?}",
+            field(deploy, NAME)
+        );
+        assert!(field(deploy, DOC).iter().any(|t| t.contains("k8s")));
+
+        let ingress = k8s_chunks
+            .iter()
+            .find(|c| c.kind == "ingress" && c.name == "prod/billing-ingress")
+            .unwrap();
+        assert!(
+            field(ingress, NAME)
+                .iter()
+                .any(|t| t.contains("/api/orders") && t.contains("api.acme.test")),
+            "Ingress NAME should include host and path: {:?}",
+            field(ingress, NAME)
+        );
+
+        let hpa = k8s_chunks
+            .iter()
+            .find(|c| c.kind == "hpa" && c.name == "prod/billing-hpa")
+            .unwrap();
+        assert!(
+            field(hpa, NAME).iter().any(|t| t.contains("billing-api")),
+            "HPA NAME should include scaleTargetRef name: {:?}",
+            field(hpa, NAME)
+        );
+
+        // Secret, ExternalSecret, SealedSecret: key names indexed, ZERO values indexed!
+        for (kind, name, expected_key) in [
+            ("secret", "prod/billing-db-creds", "DATABASE_URL"),
+            (
+                "externalsecret",
+                "prod/billing-ext-secret",
+                "STRIPE_WEBHOOK_KEY",
+            ),
+            ("sealedsecret", "prod/billing-sealed", "SIGNING_KEY"),
+        ] {
+            let sec = k8s_chunks
+                .iter()
+                .find(|c| c.kind == kind && c.name == name)
+                .unwrap_or_else(|| panic!("missing {kind} {name} in {:?}", summary(&k8s_chunks)));
+            assert!(
+                field(sec, NAME).iter().any(|t| t.contains(expected_key)),
+                "{kind} should index key name {expected_key}: {:?}",
+                field(sec, NAME)
+            );
+            assert!(sec.fields[BODY].is_empty(), "{kind} BODY must be empty");
+        }
+        for c in &k8s_chunks {
+            for f in &c.fields {
+                for piece in f {
+                    for forbidden in [
+                        canary_b64.as_str(),
+                        canary_val,
+                        ext_remote,
+                        sealed_blob.as_str(),
+                    ] {
+                        assert!(
+                            !piece.contains(forbidden),
+                            "K8s secret value `{forbidden}` leaked into chunk `{}` field: `{piece}`",
+                            c.name
+                        );
+                    }
+                }
+            }
+        }
+        // Snippet line mask blocks every secret value & annotation line!
+        let k8s_lines: Vec<&str> = k8s_manifest.lines().collect();
+        let mask = k8s_secret_value_lines("k8s/stack.yaml", &k8s_lines);
+        assert_eq!(mask.len(), k8s_lines.len());
+        for (idx, line) in k8s_lines.iter().enumerate() {
+            for forbidden in [
+                canary_b64.as_str(),
+                canary_val,
+                ext_remote,
+                sealed_blob.as_str(),
+            ] {
+                if line.contains(forbidden) {
+                    assert!(
+                        mask[idx],
+                        "line {} with secret value must be masked: {line}",
+                        idx + 1
+                    );
+                }
+            }
+        }
+
+        // 2. Makefile / GNUmakefile / *.mk classify as Class::Code and chunk targets & vars.
+        let makefile = "\
+REGISTRY ?= ghcr.io/acme
+.PHONY: build test-integration docker-build
+
+build:
+\tcargo build --release
+
+test-integration: build
+\tcargo test --test integration
+
+docker-build:
+\tdocker build -t $(REGISTRY)/app .
+";
+        for path in ["Makefile", "GNUmakefile", "mk/deploy.mk"] {
+            assert_eq!(
+                classify(path, makefile, makefile.lines().count()),
+                Class::Code,
+                "{path}"
+            );
+            let mk_chunks = chunk(path, makefile, &mut parsers);
+            assert!(mk_chunks.iter().all(|c| c.class == Class::Code));
+            assert!(
+                mk_chunks
+                    .iter()
+                    .any(|c| c.kind == "target" && c.name == "docker-build"),
+                "{path}: {:?}",
+                summary(&mk_chunks)
+            );
+            assert!(
+                mk_chunks
+                    .iter()
+                    .any(|c| c.kind == "target" && c.name == "test-integration")
+            );
+            assert!(
+                mk_chunks
+                    .iter()
+                    .any(|c| c.kind == "var" && c.name == "REGISTRY")
+            );
+        }
+
+        // 3. package.json indexes scripts (`scripts.build`, `scripts.test:e2e`), workspaces, exports.
+        let pkg_json = r#"{
+  "name": "@acme/web",
+  "version": "1.0.0",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "exports": {
+    ".": "./dist/index.mjs",
+    "./client": "./dist/client.mjs"
+  },
+  "scripts": {
+    "build": "vite build",
+    "test:e2e": "playwright test"
+  }
+}
+"#;
+        assert_eq!(
+            classify("package.json", pkg_json, pkg_json.lines().count()),
+            Class::Text
+        );
+        let pkg_chunks = chunk("package.json", pkg_json, &mut parsers);
+        assert!(
+            pkg_chunks
+                .iter()
+                .any(|c| c.kind == "script" && c.name == "scripts.build"),
+            "{:?}",
+            summary(&pkg_chunks)
+        );
+        assert!(
+            pkg_chunks
+                .iter()
+                .any(|c| c.kind == "script" && c.name == "scripts.test:e2e"),
+            "{:?}",
+            summary(&pkg_chunks)
+        );
+        assert!(pkg_chunks.iter().any(|c| c.name == "workspaces"));
+        assert!(pkg_chunks.iter().any(|c| c.name == "exports ./client"));
+
+        // 4. Docker Compose & Terraform + strict exclusion of .env*, *.tfvars*, *.tfstate*.
+        let compose = "\
+services:
+  api:
+    image: ghcr.io/acme/api:1.0
+    ports:
+      - \"8080:8080\"
+    depends_on:
+      - postgres
+  postgres:
+    image: postgres:16
+volumes:
+  pgdata:
+";
+        let compose_chunks = chunk("docker-compose.yml", compose, &mut parsers);
+        assert!(
+            compose_chunks
+                .iter()
+                .any(|c| c.kind == "service" && c.name == "service.api"),
+            "{:?}",
+            summary(&compose_chunks)
+        );
+        assert!(
+            compose_chunks
+                .iter()
+                .any(|c| c.kind == "service" && c.name == "service.postgres")
+        );
+
+        let tf = "\
+resource \"aws_s3_bucket\" \"orders\" {
+  bucket = \"acme-orders\"
+}
+
+variable \"region\" {
+  default = \"us-east-1\"
+}
+";
+        for path in ["infra/main.tf", "infra/main.tofu"] {
+            assert_eq!(
+                classify(path, tf, tf.lines().count()),
+                Class::Code,
+                "{path}"
+            );
+            let tf_chunks = chunk(path, tf, &mut parsers);
+            assert!(!tf_chunks.is_empty(), "{path}");
+            assert!(tf_chunks.iter().all(|c| c.class == Class::Code));
+        }
+
+        let tfvars_body = format!("{}_word = \"{canary_val}\"\n", "db_pass");
+        for forbidden_path in [
+            ".env",
+            ".env.local",
+            "infra/prod.tfvars",
+            "infra/secrets.auto.tfvars",
+            "infra/prod.tfvars.json",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+            "terraform.tfstate.d/prod/state.json",
+            "kubeconfig",
+        ] {
+            assert!(is_secret_file(forbidden_path), "{forbidden_path}");
+            assert_eq!(
+                classify(forbidden_path, &tfvars_body, 1),
+                Class::Data,
+                "{forbidden_path} must never be Code/Text"
+            );
+            assert!(
+                chunk(forbidden_path, &tfvars_body, &mut parsers).is_empty(),
+                "{forbidden_path} must emit zero chunks"
+            );
         }
     }
 }

@@ -298,6 +298,14 @@ impl<'a> BoostQuery<'a> {
                             boost = boost.max(1.45);
                         } else if simple == *raw {
                             boost = boost.max(1.35);
+                        } else if simple
+                            .rsplit_once('/')
+                            .is_some_and(|(_, tail)| tail == *raw)
+                            || simple
+                                .rsplit_once('.')
+                                .is_some_and(|(_, tail)| tail == *raw)
+                        {
+                            boost = boost.max(1.30);
                         } else if compact.len() >= 4 {
                             if !compact_simple_ready {
                                 compact_ident_into(simple, &mut scratch.compact_simple);
