@@ -442,6 +442,379 @@ fn lint_display(args: &[&str]) -> bool {
     true
 }
 
+fn extract_format_value<'a>(
+    arg: &'a str,
+    short: &str,
+    long: &str,
+    args: &mut std::iter::Peekable<std::slice::Iter<'a, &'a str>>,
+) -> Option<Option<&'a str>> {
+    let (flag, inline) = split_flag(arg);
+    if flag == long || (!short.is_empty() && flag == short) {
+        let val = inline.or_else(|| args.next_if(|next| !next.starts_with('-')).copied());
+        return Some(val);
+    }
+    if !short.is_empty()
+        && let Some(attached) = arg.strip_prefix(short)
+        && !attached.is_empty()
+    {
+        return Some(Some(attached));
+    }
+    None
+}
+
+/// Whether `tflint` arguments run a read-only human-readable lint (`default` or
+/// `compact` format), leaving `--init`, `--fix`, machine formats, and help/version
+/// untouched.
+fn tflint_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().peekable();
+    while let Some(&arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(val) = extract_format_value(arg, "-f", "--format", &mut iter) {
+            if !matches!(val, Some("default" | "compact")) {
+                return false;
+            }
+            continue;
+        }
+        let (flag, inline) = split_flag(arg);
+        if matches!(
+            flag,
+            "--init"
+                | "--fix"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-v"
+                | "--output"
+                | "-o"
+                | "--json"
+                | "--sarif"
+                | "--watch"
+                | "-w"
+        ) || (arg.starts_with("-o") && arg.len() > 2)
+        {
+            return false;
+        }
+        if inline.is_none()
+            && matches!(
+                flag,
+                "--chdir"
+                    | "--config"
+                    | "-c"
+                    | "--var-file"
+                    | "--var"
+                    | "--filter"
+                    | "--only"
+                    | "--enable-rule"
+                    | "--disable-rule"
+                    | "--enable-plugin"
+                    | "--minimum-failure-severity"
+                    | "--call-module-type"
+                    | "--color"
+            )
+        {
+            let _ = iter.next_if(|next| !next.starts_with('-'));
+        }
+    }
+    true
+}
+
+/// Whether `bandit` arguments run a read-only human-readable security scan,
+/// leaving non-text `-f`/`--format`, `-o`/`--output`, `--msg-template`, and
+/// `--help`/`--version` untouched.
+fn bandit_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().peekable();
+    while let Some(&arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(val) = extract_format_value(arg, "-f", "--format", &mut iter) {
+            if !matches!(val, Some("txt" | "screen")) {
+                return false;
+            }
+            continue;
+        }
+        let (flag, inline) = split_flag(arg);
+        if matches!(
+            flag,
+            "-o" | "--output"
+                | "--msg-template"
+                | "--json"
+                | "--sarif"
+                | "-h"
+                | "--help"
+                | "--version"
+                | "--watch"
+                | "-w"
+        ) || (arg.starts_with("-o") && arg.len() > 2)
+        {
+            return false;
+        }
+        if inline.is_none()
+            && matches!(
+                flag,
+                "--configfile"
+                    | "--ini"
+                    | "--number"
+                    | "--skip"
+                    | "--tests"
+                    | "--exclude"
+                    | "--baseline"
+                    | "--aggregate"
+                    | "--profile"
+            )
+        {
+            let _ = iter.next_if(|next| !next.starts_with('-'));
+            continue;
+        }
+        // Short option clusters such as `-rf json` or `-ro out.txt`.
+        if let Some(cluster) = arg
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            for (idx, ch) in cluster.char_indices() {
+                match ch {
+                    'h' | 'o' => return false,
+                    'f' => {
+                        let rest = &cluster[idx + 1..];
+                        let val = if rest.is_empty() {
+                            iter.next_if(|next| !next.starts_with('-')).copied()
+                        } else {
+                            Some(rest)
+                        };
+                        if !matches!(val, Some("txt" | "screen")) {
+                            return false;
+                        }
+                        break;
+                    }
+                    'c' | 'n' | 's' | 't' | 'x' | 'b' | 'a' | 'p' => {
+                        if cluster[idx + 1..].is_empty() {
+                            let _ = iter.next_if(|next| !next.starts_with('-'));
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether `semgrep` (`semgrep`, `semgrep scan`, `semgrep ci`) runs a read-only
+/// human-readable CLI scan without machine output formats, autofixes, file
+/// outputs, or non-scan subcommands (`login`, `logout`, `publish`, etc.).
+fn semgrep_display(args: &[&str]) -> bool {
+    let rest = match args.first().copied() {
+        Some("scan" | "ci") => &args[1..],
+        Some(
+            "login"
+            | "logout"
+            | "publish"
+            | "install-semgrep-pro"
+            | "lsp"
+            | "show"
+            | "test"
+            | "validate"
+            | "mcp"
+            | "shouldafound",
+        ) => return false,
+        _ => args,
+    };
+    let mut iter = rest.iter().peekable();
+    while let Some(&arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = split_flag(arg);
+        if matches!(
+            flag,
+            "--json"
+                | "--json-output"
+                | "--sarif"
+                | "--sarif-output"
+                | "--gitlab-sast"
+                | "--gitlab-sast-output"
+                | "--gitlab-secrets"
+                | "--gitlab-secrets-output"
+                | "--junit-xml"
+                | "--junit-xml-output"
+                | "--emacs"
+                | "--emacs-output"
+                | "--vim"
+                | "--vim-output"
+                | "--text-output"
+                | "--files-with-matches"
+                | "--autofix"
+                | "--dryrun"
+                | "--output"
+                | "-o"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "--test"
+                | "--validate"
+                | "--dump-command-for-core"
+                | "--show-supported-languages"
+                | "--login"
+                | "--logout"
+                | "--publish"
+        ) || (arg.starts_with("-o") && arg.len() > 2)
+        {
+            return false;
+        }
+        if inline.is_none()
+            && matches!(
+                flag,
+                "--config"
+                    | "--pattern"
+                    | "--lang"
+                    | "--jobs"
+                    | "--exclude"
+                    | "--include"
+                    | "--severity"
+                    | "--baseline-commit"
+                    | "--metrics"
+                    | "--max-memory"
+                    | "--timeout"
+            )
+        {
+            let _ = iter.next_if(|next| !next.starts_with('-'));
+            continue;
+        }
+        if let Some(cluster) = arg
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            for (idx, ch) in cluster.char_indices() {
+                match ch {
+                    'a' | 'o' | 'h' => return false,
+                    'c' | 'f' | 'e' | 'l' | 'j' | 'm' => {
+                        if cluster[idx + 1..].is_empty() {
+                            let _ = iter.next_if(|next| !next.starts_with('-'));
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether `helm lint` arguments run a read-only local chart lint (allowing
+/// `-f`/`--values` and rejecting `--help`/`--version`/machine output options).
+fn helm_lint_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().peekable();
+    while let Some(&arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = split_flag(arg);
+        if matches!(
+            flag,
+            "-h" | "--help" | "--version" | "-o" | "--output" | "--json" | "--format"
+        ) || (arg.starts_with("-o") && arg.len() > 2)
+        {
+            return false;
+        }
+        if inline.is_none()
+            && matches!(
+                flag,
+                "-f" | "--values"
+                    | "--set"
+                    | "--set-string"
+                    | "--set-file"
+                    | "--set-json"
+                    | "--set-literal"
+                    | "-n"
+                    | "--namespace"
+                    | "--kube-version"
+            )
+        {
+            let _ = iter.next_if(|next| !next.starts_with('-'));
+        }
+    }
+    true
+}
+
+/// Whether `cargo deny` arguments run display-mode `check` (rejecting `--format`
+/// other than `human`, `-g`/`--graph`, non-`check` subcommands such as `fetch`,
+/// `init`, `list`, `repair`, and `--help`/`--version`).
+fn cargo_deny_check_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().peekable();
+    let mut saw_check = false;
+    while let Some(&arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(val) = extract_format_value(arg, "-f", "--format", &mut iter) {
+            if val != Some("human") {
+                return false;
+            }
+            continue;
+        }
+        let (flag, inline) = split_flag(arg);
+        if matches!(
+            flag,
+            "-h" | "--help" | "-V" | "--version" | "--json" | "-o" | "--output" | "-g" | "--graph"
+        ) || (arg.starts_with("-o") && arg.len() > 2)
+            || (arg.starts_with("-g") && arg.len() > 2)
+        {
+            return false;
+        }
+        if inline.is_none()
+            && matches!(
+                flag,
+                "-L" | "--log-level"
+                    | "--manifest-path"
+                    | "-c"
+                    | "--config"
+                    | "--feature-depth"
+                    | "--target"
+                    | "-F"
+                    | "--features"
+                    | "--color"
+                    | "-A"
+                    | "--allow"
+                    | "-W"
+                    | "--warn"
+                    | "-D"
+                    | "--deny"
+            )
+        {
+            let _ = iter.next_if(|next| !next.starts_with('-'));
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        if !saw_check {
+            if arg == "check" {
+                saw_check = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_check
+}
+
+fn lint_profile(program: &str, args: &[&str]) -> bool {
+    match program {
+        "tflint" => tflint_display(args),
+        "bandit" => bandit_display(args),
+        "semgrep" => semgrep_display(args),
+        "helm" => matches!(args, ["lint", rest @ ..] if helm_lint_display(rest)),
+        "cargo" if cargo_args(args).first() == Some(&"deny") => {
+            cargo_deny_check_display(&cargo_args(args)[1..])
+        }
+        _ => lint_tool(program, args) && lint_display(args),
+    }
+}
+
 fn lint_tool(program: &str, args: &[&str]) -> bool {
     match (program, args) {
         ("cargo", args) => match cargo_args(args) {
@@ -851,8 +1224,8 @@ pub fn profile(words: &[&str]) -> Option<Profile> {
         return Some(profile);
     }
     let (&program, mut args) = words.split_first()?;
-    if lint_tool(program, args) {
-        return lint_display(args).then_some(Profile::Lint);
+    if lint_profile(program, args) {
+        return Some(Profile::Lint);
     }
     if program == "kubectl" {
         args = kubectl_subcommand(args);
@@ -2180,8 +2553,36 @@ pub fn approvable(words: &[&str]) -> bool {
                                 | "--target-runner"
                         ))
             }) && (cargo_rest.first() != Some(&"nextest") || cargo_rest.get(1) == Some(&"run"))
+                && (cargo_rest.first() != Some(&"deny")
+                    || cargo_deny_check_display(&cargo_rest[1..]))
                 && clippy_lint_levels(cargo_rest)
         }
+        "tflint" => {
+            tflint_display(args)
+                && !args.iter().any(|arg| {
+                    matches!(
+                        flag_name(arg),
+                        "--init" | "--fix" | "--config" | "-c" | "--enable-plugin"
+                    )
+                })
+        }
+        "bandit" => bandit_display(args),
+        "semgrep" => semgrep_display(args) && args.first() != Some(&"ci"),
+        "helm" => matches!(
+            args,
+            ["lint", rest @ ..]
+                if helm_lint_display(rest)
+                    && !rest.iter().any(|arg| {
+                        matches!(
+                            flag_name(arg),
+                            "--kubeconfig"
+                                | "--kube-token"
+                                | "--kube-ca-file"
+                                | "--registry-config"
+                                | "--repository-config"
+                        )
+                    })
+        ),
         // `-vettool` and `-toolexec` run the program they name, `-gccgoflags` and
         // an `-extld` or `-extldflags` in `-ldflags` choose the compiler's or
         // linker's helper programs.
@@ -2335,6 +2736,25 @@ fn rewrites_sources(program: &str, args: &[&str]) -> bool {
     let flagged = |names: &[&str]| options().any(|arg| names.contains(&flag_name(arg)));
     match program_name(program) {
         "eslint" | "golangci-lint" | "swiftlint" => flagged(&["--fix", "--autocorrect"]),
+        "tflint" => flagged(&["--fix"]),
+        "semgrep" => {
+            flagged(&["--autofix"])
+                || options().any(|arg| {
+                    arg.strip_prefix('-')
+                        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                        .is_some_and(|cluster| {
+                            for ch in cluster.chars() {
+                                if ch == 'a' {
+                                    return true;
+                                }
+                                if matches!(ch, 'c' | 'f' | 'e' | 'l' | 'j' | 'm' | 'o') {
+                                    return false;
+                                }
+                            }
+                            false
+                        })
+                })
+        }
         "ruff" => flagged(&["--fix", "--fix-only", "--add-noqa"]),
         "cargo" => cargo_args(args).first() == Some(&"clippy") && flagged(&["--fix"]),
         "rubocop" => options().any(|arg| {
@@ -4500,5 +4920,123 @@ mod tests {
             String::from_utf8(win_bytes).unwrap(),
             "line 01\nline 02\n[… 6 lines omitted …]\nline 09\nline 10\n"
         );
+    }
+
+    #[test]
+    fn security_and_iac_linters_route_display_modes_and_reject_machine_or_mutating_flags() {
+        // 1. Display-oriented invocations route to `Profile::Lint`.
+        for (cmd, expected_approvable) in [
+            ("tflint", true),
+            ("tflint --recursive", true),
+            ("tflint --format default", true),
+            ("tflint --format=compact", true),
+            ("tflint -f compact", true),
+            ("tflint --chdir modules/vpc", true),
+            ("tflint --chdir /tmp", false),
+            ("tflint --config .tflint.hcl", false),
+            ("bandit -r src", true),
+            ("bandit src/app.py", true),
+            ("bandit -ll -ii -r src", true),
+            ("bandit -f txt -r src", true),
+            ("bandit --format screen -r src", true),
+            ("python -m bandit -r src", true),
+            ("python3 -m bandit -r src", true),
+            ("uv run bandit -r src", false),
+            ("semgrep", true),
+            ("semgrep scan", true),
+            ("semgrep scan --config rules.yaml src", true),
+            ("semgrep -f rules.yaml src", true),
+            ("semgrep ci", false),
+            ("helm lint", true),
+            ("helm lint ./chart", true),
+            ("helm lint -f values.yaml --strict ./charts/api", true),
+            ("cargo deny check", true),
+            ("cargo +nightly deny check", true),
+            (
+                "cargo deny --offline --locked check advisories licenses",
+                true,
+            ),
+            ("cargo deny -f human check", true),
+            (
+                "cargo deny check --format human --hide-inclusion-graph",
+                true,
+            ),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(profile(&words), Some(Profile::Lint), "profile: {cmd}");
+            assert_eq!(approvable(&words), expected_approvable, "approvable: {cmd}");
+        }
+
+        // 2. Machine formats, mutating flags, help/version, and non-lint subcommands stay unrouted.
+        for rejected in [
+            "tflint --init",
+            "tflint --fix",
+            "tflint --format json",
+            "tflint --format=json",
+            "tflint -f json",
+            "tflint -fjson",
+            "tflint --format checkstyle",
+            "tflint --format junit",
+            "tflint --format sarif",
+            "tflint --help",
+            "tflint --version",
+            "bandit -f json -r src",
+            "bandit --format=json -r src",
+            "bandit -fcsv -r src",
+            "bandit -f xml -r src",
+            "bandit -f yaml -r src",
+            "bandit -f html -r src",
+            "bandit -f sarif -r src",
+            "bandit -f custom -r src",
+            "bandit -rf json src",
+            "bandit -o report.txt -r src",
+            "bandit --output report.txt -r src",
+            "bandit --output=report.txt -r src",
+            "bandit -oreport.txt -r src",
+            "bandit -ro report.txt src",
+            "bandit --msg-template {path}:{line} -r src",
+            "bandit --help",
+            "bandit --version",
+            "python -m bandit -f json -r src",
+            "uv run bandit -o out.txt -r src",
+            "semgrep --json src",
+            "semgrep scan --sarif src",
+            "semgrep scan --gitlab-sast src",
+            "semgrep scan --gitlab-secrets src",
+            "semgrep scan --junit-xml src",
+            "semgrep scan --emacs src",
+            "semgrep scan --vim src",
+            "semgrep scan --autofix src",
+            "semgrep scan -a src",
+            "semgrep scan -o out.txt src",
+            "semgrep scan --output=out.txt src",
+            "semgrep login",
+            "semgrep logout",
+            "semgrep publish",
+            "semgrep install-semgrep-pro",
+            "semgrep --help",
+            "semgrep --version",
+            "helm lint --help",
+            "helm lint -h",
+            "helm lint --version",
+            "helm install web ./chart",
+            "helm template web ./chart",
+            "cargo deny",
+            "cargo deny check --format json",
+            "cargo deny check --format=json",
+            "cargo deny check -f json",
+            "cargo deny --format json check",
+            "cargo deny -f json check",
+            "cargo deny -g graph.dot check",
+            "cargo deny fetch",
+            "cargo deny init",
+            "cargo deny list",
+            "cargo deny repair",
+            "cargo deny --help",
+            "cargo deny check --help",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert_eq!(profile(&words), None, "must stay unrouted: {rejected}");
+        }
     }
 }

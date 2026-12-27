@@ -294,7 +294,6 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["helm", "list"], &[]),
     (&["helm", "status"], &[]),
     (&["helm", "history"], &[]),
-    (&["helm", "lint"], &[]),
     (&["terraform", "plan"], &[]),
     (&["terraform", "state", "list"], &[]),
     (&["terraform", "validate"], &[]),
@@ -1417,6 +1416,46 @@ mod tests {
         ] {
             let words: Vec<&str> = rejected.split(' ').collect();
             assert!(!routes(&words), "must stay unrouted: {rejected}");
+        }
+    }
+
+    #[test]
+    fn security_and_iac_linters_live_in_lint_profile_not_known_routed() {
+        // `tflint`, `bandit`, `semgrep`, `helm lint`, and `cargo deny check` carry
+        // their own structured `Profile::Lint` compactor, so they stay out of `ROUTED`.
+        for cmd in [
+            "tflint",
+            "bandit -r src",
+            "semgrep scan",
+            "helm lint ./chart",
+            "cargo deny check",
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert!(
+                !routes(&words),
+                "structured lint profile should stay out of known::ROUTED: {cmd}"
+            );
+            assert_eq!(
+                profile(&words),
+                Some(crate::filters::Profile::Lint),
+                "{cmd}"
+            );
+        }
+        for rejected in [
+            "tflint --init",
+            "tflint --fix",
+            "bandit -f json -r src",
+            "semgrep login",
+            "semgrep --autofix src",
+            "helm lint --help",
+            "cargo deny init",
+            "cargo deny fetch",
+            "cargo deny repair",
+            "cargo deny check --format json",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert!(!routes(&words), "must not route: {rejected}");
+            assert_eq!(profile(&words), None, "must not select profile: {rejected}");
         }
     }
 }

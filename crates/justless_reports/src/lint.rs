@@ -22,8 +22,13 @@
 //! - File-header tables and blocks: ESLint, stylelint default (`✖`/`⚠` rows), yamllint
 //!   standard (`(rule-name)` rows), PHPStan tables (`Line   path` + `🪪  id`),
 //!   SQLFluff (`== [path] FAIL` + `L: N | P: M | RULE | message`), Ansible-lint two-line
-//!   blocks (`rule[sub]: message` + `path:line`), and Credo (`[W] ↗ message` +
-//!   `┃   path:line:col` and `--format oneline`).
+//!   blocks (`rule[sub]: message` + `path:line`), Credo (`[W] ↗ message` +
+//!   `┃   path:line:col` and `--format oneline`), TFLint default (`Warning: ... (rule)` +
+//!   `  on path line N:`) and compact (`path:line:col: Warning - message (rule)`), Bandit
+//!   (`>> Issue: [B101:assert_used] ...` + `Severity:` + `Location:`), Semgrep (`src/a.py` +
+//!   `❯❱ rule.id` / dotted `rule.id` + `N┆ code`), Helm lint (`==> Linting ...` +
+//!   `[ERROR]`/`[WARNING]`/`[INFO] file: msg`), and `cargo deny check` codespan blocks
+//!   (`error[code]: msg` + `┌─ path:line:col` + `advisories ..., bans ..., licenses ...`).
 //! - Pyright's `  path:line:col - error: message (rule)` rows, hadolint's
 //!   `path:line DL3008 warning: message`, and Dart/Flutter analyzer's bullet (`•`)
 //!   and dash (`-`) diagnostic rows (`severity • message • path:line:col • rule`
@@ -66,6 +71,11 @@ pub enum Tool {
     Actionlint,
     Credo,
     DartAnalyze,
+    Tflint,
+    Bandit,
+    Semgrep,
+    HelmLint,
+    CargoDeny,
 }
 
 impl Tool {
@@ -83,6 +93,11 @@ impl Tool {
         Self::Actionlint,
         Self::Credo,
         Self::DartAnalyze,
+        Self::Tflint,
+        Self::Bandit,
+        Self::Semgrep,
+        Self::HelmLint,
+        Self::CargoDeny,
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -100,6 +115,11 @@ impl Tool {
             "actionlint" => Some(Self::Actionlint),
             "credo" | "mix credo" => Some(Self::Credo),
             "dart-analyze" | "dart analyze" | "flutter analyze" => Some(Self::DartAnalyze),
+            "tflint" => Some(Self::Tflint),
+            "bandit" => Some(Self::Bandit),
+            "semgrep" => Some(Self::Semgrep),
+            "helm-lint" | "helm lint" => Some(Self::HelmLint),
+            "cargo-deny" | "cargo deny" | "cargo deny check" => Some(Self::CargoDeny),
             _ => None,
         }
     }
@@ -119,6 +139,11 @@ impl Tool {
             Self::Actionlint => "actionlint",
             Self::Credo => "credo",
             Self::DartAnalyze => "dart-analyze",
+            Self::Tflint => "tflint",
+            Self::Bandit => "bandit",
+            Self::Semgrep => "semgrep",
+            Self::HelmLint => "helm-lint",
+            Self::CargoDeny => "cargo-deny",
         }
     }
 }
@@ -251,6 +276,87 @@ static SEVERITY: LazyLock<Regex> = LazyLock::new(|| {
 });
 static BRACKET_SEVERITY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?i)\[(error|warning)\]\s+(.+)$").unwrap());
+static DASH_SEVERITY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?i)(error|warning|notice)\s+-\s+(.+)$").unwrap());
+static TFLINT_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(Error|Warning|Notice):\s+(.+)$").unwrap());
+static TFLINT_LOC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+on\s+(.+?)\s+line\s+(\d+)(?:,\s+.*)?:\s*$").unwrap());
+static TFLINT_REF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Reference:\s+https?://\S+\s*$").unwrap());
+static TFLINT_CLEAN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^0 issue\(s\) found:?\s*$").unwrap());
+static BANDIT_ISSUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^>> Issue:\s+\[([A-Z]\d{3}(?::[A-Za-z0-9_]+)?)\]\s+(.+)$").unwrap()
+});
+static BANDIT_SEVERITY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s+Severity:\s+(High|Medium|Low|Undefined)\s+Confidence:\s+(High|Medium|Low|Undefined)\s*$")
+        .unwrap()
+});
+static BANDIT_LOC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+Location:\s+(.+?):(\d+)(?::(\d+))?\s*$").unwrap());
+static BANDIT_META: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+(?:CWE|More Info):\s+").unwrap());
+static BANDIT_SNIPPET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+[\t ]").unwrap());
+static BANDIT_SEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-{10,}\s*$").unwrap());
+static BANDIT_RUN_STARTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Run started:\d{4}-\d{2}-\d{2}").unwrap());
+static BANDIT_LOG_INFO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[main\]\tINFO\t").unwrap());
+static BANDIT_LOC_COUNT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+Total lines of code:\s+(\d+)\s*$").unwrap());
+static BANDIT_SKIPPED_META: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s+Total (?:lines skipped|potential issues skipped)\b").unwrap()
+});
+static BANDIT_METRIC_ROW: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+(Undefined|Low|Medium|High):\s+(\d+)\s*$").unwrap());
+static BANDIT_FILES_SKIPPED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Files skipped \((\d+)\):\s*$").unwrap());
+static SEMGREP_ARROW_RULE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(❯{1,3}❱|❱)\s+([A-Za-z0-9_./:-]+)\s*$").unwrap());
+static SEMGREP_PLAIN_RULE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\s+)([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\s*$").unwrap());
+static SEMGREP_FILE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(\s+)([^\s:][^:\r\n]*?\.[A-Za-z0-9]{1,8}|(?:[^\s:]*[/\\])?(?:Dockerfile|Makefile|Containerfile|Jenkinsfile))\s*$",
+    )
+    .unwrap()
+});
+static SEMGREP_SNIPPET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(\d+)┆(.*)$").unwrap());
+static SEMGREP_SEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*⋮┆(.*)$").unwrap());
+static SEMGREP_AUTOFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*▶▶┆").unwrap());
+static SEMGREP_BOX_BORDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[┌└][─ ○]+[┐┘]\s*$").unwrap());
+static SEMGREP_BOX_TITLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^│\s*(.+?)\s*│\s*$").unwrap());
+static SEMGREP_FINDINGS_COUNT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:•\s*)?Findings:\s*(\d+)\b").unwrap());
+static SEMGREP_RAN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Ran \d+ rules? on \d+ files?:\s*(\d+) findings?\.?\s*$").unwrap()
+});
+static SEMGREP_STATUS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:\s*Scanning \d+ files?\b|✅ Scan completed successfully\.?$|\s*[•◦]\s+(?:Rules run|Targets scanned|Parsed lines|Scan skipped|Files skipped|\d+ files? matching)\b)",
+    )
+    .unwrap()
+});
+static HELM_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^==> Linting\s+(.+?)\s*$").unwrap());
+static HELM_FINDING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[(ERROR|WARNING|INFO)\]\s+([^:\s][^:]*?):\s+(.+)$").unwrap());
+static HELM_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:Error:\s+)?(\d+) chart\(s\) linted,\s+(\d+) chart\(s\) failed\s*$").unwrap()
+});
+static HELM_PARSE_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"parse error at \(([^():]+):(\d+)\):\s*(.+)$").unwrap());
+static HELM_TEMPLATE_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"template:\s+([^:\s]+):(\d+)(?::(\d+))?:").unwrap());
+static HELM_YAML_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"yaml:\s+line\s+(\d+):").unwrap());
+static CARGO_DENY_OUTCOME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:advisories|bans|licenses|sources) (?:ok|FAILED|warnings)(?:,\s*)?)+$")
+        .unwrap()
+});
 static RUBOCOP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([CWEFR]): (?:\[Correctable\] )?([A-Z][A-Za-z]+/[A-Za-z0-9]+): (.+)$").unwrap()
 });
@@ -314,7 +420,7 @@ static SHELLCHECK_ROW: LazyLock<Regex> =
 // A tool's own count, kept so a mismatch with the grouped header stays visible.
 static TOTAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:Found \d+ (?:errors?|warnings?|problems?|issues?|diagnostics?)\b|\d+ (?:errors?|problems?|issues?|offenses?)\b|\d+ files? inspected\b|Summary: [1-9]\d* error\(s\)|Failed: \d+ failure\(s\)|\d+ mods/funs, found [1-9]\d* |\d+ (?:warnings? and \d+ )?errors? generated\.?$)",
+        r"^(?:Found \d+ (?:errors?|warnings?|problems?|issues?|diagnostics?)\b|\d+ (?:errors?|problems?|issues?|offenses?)\b|[1-9]\d* issue\(s\) found\b|\d+ files? inspected\b|Summary: [1-9]\d* error\(s\)|Failed: \d+ failure\(s\)|\d+ mods/funs, found [1-9]\d* |\d+ (?:warnings? and \d+ )?errors? generated\.?$)",
     )
     .unwrap()
 });
@@ -583,6 +689,23 @@ fn build_status(line: &str) -> Option<(StatusKind, bool, bool)> {
         let finished = line.starts_with("No issues found!");
         return Some((StatusKind::Lint, finished, !finished));
     }
+    if line.starts_with("0 issue(s) found") && TFLINT_CLEAN.is_match(line) {
+        return Some((StatusKind::Lint, true, false));
+    }
+    if (line.starts_with("┌") || line.starts_with("└")) && SEMGREP_BOX_BORDER.is_match(line) {
+        return Some((StatusKind::Lint, false, true));
+    }
+    if line.starts_with("│")
+        && let Some(c) = SEMGREP_BOX_TITLE.captures(line)
+    {
+        let title = c[1].trim();
+        if matches!(title, "Scan Status" | "Scan Summary") || title.starts_with("0 Code Finding") {
+            return Some((StatusKind::Lint, false, true));
+        }
+    }
+    if SEMGREP_STATUS.is_match(line) {
+        return Some((StatusKind::Lint, false, true));
+    }
     None
 }
 
@@ -721,6 +844,36 @@ struct AnsiblePending {
     raw: String,
 }
 
+/// Active Bandit `>> Issue: [BXXX:name]` finding block.
+struct BanditBlock {
+    finding: Finding,
+    tagged_severity: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BanditFooter {
+    None,
+    CodeScanned,
+    RunMetrics,
+    BySeverity,
+    ByConfidence,
+}
+
+/// Active Semgrep rule block accumulating description, details, and one or more `N┆` snippets.
+struct SemgrepRule {
+    file: String,
+    rule: String,
+    severity: Severity,
+    message: String,
+    header_line: usize,
+    stream: Stream,
+    header_excerpt: Vec<String>,
+    saw_details: bool,
+    pushed_any: bool,
+    current: Option<Finding>,
+    expect_new_snippet: bool,
+}
+
 pub struct Lint {
     root: String,
     tool: Option<Tool>,
@@ -728,6 +881,23 @@ pub struct Lint {
     block: Option<Finding>,
     /// Active Credo multi-line issue block (`[W] ↗ msg` + `┃   file:line:col`).
     credo_block: Option<Finding>,
+    /// Active TFLint multi-line issue block (`Warning: msg (rule)` + `  on path line N:`).
+    tflint_block: Option<Finding>,
+    /// Active Bandit multi-line issue block (`>> Issue: [B101:assert_used] ...`).
+    bandit_block: Option<BanditBlock>,
+    /// Whether any Bandit header/issue line has been observed on this run.
+    bandit_seen: bool,
+    bandit_footer: BanditFooter,
+    bandit_scanned_line: Option<(Stream, usize)>,
+    bandit_sev_line: Option<(Stream, usize)>,
+    bandit_sev_counts: [usize; 4],
+    bandit_sev_seen: bool,
+    /// Active Semgrep file header `(path, leading_indent)`.
+    semgrep_file: Option<(String, usize)>,
+    /// Active Semgrep rule block.
+    semgrep_rule: Option<SemgrepRule>,
+    /// Active Helm chart header from `==> Linting <path>`.
+    helm_chart: Option<String>,
     /// The last one-line finding, which indented detail lines extend.
     open: Option<usize>,
     /// Follow-up `note:` lines and their snippets extend only the preceding finding's
@@ -786,6 +956,17 @@ impl Lint {
             findings: Vec::new(),
             block: None,
             credo_block: None,
+            tflint_block: None,
+            bandit_block: None,
+            bandit_seen: false,
+            bandit_footer: BanditFooter::None,
+            bandit_scanned_line: None,
+            bandit_sev_line: None,
+            bandit_sev_counts: [0; 4],
+            bandit_sev_seen: false,
+            semgrep_file: None,
+            semgrep_rule: None,
+            helm_chart: None,
             open: None,
             note_open: None,
             last_located: None,
@@ -886,6 +1067,9 @@ impl Lint {
             || !only_status
             || self.block.is_some()
             || self.credo_block.is_some()
+            || self.tflint_block.is_some()
+            || self.bandit_block.is_some()
+            || self.semgrep_rule.is_some()
             || self.ansible_pending.is_some()
             || !self.findings.is_empty()
             || !self.outcomes.is_empty()
@@ -988,6 +1172,205 @@ impl Lint {
             }
             self.close_credo();
         }
+        // Active TFLint default multi-line block (`Warning: msg (rule)` + `  on path line N:`).
+        if let Some(tf) = self.tflint_block.as_mut().filter(|b| b.stream == stream) {
+            if tf.file.is_empty() {
+                if line.trim().is_empty() {
+                    return Classify::Matched;
+                }
+                if let Some(c) = TFLINT_LOC.captures(line) {
+                    (tf.file, tf.line, tf.column) = position(&self.root, &c[1], &c[2], None);
+                    tf.last = n;
+                    if tf.excerpt.len() < EXCERPT_LINES {
+                        tf.excerpt.push(short(line.trim(), 240));
+                    }
+                    return Classify::Matched;
+                }
+                self.close_tflint();
+            } else {
+                if line.trim().is_empty() {
+                    return Classify::Matched;
+                }
+                if TFLINT_REF.is_match(line) {
+                    tf.last = n;
+                    if tf.excerpt.len() < EXCERPT_LINES {
+                        tf.excerpt.push(short(line.trim(), 240));
+                    }
+                    self.close_tflint();
+                    return Classify::Matched;
+                }
+                if line.starts_with(char::is_whitespace) && !TFLINT_LOC.is_match(line) {
+                    tf.last = n;
+                    if tf.excerpt.len() < EXCERPT_LINES {
+                        tf.excerpt.push(short(line, 240));
+                    }
+                    return Classify::Matched;
+                }
+                self.close_tflint();
+            }
+        }
+        // Active Bandit multi-line finding block (`>> Issue: [BXXX:name] ...`).
+        if let Some(b) = self
+            .bandit_block
+            .as_mut()
+            .filter(|b| b.finding.stream == stream)
+        {
+            if BANDIT_SEP.is_match(line) {
+                self.close_bandit();
+                return Classify::Matched;
+            }
+            let ends = BANDIT_ISSUE.is_match(line)
+                || line == "Code scanned:"
+                || line == "Run metrics:"
+                || BANDIT_FILES_SKIPPED.is_match(line);
+            if !ends {
+                if line.trim().is_empty() {
+                    return Classify::Matched;
+                }
+                if let Some(c) = BANDIT_SEVERITY.captures(line) {
+                    let level = &c[1];
+                    if level.eq_ignore_ascii_case("high") {
+                        b.finding.severity = Severity::Error;
+                    } else {
+                        b.finding.severity = Severity::Warning;
+                    }
+                    if !b.tagged_severity {
+                        let tagged = format!("[{level}] {}", b.finding.message);
+                        b.finding.message = short(&tagged, 300);
+                        b.tagged_severity = true;
+                    }
+                    b.finding.last = n;
+                    if b.finding.excerpt.len() < EXCERPT_LINES {
+                        b.finding.excerpt.push(short(line.trim(), 240));
+                    }
+                    return Classify::Matched;
+                }
+                if let Some(c) = BANDIT_LOC.captures(line) {
+                    (b.finding.file, b.finding.line, b.finding.column) =
+                        position(&self.root, &c[1], &c[2], c.get(3));
+                    b.finding.last = n;
+                    if b.finding.excerpt.len() < EXCERPT_LINES {
+                        b.finding.excerpt.push(short(line.trim(), 240));
+                    }
+                    return Classify::Matched;
+                }
+                if BANDIT_META.is_match(line) {
+                    b.finding.last = n;
+                    if b.finding.excerpt.len() < EXCERPT_LINES {
+                        b.finding.excerpt.push(short(line.trim(), 240));
+                    }
+                    return Classify::Matched;
+                }
+                if BANDIT_SNIPPET.is_match(line) {
+                    b.finding.last = n;
+                    if b.finding.excerpt.len() < EXCERPT_LINES {
+                        b.finding.excerpt.push(short(line, 240));
+                    }
+                    return Classify::Matched;
+                }
+                if !b.tagged_severity
+                    && b.finding.file.is_empty()
+                    && line.starts_with(char::is_whitespace)
+                {
+                    let combined = format!("{} {}", b.finding.message, line.trim());
+                    b.finding.message = short(&combined, 300);
+                    b.finding.last = n;
+                    return Classify::Matched;
+                }
+            }
+            self.close_bandit();
+        }
+        // Active Semgrep rule block (rule ID + description + `Details:` + one or more `N┆` snippets).
+        if let Some(sg) = self.semgrep_rule.as_mut().filter(|r| r.stream == stream) {
+            if line.trim().is_empty() {
+                return Classify::Matched;
+            }
+            if let Some(c) = SEMGREP_SNIPPET.captures(line) {
+                if sg.expect_new_snippet || sg.current.is_none() {
+                    if let Some(prev) = sg.current.take() {
+                        self.findings.push(prev);
+                        sg.pushed_any = true;
+                    }
+                    let start_line = if sg.expect_new_snippet && sg.header_line == 0 {
+                        n
+                    } else {
+                        let first = sg.header_line;
+                        sg.header_line = 0;
+                        first
+                    };
+                    let msg = if sg.message.is_empty() {
+                        sg.rule.as_str()
+                    } else {
+                        sg.message.as_str()
+                    };
+                    let mut finding = Finding::new(sg.severity, Some(sg.rule.clone()), msg, stream)
+                        .at(&self.root, &sg.file, &c[1], None);
+                    finding.first = start_line;
+                    finding.last = n;
+                    finding.excerpt = sg.header_excerpt.clone();
+                    if finding.excerpt.len() < EXCERPT_LINES {
+                        finding.excerpt.push(short(line.trim(), 240));
+                    }
+                    sg.current = Some(finding);
+                    sg.expect_new_snippet = false;
+                } else if let Some(curr) = sg.current.as_mut() {
+                    curr.last = n;
+                    if curr.excerpt.len() < EXCERPT_LINES {
+                        curr.excerpt.push(short(line.trim(), 240));
+                    }
+                }
+                return Classify::Matched;
+            }
+            if let Some(c) = SEMGREP_SEP.captures(line) {
+                if c[1].contains("---") {
+                    if let Some(prev) = sg.current.take() {
+                        self.findings.push(prev);
+                        sg.pushed_any = true;
+                    }
+                    sg.expect_new_snippet = true;
+                } else if let Some(curr) = sg.current.as_mut() {
+                    curr.last = n;
+                }
+                return Classify::Matched;
+            }
+            if SEMGREP_AUTOFIX.is_match(line) {
+                if let Some(curr) = sg.current.as_mut() {
+                    curr.last = n;
+                    if curr.excerpt.len() < EXCERPT_LINES {
+                        curr.excerpt.push(short(line.trim(), 240));
+                    }
+                } else if sg.header_excerpt.len() < EXCERPT_LINES {
+                    sg.header_excerpt.push(short(line.trim(), 240));
+                }
+                return Classify::Matched;
+            }
+            if sg.current.is_none()
+                && line.starts_with(char::is_whitespace)
+                && !SEMGREP_ARROW_RULE.is_match(line)
+                && !SEMGREP_FINDINGS_COUNT.is_match(line)
+                && !SEMGREP_STATUS.is_match(line)
+            {
+                let trimmed = line.trim();
+                if trimmed.starts_with("Details:") {
+                    sg.saw_details = true;
+                    if sg.header_excerpt.len() < EXCERPT_LINES {
+                        sg.header_excerpt.push(short(trimmed, 240));
+                    }
+                } else if !sg.saw_details {
+                    if sg.message.is_empty() {
+                        sg.message = short(trimmed, 300);
+                    } else {
+                        let combined = format!("{} {trimmed}", sg.message);
+                        sg.message = short(&combined, 300);
+                    }
+                    if sg.header_excerpt.len() < EXCERPT_LINES {
+                        sg.header_excerpt.push(short(trimmed, 240));
+                    }
+                }
+                return Classify::Matched;
+            }
+            self.close_semgrep();
+        }
         if let Some(block) = self.block.as_mut().filter(|b| b.stream == stream) {
             let ends = RUST_HEADER.is_match(line)
                 || DENO_CHECK_HEADER.is_match(line)
@@ -997,6 +1380,7 @@ impl Lint {
                 || MAVEN.is_match(line)
                 || KOTLIN.is_match(line)
                 || MSBUILD.is_match(line)
+                || CARGO_DENY_OUTCOME.is_match(line.trim())
                 || TOTAL.is_match(line.trim())
                 || build_status(line).is_some();
             if line.is_empty() && !ends {
@@ -1109,13 +1493,239 @@ impl Lint {
             return Classify::Matched;
         }
         self.close();
+        let trimmed = line.trim();
+        // Helm lint chart header, findings, and chart summary (must precede generic
+        // Maven `[INFO]` / `[ERROR]` handling in `build_status` and `is_build_outcome`).
+        if line.starts_with("==> Linting ")
+            && let Some(c) = HELM_HEADER.captures(line)
+        {
+            self.helm_chart = Some(c[1].trim().to_owned());
+            self.file_header = None;
+            self.sqlfluff_file = None;
+            self.last_located = None;
+            return Classify::Status((StatusKind::Lint, false, true));
+        }
+        if (self.helm_chart.is_some() || self.tool == Some(Tool::HelmLint))
+            && (line.starts_with("[ERROR] ")
+                || line.starts_with("[WARNING] ")
+                || line.starts_with("[INFO] "))
+            && let Some(c) = HELM_FINDING.captures(line)
+        {
+            let finding = parse_helm_finding(
+                &self.root,
+                self.helm_chart.as_deref(),
+                &c[1],
+                &c[2],
+                &c[3],
+                line,
+                n,
+                stream,
+            );
+            self.push(finding, false);
+            return Classify::Matched;
+        }
+        if trimmed.contains("chart(s) linted,")
+            && let Some(c) = HELM_SUMMARY.captures(trimmed)
+        {
+            self.helm_chart = None;
+            let failed: usize = c[2].parse().unwrap_or(1);
+            if failed == 0 && self.findings.is_empty() {
+                return Classify::Status((StatusKind::Lint, true, false));
+            }
+            self.outcome(trimmed, &[], stream, n);
+            return Classify::Matched;
+        }
+        // `cargo deny check` outcome line (`advisories ok, bans FAILED, ...`).
+        if (trimmed.starts_with("advisories ")
+            || trimmed.starts_with("bans ")
+            || trimmed.starts_with("licenses ")
+            || trimmed.starts_with("sources "))
+            && CARGO_DENY_OUTCOME.is_match(trimmed)
+        {
+            let all_ok = !trimmed.contains("FAILED") && !trimmed.contains("warnings");
+            if all_ok && self.findings.is_empty() {
+                return Classify::Status((StatusKind::Lint, true, false));
+            }
+            self.outcome(trimmed, &[], stream, n);
+            return Classify::Matched;
+        }
+        // Bandit header / clean marker / footer metrics.
+        if BANDIT_RUN_STARTED.is_match(line) || BANDIT_LOG_INFO.is_match(line) {
+            self.bandit_seen = true;
+            return Classify::Status((StatusKind::Lint, false, true));
+        }
+        if line == "Test results:" && (self.bandit_seen || self.tool == Some(Tool::Bandit)) {
+            return Classify::Status((StatusKind::Lint, false, true));
+        }
+        if trimmed == "No issues identified."
+            && line.starts_with(char::is_whitespace)
+            && (self.bandit_seen || self.tool == Some(Tool::Bandit))
+        {
+            return Classify::Status((StatusKind::Lint, true, false));
+        }
+        if line == "Code scanned:" && (self.bandit_seen || self.tool == Some(Tool::Bandit)) {
+            self.flush_bandit_severity();
+            self.bandit_footer = BanditFooter::CodeScanned;
+            self.bandit_scanned_line = Some((stream, n));
+            return if self.findings.is_empty() {
+                Classify::Status((StatusKind::Lint, false, true))
+            } else {
+                Classify::Matched
+            };
+        }
+        if line == "Run metrics:" && (self.bandit_seen || self.tool == Some(Tool::Bandit)) {
+            self.flush_bandit_severity();
+            self.bandit_footer = BanditFooter::RunMetrics;
+            return if self.findings.is_empty() {
+                Classify::Status((StatusKind::Lint, false, true))
+            } else {
+                Classify::Matched
+            };
+        }
+        if let Some(c) = BANDIT_FILES_SKIPPED.captures(line)
+            && (self.bandit_seen || self.tool == Some(Tool::Bandit))
+        {
+            self.flush_bandit_severity();
+            self.bandit_footer = BanditFooter::None;
+            let skipped: usize = c[1].parse().unwrap_or(0);
+            if skipped > 0 {
+                self.outcome(trimmed, &[], stream, n);
+                return Classify::Matched;
+            }
+            return if self.findings.is_empty() {
+                Classify::Status((StatusKind::Lint, false, true))
+            } else {
+                Classify::Matched
+            };
+        }
+        if self.bandit_footer != BanditFooter::None {
+            if trimmed.is_empty() {
+                if self.bandit_footer == BanditFooter::BySeverity {
+                    self.flush_bandit_severity();
+                }
+                return Classify::Other;
+            }
+            match self.bandit_footer {
+                BanditFooter::CodeScanned => {
+                    if let Some(c) = BANDIT_LOC_COUNT.captures(line) {
+                        if !self.findings.is_empty() {
+                            let (s, ln) = self.bandit_scanned_line.unwrap_or((stream, n));
+                            self.outcome(
+                                &format!("Code scanned: Total lines of code: {}", &c[1]),
+                                &[],
+                                s,
+                                ln,
+                            );
+                            return Classify::Matched;
+                        }
+                        return Classify::Status((StatusKind::Lint, false, true));
+                    }
+                    if BANDIT_SKIPPED_META.is_match(line) {
+                        return if self.findings.is_empty() {
+                            Classify::Status((StatusKind::Lint, false, true))
+                        } else {
+                            Classify::Matched
+                        };
+                    }
+                    self.bandit_footer = BanditFooter::None;
+                }
+                BanditFooter::RunMetrics => {
+                    if trimmed == "Total issues (by severity):" {
+                        self.bandit_footer = BanditFooter::BySeverity;
+                        self.bandit_sev_line = Some((stream, n));
+                        self.bandit_sev_counts = [0; 4];
+                        self.bandit_sev_seen = false;
+                        return if self.findings.is_empty() {
+                            Classify::Status((StatusKind::Lint, false, true))
+                        } else {
+                            Classify::Matched
+                        };
+                    }
+                    if trimmed == "Total issues (by confidence):" {
+                        self.bandit_footer = BanditFooter::ByConfidence;
+                        return if self.findings.is_empty() {
+                            Classify::Status((StatusKind::Lint, false, true))
+                        } else {
+                            Classify::Matched
+                        };
+                    }
+                    self.bandit_footer = BanditFooter::None;
+                }
+                BanditFooter::BySeverity => {
+                    if trimmed == "Total issues (by confidence):" {
+                        self.flush_bandit_severity();
+                        self.bandit_footer = BanditFooter::ByConfidence;
+                        return if self.findings.is_empty() {
+                            Classify::Status((StatusKind::Lint, false, true))
+                        } else {
+                            Classify::Matched
+                        };
+                    }
+                    if let Some(c) = BANDIT_METRIC_ROW.captures(line) {
+                        let count: usize = c[2].parse().unwrap_or(0);
+                        let slot = match &c[1] {
+                            "Undefined" => 0,
+                            "Low" => 1,
+                            "Medium" => 2,
+                            _ => 3,
+                        };
+                        self.bandit_sev_counts[slot] = count;
+                        self.bandit_sev_seen = true;
+                        if !self.findings.is_empty() {
+                            return Classify::Matched;
+                        }
+                        if count == 0 {
+                            return Classify::Status((StatusKind::Lint, false, true));
+                        }
+                        return Classify::Other;
+                    }
+                    self.flush_bandit_severity();
+                    self.bandit_footer = BanditFooter::None;
+                }
+                BanditFooter::ByConfidence => {
+                    if let Some(c) = BANDIT_METRIC_ROW.captures(line) {
+                        let count: usize = c[2].parse().unwrap_or(0);
+                        if !self.findings.is_empty() {
+                            return Classify::Matched;
+                        }
+                        if count == 0 {
+                            return Classify::Status((StatusKind::Lint, false, true));
+                        }
+                        return Classify::Other;
+                    }
+                    self.bandit_footer = BanditFooter::None;
+                }
+                BanditFooter::None => {}
+            }
+        }
+        // Semgrep summary count lines (`• Findings: K (...)` and `Ran N rules on M files: K findings.`).
+        if let Some(c) = SEMGREP_RAN.captures(trimmed) {
+            self.semgrep_file = None;
+            let count: usize = c[1].parse().unwrap_or(1);
+            if count == 0 && self.findings.is_empty() {
+                return Classify::Status((StatusKind::Lint, true, false));
+            }
+            self.outcome(trimmed, &[], stream, n);
+            return Classify::Matched;
+        }
+        if let Some(c) = SEMGREP_FINDINGS_COUNT.captures(line) {
+            self.semgrep_file = None;
+            let count: usize = c[1].parse().unwrap_or(1);
+            if count == 0 && self.findings.is_empty() {
+                return Classify::Status((StatusKind::Lint, true, false));
+            }
+            self.outcome(trimmed, &[], stream, n);
+            return Classify::Matched;
+        }
         if let Some(status) = build_status(line) {
             self.file_header = None;
             self.sqlfluff_file = None;
             self.last_located = None;
+            if SEMGREP_BOX_BORDER.is_match(line) || SEMGREP_BOX_TITLE.is_match(line) {
+                self.semgrep_file = None;
+            }
             return Classify::Status(status);
         }
-        let trimmed = line.trim();
         let starts_ws = line.starts_with(char::is_whitespace);
         let first_byte = line.as_bytes().first().copied();
         if trimmed.starts_with("---") && PHPSTAN_BORDER.is_match(line) {
@@ -1242,6 +1852,85 @@ impl Lint {
             self.go_package = true;
             self.file_header = None;
             self.last_located = None;
+            return Classify::Matched;
+        }
+        if line.starts_with(">> Issue:")
+            && let Some(c) = BANDIT_ISSUE.captures(line)
+        {
+            self.bandit_seen = true;
+            self.last_located = None;
+            self.file_header = None;
+            self.bandit_block = Some(BanditBlock {
+                finding: Finding::new(Severity::Warning, Some(c[1].to_owned()), &c[2], stream)
+                    .lines(n, line),
+                tagged_severity: false,
+            });
+            return Classify::Matched;
+        }
+        if (line.starts_with("Error:")
+            || line.starts_with("Warning:")
+            || line.starts_with("Notice:"))
+            && let Some(c) = TFLINT_HEADER.captures(line)
+        {
+            self.last_located = None;
+            self.file_header = None;
+            let sev = Severity::parse(&c[1]);
+            let raw_msg = c[2].trim();
+            let (msg, rule) = match TRAILING_PAREN.captures(raw_msg) {
+                Some(t) => (t[1].trim().to_owned(), Some(t[2].to_owned())),
+                None => (raw_msg.to_owned(), None),
+            };
+            self.tflint_block = Some(Finding::new(sev, rule, &msg, stream).lines(n, line));
+            return Classify::Matched;
+        }
+        if (line.contains('❱') || (starts_ws && self.semgrep_file.is_some()))
+            && let Some(c) = SEMGREP_ARROW_RULE.captures(line)
+            && let Some(file) = self
+                .semgrep_file
+                .as_ref()
+                .map(|(f, _)| f.as_str())
+                .or(self.file_header.as_deref())
+        {
+            self.last_located = None;
+            let severity = if c[1].starts_with("❯❯") {
+                Severity::Error
+            } else {
+                Severity::Warning
+            };
+            self.semgrep_rule = Some(SemgrepRule {
+                file: file.to_owned(),
+                rule: c[2].to_owned(),
+                severity,
+                message: String::new(),
+                header_line: n,
+                stream,
+                header_excerpt: vec![short(trimmed, 240)],
+                saw_details: false,
+                pushed_any: false,
+                current: None,
+                expect_new_snippet: true,
+            });
+            return Classify::Matched;
+        }
+        if starts_ws
+            && let Some((file, file_indent)) = &self.semgrep_file
+            && let Some(c) = SEMGREP_PLAIN_RULE.captures(line)
+            && c[1].len() > *file_indent
+        {
+            self.last_located = None;
+            self.semgrep_rule = Some(SemgrepRule {
+                file: file.clone(),
+                rule: c[2].to_owned(),
+                severity: Severity::Warning,
+                message: String::new(),
+                header_line: n,
+                stream,
+                header_excerpt: vec![short(trimmed, 240)],
+                saw_details: false,
+                pushed_any: false,
+                current: None,
+                expect_new_snippet: true,
+            });
             return Classify::Matched;
         }
         if (line.starts_with("error") || line.starts_with("warning"))
@@ -1524,9 +2213,19 @@ impl Lint {
             let trimmed_end = line.trim_end();
             if trimmed_end.contains('.') && ESLINT_FILE.is_match(trimmed_end) {
                 self.file_header = Some(trimmed_end.to_owned());
+                self.semgrep_file = Some((trimmed_end.to_owned(), 0));
                 return Classify::Matched;
             }
             self.file_header = None;
+            self.semgrep_file = None;
+        } else if let Some(c) = SEMGREP_FILE.captures(line) {
+            let candidate = &c[2];
+            let plausible_file = candidate.contains(['/', '\\'])
+                || candidate.bytes().filter(|&b| b == b'.').count() <= 2;
+            if plausible_file {
+                self.semgrep_file = Some((candidate.to_owned(), c[1].len()));
+                return Classify::Other;
+            }
         }
         let text = trimmed;
         if (text.contains(':')
@@ -1642,6 +2341,68 @@ impl Lint {
         }
     }
 
+    fn close_tflint(&mut self) {
+        let Some(block) = self.tflint_block.take() else {
+            return;
+        };
+        if !block.file.is_empty() {
+            self.findings.push(block);
+        } else if block.severity == Severity::Error {
+            self.outcome(&block.excerpt[0], &[], block.stream, block.first);
+        } else if let Some(raw) = block.excerpt.first() {
+            self.other[block.stream as usize].note(block.first, raw);
+        }
+    }
+
+    fn close_bandit(&mut self) {
+        let Some(block) = self.bandit_block.take() else {
+            return;
+        };
+        if !block.finding.file.is_empty() {
+            self.findings.push(block.finding);
+        }
+    }
+
+    fn flush_bandit_severity(&mut self) {
+        if !self.bandit_sev_seen {
+            return;
+        }
+        self.bandit_sev_seen = false;
+        if self.findings.is_empty() {
+            return;
+        }
+        let [undef, low, med, high] = self.bandit_sev_counts;
+        let mut text =
+            format!("Total issues (by severity): High: {high}, Medium: {med}, Low: {low}");
+        if undef > 0 {
+            let _ = write!(text, ", Undefined: {undef}");
+        }
+        if let Some((stream, line_no)) = self.bandit_sev_line.take() {
+            self.outcome(&text, &[], stream, line_no);
+        }
+    }
+
+    fn close_semgrep(&mut self) {
+        let Some(mut sg) = self.semgrep_rule.take() else {
+            return;
+        };
+        if let Some(curr) = sg.current.take() {
+            self.findings.push(curr);
+        } else if !sg.pushed_any
+            && let Some(raw) = sg.header_excerpt.first()
+        {
+            self.other[sg.stream as usize].note(sg.header_line, raw);
+        }
+    }
+
+    fn close_all(&mut self) {
+        self.close();
+        self.close_tflint();
+        self.close_bandit();
+        self.close_semgrep();
+        self.flush_bandit_severity();
+    }
+
     fn close(&mut self) {
         self.close_credo();
         let Some(block) = self.block.take() else {
@@ -1675,7 +2436,7 @@ impl Lint {
         max_bytes: usize,
         previous: Option<(&str, &Summary)>,
     ) -> Option<(String, Summary)> {
-        self.close();
+        self.close_all();
         if self.overflow || self.findings.is_empty() {
             return None;
         }
@@ -2046,6 +2807,11 @@ fn located(file: &str, message: &str, stream: Stream, tool: Option<Tool>) -> Opt
         severity = Severity::parse(&level);
         text = c.get(2).unwrap().as_str();
         explicit = Some(level);
+    } else if let Some(c) = DASH_SEVERITY.captures(text) {
+        let level = c.get(1).unwrap().as_str().to_ascii_lowercase();
+        severity = Severity::parse(&level);
+        text = c.get(2).unwrap().as_str();
+        explicit = Some(level);
     }
     if rule.is_some() {
         // rustc's short format names the error code in the level: `error[E0308]:`.
@@ -2164,6 +2930,91 @@ fn parse_dart_analyze(line: &str, root: &str, n: usize, stream: Stream) -> Optio
     )
 }
 
+/// Parse a `helm lint` finding line (`[ERROR]`/`[WARNING]`/`[INFO] target: message`)
+/// into a [`Finding`] grouped cleanly by severity/kind with chart-qualified file paths
+/// and any embedded template/YAML line number extracted.
+#[allow(clippy::too_many_arguments)]
+fn parse_helm_finding(
+    root: &str,
+    chart: Option<&str>,
+    level: &str,
+    target: &str,
+    message: &str,
+    raw_line: &str,
+    n: usize,
+    stream: Stream,
+) -> Finding {
+    let severity = if level == "ERROR" {
+        Severity::Error
+    } else {
+        Severity::Warning
+    };
+    let msg = message.trim();
+    let mut rel_target = target.trim().to_owned();
+    let mut line_str = "0".to_owned();
+    let mut col_num: Option<usize> = None;
+
+    if let Some(c) = HELM_PARSE_LINE.captures(msg) {
+        line_str = c[2].to_owned();
+    } else if let Some(c) = HELM_TEMPLATE_LINE.captures(msg) {
+        if rel_target.ends_with('/') || rel_target.is_empty() {
+            let tpl_path = &c[1];
+            rel_target = tpl_path
+                .split_once('/')
+                .map_or_else(|| tpl_path.to_owned(), |(_, rest)| rest.to_owned());
+        }
+        line_str = c[2].to_owned();
+        col_num = c.get(3).and_then(|m| m.as_str().parse().ok());
+    } else if let Some(c) = HELM_YAML_LINE.captures(msg) {
+        line_str = c[1].to_owned();
+    }
+
+    let qualified = match chart {
+        Some(ch) => {
+            let ch = ch.trim_start_matches("./").trim_end_matches('/');
+            if ch.is_empty() || ch == "." || rel_target.starts_with(&format!("{ch}/")) {
+                rel_target
+            } else {
+                format!("{ch}/{rel_target}")
+            }
+        }
+        None => rel_target,
+    };
+
+    let rule = helm_rule_key(level, msg);
+    let mut finding = Finding::new(severity, Some(rule), msg, stream)
+        .at(root, &qualified, &line_str, None)
+        .lines(n, raw_line.trim());
+    finding.column = col_num;
+    finding
+}
+
+fn helm_rule_key(level: &str, msg: &str) -> String {
+    if level == "ERROR" {
+        if msg.starts_with("parse error") {
+            return "[ERROR] parse-error".into();
+        }
+        if msg.starts_with("template:") {
+            return "[ERROR] template-error".into();
+        }
+        if msg.starts_with("unable to parse YAML") {
+            return "[ERROR] yaml-error".into();
+        }
+    } else if level == "WARNING" {
+        if msg.contains("does not conform to Kubernetes naming") {
+            return "[WARNING] k8s-naming".into();
+        }
+        if msg.contains("is deprecated") {
+            return "[WARNING] deprecated".into();
+        }
+    } else if level == "INFO" && msg == "icon is recommended" {
+        return "[INFO] icon-recommended".into();
+    }
+    let normalized = normalize(msg);
+    let slug = short(&normalized, 48);
+    format!("[{level}] {slug}")
+}
+
 /// The rustc lint a Rust finding's wording implies. Other languages' compilers, such
 /// as javac's `unreachable statement`, keep their message.
 fn rustc_lint(finding: &Finding) -> Option<&'static str> {
@@ -2223,21 +3074,26 @@ fn locations(findings: &[Finding]) -> String {
                 Some(column) => {
                     let _ = write!(out, "{}:{column}", finding.line);
                 }
-                None => {
+                None if finding.line > 0 => {
                     let _ = write!(out, "{}", finding.line);
                 }
+                None => {}
             }
         } else {
             match finding.column {
                 Some(column) => {
                     let _ = write!(out, "{}:{}:{column}", finding.file, finding.line);
                 }
-                None => {
+                None if finding.line > 0 => {
                     let _ = write!(out, "{}:{}", finding.file, finding.line);
+                }
+                None => {
+                    out.push_str(&finding.file);
                 }
             }
         }
-        previous_file = Some(finding.file.as_str());
+        previous_file =
+            (finding.line > 0 || finding.column.is_some()).then_some(finding.file.as_str());
     }
     if distinct > SHOWN_LOCATIONS {
         let _ = write!(out, " +{} more", distinct - SHOWN_LOCATIONS);
@@ -2656,7 +3512,7 @@ cmd/server/main.go:8:2: undefined: secretKey
 
     #[test]
     fn tool_dispatch_names_round_trip() {
-        assert_eq!(Tool::ALL.len(), 13);
+        assert_eq!(Tool::ALL.len(), 18);
         let expected = [
             ("phpstan", Tool::Phpstan),
             ("clang-tidy", Tool::ClangTidy),
@@ -2671,6 +3527,11 @@ cmd/server/main.go:8:2: undefined: secretKey
             ("actionlint", Tool::Actionlint),
             ("credo", Tool::Credo),
             ("dart-analyze", Tool::DartAnalyze),
+            ("tflint", Tool::Tflint),
+            ("bandit", Tool::Bandit),
+            ("semgrep", Tool::Semgrep),
+            ("helm-lint", Tool::HelmLint),
+            ("cargo-deny", Tool::CargoDeny),
         ];
         for (name, tool) in expected {
             assert_eq!(Tool::from_name(name), Some(tool), "{name}");
@@ -2683,6 +3544,9 @@ cmd/server/main.go:8:2: undefined: secretKey
         assert_eq!(Tool::from_name("mix credo"), Some(Tool::Credo));
         assert_eq!(Tool::from_name("dart analyze"), Some(Tool::DartAnalyze));
         assert_eq!(Tool::from_name("flutter analyze"), Some(Tool::DartAnalyze));
+        assert_eq!(Tool::from_name("helm lint"), Some(Tool::HelmLint));
+        assert_eq!(Tool::from_name("cargo deny"), Some(Tool::CargoDeny));
+        assert_eq!(Tool::from_name("cargo deny check"), Some(Tool::CargoDeny));
         assert_eq!(Tool::from_name("unknown-tool"), None);
 
         let mut lint = Lint::for_tool(Path::new("/repo"), Tool::Phpstan);
@@ -4218,5 +5082,637 @@ lib/parser.ex:102:7: F: Function is too complex (cyclomatic complexity is 12, ma
             "{css_report}"
         );
         assert!(css_report.contains("src/app.css:5:3"), "{css_report}");
+    }
+
+    #[test]
+    fn tflint_default_and_compact_formats_group_by_rule() {
+        let default_out = "\
+5 issue(s) found:
+
+Warning: `t2.micro` is not a valid instance type (aws_instance_invalid_type)
+
+  on main.tf line 4:
+   4:   instance_type = \"t2.micro\"
+
+Reference: https://github.com/terraform-linters/tflint-ruleset-aws/blob/v0.21.1/docs/rules/aws_instance_invalid_type.md
+
+Warning: `m4.bad` is not a valid instance type (aws_instance_invalid_type)
+
+  on modules/web/main.tf line 18:
+  18:   instance_type = \"m4.bad\"
+
+Reference: https://github.com/terraform-linters/tflint-ruleset-aws/blob/v0.21.1/docs/rules/aws_instance_invalid_type.md
+
+Error: Missing version constraint for provider \"aws\" in `required_providers` (terraform_required_providers)
+
+  on versions.tf line 1:
+   1: resource \"aws_instance\" \"web\" {
+
+Reference: https://github.com/terraform-linters/tflint-ruleset-terraform/blob/v0.5.0/docs/rules/terraform_required_providers.md
+
+Error: Missing version constraint for provider \"random\" in `required_providers` (terraform_required_providers)
+
+  on modules/web/versions.tf line 3:
+   3: resource \"random_id\" \"suffix\" {
+
+Reference: https://github.com/terraform-linters/tflint-ruleset-terraform/blob/v0.5.0/docs/rules/terraform_required_providers.md
+
+Notice: Module source \"github.com/foo/bar\" uses a default branch as ref (terraform_module_pinned_source)
+
+  on modules.tf line 12:
+  12:   source = \"github.com/foo/bar\"
+";
+        let (report, _) = feed(default_out, "").finish("tflint", 4096, None).unwrap();
+        assert!(
+            report.len() < default_out.len(),
+            "expected byte reduction: {} >= {}",
+            report.len(),
+            default_out.len()
+        );
+        assert!(
+            report
+                .contains("tflint: 5 finding(s), 2 error(s), 3 warning(s) · 3 rule(s) · 5 file(s)"),
+            "{report}"
+        );
+        // Errors precede warnings/notices.
+        let err_pos = report
+            .find("error terraform_required_providers ×2")
+            .expect(&report);
+        let warn_pos = report
+            .find("warning aws_instance_invalid_type ×2")
+            .expect(&report);
+        assert!(err_pos < warn_pos, "{report}");
+        assert!(
+            report.contains("modules/web/versions.tf:3, versions.tf:1 [stdout:17-22]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("main.tf:4, modules/web/main.tf:18 [stdout:3-8]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("warning terraform_module_pinned_source ×1"),
+            "{report}"
+        );
+        assert!(report.contains("modules.tf:12 [stdout:31-34]"), "{report}");
+        assert!(report.contains("5 issue(s) found: [stdout:1]"), "{report}");
+
+        let compact_out = "\
+6 issue(s) found:
+
+main.tf:4:19: Warning - `t2.micro` is not a valid instance type (aws_instance_invalid_type)
+modules/web/main.tf:18:19: Warning - `m4.bad` is not a valid instance type (aws_instance_invalid_type)
+modules/worker/main.tf:24:19: Warning - `m4.bad` is not a valid instance type (aws_instance_invalid_type)
+versions.tf:1:1: Error - Missing version constraint for provider \"aws\" in `required_providers` (terraform_required_providers)
+modules/web/versions.tf:1:1: Error - Missing version constraint for provider \"aws\" in `required_providers` (terraform_required_providers)
+modules.tf:12:12: Notice - Module source \"github.com/foo/bar\" uses a default branch as ref (terraform_module_pinned_source)
+";
+        let (compact_report, _) = feed(compact_out, "").finish("tflint", 4096, None).unwrap();
+        assert!(
+            compact_report.len() < compact_out.len(),
+            "expected compact byte reduction: {} >= {}",
+            compact_report.len(),
+            compact_out.len()
+        );
+        assert!(
+            compact_report
+                .contains("tflint: 6 finding(s), 2 error(s), 4 warning(s) · 3 rule(s) · 6 file(s)"),
+            "{compact_report}"
+        );
+        assert!(
+            compact_report.contains("error terraform_required_providers ×2"),
+            "{compact_report}"
+        );
+        assert!(
+            compact_report.contains("warning aws_instance_invalid_type ×3"),
+            "{compact_report}"
+        );
+        assert!(
+            compact_report.contains(
+                "main.tf:4:19, modules/web/main.tf:18:19, modules/worker/main.tf:24:19 [stdout:3-3]"
+            ),
+            "{compact_report}"
+        );
+        assert!(
+            compact_report.contains("warning terraform_module_pinned_source ×1"),
+            "{compact_report}"
+        );
+
+        // Clean `0 issue(s) found:` summary vs fail-closed on non-tflint warning prose.
+        let clean = feed("0 issue(s) found:\n", "").clean("tflint").unwrap();
+        assert!(clean.contains("tflint: 0 findings"), "{clean}");
+        assert_eq!(
+            feed("Warning: unrelated prose without location\nNext line\n", "").clean("tflint"),
+            None
+        );
+        assert!(
+            feed("Warning: unrelated prose without location\nNext line\n", "")
+                .finish("tflint", 4096, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bandit_groups_by_rule_preserves_severity_and_metrics() {
+        let out = "\
+Run started:2026-12-27 05:00:00.123456
+
+Test results:
+>> Issue: [B101:assert_used] Use of assert detected. The enclosed code will be removed when compiling to optimised byte code.
+   Severity: Low   Confidence: High
+   CWE: CWE-703 (https://cwe.mitre.org/data/definitions/703.html)
+   Location: src/auth.py:42:4
+   More Info: https://bandit.readthedocs.io/en/1.7.9/plugins/b101_assert_used.html
+41\tdef check_token(tok):
+42\t    assert tok is not None
+43\t    return True
+
+--------------------------------------------------
+>> Issue: [B101:assert_used] Use of assert detected. The enclosed code will be removed when compiling to optimised byte code.
+   Severity: Low   Confidence: High
+   CWE: CWE-703 (https://cwe.mitre.org/data/definitions/703.html)
+   More Info: https://bandit.readthedocs.io/en/1.7.9/plugins/b101_assert_used.html
+   Location: src/auth.py:58:4
+57\tdef check_role(role):
+58\t    assert role in ALLOWED
+
+--------------------------------------------------
+>> Issue: [B602:subprocess_popen_with_shell_equals_true] subprocess call with shell=True identified, security issue.
+   Severity: High   Confidence: High
+   CWE: CWE-78 (https://cwe.mitre.org/data/definitions/78.html)
+   Location: src/runner.py:18:4
+   More Info: https://bandit.readthedocs.io/en/1.7.9/plugins/b602_subprocess_popen_with_shell_equals_true.html
+17\tdef exec_cmd(cmd):
+18\t    return subprocess.Popen(cmd, shell=True)
+
+--------------------------------------------------
+>> Issue: [B602:subprocess_popen_with_shell_equals_true] subprocess call with shell=True identified, security issue.
+   Severity: High   Confidence: High
+   CWE: CWE-78 (https://cwe.mitre.org/data/definitions/78.html)
+   Location: src/deploy.py:91:8
+   More Info: https://bandit.readthedocs.io/en/1.7.9/plugins/b602_subprocess_popen_with_shell_equals_true.html
+90\tdef run_hook(script):
+91\t    subprocess.Popen(script, shell=True)
+
+--------------------------------------------------
+>> Issue: [B105:hardcoded_password_string] Possible hardcoded password: 'dev-secret'
+   Severity: Medium   Confidence: Medium
+   CWE: CWE-259 (https://cwe.mitre.org/data/definitions/259.html)
+   Location: src/config.py:12:15
+   More Info: https://bandit.readthedocs.io/en/1.7.9/plugins/b105_hardcoded_password_string.html
+12\tAPI_SECRET = 'dev-secret'
+
+--------------------------------------------------
+
+Code scanned:
+\tTotal lines of code: 482
+\tTotal lines skipped (#nosec): 2
+\tTotal potential issues skipped due to specifically being disabled (e.g., #nosec BXXX): 0
+
+Run metrics:
+\tTotal issues (by severity):
+\t\tUndefined: 0
+\t\tLow: 2
+\t\tMedium: 1
+\t\tHigh: 2
+\tTotal issues (by confidence):
+\t\tUndefined: 0
+\t\tLow: 0
+\t\tMedium: 1
+\t\tHigh: 4
+Files skipped (0):
+";
+        let (report, _) = feed(out, "").finish("bandit", 4096, None).unwrap();
+        assert!(
+            report.len() < out.len(),
+            "expected byte reduction: {} >= {}",
+            report.len(),
+            out.len()
+        );
+        assert!(
+            report
+                .contains("bandit: 5 finding(s), 2 error(s), 3 warning(s) · 3 rule(s) · 4 file(s)"),
+            "{report}"
+        );
+        // High severity findings sort first as errors and preserve High/Medium/Low labels.
+        let high_pos = report
+            .find("error B602:subprocess_popen_with_shell_equals_true ×2  [High]")
+            .expect(&report);
+        let low_pos = report
+            .find("warning B101:assert_used ×2  [Low]")
+            .expect(&report);
+        let med_pos = report
+            .find("warning B105:hardcoded_password_string ×1  [Medium]")
+            .expect(&report);
+        assert!(high_pos < low_pos && high_pos < med_pos, "{report}");
+        assert!(
+            report.contains("src/deploy.py:91:8, src/runner.py:18:4 [stdout:23-29]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("src/auth.py:42:4, 58:4 [stdout:4-11]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Code scanned: Total lines of code: 482"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Total issues (by severity): High: 2, Medium: 1, Low: 2"),
+            "{report}"
+        );
+        assert!(
+            !report.contains("other line(s)"),
+            "unexpected other summary:\n{report}"
+        );
+
+        // Clean Bandit run collapses cleanly; nonzero severity without findings fails closed.
+        let clean_out = "\
+Run started:2026-12-27 05:00:00.123456
+
+Test results:
+\tNo issues identified.
+
+Code scanned:
+\tTotal lines of code: 482
+\tTotal lines skipped (#nosec): 0
+\tTotal potential issues skipped due to specifically being disabled (e.g., #nosec BXXX): 0
+
+Run metrics:
+\tTotal issues (by severity):
+\t\tUndefined: 0
+\t\tLow: 0
+\t\tMedium: 0
+\t\tHigh: 0
+\tTotal issues (by confidence):
+\t\tUndefined: 0
+\t\tLow: 0
+\t\tMedium: 0
+\t\tHigh: 0
+Files skipped (0):
+";
+        let clean = feed(clean_out, "[main]\tINFO\tprofile include tests: None\n")
+            .clean("bandit")
+            .unwrap();
+        assert!(
+            clean.contains("bandit: 0 findings") && clean.contains("No issues identified."),
+            "{clean}"
+        );
+        assert_eq!(
+            feed("Run started:2026-12-27 05:00:00.123456\n", "").clean("bandit"),
+            None
+        );
+    }
+
+    #[test]
+    fn semgrep_arrow_and_plain_formats_group_by_rule_and_split_snippets() {
+        let arrow_out = "\
+┌──── ○○○ ────┐
+│ Scan Status │
+└─────────────┘
+  Scanning 42 files tracked by git with 128 Code rules:
+
+┌─────────────────┐
+│ 5 Code Findings │
+└─────────────────┘
+
+    src/api/auth.py
+   ❯❯❱ python.lang.security.audit.hardcoded-jwt-secret
+        Hardcoded JWT secret detected.
+        Details: https://sg.run/1234
+
+         14┆ SECRET = \"hardcoded\"
+          ⋮┆----------------------------------------
+         28┆ BACKUP_SECRET = \"also-hardcoded\"
+
+    ❯❱ python.lang.security.audit.eval-detected
+        Detected the use of eval(). eval() can be dangerous if used to evaluate dynamic content.
+        Details: https://sg.run/abcd
+
+         42┆ result = eval(user_input)
+
+    src/web/views.py
+     ❱ python.flask.security.audit.xss.template-string
+        Unescaped template string in Flask response.
+        Details: https://sg.run/wxyz
+
+         19┆ return render_template_string(user_html)
+
+    src/api/tokens.py
+   ❯❯❱ python.lang.security.audit.hardcoded-jwt-secret
+        Hardcoded JWT secret detected.
+        Details: https://sg.run/1234
+
+          7┆ SIGNING_KEY = \"dev-key\"
+
+┌──────────────┐
+│ Scan Summary │
+└──────────────┘
+✅ Scan completed successfully.
+ • Findings: 5 (3 blocking)
+ • Rules run: 128
+ • Targets scanned: 42
+ • Parsed lines: ~100.0%
+Ran 128 rules on 42 files: 5 findings.
+";
+        let (report, _) = feed(arrow_out, "")
+            .finish("semgrep scan", 4096, None)
+            .unwrap();
+        assert!(
+            report.len() < arrow_out.len(),
+            "expected byte reduction: {} >= {}",
+            report.len(),
+            arrow_out.len()
+        );
+        assert!(
+            report.contains(
+                "semgrep scan: 5 finding(s), 3 error(s), 2 warning(s) · 3 rule(s) · 3 file(s)"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains("error python.lang.security.audit.hardcoded-jwt-secret ×3"),
+            "{report}"
+        );
+        assert!(
+            report.contains("src/api/auth.py:14, 28, src/api/tokens.py:7 [stdout:11-15]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("warning python.lang.security.audit.eval-detected ×1"),
+            "{report}"
+        );
+        assert!(
+            report.contains("src/api/auth.py:42 [stdout:19-23]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("warning python.flask.security.audit.xss.template-string ×1"),
+            "{report}"
+        );
+        assert!(
+            report.contains("src/web/views.py:19 [stdout:26-30]"),
+            "{report}"
+        );
+        assert!(report.contains("• Findings: 5 (3 blocking)"), "{report}");
+        assert!(
+            report.contains("Ran 128 rules on 42 files: 5 findings."),
+            "{report}"
+        );
+
+        // Plain indented rule ID without arrow prefixes.
+        let plain_out = "\
+  src/api/auth.py
+    python.lang.security.audit.hardcoded-jwt-secret
+      Hardcoded JWT secret detected.
+      Details: https://sg.run/1234
+
+       14┆ SECRET = \"hardcoded\"
+
+  src/api/tokens.py
+    python.lang.security.audit.hardcoded-jwt-secret
+      Hardcoded JWT secret detected.
+      Details: https://sg.run/1234
+
+       22┆ TOKEN_SECRET = \"hardcoded\"
+";
+        let (plain_report, _) = feed(plain_out, "").finish("semgrep", 4096, None).unwrap();
+        assert!(
+            plain_report.len() < plain_out.len(),
+            "expected plain byte reduction: {} >= {}",
+            plain_report.len(),
+            plain_out.len()
+        );
+        assert!(
+            plain_report.contains("warning python.lang.security.audit.hardcoded-jwt-secret ×2"),
+            "{plain_report}"
+        );
+        assert!(
+            plain_report.contains("src/api/auth.py:14, src/api/tokens.py:22 [stdout:2-6]"),
+            "{plain_report}"
+        );
+
+        // Clean Semgrep output collapses; nonzero findings box without parsed snippets fails closed.
+        let clean_out = "\
+┌──── ○○○ ────┐
+│ Scan Status │
+└─────────────┘
+  Scanning 42 files tracked by git with 128 Code rules:
+
+┌──────────────┐
+│ Scan Summary │
+└──────────────┘
+✅ Scan completed successfully.
+ • Findings: 0 (0 blocking)
+ • Rules run: 128
+ • Targets scanned: 42
+ • Parsed lines: ~100.0%
+Ran 128 rules on 42 files: 0 findings.
+";
+        let clean = feed(clean_out, "").clean("semgrep scan").unwrap();
+        assert!(
+            clean.contains("semgrep scan: 0 findings")
+                && clean.contains("Ran 128 rules on 42 files: 0 findings."),
+            "{clean}"
+        );
+        let unparsed_findings = "\
+┌─────────────────┐
+│ 2 Code Findings │
+└─────────────────┘
+Ran 128 rules on 42 files: 2 findings.
+";
+        assert_eq!(feed(unparsed_findings, "").clean("semgrep scan"), None);
+        assert!(
+            feed(unparsed_findings, "")
+                .finish("semgrep scan", 4096, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn helm_lint_groups_by_severity_kind_and_preserves_chart_locations() {
+        let out = "\
+==> Linting ./charts/api
+[INFO] Chart.yaml: icon is recommended
+[WARNING] templates/deployment.yaml: object name does not conform to Kubernetes naming requirements
+[WARNING] templates/cronjob.yaml: object name does not conform to Kubernetes naming requirements
+[ERROR] templates/service.yaml: parse error at (api/templates/service.yaml:12): unclosed action
+[ERROR] templates/: template: api/templates/configmap.yaml:24:15: executing \"api/templates/configmap.yaml\" at <.Values.db.host>: nil pointer evaluating interface {}.host
+
+==> Linting ./charts/worker
+[INFO] Chart.yaml: icon is recommended
+[WARNING] templates/deployment.yaml: object name does not conform to Kubernetes naming requirements
+[WARNING] templates/job.yaml: object name does not conform to Kubernetes naming requirements
+[ERROR] templates/ingress.yaml: parse error at (worker/templates/ingress.yaml:8): unclosed action
+
+==> Linting ./charts/billing
+[INFO] Chart.yaml: icon is recommended
+[WARNING] templates/deployment.yaml: object name does not conform to Kubernetes naming requirements
+[WARNING] templates/hpa.yaml: object name does not conform to Kubernetes naming requirements
+[ERROR] templates/service.yaml: parse error at (billing/templates/service.yaml:19): unclosed action
+
+3 chart(s) linted, 3 chart(s) failed
+";
+        let (report, _) = feed(out, "").finish("helm lint", 4096, None).unwrap();
+        assert!(
+            report.len() < out.len(),
+            "expected byte reduction: {} >= {}",
+            report.len(),
+            out.len()
+        );
+        assert!(
+            report.contains(
+                "helm lint: 13 finding(s), 4 error(s), 9 warning(s) · 4 rule(s) · 13 file(s)"
+            ),
+            "{report}"
+        );
+        assert!(report.contains("error [ERROR] parse-error ×3"), "{report}");
+        assert!(
+            report.contains(
+                "charts/api/templates/service.yaml:12, charts/billing/templates/service.yaml:19, charts/worker/templates/ingress.yaml:8 [stdout:5-5]"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains("error [ERROR] template-error ×1"),
+            "{report}"
+        );
+        assert!(
+            report.contains("charts/api/templates/configmap.yaml:24:15 [stdout:6-6]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("warning [WARNING] k8s-naming ×6"),
+            "{report}"
+        );
+        assert!(report.contains("+2 more [stdout:3-3]"), "{report}");
+        assert!(
+            report.contains("warning [INFO] icon-recommended ×3"),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "charts/api/Chart.yaml, charts/billing/Chart.yaml, charts/worker/Chart.yaml [stdout:2-2]"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains("3 chart(s) linted, 3 chart(s) failed [stdout:20]"),
+            "{report}"
+        );
+
+        // Clean `helm lint` summary vs fail-closed when charts failed without findings.
+        let clean_out = "==> Linting ./charts/api\n\n1 chart(s) linted, 0 chart(s) failed\n";
+        let clean = feed(clean_out, "").clean("helm lint").unwrap();
+        assert!(
+            clean.contains("helm lint: 0 findings")
+                && clean.contains("1 chart(s) linted, 0 chart(s) failed"),
+            "{clean}"
+        );
+        assert_eq!(
+            feed(
+                "==> Linting ./charts/api\n1 chart(s) linted, 1 chart(s) failed\n",
+                ""
+            )
+            .clean("helm lint"),
+            None
+        );
+    }
+
+    #[test]
+    fn cargo_deny_check_groups_codespan_blocks_and_preserves_summary() {
+        let err = "\
+error[unlicensed]: failed to satisfy license requirements
+   ┌─ Cargo.toml:14:1
+   │
+14 │ foo = \"1.0\"
+   │ ─── license expression was not encountered
+   │
+   = foo v1.0.0
+     └── app v0.1.0
+
+error[unlicensed]: failed to satisfy license requirements
+   ┌─ Cargo.toml:22:1
+   │
+22 │ bar = \"2.0\"
+   │ ─── license expression was not encountered
+   │
+   = bar v2.0.0
+     └── app v0.1.0
+
+error[RUSTSEC-2023-0071]: Marvin Attack: potential key recovery through timing sidechannels
+   ┌─ /repo/Cargo.lock:812:1
+   │
+812 │ rsa 0.9.2 registry+https://github.com/rust-lang/crates.io-index
+    │ ━━━━━━━━━ security vulnerability detected
+    │
+    ├ ID: RUSTSEC-2023-0071
+    ├ Advisory: https://rustsec.org/advisories/RUSTSEC-2023-0071
+
+warning[duplicate]: found 2 duplicate entries for crate 'syn'
+   ┌─ /repo/Cargo.lock:412:1
+   │
+412 │ syn 1.0.109 registry+https://github.com/rust-lang/crates.io-index
+    │ ━━━ lock entries
+
+warning[duplicate]: found 2 duplicate entries for crate 'hashbrown'
+   ┌─ /repo/Cargo.lock:520:1
+   │
+520 │ hashbrown 0.14.5 registry+https://github.com/rust-lang/crates.io-index
+    │ ━━━ lock entries
+
+advisories FAILED, bans ok, licenses FAILED, sources ok
+";
+        let (report, _) = feed("", err).finish("cargo deny", 4096, None).unwrap();
+        assert!(
+            report.len() < err.len(),
+            "expected byte reduction: {} >= {}",
+            report.len(),
+            err.len()
+        );
+        assert!(
+            report.contains(
+                "cargo deny: 5 finding(s), 3 error(s), 2 warning(s) · 3 rule(s) · 2 file(s)"
+            ),
+            "{report}"
+        );
+        assert!(report.contains("error unlicensed ×2"), "{report}");
+        assert!(
+            report.contains("Cargo.toml:14:1, 22:1 [stderr:1-8]"),
+            "{report}"
+        );
+        assert!(report.contains("error RUSTSEC-2023-0071 ×1"), "{report}");
+        assert!(
+            report.contains("Cargo.lock:812:1 [stderr:19-26]"),
+            "{report}"
+        );
+        assert!(report.contains("warning duplicate ×2"), "{report}");
+        assert!(
+            report.contains("Cargo.lock:412:1, 520:1 [stderr:28-32]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("advisories FAILED, bans ok, licenses FAILED, sources ok [stderr:40]"),
+            "{report}"
+        );
+
+        // Clean `cargo deny check` collapses; `FAILED` without findings fails closed.
+        let clean = feed("", "advisories ok, bans ok, licenses ok, sources ok\n")
+            .clean("cargo deny")
+            .unwrap();
+        assert!(
+            clean.contains("cargo deny: 0 findings")
+                && clean.contains("advisories ok, bans ok, licenses ok, sources ok"),
+            "{clean}"
+        );
+        assert_eq!(
+            feed("", "advisories FAILED, bans ok, licenses ok, sources ok\n").clean("cargo deny"),
+            None
+        );
+        assert!(
+            feed("", "advisories FAILED, bans ok, licenses ok, sources ok\n")
+                .finish("cargo deny", 4096, None)
+                .is_none()
+        );
     }
 }

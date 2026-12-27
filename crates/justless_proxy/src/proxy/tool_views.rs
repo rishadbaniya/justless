@@ -133,6 +133,36 @@ static LINT_SQLFLUFF_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static LINT_CREDO_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[┃|]\s*)?\[[WDRFC]\]\s+[↑↗→↘↓]\s+").unwrap());
+static LINT_TFLINT_HEADER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(Error|Warning|Notice):\s+.+$").unwrap());
+static LINT_TFLINT_LOC_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+on\s+.+?\s+line\s+\d+(?:,\s+.*)?:\s*$").unwrap());
+static LINT_DASH_SEV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?i)(error|warning|notice)\s+-\s+.+$").unwrap());
+static LINT_BANDIT_ISSUE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^>> Issue:\s+\[[A-Z]\d{3}(?::[A-Za-z0-9_]+)?\]\s+.+$").unwrap());
+static LINT_BANDIT_LOC_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+Location:\s+.+?:\d+(?::\d+)?\s*$").unwrap());
+static LINT_BANDIT_SEV_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s+Severity:\s+(High|Medium|Low|Undefined)\s+Confidence:\s+").unwrap()
+});
+static LINT_BANDIT_SNIPPET_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+[\t ]").unwrap());
+static LINT_SEMGREP_ARROW_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(❯{1,3}❱|❱)\s+[A-Za-z0-9_./:-]+\s*$").unwrap());
+static LINT_SEMGREP_SNIPPET_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\d+┆").unwrap());
+static LINT_HELM_HEADER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^==> Linting\s+\S").unwrap());
+static LINT_HELM_FINDING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[(ERROR|WARNING|INFO)\]\s+[^:\s][^:]*?:\s+.+$").unwrap());
+static LINT_HELM_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:Error:\s+)?\d+ chart\(s\) linted,\s+\d+ chart\(s\) failed\s*$").unwrap()
+});
+static LINT_CARGO_DENY_OUTCOME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:advisories|bans|licenses|sources) (?:ok|FAILED|warnings)(?:,\s*)?)+$")
+        .unwrap()
+});
 static LINT_LOCATED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([^\s:](?:[^:]|:[^\s\d])*?\.[A-Za-z0-9]+):(\d+)(?::(\d+))?:\s+(.+)$").unwrap()
 });
@@ -159,7 +189,7 @@ static LINT_SNIPPET_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?:\d*\s*\||\d+\s*[+~-]\s)").unwrap());
 static LINT_TOTAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:Found \d+ errors?|✖ \d+ problems?|\d+ problems? \(|warning: `[^`]+` .* generated \d+ warning|warning: \d+ warnings? emitted|error: could not compile|error: aborting due to|Finished |Compiling |Checking |Blocking |Running |For more information about|Some errors have detailed explanations|Checked \d+ files|Summary: \d+ error|\d+ issues? found)",
+        r"^(?:Found \d+ errors?|✖ \d+ problems?|\d+ problems? \(|warning: `[^`]+` .* generated \d+ warning|warning: \d+ warnings? emitted|error: could not compile|error: aborting due to|Finished |Compiling |Checking |Blocking |Running |For more information about|Some errors have detailed explanations|Checked \d+ files|Summary: \d+ error|\d+ issues? found|\d+ issue\(s\) found|Ran \d+ rules? on \d+ files?:|• Findings:|Findings: \d+|Code scanned:|Run metrics:|Test results:|Run started:\d{4}-\d{2}-\d{2}|Files skipped \(\d+\):)",
     )
     .unwrap()
 });
@@ -232,7 +262,8 @@ pub(super) fn compact_tests(text: &str, budget: usize) -> Option<String> {
 /// `tsc`, `eslint`, `ruff`, `mypy`, `flake8`, `pylint`, `golangci-lint`, `pyright`,
 /// `biome`, `oxlint`, `stylelint`, `yamllint`, `shellcheck`, `hadolint`, `phpstan`,
 /// `sqlfluff`, `rubocop`, `clang-tidy`, `cppcheck`, `maven`, `kotlin`, `msbuild`,
-/// `dart analyze`, `credo`, `markdownlint`) grouped by rule with errors first.
+/// `dart analyze`, `credo`, `markdownlint`, `tflint`, `bandit`, `semgrep`,
+/// `helm lint`, `cargo deny`) grouped by rule with errors first.
 ///
 /// Strictly fail-closed: rejects plain grep output (`path:line: arbitrary code`),
 /// prose/logs quoting isolated warnings, or outputs where explicit errors failed
@@ -872,6 +903,9 @@ fn scan_lint_signals(text: &str) -> LintSignals {
     let mut saw_go_pkg = false;
     let mut in_eslint_file = false;
     let mut in_shellcheck = false;
+    let mut in_helm = false;
+    let mut in_bandit = false;
+    let mut in_semgrep = false;
 
     for (idx, raw) in lines.iter().enumerate() {
         let line = raw.as_ref();
@@ -883,7 +917,102 @@ fn scan_lint_signals(text: &str) -> LintSignals {
         }
         sig.non_empty += 1;
 
-        // Multi-line block headers (rustc, clippy, ruff full, deno check, oxlint, biome)
+        // Helm lint (`==> Linting <chart>` + `[ERROR]`/`[WARNING]`/`[INFO] target: msg`)
+        if LINT_HELM_HEADER_RE.is_match(line) {
+            in_helm = true;
+            in_block_body = false;
+            sig.supporting_lines += 1;
+            continue;
+        }
+        if in_helm && let Some(caps) = LINT_HELM_FINDING_RE.captures(line) {
+            sig.strong_onelines += 1;
+            if &caps[1] == "ERROR" {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if LINT_HELM_SUMMARY_RE.is_match(trimmed) {
+            in_helm = false;
+            sig.supporting_lines += 1;
+            continue;
+        }
+
+        // Bandit (`>> Issue: [BXXX:name] ...` + `Location:` + `Severity:`)
+        if LINT_BANDIT_ISSUE_RE.is_match(line)
+            && lookahead_matches(&lines, idx, 8, &LINT_BANDIT_LOC_RE)
+        {
+            sig.strong_blocks += 1;
+            in_block_body = true;
+            in_bandit = true;
+            continue;
+        }
+        if in_bandit {
+            if let Some(caps) = LINT_BANDIT_SEV_RE.captures(line) {
+                if &caps[1] == "High" {
+                    sig.saw_explicit_error = true;
+                }
+                sig.supporting_lines += 1;
+                continue;
+            }
+            if LINT_BANDIT_LOC_RE.is_match(line)
+                || LINT_BANDIT_SNIPPET_RE.is_match(line)
+                || trimmed.starts_with("CWE:")
+                || trimmed.starts_with("More Info:")
+                || trimmed.starts_with("----------")
+                || trimmed.starts_with("Total ")
+                || trimmed.starts_with("Undefined:")
+                || trimmed.starts_with("Low:")
+                || trimmed.starts_with("Medium:")
+                || trimmed.starts_with("High:")
+            {
+                sig.supporting_lines += 1;
+                continue;
+            }
+        }
+
+        // Semgrep (`❯❯❱`/`❯❱`/`❱ rule.id` or `N┆ code`)
+        if let Some(caps) = LINT_SEMGREP_ARROW_RE.captures(line) {
+            sig.strong_blocks += 1;
+            in_block_body = true;
+            in_semgrep = true;
+            if caps[1].starts_with("❯❯") {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if LINT_SEMGREP_SNIPPET_RE.is_match(line) {
+            if !in_semgrep {
+                sig.strong_blocks += 1;
+            } else {
+                sig.supporting_lines += 1;
+            }
+            in_block_body = true;
+            in_semgrep = true;
+            continue;
+        }
+        if in_semgrep
+            && (trimmed.starts_with("⋮┆")
+                || trimmed.starts_with("▶▶┆")
+                || trimmed.starts_with("Details:")
+                || trimmed.starts_with(['┌', '│', '└', '✅', '•', '◦']))
+        {
+            sig.supporting_lines += 1;
+            continue;
+        }
+
+        // TFLint default blocks (`Warning:`/`Error:`/`Notice:` + `  on path line N:`)
+        if let Some(caps) = LINT_TFLINT_HEADER_RE.captures(line)
+            && lookahead_matches(&lines, idx, 3, &LINT_TFLINT_LOC_RE)
+        {
+            sig.strong_blocks += 1;
+            in_block_body = true;
+            if &caps[1] == "Error" {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+
+        // Multi-line block headers (rustc, clippy, cargo deny, ruff full, deno check, oxlint, biome)
         if let Some(caps) = LINT_RUST_HEADER_RE.captures(line) {
             if lookahead_has_arrow(&lines, idx, 5) {
                 sig.strong_blocks += 1;
@@ -1057,6 +1186,7 @@ fn scan_lint_signals(text: &str) -> LintSignals {
             let msg = caps[4].trim();
             let explicit_sev = LINT_SEVERITY_MSG_RE.captures(msg);
             let bracket_sev = LINT_BRACKET_SEV_RE.captures(msg);
+            let dash_sev = LINT_DASH_SEV_RE.captures(msg);
             let explicit_code = LINT_CODE_MSG_RE.is_match(msg);
             let rubocop = LINT_RUBOCOP_MSG_RE.is_match(msg);
             let trailing_rule = has_col && LINT_TRAILING_RULE_RE.is_match(msg);
@@ -1064,6 +1194,7 @@ fn scan_lint_signals(text: &str) -> LintSignals {
 
             if explicit_sev.is_some()
                 || bracket_sev.is_some()
+                || dash_sev.is_some()
                 || explicit_code
                 || rubocop
                 || trailing_rule
@@ -1080,6 +1211,10 @@ fn scan_lint_signals(text: &str) -> LintSignals {
                     && s[1].eq_ignore_ascii_case("error")
                 {
                     sig.saw_explicit_error = true;
+                } else if let Some(s) = dash_sev
+                    && s[1].eq_ignore_ascii_case("error")
+                {
+                    sig.saw_explicit_error = true;
                 } else if go_build {
                     sig.saw_explicit_error = true;
                 }
@@ -1091,20 +1226,29 @@ fn scan_lint_signals(text: &str) -> LintSignals {
 
         // Supporting lines inside compiler/linter blocks or tool totals/status
         if LINT_ARROW_RE.is_match(line)
+            || LINT_TFLINT_LOC_RE.is_match(line)
+            || LINT_CARGO_DENY_OUTCOME_RE.is_match(trimmed)
             || LINT_SNIPPET_RE.is_match(line)
             || LINT_TOTAL_RE.is_match(trimmed)
             || trimmed.starts_with("= note:")
             || trimmed.starts_with("= help:")
             || trimmed.starts_with("note:")
             || trimmed.starts_with("help:")
+            || trimmed.starts_with("Reference: http")
+            || trimmed.starts_with(['┌', '│', '└', '✅'])
+            || trimmed.starts_with("Scanning ")
             || (in_block_body
                 && (line.starts_with(char::is_whitespace)
                     || trimmed.starts_with('^')
                     || trimmed.starts_with('~')
                     || trimmed.starts_with('╰')
                     || trimmed.starts_with('│')
+                    || trimmed.starts_with('├')
+                    || trimmed.starts_with('└')
+                    || trimmed.starts_with('=')
                     || trimmed.starts_with('─')))
             || (in_shellcheck && line.starts_with(char::is_whitespace))
+            || (in_semgrep && line.starts_with(char::is_whitespace))
         {
             sig.supporting_lines += 1;
         } else {
@@ -1113,6 +1257,17 @@ fn scan_lint_signals(text: &str) -> LintSignals {
     }
 
     sig
+}
+
+fn lookahead_matches(lines: &[Cow<'_, str>], start: usize, window: usize, re: &Regex) -> bool {
+    let end = (start + 1 + window).min(lines.len());
+    for line in &lines[start + 1..end] {
+        let s = line.as_ref();
+        if re.is_match(s) {
+            return true;
+        }
+    }
+    false
 }
 
 fn lookahead_has_arrow(lines: &[Cow<'_, str>], start: usize, window: usize) -> bool {
@@ -3048,5 +3203,120 @@ mod tests {
             compact_tests(&broken_pytest, 3900).is_none(),
             "pytest with unparsed failures must fail closed"
         );
+    }
+
+    #[test]
+    fn compacts_tflint_bandit_semgrep_helm_lint_and_cargo_deny_live() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. TFLint default output
+        let mut tflint_raw = String::from("12 issue(s) found:\n\n");
+        for i in 0..10 {
+            tflint_raw.push_str(&format!(
+                "Warning: `t2.micro` is not a valid instance type (aws_instance_invalid_type)\n\n  on modules/svc_{i:02}/main.tf line {}:\n  {}:   instance_type = \"t2.micro\"\n\nReference: https://github.com/terraform-linters/tflint-ruleset-aws/blob/v0.21.1/docs/rules/aws_instance_invalid_type.md\n\n",
+                10 + i,
+                10 + i
+            ));
+        }
+        for i in 0..2 {
+            tflint_raw.push_str(&format!(
+                "Error: Missing version constraint for provider \"aws\" in `required_providers` (terraform_required_providers)\n\n  on modules/svc_{i:02}/versions.tf line 1:\n   1: resource \"aws_instance\" \"web\" {{\n\nReference: https://github.com/terraform-linters/tflint-ruleset-terraform/blob/v0.5.0/docs/rules/terraform_required_providers.md\n\n"
+            ));
+        }
+        let tf_out = compact_lint(&tflint_raw, 3900, dir.path()).expect("tflint compacted");
+        assert!(
+            tf_out.contains("error terraform_required_providers ×2"),
+            "{tf_out}"
+        );
+        assert!(
+            tf_out.contains("warning aws_instance_invalid_type ×10"),
+            "{tf_out}"
+        );
+        assert!(tf_out.contains("[L"), "{tf_out}");
+        assert!(!tf_out.contains("[stdout:"), "{tf_out}");
+
+        // 2. Bandit output
+        let mut bandit_raw =
+            String::from("Run started:2026-12-27 05:00:00.123456\n\nTest results:\n");
+        for i in 0..8 {
+            bandit_raw.push_str(&format!(
+                ">> Issue: [B101:assert_used] Use of assert detected. The enclosed code will be removed when compiling to optimised byte code.\n   Severity: Low   Confidence: High\n   CWE: CWE-703 (https://cwe.mitre.org/data/definitions/703.html)\n   Location: src/mod_{i:02}.py:{}:4\n   More Info: https://bandit.readthedocs.io/en/1.7.9/plugins/b101_assert_used.html\n{}\t    assert ok\n\n--------------------------------------------------\n",
+                20 + i,
+                20 + i
+            ));
+        }
+        for i in 0..2 {
+            bandit_raw.push_str(&format!(
+                ">> Issue: [B602:subprocess_popen_with_shell_equals_true] subprocess call with shell=True identified, security issue.\n   Severity: High   Confidence: High\n   CWE: CWE-78 (https://cwe.mitre.org/data/definitions/78.html)\n   Location: src/runner_{i:02}.py:18:4\n   More Info: https://bandit.readthedocs.io/en/1.7.9/plugins/b602_subprocess_popen_with_shell_equals_true.html\n18\t    subprocess.Popen(cmd, shell=True)\n\n--------------------------------------------------\n"
+            ));
+        }
+        bandit_raw.push_str("\nCode scanned:\n\tTotal lines of code: 910\n\nRun metrics:\n\tTotal issues (by severity):\n\t\tUndefined: 0\n\t\tLow: 8\n\t\tMedium: 0\n\t\tHigh: 2\nFiles skipped (0):\n");
+        let bandit_out = compact_lint(&bandit_raw, 3900, dir.path()).expect("bandit compacted");
+        assert!(
+            bandit_out.contains("error B602:subprocess_popen_with_shell_equals_true ×2  [High]"),
+            "{bandit_out}"
+        );
+        assert!(
+            bandit_out.contains("warning B101:assert_used ×8  [Low]"),
+            "{bandit_out}"
+        );
+        assert!(!bandit_out.contains("[stdout:"), "{bandit_out}");
+
+        // 3. Semgrep output
+        let mut semgrep_raw = String::from(
+            "┌──── ○○○ ────┐\n│ Scan Status │\n└─────────────┘\n  Scanning 20 files tracked by git with 64 Code rules:\n\n",
+        );
+        for i in 0..6 {
+            semgrep_raw.push_str(&format!(
+                "    src/api/handler_{i:02}.py\n   ❯❯❱ python.lang.security.audit.hardcoded-jwt-secret\n        Hardcoded JWT secret detected.\n        Details: https://sg.run/1234\n\n         {}┆ SECRET = \"hardcoded\"\n\n",
+                10 + i
+            ));
+        }
+        semgrep_raw.push_str(
+            "┌──────────────┐\n│ Scan Summary │\n└──────────────┘\n✅ Scan completed successfully.\n • Findings: 6 (6 blocking)\nRan 64 rules on 20 files: 6 findings.\n",
+        );
+        let semgrep_out = compact_lint(&semgrep_raw, 3900, dir.path()).expect("semgrep compacted");
+        assert!(
+            semgrep_out.contains("error python.lang.security.audit.hardcoded-jwt-secret ×6"),
+            "{semgrep_out}"
+        );
+        assert!(!semgrep_out.contains("[stdout:"), "{semgrep_out}");
+
+        // 4. Helm lint output
+        let mut helm_raw = String::new();
+        for i in 0..5 {
+            helm_raw.push_str(&format!(
+                "==> Linting ./charts/svc_{i:02}\n[INFO] Chart.yaml: icon is recommended\n[WARNING] templates/deployment.yaml: object name does not conform to Kubernetes naming requirements\n[ERROR] templates/service.yaml: parse error at (svc_{i:02}/templates/service.yaml:12): unclosed action\n\n"
+            ));
+        }
+        helm_raw.push_str("5 chart(s) linted, 5 chart(s) failed\n");
+        let helm_out = compact_lint(&helm_raw, 3900, dir.path()).expect("helm lint compacted");
+        assert!(
+            helm_out.contains("error [ERROR] parse-error ×5"),
+            "{helm_out}"
+        );
+        assert!(
+            helm_out.contains("warning [WARNING] k8s-naming ×5"),
+            "{helm_out}"
+        );
+        assert!(!helm_out.contains("[stdout:"), "{helm_out}");
+
+        // 5. `cargo deny check` output
+        let mut deny_raw = String::new();
+        for i in 0..6 {
+            deny_raw.push_str(&format!(
+                "error[unlicensed]: failed to satisfy license requirements\n   ┌─ Cargo.toml:{}:1\n   │\n{} │ dep_{i:02} = \"1.0\"\n   │ ─── license expression was not encountered\n   │\n   = dep_{i:02} v1.0.0\n     └── app v0.1.0\n\n",
+                10 + i * 2,
+                10 + i * 2
+            ));
+        }
+        deny_raw.push_str("advisories ok, bans ok, licenses FAILED, sources ok\n");
+        let deny_out = compact_lint(&deny_raw, 3900, dir.path()).expect("cargo deny compacted");
+        assert!(deny_out.contains("error unlicensed ×6"), "{deny_out}");
+        assert!(
+            deny_out.contains("advisories ok, bans ok, licenses FAILED, sources ok"),
+            "{deny_out}"
+        );
+        assert!(!deny_out.contains("[stdout:"), "{deny_out}");
     }
 }
